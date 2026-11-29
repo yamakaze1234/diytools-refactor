@@ -73,6 +73,11 @@ enum Command {
         #[arg(long, value_parser = operation_id)]
         operation_id: String,
     },
+    /// 将全店已保存业务数据导出为本机 JSON 文件
+    Data {
+        #[command(subcommand)]
+        command: queries::Data,
+    },
     Jobs {
         #[command(subcommand)]
         command: JobsCommand,
@@ -224,6 +229,44 @@ fn input_object(path: &PathBuf) -> Result<Value, AgentError> {
     Ok(value)
 }
 
+#[test]
+fn data_export_cli_accepts_selection_and_uses_background_method() {
+    let output = std::env::temp_dir().to_string_lossy().into_owned();
+    let cli = Cli::try_parse_from([
+        "diytools-agent",
+        "data",
+        "export",
+        "--shop-id",
+        "intel",
+        "--output-dir",
+        &output,
+        "--operation-id",
+        "00000000-0000-4000-8000-000000000001",
+        "--include",
+        "sources,configs",
+        "--include-deleted",
+        "--wait-ms",
+        "2500",
+    ])
+    .unwrap();
+    let request = command_request(&cli.command).unwrap();
+    assert_eq!(request.method, "data.export");
+    assert_eq!(request.params["include"], json!(["sources", "configs"]));
+    assert_eq!(request.params["includeDeleted"], true);
+    assert_eq!(cli.wait_ms, Some(2500));
+    assert!(wait::supported(&request.method));
+    assert!(request.params.get("format").is_none());
+    let mut args = vec!["diytools-agent", "data", "export", "--shop-id", "all",
+        "--output-dir", &output, "--operation-id", "00000000-0000-4000-8000-000000000002"];
+    args.extend(["--format","both"]);
+    let cli = Cli::try_parse_from(args.clone()).unwrap();
+    let request = command_request(&cli.command).unwrap();
+    assert_eq!(request.params["shopId"], "all");
+    assert_eq!(request.params["format"], "both");
+    *args.last_mut().unwrap() = "xlsx";
+    assert!(Cli::try_parse_from(args).is_err());
+}
+
 fn command_request(command: &Command) -> Result<Request, AgentError> {
     match command {
         Command::Mcp(_) => Err(AgentError::new("INVALID_ARGUMENT", "MCP 使用独立会话入口")),
@@ -269,6 +312,7 @@ fn command_request(command: &Command) -> Result<Request, AgentError> {
         Command::Status | Command::Doctor => Ok(request("status", json!({}))),
         Command::Shops { .. } => Ok(request("shops.list", json!({}))),
         Command::Sources { command } => command.request(),
+        Command::Data { command } => command.request(),
         Command::Inventory { command } => command.request(),
         Command::Activity { command } => command.request(),
         Command::Configs {

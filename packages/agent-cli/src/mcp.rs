@@ -49,7 +49,7 @@ impl Options {
                 "changes.preview" | "changes.apply" => !self.allow_writes,
                 "draft.preview" | "draft.apply" => !self.allow_draft_writes,
                 "sources.preview" | "sources.apply" => !self.allow_source_writes,
-                "export.start" => !self.allow_export,
+                "export.start" | "data.export" => !self.allow_export,
                 "sync.run" => !self.allow_sync,
                 _ => false,
             }
@@ -135,7 +135,7 @@ fn catalog(options: &Options) -> Vec<Value> {
                     "stockStatus":{"type":"string","enum":["in_stock","incoming","out","unknown"]},
                     "minPrice":{"type":"number","minimum":0},"maxPrice":{"type":"number","minimum":0},
                     "filter":{"type":"string","enum":["all","diff","upgrade","shortage","missing_tax","deleted"]},
-                    "includeDeleted":{"type":"boolean"},"limit":limit,"offset":integer,"revision":integer
+                    "includeDeleted":{"type":"boolean"},"includeAddons":{"type":"boolean","default":false},"limit":limit,"offset":integer,"revision":integer
                 }),
                 &["shopId"],
             ),
@@ -265,6 +265,11 @@ fn catalog(options: &Options) -> Vec<Value> {
         ]);
     }
     if options.allow_export || options.follow_workbench {
+        entries.push(("workbench_data_export","data.export","后台导出单店或三店已保存的输出源、配置及实际 BOM，支持 JSON、CSV；文件由宿主写入已有绝对目录，按原 operationId 查询完成。",
+            schema(json!({"shopId":{"type":"string","enum":["intel","gigabyte","jonsbo","all"]},"outputDir":string,
+                "format":{"type":"string","enum":["json","csv","both"],"default":"json"},
+                "operationId":uuid,"include":{"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":{"type":"string","enum":["sources","configs"]}},
+                "includeDeleted":{"type":"boolean","default":false}}), &["shopId","outputDir","operationId"]),false));
         entries.push(("workbench_export_start", "export.start", "导出固定快照（configIds + revision 或 sourceOperationId）；outputDir 须为已有绝对目录，最终回执返回文件及 SHA256。", schema(json!({"configIds":{"type":"array","minItems":1,"items":string},"shopId":string,"revision":integer,"sourceOperationId":uuid,"images":{"type":"string","enum":["both","long","square"]},"report":{"type":"boolean"},"outputDir":string,"operationId":uuid}), &["outputDir","operationId","images","report"]), false));
     }
     if options.allow_sync || options.follow_workbench {
@@ -465,7 +470,12 @@ fn project_status(status: &mut Value, entries: &[Value], options: &Options) {
             matches!(
                 method.as_str(),
                 Some(
-                    "changes.apply" | "draft.apply" | "sources.apply" | "export.start" | "sync.run"
+                    "changes.apply"
+                        | "draft.apply"
+                        | "sources.apply"
+                        | "export.start"
+                        | "data.export"
+                        | "sync.run"
                 )
             )
         });
@@ -907,6 +917,10 @@ mod tests {
                 "workbench_export_start",
                 json!({"sourceOperationId":id,"outputDir":"D:\\sample","operationId":id,"images":"both","report":true}),
             ),
+            (
+                "workbench_data_export",
+                json!({"shopId":"all","format":"both","outputDir":"D:\\sample","operationId":id,"include":["sources"]}),
+            ),
             ("workbench_sync_run", json!({"operationId":id})),
         ] {
             messages.push(invoke(tool, args));
@@ -923,6 +937,7 @@ mod tests {
                 "changes.preview",
                 "changes.apply",
                 "export.start",
+                "data.export",
                 "sync.run"
             ]
         );
@@ -941,7 +956,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(envelope["data"]["status"], "queued");
-        assert_eq!(catalog(&options).len(), 13);
+        assert_eq!(calls[8].params["operationId"], id.to_lowercase());
+        assert_eq!(calls[8].params["include"], json!(["sources"]));
+        assert_eq!(catalog(&options).len(), 14);
     }
 
     #[test]

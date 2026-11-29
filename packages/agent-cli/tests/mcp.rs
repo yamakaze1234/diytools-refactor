@@ -172,7 +172,11 @@ fn follow_workbench_preserves_catalog_and_projects_live_capabilities() {
     let list = json!({"jsonrpc":"2.0","id":3,"method":"tools/list"});
     let mut follow = Client::start(&["--instance", &instance, "mcp", "--follow-workbench"]);
     let original = follow.request(list.clone());
-    assert_eq!(original["result"]["tools"].as_array().unwrap().len(), 17);
+    let tools = original["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 18);
+    assert!(tools
+        .iter()
+        .any(|tool| tool["name"] == "workbench_data_export"));
     let live = follow.tool("workbench_status", json!({}));
     assert_eq!(live["data"]["readOnly"], false);
     assert_eq!(

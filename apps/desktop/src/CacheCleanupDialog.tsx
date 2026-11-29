@@ -16,7 +16,7 @@ function reloadWorkbench(workbench:CacheFrame){
   try{workbench.workbenchReloadAfterCache!();}catch(error){cleanup();reject(error);}
  });
 }
-export default function CacheCleanupDialog({onClose,onFreeze}:{onClose:()=>void;onFreeze:(value:boolean)=>void}){
+export default function CacheCleanupDialog({onClose,onFreeze,webLite=false}:{onClose:()=>void;onFreeze:(value:boolean)=>void;webLite?:boolean}){
  const [status,setStatus]=useState<Status|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState('正在检查草稿…'),[finished,setFinished]=useState(false);
  const dialog=useRef<HTMLDialogElement>(null);
  useEffect(()=>{dialog.current?.showModal();let live=true;const workbench=frame();
@@ -37,13 +37,18 @@ export default function CacheCleanupDialog({onClose,onFreeze}:{onClose:()=>void;
  }
  async function run(choice:'check'|'save'|'discard'){
   if(busy||window.workbenchClosePending||window.workbenchUpdatePending)return;
-  if(!isTauri()){setMessage('磁盘与浏览器缓存清理需要在桌面程序中运行。');return;}
+  if(!webLite&&!isTauri()){setMessage('磁盘与浏览器缓存清理需要在桌面程序中运行。');return;}
   const workbench=frame();if(!workbench?.workbenchPrepareCacheCleanup||!workbench.workbenchReloadAfterCache){setMessage('工作台尚未就绪，请稍后重试。');return;}
   if(choice==='discard'&&!confirm(`确认放弃当前店铺 ${status?.count??0} 份未保存草稿后清理缓存？此操作会重新载入服务器资料。`))return;
   window.workbenchUpdatePending=true;setBusy(true);onFreeze(true);setMessage('正在处理草稿并清理缓存…');
   try{
    await workbench.workbenchPrepareCacheCleanup(choice);
    // 放弃后即使原生清理失败，也必须重载编辑器，不能解冻已撤掉草稿控制器的旧 DOM。
+   if(webLite){
+    await reloadWorkbench(workbench);
+    setFinished(true);setStatus(null);setMessage('编辑器缓存已清理，已重新加载服务端最新资料。');
+    return;
+   }
    let report:Report;
    try{report=await invoke<Report>('workbench_clear_cache');}
    finally{await reloadWorkbench(workbench);}
@@ -52,7 +57,7 @@ export default function CacheCleanupDialog({onClose,onFreeze}:{onClose:()=>void;
   finally{window.workbenchUpdatePending=false;onFreeze(false);setBusy(false);}
  }
  return <dialog ref={dialog} className="cache-cleanup-dialog" onCancel={e=>{e.preventDefault();if(!busy)onClose();}}>
-  <h2>清理缓存</h2><p>清理历史更新安装包、浏览器缓存和已完成的本机 ERP 匹配回执，并重新加载最新资料。未完成和待核验的回执会保留。登录、连接设置和本机运行时文件会保留。</p>
+  <h2>清理缓存</h2><p>{webLite?'清理当前编辑器缓存，并重新加载服务端资料。':'清理历史更新安装包、浏览器缓存和已完成的本机 ERP 匹配回执，并重新加载最新资料。未完成和待核验的回执会保留。登录、连接设置和本机运行时文件会保留。'}</p>
   {!!status?.count&&<section aria-label="未保存的配置草稿">
    <p>当前店铺有 {status.count} 份未保存草稿。</p>
    <ul className="cache-config-drafts">{status.drafts.map(row=><li key={row.id}>{row.product&&`${row.product} · `}{row.name||row.id}{row.pending&&'（待确认回执）'}</li>)}</ul>

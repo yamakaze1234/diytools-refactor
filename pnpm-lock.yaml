@@ -97,6 +97,27 @@ importers:
         specifier: ^8.0.16
         version: 8.3.4(@types/node@26.6.5)(jiti@2.7.0)
 
+  apps/web-lite:
+    devDependencies:
+      '@tailwindcss/vite':
+        specifier: ^4.3.3
+        version: 4.3.3(vite@8.3.4(@types/node@26.6.5)(jiti@2.7.0))
+      '@vitejs/plugin-react':
+        specifier: ^6.0.2
+        version: 6.1.2(vite@8.3.4(@types/node@26.6.5)(jiti@2.7.0))
+      playwright:
+        specifier: ^1.64.1
+        version: 1.64.1
+      react:
+        specifier: ^19.1.0
+        version: 19.3.0
+      react-dom:
+        specifier: ^19.1.0
+        version: 19.3.0(react@19.3.0)
+      vite:
+        specifier: ^8.0.16
+        version: 8.3.4(@types/node@26.6.5)(jiti@2.7.0)
+
 packages:
 
   '@babel/code-frame@7.29.7':

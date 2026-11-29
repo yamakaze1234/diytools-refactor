@@ -15,6 +15,17 @@ export function erpCategoryFields(row){
  return {erpCategory:value};
 }
 
+// 同步必须携带新版视图字段，明确的空值仍代表 ERP 未知。
+export const outdatedErpMessage='当前本机 ERP 组件版本过旧，可能将无公司大库记录的商品覆盖为成本空与库存未知。请更新 ERP 组件后重新读取。';
+export const isOutdatedErp=error=>error?.code==='ERP_WORKER_OUTDATED'||/\bERP_WORKER_OUTDATED\b/.test(error?.message??'');
+export function requireErpSyncObservation(row){
+ if(!row||!Object.hasOwn(row,'stockIncomingAvailable')||row.stockIncomingAvailable===undefined||
+   !Object.hasOwn(row,'erpCategory')||row.erpCategory===undefined)
+  throw Object.assign(Error(outdatedErpMessage),{code:'ERP_WORKER_OUTDATED'});
+ if(row.stockIncomingAvailable!==null&&!Number.isFinite(row.stockIncomingAvailable))throw Error('ERP 待入可销库存字段无效');
+ return erpCategoryFields(row);
+}
+
 export function costRows(catalog,saved=[]){const result=clone(saved.filter(r=>!excludedComponent(r))),seen=new Set(result.map(r=>r.goodsId));for(const r of catalog){if(isSpecialComponent(r)||!r.goodsId||seen.has(r.goodsId)||excludedComponent(r))continue;const same=catalog.filter(x=>x.goodsId===r.goodsId);const tax=new Set(same.map(x=>x.tax));result.push({...(r.erpCategory!==undefined?{erpCategory:r.erpCategory}:{}),goodsId:r.goodsId,name:r.originalName||r.name,erp:r.erp??null,erpMissing:r.erpMissing??false,erpUnknown:r.erpUnknown??(r.erp==null),tax:tax.size===1?r.tax??null:null,stockAvailable:r.stockAvailable??null,stockIncomingAvailable:r.stockIncomingAvailable??null,taxUpdatedAt:r.taxUpdatedAt||null,erpUpdatedAt:r.erpUpdatedAt||null});seen.add(r.goodsId);}return result;}
 /** 检查 ERP 返回数据结构，未经校验的快照不进入工作区。 */
 export function validateSnapshot(data){if(data.complete!==true||!Array.isArray(data.rows)||!data.rows.length||data.rows.length!==data.total||data.rows.length>100000)throw Error('ERP 分页不完整或返回空数据，已保留旧数据');const ids=new Set();for(const r of data.rows){if(!r||typeof r.goodsId!=='string'||!/^\d{1,20}$/.test(r.goodsId)||r.goodsId==='0'||ids.has(r.goodsId)||typeof r.name!=='string'||!r.name.trim())throw Error('ERP 商品 ID 缺失或重复');ids.add(r.goodsId);erpCategoryFields(r);if(r.stockAvailable!==null&&!Number.isFinite(r.stockAvailable)||r.stockIncomingAvailable!=null&&!Number.isFinite(r.stockIncomingAvailable))throw Error('ERP 可销库存字段无效');if(r.erp!==null&&(!Number.isFinite(r.erp)||r.erp<0))throw Error('ERP 成本字段无效');}return data.rows;}

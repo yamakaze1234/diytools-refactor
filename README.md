@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.58">
+  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.59">
   <img src="docs/assets/badges/platform.svg" height="26" alt="Windows x64">
   <img src="docs/assets/badges/backend.svg" height="26" alt="NAS · PostgreSQL">
   <img src="docs/assets/badges/updater.svg" height="26" alt="Ed25519 签名更新">
@@ -24,9 +24,10 @@
 
 | 发行入口 | 适用场景 | 通道与校验 |
 | --- | --- | --- |
-| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.58/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.58.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
-| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.58/DIY-0.2.58.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
-| [Gitea Releases](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases) · [GitHub Releases](https://github.com/yamakaze1234/diytools-refactor/releases) | 查看版本和附件 | [0.2.58 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.58) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.58) |
+| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.59/DIYTools-Three-Store-NAS-Windows-x64.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
+| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.59/DIYTools-Three-Store-NAS-Windows-x64.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
+| [网页轻量版 · NAS](https://192.168.50.10:19444/) | Windows / macOS 浏览器使用配置总表、价格利润、输出源和主机模板 | 公司内网直连，外网经公司代理访问 · [网页版说明](apps/web-lite/README.md) |
+| [Gitea Releases](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases) · [GitHub Releases](https://github.com/yamakaze1234/diytools-refactor/releases) | 查看版本和附件 | [0.2.59 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.59) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.59) |
 
 <details>
 <summary>首次连接 4 步</summary>
@@ -95,6 +96,7 @@
 | 目录 | 职责 |
 | --- | --- |
 | `apps/desktop` | React 宿主、配置与海报编辑、Tauri Rust 原生层 |
+| `apps/web-lite` | 浏览器宿主复用桌面工作台界面，通过同源 Web 服务访问 NAS API |
 | `services/nas-api` | 三店认证与权限、业务事务、PostgreSQL 迁移和部署 |
 | `services/erp-worker` | 本机 ERP 配件 SKU 与库存查询组件 |
 | `services/cost-reader` | 内置主机成本 Excel 只读组件 |
@@ -106,7 +108,7 @@
 
 | 角色 | 文档 |
 | --- | --- |
-| 运营与日常使用 | [界面与操作指南](docs/UI-GUIDE.md) · [使用说明](docs/PUBLIC-USAGE.md) · [成本同步](docs/COST-SYNC.md) |
+| 运营与日常使用 | [界面与操作指南](docs/UI-GUIDE.md) · [使用说明](docs/PUBLIC-USAGE.md) · [成本同步](docs/COST-SYNC.md) · [网页轻量版（Web Lite）](apps/web-lite/README.md) |
 | 管理员与部署 | [客户端接入](docs/NAS-CLIENT.md) · [NAS API 部署](services/nas-api/README.md) · [签名发布](docs/PUBLIC-RELEASE.md) · [发行与仓库配置模板](docs/RELEASE-TEMPLATE.md) |
 | 开发者与自动化 | [系统架构](docs/PUBLIC-ARCHITECTURE.md) · [源码开发](docs/DEVELOPMENT.md) · [Agent 工具](docs/AGENT-TOOLS.md) · [MCP](docs/MCP.md) |
 

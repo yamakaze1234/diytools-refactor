@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn coupon_rounds_each_component_to_cents() {
+    let result = with_coupon(json!({"price":2.675}), &json!(0.015));
+    assert_eq!(result["shopCoupon"], 0.02);
+    assert_eq!(result["listPrice"], 2.70);
+    assert_eq!(
+        with_coupon(json!({"price":null}), &json!(0))["listPrice"],
+        Value::Null
+    );
+    assert_eq!(
+        with_coupon(json!({"price":"1.005"}), &json!(0))["listPrice"],
+        1.01
+    );
+}
+
+#[test]
 fn integer_identities_preserve_raw_precision_and_string_leading_zeroes() {
     let (s, c) = fixture();
     // 超过 u64 的整数必须使用 JSON 原文，不能经 SQLite REAL 或浮点转回字符串。

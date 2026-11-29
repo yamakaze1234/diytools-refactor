@@ -1,6 +1,140 @@
 use super::*;
 
 #[test]
+fn data_export_recovers_a_published_directory_if_the_process_restarts_before_receipt() {
+    use crate::agent_files::PreparedDataExport;
+    let root = tempfile::tempdir().unwrap();
+    let records = root.path().join("jobs");
+    let output = root.path().join("exports");
+    fs::create_dir_all(&records).unwrap();
+    fs::create_dir_all(&output).unwrap();
+    let queue = AgentJobs::open_nas(&records).unwrap();
+    let input = json!({"shopId":"intel","outputDir":output,"operationId":Uuid::new_v4()});
+    queue
+        .dispatch_at("data.export", &input, Some("intel"))
+        .unwrap();
+    let (id, _, _) = queue.claim_data_export().unwrap().unwrap();
+    let prepared=PreparedDataExport::prepare(&output,&id,json!({"revision":"fixture","counts":{"sources":1,"configs":0},"stockRedacted":true,"warnings":[]}),
+        vec![("sources.json",json!([{"goodsId":"90"}]))],DataFormat::Json).unwrap();
+    assert!(!Path::new(prepared.receipt()["directory"].as_str().unwrap()).exists());
+    queue.stage_data_export(&id, prepared.receipt()).unwrap();
+    let receipt = prepared.publish().unwrap();
+    assert_eq!(receipt["files"].as_array().unwrap().len(), 2);
+    assert!(PreparedDataExport::prepare(&output, &id, json!({}), vec![], DataFormat::Json).is_err());
+    drop(queue);
+    let queue = AgentJobs::open_nas(&records).unwrap();
+    queue
+        .dispatch_at("data.export", &input, Some("intel"))
+        .unwrap();
+    let (restarted, _, checkpoint) = queue.claim_data_export().unwrap().unwrap();
+    assert_eq!(restarted, id);
+    let recovered = PreparedDataExport::verify_published(&output, &id, &checkpoint.unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered, receipt);
+    queue.finish_data_export(&id, Ok(recovered)).unwrap();
+    assert_eq!(
+        queue.dispatch("jobs.status", &json!({"jobId":id})).unwrap()["status"],
+        "succeeded"
+    );
+}
+
+#[test]
+fn data_export_is_claimed_in_background_and_replays_the_same_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let jobs = AgentJobs::open_nas(root.path()).unwrap();
+    let input = json!({"shopId":"intel","outputDir":root.path(),"operationId":Uuid::new_v4()});
+    let queued = jobs
+        .dispatch_at("data.export", &input, Some("intel"))
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+    assert!(jobs.claim().unwrap().is_none());
+    let (id, args, checkpoint) = jobs.claim_data_export().unwrap().unwrap();
+    assert!(checkpoint.is_none());
+    assert_eq!(queued["jobId"], id);
+    assert_eq!(args["include"], json!(["sources", "configs"]));
+    assert!(jobs.claim_data_export().unwrap().is_none());
+    assert_eq!(
+        jobs.dispatch("jobs.status", &json!({"jobId":id})).unwrap()["status"],
+        "running"
+    );
+    let receipt = json!({"directory":"fixture","files":[]});
+    jobs.finish_data_export(&id, Ok(receipt.clone())).unwrap();
+    drop(jobs);
+    let jobs = AgentJobs::open_nas(root.path()).unwrap();
+    let result = jobs
+        .dispatch_at("data.export", &input, Some("intel"))
+        .unwrap();
+    assert_eq!(result["status"], "succeeded");
+    assert_eq!(result["result"], receipt);
+    assert!(jobs.claim_data_export().unwrap().is_none());
+}
+
+#[test]
+fn nas_export_journal_preserves_the_legacy_queue_and_recovers_mixed_logs() {
+    let root = tempfile::tempdir().unwrap();
+    let queue = AgentJobs::open_nas(root.path()).unwrap();
+    queue.ready().unwrap();
+    let ordinary = queue.dispatch_at("sync.run", &json!({"operationId":operation()}), Some("intel")).unwrap();
+    let input = json!({"shopId":"all","outputDir":root.path(),"operationId":operation(),"format":"both"});
+    let export = queue.dispatch_at("data.export", &input, Some("all")).unwrap();
+    let legacy_path = root.path().join("jobs.json");
+    let export_path = root.path().join("data-export-jobs.json");
+    assert_eq!(load_journal(&legacy_path).unwrap().jobs[0].id, ordinary["jobId"]);
+    assert_eq!(load_journal(&export_path).unwrap().jobs[0].id, export["jobId"]);
+    assert_eq!(load_journal(&legacy_path).unwrap().jobs.len(), 1);
+    let conflict = json!({"operationId":input["operationId"]});
+    assert_eq!(queue.dispatch_at("sync.run", &conflict, Some("intel")).unwrap_err().code, "OPERATION_ID_CONFLICT");
+
+    // 模拟迁移中断在写出新版导出日志之后，旧日志仍有同一任务。
+    {
+        let runtime = queue.lock().unwrap();
+        persist(&legacy_path, &runtime.journal, |_| true).unwrap();
+    }
+    drop(queue);
+    let reopened = AgentJobs::open_nas(root.path()).unwrap();
+    let regular = load_journal(&legacy_path).unwrap();
+    assert_eq!(regular.jobs.len(), 1);
+    assert_eq!(regular.jobs[0].method, "sync.run");
+    assert_eq!(load_journal(&export_path).unwrap().jobs.len(), 1);
+    assert_eq!(reopened.dispatch("jobs.status", &json!({"jobId":export["jobId"]})).unwrap()["status"], "interrupted");
+    assert_eq!(reopened.dispatch_at("data.export", &input, Some("all")).unwrap()["jobId"], export["jobId"]);
+}
+
+#[test]
+fn data_export_freezes_cross_shop_scope_and_format_for_retries() {
+    let root = tempfile::tempdir().unwrap();
+    let queue = AgentJobs::open_nas(root.path()).unwrap();
+    let input = json!({"shopId":"all","outputDir":root.path(),"operationId":operation(),"format":"both"});
+    let job = queue.dispatch_at("data.export", &input, Some("all")).unwrap();
+    let (id, args, _) = queue.claim_data_export().unwrap().unwrap();
+    assert_eq!(args["shopId"], "all");
+    assert_eq!(args["format"], "both");
+    assert_eq!(queue.nas_status_shop(&id).unwrap().as_deref(), Some("all"));
+    assert_eq!(queue.dispatch_at("data.export", &input, Some("all")).unwrap()["jobId"], job["jobId"]);
+    let mut conflicting = input.clone();
+    conflicting["format"] = json!("csv");
+    assert_eq!(queue.dispatch_at("data.export", &conflicting, Some("all")).unwrap_err().code, "OPERATION_ID_CONFLICT");
+    conflicting["format"] = json!("xlsx");
+    assert_eq!(queue.dispatch_at("data.export", &conflicting, Some("all")).unwrap_err().code, "INVALID_PARAMS");
+
+    let previous = json!({"shopId":"intel","outputDir":root.path(),"operationId":operation()});
+    let before = queue.dispatch_at("data.export", &previous, Some("intel")).unwrap();
+    let mut explicit = previous;
+    explicit["format"] = json!("json");
+    assert_eq!(queue.dispatch_at("data.export", &explicit, Some("intel")).unwrap()["jobId"], before["jobId"]);
+}
+
+#[test]
+fn offline_mode_rejects_full_data_export_before_creating_a_job() {
+    let (_, _, offline) = fixture();
+    let error = offline.dispatch("data.export", &json!({})).unwrap_err();
+    assert_eq!(error.code, "NAS_MODE_REQUIRED");
+    assert_eq!(error.message, "全量数据导出需要三店 NAS 工作台");
+    assert!(offline.claim_data_export().unwrap().is_none());
+}
+
+#[test]
 fn nas_inventory_pages_survive_restart_and_do_not_expose_items_in_status() {
     let (folder, _, offline) = fixture();
     let input = json!({"shopId":"intel","operationId":operation(),"limit":1});

@@ -19,7 +19,7 @@ export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,shopId,con
   if(readSyncSnapshot){
    const stamp=context(),before=await readSyncSnapshot(),goods=sharedCostGoods(before);
    if(!goods.length)throw Error('三店没有可同步的商品 ID。');
-   const source=await read(mode,goods,input);
+   const source=await read(mode,goods,input,undefined,kind==='erp');
    if(source.cancelled)return {cancelled:true};
    const plan=planSharedCostSync(before,source.rows,kind,shopId),key=id();
    plans.set(kind,{id:key,at:now(),stamp,changes:plan.changes,protectedCount:plan.protectedRows.length});
@@ -30,7 +30,7 @@ export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,shopId,con
   }
   const before=snapshot();
   if(!before.size)throw Error('本店没有可核对的商品 ID。');
-  const stamp=context(),source=await read(mode,[...before.keys()],input);
+  const stamp=context(),source=await read(mode,[...before.keys()],input,undefined,kind==='erp');
   if(source.cancelled)return {cancelled:true};
   const at=now(),plan=planNasErpRows(source.rows,before,kind,new Date(at).toISOString()),key=id();
   const table=plan.changes.map(row=>{
@@ -60,7 +60,6 @@ export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,shopId,con
   async sqlRequest(route,data){
    if(route==='credentials')return read('erp-status');
    if(route==='credentials/clear'){plans.delete('erp');return read('erp-clear');}
-   if(route==='preview-saved')return preview('erp','erp-saved');
    if(route==='preview')return data.useSaved?preview('erp','erp'):
     preview('erp','erp-form',{settings:data.settings,password:data.password,remember:data.remember});
    if(route==='apply')return confirm('erp',data);

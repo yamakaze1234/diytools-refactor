@@ -157,6 +157,36 @@ test('主编辑器的目录只开放必要读取权限，摘要不会混入完�
  }finally{await db.exec('RESET ROLE');}
  assert.equal((await request('workspace-catalog',{member:'sales'})).status,403);
 });
+test('批量快照和轻量引用仅对店内运营开放，并包含实际 BOM 和店铺券',async()=>{
+ const refs=await request('workspace-source-refs');
+ assert.equal(refs.status,200,JSON.stringify(refs.body));
+ const index=(await request('workspace-index')).body.data;
+ assert.equal(refs.body.data.revision,index.revision);
+ assert(refs.body.data.references.some(parts=>parts.some(([goods,source,slot])=>goods==='00012'&&source==='source-one'&&slot==='CPU')));
+ const path='workspace-export-snapshot?include=sources,configs';
+ const first=await request(path);
+ assert.equal(first.status,200,JSON.stringify(first.body));
+ const firstSnapshot=first.body.data;
+ assert.equal(firstSnapshot.shopCoupon,0);
+ assert.equal(firstSnapshot.configs.find(row=>row.id===document.id).actualParts[0].qty,2);
+ assert(firstSnapshot.sourceResources.some(row=>row.id==='source-one'));
+ assert.equal(firstSnapshot.references.revision,refs.body.data.revision);
+ // 店铺券变化应推进导出版本，且不会污染旧配置索引的版本。
+ await db.query("UPDATE intel_live.shops SET settings=settings||'{\"coupon\":2.675}'::jsonb WHERE shop_id='intel'");
+ try{
+  const second=(await request(path)).body.data;
+  assert.equal(second.shopCoupon,2.68);
+  assert.notEqual(second.revision,firstSnapshot.revision);
+  assert.equal(second.references.revision,firstSnapshot.references.revision);
+  assert.equal((await request('workspace-export-snapshot?include=sources')).body.data.configs,undefined);
+ }finally{await db.query("UPDATE intel_live.shops SET settings=settings-'coupon' WHERE shop_id='intel'");}
+ for(const endpoint of ['workspace-export-snapshot','workspace-source-refs']){
+  assert.equal((await request(endpoint,{member:'anonymous'})).status,401);
+  assert.equal((await request(endpoint+'?shop_id=gigabyte')).status,403);
+  assert.equal((await request(endpoint,{member:'sales'})).status,403);
+ }
+ assert.equal((await request('workspace-export-snapshot?include=sources,sources')).status,400);
+});
 test('目录写入：最小角色、共享权限、回执幂等、完整加购快照、模板和图片引用保护',async()=>{
  const sql=await readFile(new URL('../sql/006-catalog-management.sql',import.meta.url),'utf8');
  await db.query(sql);await db.query(sql);

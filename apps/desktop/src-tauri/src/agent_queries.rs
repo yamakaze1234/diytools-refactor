@@ -57,7 +57,7 @@ pub(crate) fn number(params: &Map<String, Value>, key: &str, default: i64) -> Re
         .unwrap_or(Ok(default))
 }
 // 只复制明确的业务标量；未知对象与身份、连接、凭据字段永不透传。
-fn fields(value: &Value, keys: &[&str]) -> Value {
+pub(crate) fn fields(value: &Value, keys: &[&str]) -> Value {
     let mut out = Map::new();
     for key in keys {
         if let Some(v) = value.get(*key).filter(|v| !v.is_object() && !v.is_array()) {
@@ -66,6 +66,69 @@ fn fields(value: &Value, keys: &[&str]) -> Value {
     }
     Value::Object(out)
 }
+// 与 pricing.js 一致，按十进制字符舍入到分，避免 2.675 的二进制截断。
+pub(crate) fn money_cents(value: &Value) -> Option<u64> {
+    let raw = value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.is_number().then(|| value.to_string()))?;
+    let raw = raw.trim();
+    if raw.len() > 64 {
+        return None;
+    }
+    let (mantissa, exponent) = if let Some((mantissa, exponent)) = raw.split_once(['e', 'E']) {
+        let digits = exponent.trim_start_matches(['+', '-']);
+        if !(1..=2).contains(&digits.len()) || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        (mantissa, exponent.parse::<i32>().ok()?)
+    } else {
+        (raw, 0)
+    };
+    if exponent.abs() > 30 {
+        return None;
+    }
+    let mantissa = mantissa.strip_prefix('+').unwrap_or(mantissa);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let cutoff = whole.len() as i32 + exponent + 2;
+    if cutoff < 0 {
+        return Some(0);
+    }
+    let cutoff = cutoff as usize;
+    let prefix = &digits[..cutoff.min(digits.len())];
+    let mut cents = if prefix.is_empty() {
+        0
+    } else {
+        prefix.parse::<u64>().ok()?
+    };
+    if cents != 0 && cutoff > digits.len() {
+        cents = cents.checked_mul(10u64.checked_pow((cutoff - digits.len()) as u32)?)?;
+    }
+    if digits
+        .as_bytes()
+        .get(cutoff)
+        .is_some_and(|byte| *byte >= b'5')
+    {
+        cents = cents.checked_add(1)?;
+    }
+    (cents <= 9_007_199_254_740_991).then_some(cents)
+}
+
+pub(crate) fn with_coupon(mut output: Value, coupon: &Value) -> Value {
+    let cents = money_cents(coupon);
+    output["shopCoupon"] = json!(cents.map(|value| value as f64 / 100.0));
+    output["listPrice"] = json!(
+        money_cents(&output["price"])
+            .zip(cents)
+            .map(|(price, coupon)| (price + coupon) as f64 / 100.0)
+    );
+    output
+}
+
 pub(crate) fn business(value: &Value, detail: bool) -> Value {
     let mut out = fields(
         value,
@@ -197,8 +260,20 @@ pub fn dispatch(store: &WorkbenchStore, method: &str, input: &Value) -> Result<V
     .map_err(database)?;
     let tx = c.transaction().map_err(database)?;
     // 第一次 SELECT 固定本次事务快照，版本与实体读取属于同一保存状态。
-    let (revision, updated): (i64, Option<String>) = tx.query_row(
-        "SELECT json_extract(document,'$.revision'), json_extract(document,'$.updatedAt') FROM workbench_metadata WHERE id=1", [], |r|Ok((r.get(0)?,r.get(1)?))).map_err(database)?;
+    let (revision, updated, settings): (i64, Option<String>, Option<String>) = tx.query_row(
+        "SELECT json_extract(document,'$.revision'), json_extract(document,'$.updatedAt'), document -> '$.shopSettings' FROM workbench_metadata WHERE id=1", [], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(database)?;
+    let settings = settings
+        .as_deref()
+        .map(parse)
+        .transpose()?
+        .unwrap_or(Value::Null);
+    let zero = json!(0);
+    let coupon = |row: &Value| {
+        settings[effective_shop(row)]
+            .get("coupon")
+            .filter(|value| !value.is_null())
+            .unwrap_or(&zero)
+    };
     if requested_revision.is_some_and(|v| v != revision) {
         return Err(AgentError::new(
             "REVISION_CONFLICT",
@@ -221,7 +296,7 @@ pub fn dispatch(store: &WorkbenchStore, method: &str, input: &Value) -> Result<V
                 .map_err(database)?;
             let row =
                 parse(&raw.ok_or_else(|| AgentError::new("NOT_FOUND", "配置不存在或已删除"))?)?;
-            json!({"revision":revision,"config":business(&row,true),"shop":shop(&json!(effective_shop(&row))),"link":fields(&json!({"id":row["productId"],"name":row["product"],"url":row["productUrl"],"spu":row["spu"]}), &["id","name","url","spu"])})
+            json!({"revision":revision,"config":with_coupon(business(&row,true),coupon(&row)),"shop":shop(&json!(effective_shop(&row))),"link":fields(&json!({"id":row["productId"],"name":row["product"],"url":row["productUrl"],"spu":row["spu"]}), &["id","name","url","spu"])})
         }
         "configs.find" => {
             // 参数全部绑定；整数 ID 用原始 JSON 文本比较，保留超大整数精度和字符串前导零。
@@ -266,7 +341,8 @@ pub fn dispatch(store: &WorkbenchStore, method: &str, input: &Value) -> Result<V
                 .map_err(database)?;
             let mut items = Vec::new();
             for raw in rows {
-                items.push(business(&parse(&raw.map_err(database)?)?, false));
+                let row = parse(&raw.map_err(database)?)?;
+                items.push(with_coupon(business(&row, false), coupon(&row)));
             }
             let more = items.len() > limit as usize;
             items.truncate(limit as usize);

@@ -2,6 +2,7 @@
 import {buildAgentPlan} from './agent-changes.js';
 import {exportAgentSnapshot} from './agent-export.js';
 import {receiptNotFound} from './nas-api-client.js';
+import {moneyCents} from './pricing.js';
 import {nasDependencies} from './nas-draft-controller.js';
 import {checkInventory,inventoryCounts} from './inventory-check-data.js';
 import {inventoryLinks} from './inventory-export.js';
@@ -14,9 +15,9 @@ const stale=()=>fail('REVISION_CONFLICT','NAS 配置或工作区已变化，请�
 const goodVersion=value=>typeof value==='string'&&/^[1-9]\d{0,18}$/.test(value);
 const size=value=>new TextEncoder().encode(JSON.stringify(value)).length;
 
-async function agentRevision(indexes){
+async function agentRevision(indexes,withCoupon=false){
  // 与管道只读查询使用同一摘要，保持 CLI 原有整数分页/导出合同。
- const encoded=new TextEncoder().encode(JSON.stringify(indexes.map(([shop,head])=>[shop,head.revision])));
+ const encoded=new TextEncoder().encode(JSON.stringify(indexes.map(([shop,head])=>withCoupon?[shop,head.revision,moneyCents(head.shopCoupon)]:[shop,head.revision])));
  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',encoded));
  return Number.parseInt([...digest.slice(0,7)].map(byte=>byte.toString(16).padStart(2,'0')).join('').slice(0,13),16);
 }
@@ -146,7 +147,15 @@ export function createNasAgentWorkflow(api){
   if(!source&&opts.revision!==revision){
    // 全店搜索版本也能导出单店所选项；调用方可用 shopId 消除配置 ID 歧义。
    const indexes=await api.indexes(shop,head);
-   if(opts.revision!==await agentRevision(indexes))stale();
+   if(opts.revision!==await agentRevision(indexes)){
+    // 兼容旧图片导出编号，也接受含券的新版配置查询编号。
+    const withCoupon=await Promise.all(indexes.map(async([id,index])=>{
+     if(Object.hasOwn(index,'shopCoupon'))return [id,index];
+     const {client}=await api.access(id),catalog=await client.workspaceCatalog();
+     return [id,{...index,shopCoupon:catalog.shopSettings?.[id]?.coupon??0}];
+    }));
+    if(opts.revision!==await agentRevision(withCoupon,true)&&opts.revision!==await agentRevision(withCoupon.filter(([id])=>id===shop),true))stale();
+   }
   }
   const versions=new Map(source?.versions??[]);
   if(source&&!versions.size&&source.revision!==revision)stale();

@@ -46,18 +46,15 @@ test('ERP 分类在三店、单店及本机同步中区分省略、更新与清�
  const state={sourceCatalog:[original],costSource:[original],configs:[]};
  for(const erpCategory of [undefined,'新类别',null]){
   const observed={...row,...(erpCategory===undefined?{}:{erpCategory})};
-  const shared=planSharedCostSync(snapshot,[observed],'erp','intel');
-  const local=planNasErpRows([observed],single,'erp','now');
   const merged=mergeErp(state,[observed],[],'now').next;
   for(const items of [merged.costSource,merged.sourceCatalog])
    assert.equal(items[0].erpCategory,erpCategory===undefined?'旧类别':erpCategory);
   if(erpCategory===undefined){
-   assert.equal(shared.changes.length,0);
-   assert.equal(local.changes.length,0);
-   const changedStock={...observed,stockAvailable:7};
-   assert.ok(!Object.hasOwn(planNasErpRows([changedStock],single,'erp','now').changes[0].fields,'erpCategory'));
-   assert.ok(!Object.hasOwn(planSharedCostSync(snapshot,[changedStock],'erp','intel').changes[0].fields,'erpCategory'));
+   assert.throws(()=>planNasErpRows([observed],single,'erp','now'),{code:'ERP_WORKER_OUTDATED'});
+   assert.throws(()=>planSharedCostSync(snapshot,[observed],'erp','intel'),{code:'ERP_WORKER_OUTDATED'});
   }else{
+   const shared=planSharedCostSync(snapshot,[observed],'erp','intel');
+   const local=planNasErpRows([observed],single,'erp','now');
    assert.equal(local.changes[0].fields.erpCategory,erpCategory);
    assert.equal(shared.changes[0].fields.erpCategory,erpCategory);
    assert.deepEqual(shared.examples.map(x=>[x.categoryBefore,x.categoryAfter]),shops.map(()=>['旧类别',erpCategory]));
@@ -92,15 +89,16 @@ test('ERP 清空大类后换件、工作表和库存报告按部位归类；省�
 });
 
 test('单店预览区分尚未观察类别和已确认空类别，保持重复同步幂等',()=>{
- const row={goodsId:'1',name:'测试件',sku:'TEST',erp:45,stockAvailable:5};
+ const row={goodsId:'1',name:'测试件',sku:'TEST',erp:45,stockAvailable:5,stockIncomingAvailable:0};
  const versions=original=>new Map([[row.goodsId,{version:'1',document:{...original,nasErpOverride:true}}]]);
  const plan=(observed,original)=>planNasErpRows([observed],versions(original),'erp','now').changes;
  const cleared={...row,erpCategory:null};
- assert.deepEqual(plan(row,row),[]);
+ assert.throws(()=>plan(row,row),{code:'ERP_WORKER_OUTDATED'});
+ assert.throws(()=>plan({...cleared,stockIncomingAvailable:undefined},row),{code:'ERP_WORKER_OUTDATED'});
  assert.equal(plan(cleared,row)[0].fields.erpCategory,null);
  assert.deepEqual(plan(cleared,cleared),[]);
- assert.deepEqual(plan(row,cleared),[]);
+ assert.deepEqual(plan(cleared,cleared),[]);
  // 存量记录可能仅 ERP 原名落后。修正一次后，同一份观察应当不再产生变更。
- assert.equal(plan(row,{...row,erpName:'旧原名'})[0]?.fields.name,row.name);
- assert.deepEqual(plan(row,{...row,erpName:row.name}),[]);
+ assert.equal(plan(cleared,{...cleared,erpName:'旧原名'})[0]?.fields.name,row.name);
+ assert.deepEqual(plan(cleared,{...cleared,erpName:row.name}),[]);
 });

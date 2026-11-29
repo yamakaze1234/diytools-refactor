@@ -3,6 +3,7 @@ use super::{operation_id, request};
 use clap::{Args, Subcommand};
 use diytools_agent_core::{AgentError, Request};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 pub struct SourceFind {
@@ -22,6 +23,9 @@ pub struct SourceFind {
     filter: Option<String>,
     #[arg(long)]
     include_deleted: bool,
+    /// 展开完整加购结构；普通列表默认只返回升级文案
+    #[arg(long)]
+    include_addons: bool,
     #[arg(long,default_value_t=20,value_parser=clap::value_parser!(u32).range(1..=100))]
     limit: u32,
     #[arg(long, default_value_t = 0)]
@@ -49,6 +53,52 @@ pub enum Sources {
         #[arg(long)]
         include_deleted: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Data {
+    Export {
+        /// 导出单个店铺，或用 all 导出三店
+        #[arg(long,value_parser=["intel","gigabyte","jonsbo","all"])]
+        shop_id: String,
+        /// 输出格式，省略时为 JSON
+        #[arg(long,value_parser=["json","csv","both"])]
+        format: Option<String>,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long,value_parser=operation_id)]
+        operation_id: String,
+        #[arg(long,value_delimiter=',',value_parser=["sources","configs"])]
+        include: Vec<String>,
+        #[arg(long)]
+        include_deleted: bool,
+    },
+}
+impl Data {
+    // 走现有任务回执和短等待；数据本体由宿主直接落盘。
+    pub fn request(&self) -> Result<Request, AgentError> {
+        let Self::Export {
+            shop_id,
+            format,
+            output_dir,
+            operation_id,
+            include,
+            include_deleted,
+        } = self;
+        if !output_dir.is_absolute() {
+            return Err(AgentError::new(
+                "INVALID_ARGUMENT",
+                "outputDir 必须为绝对目录",
+            ));
+        }
+        Ok(request(
+            "data.export",
+            present(
+                json!({"shopId":shop_id,"outputDir":output_dir,"operationId":operation_id,
+            "include":(!include.is_empty()).then_some(include),"includeDeleted":include_deleted,"format":format}),
+            ),
+        ))
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -166,7 +216,7 @@ impl Sources {
                     "sources.find",
                     present(json!({"shopId":a.shop_id,"query":a.query,
                     "category":a.category,"stockStatus":a.stock_status,"minPrice":a.min_price,"maxPrice":a.max_price,
-                    "filter":a.filter,"includeDeleted":a.include_deleted,"limit":a.limit,"offset":a.offset,"revision":a.revision})),
+                    "filter":a.filter,"includeDeleted":a.include_deleted,"includeAddons":a.include_addons.then_some(true),"limit":a.limit,"offset":a.offset,"revision":a.revision})),
                 )
             }
             Self::Get {

@@ -68,6 +68,29 @@ test('目录按冻结正文恢复，重新选文件只有原始摘要匹配才�
  await reopened.retry(gallery);await reopened.retry(asset,file);
  assert.deepEqual(sent[2],sent[0]);assert.deepEqual(sent[3],sent[1]);assert.deepEqual(reopened.pending(),[]);
 });
+test('旧 ERP 组件明确拒绝后可结束计划，未知批次同号核对后可标记拒绝',async()=>{
+ let saved=null,attempt=0;
+ const storage={get:async()=>structuredClone(saved),put:async(_,record)=>{saved=structuredClone(record);}};
+ const outdated=Object.assign(Error('ERP_WORKER_OUTDATED'),{code:'ERP_WORKER_OUTDATED',status:409});
+ const client={
+  workspaceWrite:async()=>{if(++attempt===2)throw Error('断开');throw outdated;},
+  workspaceReceipt:async()=>{throw Object.assign(Error('NOT_FOUND'),{code:'NOT_FOUND',status:404});},
+ };
+ const queue=createNasOperationQueue({client,storage,key:'old-worker'});
+ const add=()=>queue.add(buildNasOperationPlan('costs',[{id:'1',action:'erp_sync'}]));
+ await add();
+ await assert.rejects(queue.submit(),{code:'ERP_WORKER_OUTDATED'});
+ assert.equal((await queue.read()).batches[0].status,'rejected');
+ await queue.clear();
+ await add();
+ await assert.rejects(queue.submit(),/断开/);
+ assert.equal((await queue.read()).batches[0].status,'unknown');
+ await assert.rejects(queue.retry(),{code:'ERP_WORKER_OUTDATED'});
+ assert.equal((await queue.read()).batches[0].status,'rejected');
+ await queue.clear();
+ assert.equal(await queue.read(),null);
+});
+
 test('批量重放只处理原未知批次，不自动发送后续批次',async()=>{
  const plan=buildNasOperationPlan('costs',Array.from({length:101},(_,i)=>({id:String(i),action:'erp_snapshot'})));
  let stored,online=false;const sent=[];

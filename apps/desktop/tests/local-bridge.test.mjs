@@ -45,6 +45,12 @@ test('NAS ERP 候选搜索携带当前店与身份交给原生命令',async()=>{
  assert.deepEqual(calls,[{command:'nas_erp_read',args:{kind:'erp-catalog',goodsIds:[],shopId:'jonsbo',connection:null,expectedActor:actor}}]);
 });
 
+test('输出源另存为将文件名和字节转发到单文件命令',async()=>{
+ const target=frame(),payload={defaultName:'样例.xlsx',base64:'YQ=='};
+ await installWorkbenchBridge(target,{invoke:async(command,args)=>{assert.equal(command,'workbench_save_file');assert.deepEqual(args,{payload});return {ok:true};}});
+ assert.deepEqual(await target.pywebview.api.save_export_file(payload),{ok:true});
+});
+
 test('分批导出桥接逐次传递会话阶段，不拼接整批图片',async()=>{
  const calls=[],target=frame();
  await installWorkbenchBridge(target,{invoke:async(command,args)=>{calls.push({command,args});return {ok:true,token:'test',files:[]};}});

@@ -18,7 +18,7 @@ export function nasOperationsCapability(me,shop){
 export const receiptNotFound=error=>error?.status===404&&error.code==='NOT_FOUND';
 export const receiptLookupError=error=>receiptNotFound(error)?new NasApiError('RECEIPT_NOT_FOUND',404):error;
 // 重放时鉴权、权限或临时失败不能证明原请求未落库；只有不可通过的原版本条件可结束此次尝试。
-export const originalVersionRejected=error=>error?.status===409&&error.code==='VERSION_CONFLICT';
+export const originalVersionRejected=error=>error?.status===409&&['VERSION_CONFLICT','ERP_WORKER_OUTDATED'].includes(error.code);
 // 这些受限接口明确回滚缺少迁移的事务；其它 5xx 仍视为提交结果未知。
 export const migrationNotInstalled=error=>error?.status===503&&['NAS_GLOBAL_TAX_NOT_INSTALLED','NAS_GLOBAL_UPGRADE_NOT_INSTALLED','NAS_ERP_ADOPTION_NOT_INSTALLED','NAS_COST_SYNC_NOT_INSTALLED','NAS_RETENTION_NOT_INSTALLED','NAS_SOURCE_CREATION_NOT_INSTALLED'].includes(error.code);
 

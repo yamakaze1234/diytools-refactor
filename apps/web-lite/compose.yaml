@@ -1,0 +1,24 @@
+name: diy-workbench-web
+services:
+  web-lite:
+    image: diy-workbench-web:0.2.59
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    environment:
+      WEB_ORIGIN: ${WEB_ORIGIN:?}
+      WEB_LISTEN_HOST: ${WEB_LISTEN_HOST:-127.0.0.1}
+      NAS_API_ORIGIN: ${NAS_API_ORIGIN:?}
+      NAS_DEPLOYMENT_ID: ${NAS_DEPLOYMENT_ID:?}
+      WEB_CERT_FILE: /run/tls/web-cert.pem
+      WEB_KEY_FILE: /run/tls/web-key.pem
+      NAS_CA_FILE: /run/tls/nas-ca.pem
+    volumes:
+      - ./tls/web-cert.pem:/run/tls/web-cert.pem:ro
+      - ./tls/web-key.pem:/run/tls/web-key.pem:ro
+      - ./tls/nas-ca.pem:/run/tls/nas-ca.pem:ro
+    # 按宿主机文件 ACL 选择运行用户。镜像默认使用 node。
+    # user: "1029:100"

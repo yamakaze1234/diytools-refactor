@@ -66,6 +66,24 @@ try{
  // 默认九个基础槽位，空扩展配件不再占据总表行。
  assert.equal(await page.locator('[data-row-slot]').count(),36);
 
+ // 共享表头可提交和取消，非输入控件接受 Command 和 Control 撤销。
+ const shortName=configTable(page,'c0').locator('.ov-short-name:visible');
+ const originalShortName=await shortName.inputValue();
+ await shortName.fill('取消这次简称');
+ await shortName.press('Escape');
+ assert.equal(await shortName.inputValue(),originalShortName);
+ const editedShortName='配置1：桌面简称测试｜进阶版';
+ await shortName.fill(editedShortName);
+ await shortName.press('Enter');
+ const waitShortName=value=>page.waitForFunction(value=>[...document.querySelectorAll('[data-continuous-config="c0"] .ov-short-name')].some(input=>input.offsetWidth&&input.value===value),value);
+ await waitShortName(editedShortName);
+ const sheet=page.locator('.ov-sheet-scroll');
+ await sheet.press('Meta+z');
+ await waitShortName(originalShortName);
+ await sheet.press('Meta+Shift+z');
+ await waitShortName(editedShortName);
+ await sheet.press('Control+z');
+ await waitShortName(originalShortName);
 
  // 配置名称移入现有高级编辑；总表展示文字以失焦提交，输入中保持稳定节点。
  await openAdvanced(page,'display');

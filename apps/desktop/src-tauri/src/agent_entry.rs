@@ -53,7 +53,12 @@ fn handle(
             AgentError::new("INVALID_REQUEST", "requestId 长度必须为 1 至 128"),
         );
     }
-    let result = if matches!(
+    let result = if request.method == "data.export" {
+        Err(AgentError::new(
+            "NAS_MODE_REQUIRED",
+            crate::agent_jobs::DATA_EXPORT_NAS_REQUIRED,
+        ))
+    } else if matches!(
         request.method.as_str(),
         "sources.find"
             | "sources.get"
@@ -103,5 +108,30 @@ fn handle(
             Response::success(&request, data)
         }
         Err(error) => Response::failure(&request, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_pipe_reports_the_nas_requirement_for_full_data_export() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = WorkbenchStore {
+            path: folder.path().join("offline.sqlite"),
+            assets: folder.path().join("assets"),
+        };
+        let request = Request {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "offline-export".into(),
+            method: "data.export".into(),
+            params: json!({}),
+        };
+        let response = handle(&store, "fixture", None, request);
+        assert!(!response.ok);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "NAS_MODE_REQUIRED");
+        assert_eq!(error.message, "全量数据导出需要三店 NAS 工作台");
     }
 }

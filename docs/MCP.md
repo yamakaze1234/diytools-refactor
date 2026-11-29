@@ -38,6 +38,7 @@
 | `workbench_changes_apply` | `changes.apply` | `--allow-writes` |
 | `workbench_draft_preview` / `workbench_draft_apply` | `draft.preview` / `draft.apply` | `--allow-draft-writes`，三店 NAS |
 | `workbench_sources_preview` / `workbench_sources_apply` | `sources.preview` / `sources.apply` | `--allow-source-writes`，三店 NAS |
+| `workbench_data_export` | `data.export` | 启用导出及所选数据读取权限。支持单店或 `shopId: "all"`，格式为 `json`、`csv` 或 `both` |
 | `workbench_export_start` | `export.start` | `--allow-export` |
 | `workbench_sync_run` | `sync.run` | `--allow-sync` |
 

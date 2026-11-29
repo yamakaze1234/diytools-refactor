@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {Fault,requireValue} from './config.mjs';
 import {Store,authorize} from './store.mjs';
 import {CatalogStore} from './catalog-store.mjs';
+import {listSharedSources} from './shared-sources.mjs';
 import {liveScopes,shopLock} from './shop-scope.mjs';
 import {lockGalleryAsset,sharedGalleryRows} from './shared-gallery.mjs';
 import {runNasProfit} from './profit-store.mjs';
@@ -10,7 +11,7 @@ import {priceHistoryAction,priceHistorySnapshot,priceHistoryCurrent} from './pri
 import {validateGlobalTax,applyGlobalTax} from './global-tax.mjs';
 import {applyCostSync,costSyncSnapshot,crossShopCostAction,validateCostSync,validErpCategory} from './cost-sync.mjs';
 import {addonItems,choiceAddon,effectiveNasAddons} from '../../../apps/desktop/public/workbench/addon-data.js';
-import {DEFAULT_PRICING_RULE,normalizePricingRule,normalizeProfitAlert,normalizeProfitAlerts} from '../../../apps/desktop/public/workbench/pricing.js';
+import {DEFAULT_PRICING_RULE,moneyCents,normalizePricingRule,normalizeProfitAlert,normalizeProfitAlerts} from '../../../apps/desktop/public/workbench/pricing.js';
 import {applyNameFormatPlan,nameFormatPlan} from '../../../apps/desktop/public/workbench/name-format-batch.js';
 import {renumberProduct} from './config-renumber.mjs';
 import {retentionQuery} from './retention.mjs';
@@ -20,6 +21,16 @@ import {normalizeErpDefaultExtras} from '../../../apps/desktop/public/workbench/
 const sha=value=>createHash('sha256').update(value).digest('hex');
 const plain=o=>o!==null&&typeof o==='object'&&!Array.isArray(o);
 const own=(o,k)=>Object.hasOwn(o,k);
+// 配置导出只投影已保存的业务字段，避免将设计、成本或运行时元数据带入快照。
+const configExportFields=['id','shopId','productId','product','productUrl','spu','productCategory','name','version','shortName','skuId','price','installment','productDraft','emptyLinkDraft'];
+const partExportFields=['slot','name','goodsId','sourceId','qty'];
+const exportConfig=({document,version})=>{
+ const result={...pick(document,configExportFields),nasVersion:version};
+ result.parts=(document.parts??[]).map(part=>pick(part,partExportFields));
+ // 明确的空实际 BOM 保持为空，历史上缺失的实际 BOM 沿用展示配件。
+ result.actualParts=(document.actualParts??document.parts??[]).map(part=>pick(part,partExportFields));
+ return result;
+};
 const goodText=(v,max=256)=>typeof v==='string'&&v.length<=max&&!/[\x00-\x1f\x7f]/.test(v);
 const identity=v=>goodText(v)&&v.length>0&&v!=='.'&&v!=='..';
 export const operationId=id=>typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
@@ -359,6 +370,52 @@ export class LiveStore extends Store{
   if(!row)throw new Fault('RECEIPT_NOT_FOUND',404);
   return row.result;
  }
+ async exportCoupon(db,shop){
+  const {rows:[row]}=await db.query('SELECT settings FROM intel_live.shops WHERE shop_id=$1',[shop]);
+  requireValue(row,'NOT_FOUND',404);
+  const override=this.workspaceWritable?(await db.query('SELECT settings FROM intel_live.intel_settings_overrides WHERE shop_id=$1',[shop])).rows[0]:null;
+  const cents=moneyCents((override?.settings??row.settings)?.coupon??0);
+  return cents===null?null:cents/100;
+ }
+ async sourceReferences(db,shop){
+  // 只返回引用身份和部位，按配置顺序及展示/实际行顺序保留分类推断的优先级。
+  const {rows}=await db.query(`SELECT c.configuration_id AS id,c.version::text AS version,
+    coalesce(jsonb_agg(jsonb_build_array(p.goodsid,p.source_id,p.slot)
+      ORDER BY p.part_kind='actual',p.position)
+      FILTER (WHERE nullif(p.goodsid,'') IS NOT NULL OR nullif(p.source_id,'') IS NOT NULL),'[]'::jsonb) AS refs
+    FROM intel_live.configurations c LEFT JOIN intel_live.parts p USING(configuration_id)
+    WHERE c.shop_id=$1 AND c.archived_at IS NULL
+    GROUP BY c.configuration_id,c.version,c.workspace_order ORDER BY c.workspace_order,c.configuration_id`,[shop]);
+  return {revision:sha(JSON.stringify(rows.map(row=>[row.id,row.version]))),references:rows.map(row=>{
+   const seen=new Set();
+   return row.refs.filter(part=>{const key=JSON.stringify(part);if(seen.has(key))return false;seen.add(key);return true;});
+  })};
+ }
+ async workspaceSourceReferences(shop){
+  return this.tx(false,db=>this.sourceReferences(db,shop));
+ }
+ async workspaceExportSnapshot(member,shop,{include,includeDeleted}){
+  return this.tx(false,async db=>{
+   const snapshot={shopId:shop,shopCoupon:await this.exportCoupon(db,shop)};
+   if(include.includes('configs')){
+    const {rows}=await db.query(`SELECT d.document,c.version::text AS version
+      FROM intel_live.configurations c JOIN intel_live.configuration_documents d USING(configuration_id)
+      WHERE c.shop_id=$1 AND d.shop_id=$1 AND c.archived_at IS NULL
+      ORDER BY c.workspace_order,c.configuration_id`,[shop]);
+    snapshot.configs=rows.map(exportConfig);
+   }
+   if(include.includes('sources')){
+    const resources=(await this.catalog.read(db,'sources')).filter(row=>includeDeleted||row.document.deletedAt==null);
+    const costs=await effectiveCosts(db,shop,null,this.workspaceWritable);
+    const shared=this.sharedSources?await listSharedSources(db,member,shop,null):[];
+    Object.assign(snapshot,{sourceResources:resources,costSource:costs.map(row=>row.document),
+     costVersions:Object.fromEntries(costs.map(row=>[row.goodsid,row.version])),
+     sharedSources:shared,references:await this.sourceReferences(db,shop)});
+   }
+   // 全部查询使用同一个 REPEATABLE READ 快照，版本覆盖实际导出依赖。
+   return {...snapshot,revision:sha(canonical(snapshot))};
+  });
+ }
  async workspaceIndex(shop){
   return this.tx(false,async db=>{
    const {rows:[info]}=await db.query('SELECT loaded_at, shop_id FROM intel_live.bootstrap WHERE shop_id=$1',[shop]);
@@ -375,6 +432,7 @@ export class LiveStore extends Store{
       FROM intel_live.parts p WHERE p.configuration_id=c.configuration_id AND p.part_kind='display'),'[]'::jsonb)
    ) AS summary FROM intel_live.configurations c WHERE shop_id=$1 AND archived_at IS NULL ORDER BY workspace_order,configuration_id`,[shop]);
    return {revision:sha(JSON.stringify(rows.map(r=>[r.summary.id,r.server_version]))),updatedAt:info.loaded_at,
+    shopCoupon:await this.exportCoupon(db,shop),
     summaries:rows.map(r=>this.workspaceWritable?{...r.summary,nasVersion:r.server_version}:r.summary)};
   });
  }
@@ -718,11 +776,13 @@ export class LiveStore extends Store{
     expectedVersion(row.expected_version))&&new Set(body.changes.map(row=>row.id)).size===body.changes.length,'changes');
   const entries=body.changes;
   if(kind==='costs'&&entries.some(row=>crossShopCostAction(row.action))){
-   const action=validateCostSync(entries,shop);
    requireValue(this.sharedSources,'NAS_COST_SYNC_NOT_INSTALLED',503);
    const hash=sha(canonical({shop,kind,...body,operation_id:body.operation_id?.toLowerCase()}));
-   return this.workspaceOperation(member,shop,kind,body,requestId,(db,operationId)=>
-    applyCostSync(db,{member,shop,rows:entries,action,operationId,requestId,hash}),{shared:true});
+   return this.workspaceOperation(member,shop,kind,body,requestId,(db,operationId)=>{
+    // 旧组件的新请求会被拒绝；同编号成功回放仍返回已核验的历史回执。
+    const action=validateCostSync(entries,shop);
+    return applyCostSync(db,{member,shop,rows:entries,action,operationId,requestId,hash});
+   },{shared:true});
   }
   // 全局改价是单项原子操作，仍使用 costs 队列和原回执，不能与单店动作混发。
   if(kind==='costs'&&entries.some(row=>row.action==='global_tax')){

@@ -1,5 +1,7 @@
 //! 每个运行中的导出任务拥有独立子目录；不覆盖用户文件，不相信前端提供的摘要。
-use crate::agent_jobs::AgentJobs;
+#[path = "agent_files/data_export_csv.rs"]
+mod data_export_csv;
+use crate::agent_jobs::{AgentJobs, DataFormat};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -72,6 +74,203 @@ fn guard_directory(path: &Path, guards: &mut Vec<File>) -> Result<()> {
     guards.push(file);
     Ok(())
 }
+// 数据导出与图片导出共享普通目录检查，Windows 保留祖先句柄直至公布文件。
+fn output_guards(output: &Path) -> Result<Vec<File>> {
+    if !output.is_absolute()
+        || output
+            .as_os_str()
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|part| matches!(part, "." | ".."))
+    {
+        return Err("输出目录必须为不含相对片段的绝对目录".into());
+    }
+    let mut guards = Vec::new();
+    let ancestors: Vec<_> = output.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
+        guard_directory(ancestor, &mut guards)?;
+    }
+    Ok(guards)
+}
+
+pub(crate) struct PreparedDataExport {
+    staging: tempfile::TempDir,
+    directory: PathBuf,
+    receipt: Value,
+    _guards: Vec<File>,
+}
+
+impl PreparedDataExport {
+    pub(crate) fn prepare(
+        output: &Path,
+        id: &str,
+        mut manifest: Value,
+        files: Vec<(&str, Value)>,
+        format: DataFormat,
+    ) -> Result<Self> {
+        let guards = output_guards(output)?;
+        if Uuid::parse_str(id)
+            .ok()
+            .is_none_or(|uuid| uuid.to_string() != id)
+        {
+            return Err("任务编号无效".into());
+        }
+        let directory = output.join(format!("diytools-agent-data-{id}"));
+        if fs::symlink_metadata(&directory).is_ok() {
+            return Err("导出目录已存在".into());
+        }
+        let staging = tempfile::Builder::new()
+            .prefix(".diytools-data-")
+            .tempdir_in(output)
+            .map_err(|error| error.to_string())?;
+        let write_document = |name: &str, value: &Value| -> Result<Entry> {
+            let path = staging.path().join(name);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|error| error.to_string())?;
+            {
+                let mut buffered = std::io::BufWriter::new(&mut file);
+                if name.ends_with(".csv") {
+                    data_export_csv::write_csv(&mut buffered, name, value)
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    serde_json::to_writer(&mut buffered, value).map_err(|error| error.to_string())?;
+                }
+                buffered.flush().map_err(|error| error.to_string())?;
+            }
+            file.sync_all().map_err(|error| error.to_string())?;
+            drop(file);
+            digest(&path, name)
+        };
+        let mut entries = Vec::new();
+        for (name, value) in &files {
+            if !matches!(*name, "sources.json" | "configs.json") {
+                return Err("数据导出文件名无效".into());
+            }
+            if format != DataFormat::Csv {
+                entries.push(write_document(name, value)?);
+            }
+            if format != DataFormat::Json {
+                let csv = name.trim_end_matches(".json").to_owned() + ".csv";
+                entries.push(write_document(&csv, value)?);
+            }
+        }
+        manifest["files"] = json!(entries.iter().map(Entry::value).collect::<Vec<_>>());
+        entries.push(write_document("manifest.json", &manifest)?);
+        let files = entries
+            .iter()
+            .map(|entry| {
+                let mut value = entry.value();
+                value["path"] = json!(directory.join(&entry.name));
+                value
+            })
+            .collect::<Vec<_>>();
+        let mut receipt = json!({"directory":directory,"revision":manifest["revision"],"counts":manifest["counts"],
+            "stockRedacted":manifest["stockRedacted"],"warnings":manifest["warnings"],"files":files});
+        for field in ["shopId", "shops", "format"] {
+            if let Some(value) = manifest.get(field) {
+                receipt[field] = value.clone();
+            }
+        }
+        // 回执包含目录及各文件的完整路径，中文路径按 UTF-8 字节计量。
+        if receipt.to_string().len() > 8192 {
+            return Err("导出路径过长，请选择较短的输出目录".into());
+        }
+        Ok(Self {
+            staging,
+            directory,
+            receipt,
+            _guards: guards,
+        })
+    }
+
+    pub(crate) fn receipt(&self) -> &Value {
+        &self.receipt
+    }
+
+    pub(crate) fn verify_published(
+        output: &Path,
+        id: &str,
+        receipt: &Value,
+    ) -> Result<Option<Value>> {
+        let _guards = output_guards(output)?;
+        let directory = output.join(format!("diytools-agent-data-{id}"));
+        match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+            Ok(metadata) if !metadata.is_dir() || !plain(&metadata) => {
+                return Err("已公布目录不是普通目录".into());
+            }
+            Ok(_) => {}
+        }
+        let mut guards = Vec::new();
+        guard_directory(&directory, &mut guards)?;
+        let entries = receipt["files"]
+            .as_array()
+            .filter(|entries| (2..=5).contains(&entries.len()))
+            .ok_or("导出检查点无效")?;
+        if receipt["directory"] != json!(directory) {
+            return Err("导出检查点目录变化".into());
+        }
+        let mut names = HashSet::new();
+        for entry in entries {
+            let name = entry["name"]
+                .as_str()
+                .filter(|name| matches!(*name, "sources.json" | "configs.json" | "sources.csv" | "configs.csv" | "manifest.json"))
+                .filter(|name| names.insert(*name))
+                .ok_or("导出检查点文件名无效或重复")?;
+            let path = directory.join(name);
+            if entry["path"] != json!(path) {
+                return Err("导出检查点路径无效".into());
+            }
+            let actual = digest(&path, name)?;
+            if entry["sha256"] != actual.sha256 || entry["bytes"] != actual.bytes {
+                return Err("已公布文件与导出检查点不一致".into());
+            }
+        }
+        if !names.contains("manifest.json") {
+            return Err("导出检查点缺少清单".into());
+        }
+        Ok(Some(receipt.clone()))
+    }
+
+    pub(crate) fn publish(self) -> Result<Value> {
+        // Windows MoveFileEx 的无覆盖模式防止并发创建同名目录。
+        publish_directory(self.staging.path(), &self.directory)
+            .map_err(|error| error.to_string())?;
+        let _ = self.staging.keep();
+        Ok(self.receipt)
+    }
+}
+
+#[cfg(windows)]
+fn publish_directory(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
+    }
+    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target: Vec<_> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 8) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+#[cfg(not(windows))]
+fn publish_directory(source: &Path, target: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "导出目录已存在",
+        ));
+    }
+    fs::rename(source, target)
+}
+
 fn session(jobs: &AgentJobs, id: &str) -> Result<Session> {
     let parsed = Uuid::parse_str(id).map_err(|_| "jobId 必须为 UUID")?;
     if parsed.to_string() != id {
@@ -79,24 +278,7 @@ fn session(jobs: &AgentJobs, id: &str) -> Result<Session> {
     }
     let params = jobs.export_params(id).map_err(|e| e.to_string())?;
     let output = PathBuf::from(params["outputDir"].as_str().ok_or("缺少输出目录")?);
-    if !output.is_absolute()
-        || output.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
-    {
-        return Err("输出目录必须为不含相对片段的绝对目录".into());
-    }
-    if !output.try_exists().map_err(|e| format!("无法检查输出目录：{e}"))? {
-        return Err("输出目录不存在，请先创建 outputDir 目录".into());
-    }
-    let mut guards = vec![];
-    let ancestors: Vec<_> = output.ancestors().collect();
-    for ancestor in ancestors.into_iter().rev() {
-        guard_directory(ancestor, &mut guards)?;
-    }
+    let mut guards = output_guards(&output)?;
     let dir = output.join(format!("diytools-agent-{id}"));
     match fs::create_dir(&dir) {
         Ok(()) => {}

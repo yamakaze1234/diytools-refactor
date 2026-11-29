@@ -1,9 +1,9 @@
 /** 已启动的本机合成 NAS 桌面、真实 Windows 管道、MCP stdio 与 Tauri 权限验收。 */
 import assert from 'node:assert/strict';
 import {execFileSync,spawn} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {readFile,realpath,stat} from 'node:fs/promises';
+import {mkdir,readFile,realpath,stat} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {dirname,join,resolve} from 'node:path';
 import {createInterface} from 'node:readline';
@@ -129,6 +129,42 @@ try{
   await tool('workbench_activity_list',{shopId},'PERMISSION_DENIED');
   // 用真实 Tauri 设置开启导出，只核对能力交集，整个巡检不提交业务修改。
   await set({allowExport:true});
+  // 使用真实桌面文件写入及 MCP 管道，逐文件核对三店 JSON、CSV 和摘要。
+  const exportDir=join(folder,'agent-export-check');
+  await mkdir(exportDir,{recursive:true});
+  const exportArgs={shopId:'all',format:'both',outputDir:exportDir,operationId:randomUUID()};
+  const all=await finished(await tool('workbench_data_export',exportArgs));
+  assert.equal(all.status,'succeeded',JSON.stringify(all.error));
+  assert.equal(all.result.shopId,'all');
+  assert.equal(all.result.format,'both');
+  assert.equal(all.result.stockRedacted,true);
+  const expectedShops=['gigabyte','intel','jonsbo'];
+  assert.deepEqual(all.result.shops.map(row=>row.shopId).sort(),expectedShops);
+  assert.deepEqual(all.result.files.map(row=>row.name).sort(),['configs.csv','configs.json','manifest.json','sources.csv','sources.json']);
+  for(const item of all.result.files){
+    const body=await readFile(item.path);
+    assert.equal(item.bytes,body.length);
+    assert.equal(item.sha256,createHash('sha256').update(body).digest('hex'));
+  }
+  for(const kind of ['sources','configs']){
+    const json=JSON.parse(await readFile(join(all.result.directory,kind+'.json'),'utf8'));
+    assert.deepEqual([...new Set(json.map(row=>row.shopId))].sort(),expectedShops);
+    assert.equal(all.result.counts[kind],json.length);
+    const csv=JSON.parse(execFileSync('py',['-3','-X','utf8','-c',
+      'import csv, json, sys\nwith open(sys.argv[1], encoding="utf-8-sig", newline="") as file: print(json.dumps(list(csv.DictReader(file))))',
+      join(all.result.directory,kind+'.csv')],{encoding:'utf8',windowsHide:true}));
+    assert.equal(csv.length,json.length);
+    for(const [i,row] of csv.entries()){
+      assert.equal(row.shopId,json[i].shopId);
+      if(kind==='configs')assert.deepEqual(JSON.parse(row.actualParts),json[i].actualParts);
+      else assert.equal(row.stockAvailable,'');
+    }
+  }
+  assert.deepEqual((await tool('workbench_data_export',exportArgs)).result,all.result);
+  const single=await finished(cli(['data','export','--shop-id','intel','--format','csv',
+    '--include','sources','--output-dir',exportDir,'--operation-id',randomUUID()]));
+  assert.equal(single.status,'succeeded',JSON.stringify(single.error));
+  assert.deepEqual(single.result.files.map(row=>row.name).sort(),['manifest.json','sources.csv']);
   assert.ok((await tool('workbench_status')).capabilities.includes('export.start'));
   assert.deepEqual(await rpc('tools/list'),catalog);
   await set({writeConfigs:true});

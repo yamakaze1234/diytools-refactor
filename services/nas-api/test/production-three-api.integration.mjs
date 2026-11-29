@@ -251,6 +251,18 @@ test('正式三店 HTTP：固定身份、同名配置与回执、目录、报价
    assert.equal((await call('/operations/catalog/sources/fixture-local',{shop})).document.name,'本店来源 '+shop);
    assert.equal((await call('/operations/costs/100001',{shop})).document.tax,shop==='gigabyte'?20:30);
   }
+  // 正式有限角色可读取本店两种快照，跨店角色仍由原接口授权。
+  for(const shop of shops){
+   const index=await call('/operations/workspace-index',{shop});
+   const refs=await call('/operations/workspace-source-refs',{shop});
+   const snapshot=await call('/operations/workspace-export-snapshot',{shop});
+   assert.equal(refs.revision,index.revision);
+   assert.equal(snapshot.shopId,shop);
+   assert.equal(snapshot.configs.length,index.summaries.length);
+   assert(snapshot.configs.every(row=>row.shopId===shop&&Array.isArray(row.actualParts)));
+   assert(snapshot.sourceResources.every(row=>row.owner_shop===shop||row.owner_shop==='shared'||row.shared===true));
+  }
+
   for(const [index,owner] of shops.entries()){
    const [firstShop,secondShop]=shops.filter(shop=>shop!==owner);
    const {asset,bytes}=await uploadGalleryImage(owner,170+index);

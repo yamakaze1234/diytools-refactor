@@ -8,6 +8,15 @@ type Args = Map<String, Value>;
 #[path = "nas_agent_sources.rs"]
 mod catalog;
 use catalog::sources;
+pub(super) fn export_sources(
+    shop: &str,
+    data: &Value,
+    archived: bool,
+    stock: bool,
+    shops: &[&str],
+) -> Result<Value> {
+    catalog::export_sources(shop, data, archived, stock, shops)
+}
 const CATEGORIES: &[&str] = &[
     "全部配件",
     "CPU",
@@ -282,6 +291,8 @@ fn activity(args: &Args, shop: &str, read: impl FnOnce(&str) -> Result<Value>) -
 
 struct SourceParams<'a> {
     get: bool,
+    include_addons: bool,
+    export: bool,
     source: Option<&'a str>,
     goods: Option<&'a str>,
     phrase: Option<String>,
@@ -313,6 +324,7 @@ impl<'a> SourceParams<'a> {
                     "maxPrice",
                     "filter",
                     "includeDeleted",
+                    "includeAddons",
                     "offset",
                     "limit",
                     "revision",
@@ -383,8 +395,18 @@ impl<'a> SourceParams<'a> {
                 "价格区间或分页无效，后续分页须提供 revision",
             ));
         }
+        let include_addons = args
+            .get("includeAddons")
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| query::invalid("includeAddons 必须为布尔值"))
+            })
+            .transpose()?
+            .unwrap_or(false);
         Ok(Self {
             get,
+            include_addons,
+            export: false,
             source,
             goods,
             phrase: phrase(args)?,

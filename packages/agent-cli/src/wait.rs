@@ -18,6 +18,7 @@ pub fn supported(method: &str) -> bool {
             | "sources.preview"
             | "sources.apply"
             | "export.start"
+            | "data.export"
             | "sync.run"
     )
 }

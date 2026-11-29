@@ -157,7 +157,7 @@ function HeadLine({c,model,draft,onDraft,actual,mobile=false}:{c:Row;model:Row;d
     <div className="ov-config-badge"><label><input type="checkbox" aria-label={'选择'+c.name} checked={c.selected} onChange={e=>model.select(c.id,e.currentTarget.checked)}/>{c.name}</label>
     <select aria-label={c.name+'版本'} value={c.version||''} onChange={e=>model.field(c.id,'version',e.currentTarget.value)}>
      {!c.version&&<option value="">未设置</option>}{versions.map(version=><option key={version}>{version}</option>)}
-    </select></div><h2>{c.shortName||c.name}</h2>
+    </select></div><CommitInput value={c.shortName||c.name} label={c.name+'简称'} className="ov-short-name" onCommit={value=>model.field(c.id,'shortName',value)}/>
    </div>;
  const priceLabel=<>到手价<span className="ov-price-tags">{terms?' · 分期':''}{c.overviewPrice99?' · 99':''}</span></>;
  const profit=(label:unknown,value:unknown)=>label==='核算利润'||label==='ERP利润'?<CommitInput numeric className="ov-profit-input" value={value} label={c.name+label} onCommit={text=>model.targetProfit(c.id,label==='核算利润'?'tax':'erp',text)}/>:amount(value);
@@ -409,17 +409,20 @@ export function ContinuousWorkbench({model}:{model:Row}){
  const renderConfig=(c:Row):ReactNode=>c.loading?<p role="status">正在加载 {c.name}</p>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current}/>;
  return <div className="reui-continuous" onKeyDown={event=>{
   // 表内快捷键复用配置撤销，输入框和可编辑文字保留浏览器自己的撤销。
-  const target=event.target;
-  if(event.defaultPrevented||event.nativeEvent.isComposing||!event.ctrlKey||event.altKey||event.shiftKey||event.metaKey||event.key.toLowerCase()!=='z')return;
-  if(!(target instanceof HTMLElement)||target.isContentEditable||target.closest('input, textarea, select'))return;
+  if(event.defaultPrevented||event.nativeEvent.isComposing||!(event.ctrlKey||event.metaKey)||event.altKey||event.key.toLowerCase()!=='z')return;
+  // React 宿主与表格在不同窗口，使用表格自身的 HTMLElement 类型。
+  const target=event.target,frame=event.currentTarget.ownerDocument.defaultView;
+  if(!frame||!(target instanceof frame.HTMLElement)||target.isContentEditable||target.closest('input, textarea, select'))return;
   event.preventDefault();
-  if(!event.repeat&&model.canUndo)model.undo();
+  if(event.repeat)return;
+  if(event.shiftKey){if(model.canRedo)model.redo();}
+  else if(model.canUndo)model.undo();
  }}>
   <div className="ov-toolbar">
    <div className="ov-search"><input type="search" aria-label="筛选当前链接配置" placeholder="搜索当前链接配置 / 配件名称" value={query} onChange={e=>setQuery(e.currentTarget.value)}/></div>
    <div className="ov-history" role="group" aria-label="配置总表编辑记录">
-    <button type="button" title="撤销（Ctrl+Z）" aria-keyshortcuts="Control+Z" disabled={!model.canUndo} onClick={model.undo}>撤销</button>
-    <button type="button" disabled={!model.canRedo} onClick={model.redo}>重做</button>
+    <button type="button" title="撤销（Ctrl / ⌘ + Z）" aria-keyshortcuts="Control+Z Meta+Z" disabled={!model.canUndo} onClick={model.undo}>撤销</button>
+    <button type="button" aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z" disabled={!model.canRedo} onClick={model.redo}>重做</button>
    </div>
    <label><input type="checkbox" checked={actual} onChange={e=>setActual(e.currentTarget.checked)}/>实际配件</label>
    <label><input type="checkbox" checked={addons} onChange={e=>setAddons(e.currentTarget.checked)}/>显示加购</label>

@@ -38,7 +38,7 @@ CLI 准备或入口初始化失败时，工作台仍可使用；按应用提示�
 - 默认每页 20 条、最大 100 条；翻页传回 nextOffset 和同一 revision。期间发生保存时重新从第一页查询，避免版本混用。
 - `nasVersion` 是单套服务端版本。`revision` 用于检查分页或导出是否仍对应同一目录快照。
 
-配置列表可用 `--query` 模糊匹配链接名称、配置名称和简称，与其他筛选同时生效。输出源支持分类、核算价、库存状态、删除项和目录筛选。同一货号有多个来源别名时，用错误中列出的 `sourceId` 精确重查。库存检查按店铺的正式配置和实际 BOM 计算，可限定链接，翻页时沿用同一次检查的 `jobId`。
+配置列表可用 `--query` 模糊匹配链接名称、配置名称和简称，与其他筛选同时生效。配置查询中的 `price` 为到手价，`shopCoupon` 为店铺券，`listPrice` 为两者按分相加的售价。输出源列表默认返回 `upgradeText`，需要完整加购项时加 `--include-addons`。如果列表按响应大小提前分段，继续使用返回的 `nextOffset`。输出源支持分类、核算价、库存状态、删除项和目录筛选。同一货号有多个来源别名时，用错误中列出的 `sourceId` 精确重查。库存检查按店铺的正式配置和实际 BOM 计算，可限定链接，翻页时沿用同一次检查的 `jobId`。
 
 ```powershell
 & $connection.cli --json --instance $connection.instance sources find --shop-id intel --category 内存 --limit 20
@@ -51,6 +51,14 @@ CLI 准备或入口初始化失败时，工作台仍可使用；按应用提示�
 操作记录支持日期、操作人、对象类型与页码。旧服务缺少操作人或对象类型筛选时返回 `UNSUPPORTED_FILTER`。关闭库存与操作记录读取权限后，来源库存数返回 `null`，并标记 `stockRedacted: true`。
 
 ## 修改、导出和同步
+
+使用 `data export` 将已保存的输出源、配置和实际 BOM 导出到已有绝对目录。通过 `--shop-id` 指定店铺，或用 `all` 合并三店。三店导出要求账号同时拥有三店运营权限，结果以 `shopId` 区分店铺，`manifest.json` 保留每店独立快照的版本和条数。
+
+`--format` 可选 `json`、`csv` 或 `both`，默认 `json`。`--include` 可指定 `sources`、`configs` 或两者，`--include-deleted` 包含已停用来源。CSV 使用 UTF-8 BOM，BOM 配件和加购结构保存在相应列的 JSON 文本中。在 Excel 中导入时可将货号和 SKU 列设为文本，保留前导零及长数字。等待 `jobs status` 成功后，用清单核对版本、条数和 SHA-256。关闭库存权限时来源库存字段为空。旧 NAS 的输出源降级导出会在回执说明引用统计缺失。普通任务与数据导出分别保存在本机任务日志中，回退旧客户端后，重新升级可继续查询原数据导出回执。
+
+```powershell
+& $connection.cli --json --instance $connection.instance data export --shop-id all --format both --output-dir 'D:\验收导出' --operation-id '00000000-0000-4000-8000-000000000001' --include 'sources,configs' --wait-ms 2500
+```
 
 ### 新建 NAS 草稿链接
 

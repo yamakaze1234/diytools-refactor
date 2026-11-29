@@ -17,6 +17,71 @@ fn manifest() -> Value {
     json!({"revision":7,"configs":[{"id":"config"}],"files":[{"name":"long/测试.png","configId":"config","layout":"long","bytes":999,"sha256":"untrusted"}]})
 }
 #[test]
+fn data_export_accepts_deep_chinese_paths_with_a_larger_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("数据".repeat(30)).join("归档".repeat(30));
+    fs::create_dir_all(&output).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let manifest = json!({"revision":"fixture","counts":{"sources":1,"configs":1},"stockRedacted":true,"warnings":[]});
+    let files = vec![
+        ("sources.json", json!([{"goodsId":"90"}])),
+        ("configs.json", json!([{"id":"config"}])),
+    ];
+    let prepared = PreparedDataExport::prepare(&output, &id, manifest, files, DataFormat::Json).unwrap();
+    let receipt = prepared.publish().unwrap();
+    let bytes = receipt.to_string().len();
+    assert!(bytes > 2048 && bytes <= 8192, "回执长度为 {bytes} 字节");
+    for name in ["sources.json", "configs.json", "manifest.json"] {
+        let entry = receipt["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        assert!(Path::new(entry["path"].as_str().unwrap()).is_file());
+    }
+}
+
+#[test]
+fn data_export_rejects_a_receipt_over_8192_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let manifest = json!({"warnings":["测试".repeat(1366)]});
+    let result = PreparedDataExport::prepare(root.path(), &id, manifest, vec![], DataFormat::Json);
+    assert_eq!(result.err().unwrap(), "导出路径过长，请选择较短的输出目录");
+    assert!(fs::read_dir(root.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn csv_and_json_include_verified_manifest_and_safe_text() {
+    let root = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let files = vec![
+        ("sources.json", json!([{"shopId":"intel","goodsId":"000123","name":"  =SUM(1,2)","erp":-1.5,
+            "upgradeText":"他说\"升级\"\n下一行","addons":[{"qty":2}]}])),
+        ("configs.json", json!([])),
+    ];
+    let manifest = json!({"format":"both","counts":{"sources":1,"configs":0}});
+    let prepared = PreparedDataExport::prepare(root.path(), &id, manifest, files, DataFormat::Both).unwrap();
+    let receipt = prepared.publish().unwrap();
+    assert_eq!(receipt["files"].as_array().unwrap().len(), 5);
+    assert_eq!(receipt["format"], "both");
+    let directory = Path::new(receipt["directory"].as_str().unwrap());
+    let sources = fs::read_to_string(directory.join("sources.csv")).unwrap();
+    assert!(sources.starts_with("\u{feff}shopId,sourceId,goodsId,"));
+    assert!(sources.contains("\"intel\",,\"000123\",\"'  =SUM(1,2)\""));
+    assert!(sources.contains(",-1.5,"));
+    assert!(sources.contains("\"他说\"\"升级\"\"\n下一行\""));
+    assert!(sources.contains("\"[{\"\"qty\"\":2}]\""));
+    let empty = fs::read_to_string(directory.join("configs.csv")).unwrap();
+    assert_eq!(empty.lines().count(), 1);
+    assert!(empty.trim_end().ends_with(",parts,actualParts"));
+    assert_eq!(PreparedDataExport::verify_published(root.path(), &id, &receipt).unwrap(), Some(receipt.clone()));
+    fs::write(directory.join("sources.csv"), "内容已变化").unwrap();
+    assert!(PreparedDataExport::verify_published(root.path(), &id, &receipt).is_err());
+}
+
+#[test]
 fn real_files_manifest_zip_crc_and_retry_are_verified() {
     let (_, jobs, id) = fixture();
     let bytes = b"synthetic image bytes";

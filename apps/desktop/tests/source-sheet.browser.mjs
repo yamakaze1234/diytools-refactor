@@ -51,12 +51,13 @@ const excluded={goodsId:'9900932',name:'排除商品 NVMe *!',erp:414,stockAvail
 const cpuPart={goodsId:'9900937',name:'Intel 酷睿 i5-14600KF 散片（14核20线程）',erpCategory:'处理器',erp:1401.41,sku:'TEST-CPU',stockAvailable:42,stockIncomingAvailable:60};
 const single={goodsId:'9900933',name:'仅本店合成 SSD',erp:153,stockAvailable:6,erpCategory:'固态硬盘'};
 const headers={'x-workbench-deployment':fixtureDeployment,'content-type':'application/json'};
-async function settings(page,{singleShop=false,configWrites=[]}={}){
+async function settings(page,{singleShop=false,configWrites=[],saveExport}={}){
  page.on('pageerror',error=>{errors.push(error.message);console.error(error.stack);});
  page.on('dialog',dialog=>dialog.accept());
  page.setDefaultTimeout(14000);
  await page.exposeFunction('sheetFixtureInvoke',async(command,args)=>{
   const result=(data,status=200)=>({status,body:JSON.stringify(data)});
+  if(command==='workbench_save_file'&&saveExport)return saveExport(args.payload);
   if(command==='nas_identity_request')return result({session:{configured:true,authenticated:true,
    member:{uid:fixtureActor,workspaceId:fixtureWorkspace}}});
   if(command==='nas_native_request'&&args.route==='/settings')return result({
@@ -258,6 +259,37 @@ async function verifyNameAndDependencies(){
 }
 
 try{
+ // 实际桥接传 XLSX 字节，取消时从头到尾不触发浏览器下载。
+ const exportPage=await browser.newPage({viewport:{width:1540,height:940}});
+ const downloads=[],exports=[];let cancelExport=true;
+ exportPage.on('download',download=>downloads.push(download));
+ try{
+  const exportFrame=await settings(exportPage,{saveExport:async payload=>{
+   exports.push(payload);
+   return cancelExport?{cancelled:true}:{ok:true,fileName:payload.defaultName,path:'C:/fixture/另存.xlsx'};
+  }});
+  const exportSheet=await openSheet(exportFrame);
+  const exportButton=exportSheet.locator('[data-sheet-action=export]');
+  await exportButton.click();
+  await exportSheet.getByText('已取消输出源表格导出',{exact:true}).waitFor();
+  assert.equal(downloads.length,0);
+  const row=exportSheet.locator('tr[data-sheet-row]').filter({hasText:'9900012'}).first();
+  await row.locator('[data-sheet-action=addons]').first().click();
+  const draft=exportSheet.locator('.addon-choices-editor [data-choice-label]').first();
+  await draft.fill('另存测试尚未应用的临时文案');
+  await exportSheet.locator('[data-sheet-action=close-drawer]').filter({visible:true}).last().click();
+  cancelExport=false;
+  await exportButton.click();
+  await exportFrame.locator('#toast').getByText(/C:\/fixture\/另存.xlsx/).waitFor();
+  const workbook=Buffer.from(exports.at(-1).base64,'base64').toString('utf8');
+  assert.match(workbook,/另存测试尚未应用的临时文案/);
+  assert.match(workbook,/<dimension ref="A1:H\d+"\/>/);
+  assert.match(workbook,/<autoFilter ref="A1:H\d+"\/>/);
+  for(const header of ['加购配件ID','加购价格','加购ERP利润','加购核算利润'])assert.ok(workbook.includes(header),header);
+  assert.equal(await exportSheet.locator('[data-sheet-action=resume-drawer]').isVisible(),true);
+  assert.equal(downloads.length,0);
+  verified.push('八列 XLSX 另存为桥接、取消、完整路径和未应用抽屉草稿');
+ }finally{await exportPage.close();}
  const page=await browser.newPage({viewport:{width:1540,height:940}});
  const frame=await settings(page);
  const sheet=await openSheet(frame),filter=sheet.getByRole('searchbox',{name:'筛选已有输出源'});

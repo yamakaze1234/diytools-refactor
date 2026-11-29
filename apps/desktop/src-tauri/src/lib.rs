@@ -236,7 +236,8 @@ pub fn run() {
             migration_store::undo_imported_workspace,
             workbench_store::workbench_request,
             workbench_store::workbench_read_asset,
-            workbench_store::workbench_export_folder
+            workbench_store::workbench_export_folder,
+            workbench_store::workbench_save_file
         ])
         .build(embedded_assets::context())
         .expect("error while building tauri application")

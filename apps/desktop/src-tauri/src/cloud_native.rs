@@ -141,6 +141,14 @@ impl CloudRuntime {
         Some((nas_endpoint_id(url, self.nas_deployment.as_deref()), self.transport.nas_actor()?))
     }
     #[cfg(feature = "agent-tools")]
+    pub(crate) fn nas_agent_with_actor<T>(
+        &self,
+        actor: &(String, String),
+        publish: impl FnOnce() -> Result<T, diytools_agent_core::AgentError>,
+    ) -> Result<T, diytools_agent_core::AgentError> {
+        self.transport.with_nas_actor(actor, publish)
+    }
+    #[cfg(feature = "agent-tools")]
     pub(crate) fn nas_agent_name(&self, actor: &(String,String)) -> Option<String> {
         let member=self.transport.current_member().ok()??;
         (member["uid"]==actor.1&&member["workspaceId"]==actor.0).then(||member["name"].as_str().map(str::to_owned)).flatten()
@@ -262,7 +270,7 @@ fn nas_route(base: &reqwest::Url, method: &str, route: &str) -> Option<(reqwest:
     // 页面只可使用试验业务入口，不能用这个原生命令发送任意同源请求。
     let valid = matches!((method, parts.as_slice()),
         ("GET", ["me"]) |
-        ("GET", ["operations", "workspace-index" | "workspace-catalog"]) |
+        ("GET", ["operations", "workspace-index" | "workspace-catalog" | "workspace-source-refs" | "workspace-export-snapshot"]) |
         ("POST", ["operations", "workspace", "configurations" | "import-preview" | "costs" | "settings" | "quotations" | "source-usage"]) |
         ("GET", ["operations", "workspace", "activity"]) |
         ("POST", ["operations", "workspace", "activity", "purge"]) |
@@ -459,6 +467,7 @@ pub async fn nas_erp_read(
     shop_id: Option<String>,
     goods_ids: Vec<String>,
     connection: Option<Value>,
+    require_sync_snapshot: Option<bool>,
     expected_actor: (String,String),
     runtime: tauri::State<'_, Arc<CloudRuntime>>,
     worker: tauri::State<'_, crate::erp_session::ErpSessionState>,
@@ -563,7 +572,15 @@ pub async fn nas_erp_read(
             "invalidCount":result["invalidCount"].as_u64().unwrap_or(0)})));
     }
     let wanted=goods_ids.into_iter().collect::<BTreeSet<_>>();
-    let rows=result["rows"].as_array().ok_or("ERP 查询返回无效")?.iter().filter(|row|
+    let rows=result["rows"].as_array().ok_or("ERP 查询返回无效")?;
+    // 三店同步整批校验旧字段，商品查询和独立 Excel 读取保留各自契约。
+    if require_sync_snapshot == Some(true) && !crate::sql_sync::has_current_observations(rows) {
+        return Ok(response(
+            409,
+            json!({"ok":false,"error":"ERP_WORKER_OUTDATED"}),
+        ));
+    }
+    let rows=rows.iter().filter(|row|
         row[if matches!(kind.as_str(),"erp"|"erp-saved"|"erp-form"){"goodsId"}else{"goods_id"}].as_str().is_some_and(|id|wanted.contains(id))).collect::<Vec<_>>();
     Ok(response(200,json!({"ok":true,"rows":rows,"settings":result["settings"],"workbook":workbook_info,"invalidCount":result["invalidCount"].as_u64().unwrap_or(0)})))
 }

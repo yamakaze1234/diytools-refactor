@@ -8,6 +8,7 @@ import {configCostLinksHtml} from './config-cost.js';
 import {mountSourceProductLookup} from './source-product-lookup.js';
 import {componentStockHtml} from './component-stock-view.js';
 import {sourceExportRows,sourceExportWorkbook} from './source-export.js';
+import {saveSingleFile,sourceFileMessage,xlsxAccept} from './single-file-export.js';
 import {shopById,shops} from './shops.js';
 import {isSpecialComponent,normalizeSpecialComponent} from './special-components.js';
 import {mountSourceSync} from './source-sync-ui.js';
@@ -54,7 +55,7 @@ export function openSourceEditor(liveApi){
  dialog.classList.toggle('source-quick-dialog',!!api.quickEdit);
  // 两种窗口共用原保存入口，快捷窗口始终编辑当前配件。
  if(api.quickEdit){$('#source-save-all').textContent='保存输出源';$('#source-discard-all').textContent='放弃修改';}
- const message=text=>$('#source-message').textContent=text;
+ const message=text=>{const status=$('#source-message');if(status)status.textContent=text;};
  $('#source-cost-overrides').onclick=async event=>{
   const button=event.target.closest('[data-update-link-cost]');if(!button||busy)return;
   busy=true;button.disabled=true;message('正在更新本链接核算价…');
@@ -247,19 +248,23 @@ export function openSourceEditor(liveApi){
  if(isNew&&$('#source-maintenance-fields'))$('#source-maintenance-fields').open=!isSpecialComponent(row);
  list();updatePending();}
  async function toggleDeleted(row,deleted){if(busy)return;if(pending.size||isEdited()){message('请先保存全部更改或放弃全部更改，再删除或恢复输出源。');return;}busy=true;try{await api.setDeleted(row.sourceId,deleted);if(!$('#source-detail'))return;draft=null;selectedId=null;showDeleted=false;$('#source-deleted').textContent='已删除';const first=filtered()[0];if(first)select(first);else{api.release?.($('#source-detail'));$('#source-detail').innerHTML='<p class="hint">暂无输出源，可新增或从“已删除”恢复。</p>';list();}message(deleted?'输出源已删除，已有配置保留。':'输出源已恢复。');}catch(e){if($('#source-message'))message(e.message);}finally{busy=false;}}
- $('#source-export').onclick=()=>{
-  if(busy)return;
+ $('#source-export').onclick=async()=>{
+  const button=$('#source-export');
+  if(busy||button.disabled)return;
   if(shared&&!stageCurrent())return;
-  const button=$('#source-export');button.disabled=true;
+  button.disabled=true;
+  const notify=text=>{message(text);api.toast?.(text);};
   try{
    const rows=api.getRows().map(clone);
    // Read the visible editor as a draft without saving or validating unrelated cost/addon fields.
    if(draft&&!showDeleted&&!managed){const row={...clone(draft),...sourceAddonFields(addonFields.read(false)),shopId:api.shopId(),goodsId:$('#source-id')?.value.trim()??draft.goodsId,name:$('#source-name')?.value??draft.name,specialComponent:$('#source-special')?.checked??draft.specialComponent};const index=rows.findIndex(r=>r.sourceId===row.sourceId);if(index>=0)rows[index]=row;else if(row.name?.trim()||row.goodsId?.trim())rows.push(row);}
    const values=sourceExportRows(rows,api.getCosts(),api.shopId());if(!values.length)throw Error('本店没有可导出的在用输出源');
    const now=new Date(),stamp=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('')+'_'+[now.getHours(),now.getMinutes(),now.getSeconds()].map(v=>String(v).padStart(2,'0')).join('');
-   api.download(sourceExportWorkbook(values),`${shopById(api.shopId()).name}_输出源_${stamp}.xlsx`);
-   message(`已导出本店全部 ${values.length} 条在用输出源，列顺序：goodsid（ERP ID）、ERP名称、展示名称、升级项（本店加购描述）。${pending.size||draft&&isEdited()?'包含当前未保存内容，导出不会自动保存更改。':''}`);
-  }catch(e){message('导出失败：'+e.message);}finally{button.disabled=false;}
+   const hasDraft=Boolean(pending.size||draft&&isEdited());
+   const result=await saveSingleFile({fileName:`${shopById(api.shopId()).name}_输出源_${stamp}.xlsx`,
+    createBlob:()=>sourceExportWorkbook(values),download:api.download,accept:xlsxAccept});
+   notify(sourceFileMessage(result,values.length,hasDraft));
+  }catch(e){notify('导出失败：'+(e?.message??e));}finally{button.disabled=false;}
  };
  const closeAudit=()=>{$('#source-addon-report').innerHTML='';root.classList.remove('source-audit-open');};
  $('#source-addon-check').onclick=()=>{

@@ -241,7 +241,7 @@ export function openLinkParts(api){
    for(const replacement of approved.replacements){const row=getCatalog().find(r=>r.sourceId===replacement.sourceId);if(JSON.stringify(row)!==JSON.stringify(replacement))throw Error('配件资料已变化，请重新预览');}
    await session.save(approved);plan=null;
    if(!active())return;
-   toast('所选范围内配件已统一修改并保存');showSavedScope();status(`已保存 ${approved.changes.length} 套配置，请选择导出范围和图片类型。也可继续调整任务并重新预览。`);
+   toast('所选范围内配件已统一修改并保存');if(api.exportImages)showSavedScope();status(`已保存 ${approved.changes.length} 套配置。${api.exportImages?'请选择导出范围和图片类型。也可':''}继续调整任务并重新预览。`);
   }catch(error){if(active()){invalidate();const message=api.errorText?.(error)||error.message;if(error.saved){$('#link-part-export-panel').classList.add('hidden');status('修改已保存，导出范围未准备完成：'+message);}else status(message);}}
   finally{phase='';lock(false);if(active()&&!plan)$('#link-part-apply').disabled=true;}
  };

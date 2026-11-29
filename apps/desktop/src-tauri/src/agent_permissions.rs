@@ -53,6 +53,7 @@ impl Flags {
             "draft.preview" | "draft.apply" => self.write_draft_configs,
             "sources.preview" | "sources.apply" => self.write_sources,
             "export.start" => self.allow_export,
+            "data.export" => self.allow_export && (self.read_sources || self.read_configs),
             "sync.run" => self.allow_sync,
             _ => false,
         }
@@ -97,14 +98,22 @@ impl Policy {
         })
     }
     pub fn get(&self, scope: &str) -> Result<(bool, Flags)> {
+        self.with_flags(scope, |enabled, flags| Ok((enabled, flags.clone())))
+    }
+    // 公布文件和本机权限更新使用同一把锁，撤权不会穿过最终检查与改名之间。
+    pub fn with_flags<T>(
+        &self,
+        scope: &str,
+        action: impl FnOnce(bool, &Flags) -> Result<T>,
+    ) -> Result<T> {
         let state = self
             .state
             .read()
             .map_err(|_| AgentError::new("PERMISSIONS_UNAVAILABLE", "本机权限暂不可用"))?;
-        Ok((
+        action(
             state.enabled,
-            state.accounts.get(scope).cloned().unwrap_or_default(),
-        ))
+            state.accounts.get(scope).unwrap_or(&Flags::default()),
+        )
     }
     pub fn update(
         &self,

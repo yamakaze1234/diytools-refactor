@@ -14,7 +14,7 @@ export function openSavedAddonDecision(api){
  <div class="sd-saved-sources"><span>本次已保存 <strong>${rows.length}</strong> 条含${label}修改的输出源：</span>${rows.map(row=>`<span class="sd-badge sd-cat">${esc(row.name||row.erpName||row.originalName||row.goodsId)}</span>`).join('')}</div>
  <div class="sd-split"><section class="sd-follow-card"><div><b>跟随输出源（可立即更新）</b><strong id="prompt-follow-cnt">${plan.followConfigCount} 套</strong></div><small>涉及 ${plan.followLinkCount} 个链接 · 同步更新为最新${label}。</small></section>
  <section class="sd-manual-card"><div><b>人工特殊文案（自动保护）</b><strong id="prompt-manual-cnt">${plan.manualConfigCount} 套</strong></div><small title="涉及 ${plan.manualLinkCount} 个链接">不会强制替换，留待「待确认差异」人工确认。</small></section></div>
- <div class="sd-saved-export"><label class="sd-export-intro"><input id="prompt-export-toggle" type="checkbox" checked><span><b>更新后同时导出对应配置的配置图与 SKU 图</b><small>若不勾选，更新后可在顶栏「本次变动」随时补导这批配置的图片；若点左下角「暂不更新」，则会留在「待确认差异」中稍后处理或导图。</small></span></label>
+ <div class="sd-saved-export"><label class="sd-export-intro"><input id="prompt-export-toggle" type="checkbox"${api.webLite?'':' checked'}><span><b>更新后同时导出对应配置的配置图与 SKU 图</b><small>若不勾选，更新后可在顶栏「本次变动」随时补导这批配置的图片；若点左下角「暂不更新」，则会留在「待确认差异」中稍后处理或导图。</small></span></label>
  <div id="prompt-export-options">${exportOptionsHtml({prompt:true,count:plan.followConfigCount})}</div></div>
  <p data-prompt-status role="status" hidden></p></section>
  <footer class="sd-saved-footer"><button id="btn-defer-update" type="button">暂不更新，留待确认差异</button><button id="btn-update-now" type="button" class="sd-primary"></button></footer>`;
@@ -37,7 +37,7 @@ export function openSavedAddonDecision(api){
  dialog.addEventListener('change',refresh);
  $('#btn-update-now').onclick=async()=>{
   if(busy||updated||!plan.followConfigCount)return;
-  const options=readExportOptions(dialog),withExport=$('#prompt-export-toggle').checked&&options.layouts.length>0;
+  const options=readExportOptions(dialog),withExport=!api.webLite&&$('#prompt-export-toggle').checked&&options.layouts.length>0;
   busy=true;for(const el of dialog.querySelectorAll('button,input,select'))el.disabled=true;
   try{
    // 即使上游误传了人工项，也拒绝整批提交，避免把未确认内容写进配置。

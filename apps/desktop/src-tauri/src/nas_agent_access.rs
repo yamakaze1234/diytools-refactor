@@ -20,6 +20,7 @@ pub(super) const METHODS: &[&str] = &[
     "sources.preview",
     "sources.apply",
     "export.start",
+    "data.export",
     "sync.run",
 ];
 
@@ -136,7 +137,7 @@ pub(super) fn local_gate(enabled: bool, flags: &Flags, method: &str, claimed: bo
             "changes.preview" | "changes.apply" => "修改配置",
             "draft.preview" | "draft.apply" => "新建 NAS 草稿",
             "sources.preview" | "sources.apply" => "维护输出源",
-            "export.start" => "图片与报表导出",
+            "export.start" | "data.export" => "图片与报表导出",
             "sync.run" => "刷新工作台",
             _ => "对应权限",
         };
@@ -219,7 +220,7 @@ impl NasAgent {
             "followConfigs":enabled && flags.write_sources && flags.write_configs && flags.write_sources_follow_configs && c["catalog_writes"]==true && can_write(c)}))).collect();
         Ok(
             json!({"account":{"workspaceId":actor.0,"uid":actor.1,"name":self.cloud.nas_agent_name(actor).unwrap_or_else(||actor.1.clone())},
-            "shopCapabilities":by_shop,"shopSourceScopes":scopes,"readOnly":!capabilities.iter().any(|m|matches!(*m,"changes.apply"|"draft.apply"|"sources.apply"|"export.start"|"sync.run")),
+            "shopCapabilities":by_shop,"shopSourceScopes":scopes,"readOnly":!capabilities.iter().any(|m|matches!(*m,"changes.apply"|"draft.apply"|"sources.apply"|"export.start"|"data.export"|"sync.run")),
             "capabilities":capabilities,"agentPermissionVersion":1}),
         )
     }

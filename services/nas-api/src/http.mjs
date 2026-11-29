@@ -127,8 +127,20 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    const catalogRoute=live&&!sales&&/^\/api\/v1\/operations\/catalog\/(sources|addons|gallery|templates|assets|receipts|shared-sources)(?:\/([^/]+)(?:\/(archive|restore|copy|apply|purge))?)?$/.exec(url.pathname);
    const isUpload=catalogRoute?.[1]==='assets'&&!catalogRoute[2]&&method==='POST';
    const activityPage=live&&!sales&&url.pathname==='/api/v1/operations/workspace/activity';
-   const allowed=activityPage?['shop_id','page','page_size','from','to','actor','kind']:catalogRoute?['shop_id',...(isUpload?['operation_id']:[])]:live&&!sales?['shop_id','limit','offset','search','archived']:['shop_id','limit','offset','search'];
+   const exportSnapshot=live&&!sales&&url.pathname==='/api/v1/operations/workspace-export-snapshot';
+   const allowed=exportSnapshot?['shop_id','include','include_deleted']:activityPage?['shop_id','page','page_size','from','to','actor','kind']:catalogRoute?['shop_id',...(isUpload?['operation_id']:[])]:live&&!sales?['shop_id','limit','offset','search','archived']:['shop_id','limit','offset','search'];
    for(const key of url.searchParams.keys())requireValue(allowed.includes(key)&&url.searchParams.getAll(key).length===1);
+   if(exportSnapshot){
+    requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
+    const include=(url.searchParams.get('include')??'sources,configs').split(','),deleted=url.searchParams.get('include_deleted')??'false';
+    requireValue(include.length===new Set(include).size&&include.every(kind=>['sources','configs'].includes(kind))&&['true','false'].includes(deleted));
+    return send(200,{ok:true,data:await store.workspaceExportSnapshot(member,shop,{include,includeDeleted:deleted==='true'})});
+   }
+   if(live&&!sales&&url.pathname==='/api/v1/operations/workspace-source-refs'){
+    requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
+    requireValue([...url.searchParams.keys()].every(key=>key==='shop_id'));
+    return send(200,{ok:true,data:await store.workspaceSourceReferences(shop)});
+   }
    const workspaceRoute=live&&!sales&&/^\/api\/v1\/operations\/workspace\/(configurations|receipts|import-preview|costs|settings|quotations|activity|profit|source-usage|price-history)(?:\/([^/]+))?$/.exec(url.pathname);
    if(workspaceRoute){
     const [,kind,id]=workspaceRoute;

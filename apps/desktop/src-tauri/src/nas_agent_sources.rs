@@ -101,6 +101,61 @@ const SHARED_KEYS: &[&str] = &[
     "hardwareOverrides.caseBoards",
     "hardwareOverrides.color",
 ];
+// 沿用表格第四列的选项顺序、启用条件和按分格式化规则。
+fn upgrade_text(doc: &Value) -> String {
+    if let Some(choices) = doc["addonChoices"].as_array() {
+        return choices
+            .iter()
+            .filter(|choice| choice["enabled"] == true)
+            .map(|choice| {
+                let label = strval(choice, "label");
+                if strval(choice, "goodsId").is_empty() || choice["customText"] == true {
+                    return label.to_owned();
+                }
+                let amount = choice["priceCents"]
+                    .as_u64()
+                    .map(|cents| {
+                        let yuan = cents / 100;
+                        match cents % 100 {
+                            0 => yuan.to_string(),
+                            remainder if remainder % 10 == 0 => {
+                                format!("{yuan}.{}", remainder / 10)
+                            }
+                            remainder => format!("{yuan}.{remainder:02}"),
+                        }
+                    })
+                    .unwrap_or_else(|| "待填".into());
+                format!(
+                    "【+{amount}元{}】",
+                    if label.is_empty() {
+                        "升级商品"
+                    } else {
+                        label
+                    }
+                )
+            })
+            .collect();
+    }
+    let base = (strval(doc, "addonText"), doc.get("addonShowTogether"));
+    let options = std::iter::once(base).chain(
+        list(&doc["addonVariants"])
+            .iter()
+            .map(|variant| (strval(variant, "text"), variant.get("showTogether"))),
+    );
+    if options.clone().any(|(_, selected)| selected.is_some()) {
+        options
+            .filter(|(text, selected)| {
+                !text.trim().is_empty() && selected.is_some_and(|v| v == true)
+            })
+            .map(|(text, _)| text)
+            .collect()
+    } else if base.0.trim().is_empty() {
+        String::new()
+    } else {
+        base.0.to_owned()
+    }
+}
+
 fn string_array(v: &Value) -> Value {
     list(v).iter().filter(|s| s.is_string()).cloned().collect()
 }
@@ -359,12 +414,19 @@ impl Source<'_> {
         };
         let (available, incoming, status) = self.stock();
         let mut out = json!({"shopId":shop,"sourceId":self.id(),"goodsId":self.goods(),"name":doc["name"].as_str(),"erpName":erp_name(doc,cost),"category":category,
-            "tax":self.tax(),"erp":erp,"referenceCount":count,"hasUpgrade":has_upgrade(doc),"hasStoreDiff":self.diff(shops),"deletedAt":doc["deletedAt"].as_str(),
+            "tax":self.tax(),"erp":erp,"referenceCount":count,"hasUpgrade":has_upgrade(doc),"upgradeText":upgrade_text(doc),"hasStoreDiff":self.diff(shops),"deletedAt":doc["deletedAt"].as_str(),
             "stockAvailable":available.filter(|_|p.stock),"stockIncomingAvailable":incoming.filter(|_|p.stock),"stockRedacted":!p.stock});
         if p.stock {
             out["stockStatus"] = json!(status);
             out["stockUpdatedAt"] =
                 scalar_fields(cost, &["stockUpdatedAt"])["stockUpdatedAt"].take();
+        }
+        if p.export && !p.stock {
+            out["stockStatus"] = Value::Null;
+            out["stockUpdatedAt"] = Value::Null;
+        }
+        if p.get || p.include_addons {
+            out["addons"] = addons(doc);
         }
         if p.get {
             let mut hardware = scalar_fields(
@@ -379,7 +441,6 @@ impl Source<'_> {
                 &doc["capacityOverrides"],
                 &["memoryGb", "vramGb", "storageGb"],
             );
-            out["addons"] = addons(doc);
             out["upgrade"] = scalar_fields(doc, &["upgrade"])["upgrade"].take();
             out["manualTax"] = json!(self.tax().filter(|_| cost["nasManualTax"] == true));
             out["defaultTax"] = json!(self.tax().filter(|_| cost["nasManualTax"] != true));
@@ -395,7 +456,7 @@ impl Source<'_> {
 
 // 以展示与实际 BOM 的配置 ID 并集计数。source-usage 也会命中加购，须复核仅来源命中的记录。
 fn reference_info(
-    api: &impl SavedReads,
+    api: &dyn SavedReads,
     shop: &str,
     source: &Source,
     index: &Value,
@@ -474,6 +535,95 @@ fn reference_info(
         }
         count += usize::from(hit);
     }
+    Ok((
+        count,
+        reference_category(
+            source,
+            explicit
+                .or(goods_slot.as_deref())
+                .or(source_slot.as_deref()),
+        ),
+    ))
+}
+
+// 配置序号和配件序号保留旧查询的首个有效部位顺序，不需要逐配置明细。
+type Reference<'a> = (usize, usize, Option<&'a str>);
+struct ReferenceIndex<'a> {
+    goods: HashMap<&'a str, Vec<Reference<'a>>>,
+    aliases: HashMap<&'a str, Vec<Reference<'a>>>,
+}
+impl<'a> ReferenceIndex<'a> {
+    fn new(value: &'a Value) -> Result<Self> {
+        let revision = value["revision"].as_str().ok_or_else(bad_response)?;
+        if revision.is_empty() {
+            return Err(bad_response());
+        }
+        let mut index = Self {
+            goods: HashMap::new(),
+            aliases: HashMap::new(),
+        };
+        for (configuration, group) in value["references"]
+            .as_array()
+            .ok_or_else(bad_response)?
+            .iter()
+            .enumerate()
+        {
+            for (position, part) in group
+                .as_array()
+                .ok_or_else(bad_response)?
+                .iter()
+                .enumerate()
+            {
+                let fields = part
+                    .as_array()
+                    .filter(|fields| fields.len() == 3)
+                    .ok_or_else(bad_response)?;
+                let entry = (configuration, position, fields[2].as_str().and_then(slot));
+                if let Some(goods) = fields[0].as_str().filter(|id| !id.is_empty()) {
+                    index.goods.entry(goods).or_default().push(entry);
+                }
+                if let Some(alias) = fields[1].as_str().filter(|id| !id.is_empty()) {
+                    index.aliases.entry(alias).or_default().push(entry);
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    fn lookup(&self, source: &Source) -> (usize, String) {
+        let goods = self.goods.get(source.goods()).into_iter().flatten();
+        let aliases = source
+            .aliases
+            .iter()
+            .filter_map(|id| self.aliases.get(id))
+            .flatten();
+        let count = goods
+            .clone()
+            .chain(aliases.clone())
+            .map(|entry| entry.0)
+            .collect::<HashSet<_>>()
+            .len();
+        let goods_slot = goods
+            .filter_map(|&(config, order, slot)| slot.map(|slot| (config, order, slot)))
+            .min()
+            .map(|entry| entry.2);
+        let alias_slot = aliases
+            .filter_map(|&(config, order, slot)| slot.map(|slot| (config, order, slot)))
+            .min()
+            .map(|entry| entry.2);
+        (
+            count,
+            reference_category(
+                source,
+                erp_category(source.doc, source.cost)
+                    .or(goods_slot)
+                    .or(alias_slot),
+            ),
+        )
+    }
+}
+
+fn reference_category(source: &Source, preferred: Option<&str>) -> String {
     let doc = source.doc;
     let name = [
         erp_name(doc, source.cost),
@@ -482,13 +632,11 @@ fn reference_info(
         strval(doc, "erpModel"),
     ]
     .join(" ");
-    let category = explicit
-        .or(goods_slot.as_deref())
-        .or(source_slot.as_deref())
+    preferred
         .or_else(|| slot(strval(doc, "slot")))
         .or_else(|| name_category(&name))
-        .unwrap_or("其他配件");
-    Ok((count, category.to_owned()))
+        .unwrap_or("其他配件")
+        .to_owned()
 }
 
 fn digest(values: &[&Value]) -> i64 {
@@ -510,9 +658,13 @@ pub(super) fn sources(
     shops: &[&str],
 ) -> Result<Value> {
     let get = |path: &str| api.data(&format!("/api/v1/operations/{path}?shop_id={shop}"), None);
-    let (catalog, index, resources, shared) = std::thread::scope(|pool| -> Result<_> {
+    let (catalog, (index, modern), resources, shared) = std::thread::scope(|pool| -> Result<_> {
         let c = pool.spawn(|| get("workspace-catalog"));
-        let i = pool.spawn(|| api.index());
+        let i = pool.spawn(|| match get("workspace-source-refs") {
+            Ok(references) => Ok((references, true)),
+            Err(error) if error.code == "NOT_FOUND" => Ok((api.index()?, false)),
+            Err(error) => Err(error),
+        });
         // 活跃目录本身没有行版本。用 catalog/sources 的正式版本锁住同值重写；
         // 旧库若缺归档引用函数，普通查询仍可按活跃目录内容锁页。
         let r = pool.spawn(|| match get("catalog/sources") {
@@ -538,6 +690,91 @@ pub(super) fn sources(
             s.join().map_err(|_| bad_response())??,
         ))
     })?;
+    let references = modern.then(|| ReferenceIndex::new(&index)).transpose()?;
+    project_sources(
+        Some(api),
+        shop,
+        p,
+        shops,
+        SourceSnapshot {
+            catalog: &catalog,
+            index: &index,
+            resources: &resources,
+            shared: &shared,
+            references,
+        },
+    )
+}
+
+pub(super) fn export_sources(
+    shop: &str,
+    data: &Value,
+    archived: bool,
+    stock: bool,
+    shops: &[&str],
+) -> Result<Value> {
+    let params = json!({"includeDeleted":archived,"includeAddons":true});
+    let mut params = SourceParams::parse("sources.find", params.as_object().unwrap(), stock)?;
+    params.export = true;
+    params.limit = usize::MAX;
+    let resources = &data["sourceResources"];
+    // 新接口的来源与版本同一次读取。旧接口则沿用活跃目录和可选归档清单。
+    let catalog = if data["sourceCatalog"].is_array() {
+        data.clone()
+    } else {
+        let active = resources
+            .as_array()
+            .ok_or_else(bad_response)?
+            .iter()
+            .map(|row| &row["document"])
+            .filter(|row| row["deletedAt"].is_null())
+            .collect::<Vec<_>>();
+        json!({"sourceCatalog":active,"costSource":data["costSource"],"costVersions":data["costVersions"]})
+    };
+    let index = &data["references"];
+    let references = (!index.is_null())
+        .then(|| ReferenceIndex::new(index))
+        .transpose()?;
+    let empty = json!([]);
+    let shared = data.get("sharedSources").unwrap_or(&empty);
+    Ok(project_sources(
+        None,
+        shop,
+        &params,
+        shops,
+        SourceSnapshot {
+            catalog: &catalog,
+            index,
+            resources,
+            shared,
+            references,
+        },
+    )?["items"]
+        .take())
+}
+
+struct SourceSnapshot<'a> {
+    catalog: &'a Value,
+    index: &'a Value,
+    resources: &'a Value,
+    shared: &'a Value,
+    references: Option<ReferenceIndex<'a>>,
+}
+
+fn project_sources(
+    api: Option<&dyn SavedReads>,
+    shop: &str,
+    p: &SourceParams,
+    shops: &[&str],
+    snapshot: SourceSnapshot,
+) -> Result<Value> {
+    let SourceSnapshot {
+        catalog,
+        index,
+        resources,
+        shared,
+        references,
+    } = snapshot;
     let active = catalog["sourceCatalog"]
         .as_array()
         .ok_or_else(bad_response)?;
@@ -683,6 +920,8 @@ pub(super) fn sources(
     }
     let mut items = Vec::new();
     let mut matched = 0;
+    let mut item_bytes = 0;
+    let mut size_limited = false;
     // 没有分类过滤时先按目录分页，只为当前页统计引用；分类缺失时须按真实引用部位筛选。
     let needs_category = p.category.is_some()
         && selected
@@ -696,15 +935,32 @@ pub(super) fn sources(
         &selected[start..selected.len().min(start.saturating_add(p.limit))]
     };
     for chunk in visible.chunks(6) {
-        let refs = std::thread::scope(|pool| {
+        let refs = if let Some(references) = &references {
             chunk
                 .iter()
-                .map(|s| pool.spawn(|| reference_info(api, shop, s, &index)))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|h| h.join().map_err(|_| bad_response())?)
-                .collect::<Result<Vec<_>>>()
-        })?;
+                .map(|source| references.lookup(source))
+                .collect()
+        } else if let Some(api) = api {
+            std::thread::scope(|pool| {
+                chunk
+                    .iter()
+                    .map(|source| pool.spawn(|| reference_info(api, shop, source, index)))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|result| result.join().map_err(|_| bad_response())?)
+                    .collect::<Result<Vec<_>>>()
+            })?
+        } else {
+            chunk
+                .iter()
+                .map(|source| {
+                    (
+                        0,
+                        reference_category(source, erp_category(source.doc, source.cost)),
+                    )
+                })
+                .collect()
+        };
         for (source, (count, category)) in chunk.iter().zip(refs) {
             if p.category.is_some_and(|s| s != category) {
                 continue;
@@ -714,7 +970,11 @@ pub(super) fn sources(
                 continue;
             }
             let mut row = source.project(shop, &category, count, p, shops);
+            if p.export && references.is_none() {
+                row["referenceCount"] = Value::Null;
+            }
             if p.get && source.version.is_null() {
+                let api = api.ok_or_else(bad_response)?;
                 let mut url =
                     reqwest::Url::parse("https://localhost/api/v1/operations/catalog/sources")
                         .unwrap();
@@ -731,27 +991,47 @@ pub(super) fn sources(
                 }
                 row["version"] = wrapper["version"].clone();
             }
+            if !p.export && !p.get {
+                let bytes = row.to_string().len() + 1;
+                // 为响应信封、错误与分页元数据预留空间，使用实际返回条数推进游标。
+                if item_bytes + bytes > diytools_agent_core::MAX_FRAME_BYTES - 2048 {
+                    if items.is_empty() {
+                        return Err(AgentError::new(
+                            "RESPONSE_TOO_LARGE",
+                            "单条来源超过响应上限，请关闭加购展开或改用文件导出",
+                        ));
+                    }
+                    size_limited = true;
+                    break;
+                }
+                item_bytes += bytes;
+            }
             items.push(row);
             if items.len() > p.limit {
                 break;
             }
         }
-        if items.len() > p.limit {
+        if size_limited || items.len() > p.limit {
             break;
         }
     }
-    if !visible.is_empty() && api.index()?["revision"] != index["revision"] {
-        return Err(stale());
+    if references.is_none() && !visible.is_empty() {
+        if let Some(api) = api {
+            if api.index()?["revision"] != index["revision"] {
+                return Err(stale());
+            }
+        }
     }
     if p.get {
         return Ok(
             json!({"shopId":shop,"revision":rev,"source":items.pop().ok_or_else(bad_response)?}),
         );
     }
-    let more = has_more || items.len() > p.limit;
+    let more = size_limited || has_more || items.len() > p.limit;
     items.truncate(p.limit);
+    let next = more.then(|| p.offset.saturating_add(items.len()));
     Ok(
         json!({"shopId":shop,"revision":rev,"items":items,"limit":p.limit,"offset":p.offset,"hasMore":more,
-        "nextOffset":if more{p.offset.checked_add(p.limit)}else{None}}),
+        "nextOffset":next}),
     )
 }

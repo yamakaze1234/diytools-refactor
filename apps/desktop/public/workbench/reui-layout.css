@@ -240,6 +240,14 @@ body.overview-mode .preview-side:not(.preview-expanded) .ov-preview-footer butto
 :is(#continuous-workbench,[data-pp-card]) .ov-dark { background: #181a18; color: #fff; padding: 0; text-align: left; }
 :is(#continuous-workbench,[data-pp-card]) .ov-title-bar { display: flex; min-height: 66px; align-items: stretch; }
 :is(#continuous-workbench,[data-pp-card]) .ov-title-bar h2 { align-self: center; flex: 1; margin: 0; padding: 4px 8px; text-align: center; color: #fff; font: 700 14px/1.25 'Microsoft YaHei UI','Segoe UI',sans-serif; overflow-wrap: anywhere; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar input.ov-short-name {
+  align-self: center; flex: 1; min-width: 0; width: 0; margin: 4px; padding: 4px 8px;
+  background: transparent !important; color: #fff !important; border: 1px solid transparent !important;
+  box-shadow: none !important; text-align: center; font: 700 14px/1.25 'Microsoft YaHei UI','Segoe UI',sans-serif;
+}
+html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar input.ov-short-name:hover { border-color: #fff5 !important; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar input.ov-short-name:focus { border-color: #f3f134 !important; outline: none !important; }
+html.dark body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar input.ov-short-name { color: var(--ef-ink) !important; }
 /* 配置名称与版本固定使用黄色，同一规则覆盖桌面和窄屏表头。 */
 :is(#continuous-workbench,[data-pp-card]) .ov-config-badge { flex: 0 0 115px; font-size: 14px; display: grid; place-content: center; gap: 2px; padding: 4px; color: #181a18; background: #f3f134; text-align: center; }
 :is(#continuous-workbench,[data-pp-card]) th.ov-title { height: 1px; }
@@ -1040,3 +1048,37 @@ html.dark #image-task-center {background:#1f1f1f;color:#ededed;border-color:#353
 html.dark #image-task-center>div {border-color:#2b2b2b}
 .cost-row-actions{display:flex;flex-wrap:wrap;gap:4px}
 .cost-row-actions button{white-space:nowrap}
+/* 网页版只收起桌面专属入口。原有工作区、工具栏及各业务页继续使用相同样式。 */
+html body.web-lite-mode .workspace { grid-template-columns: var(--sidebar-w) minmax(0,1fr); }
+html body.web-lite-mode :is(
+  .preview-side, #preview-toggle, [data-tab="modules"], #batch-style, #erp-sync, .erp-sync-controls,
+  #case-gallery-open, [data-nav="gallery"], [data-nav="exports"], #nas-workspace,
+  #download, #batch-export, #pp-erp-match, .ss-combo, #source-sheet-erp, #cost-workbook-refresh,
+  #overview-import-price, #poster-title-settings, #add-special-page,
+  #link-part-export-panel, .batch-description-export, #global-retry, #upgrade-batch-retry,
+  .global-export, label:has(#global-export-scope,#global-sku-mode,#upgrade-batch-export-scope,#upgrade-batch-sku-mode),
+  .sd-saved-export, .sd-footer-settings, #diff-export-only-btn, #source-export-retry,
+  [data-auto-export], label:has([data-auto-export-scope],[data-auto-sku-mode],[data-auto-export-images])
+) { display: none !important; }
+/* 给双字按钮保留完整行高，窄侧栏内也保持单行居中。 */
+html body.web-lite-mode .sidebar .template-library-toolbar button {
+  display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box;
+  height: auto; min-height: 30px; padding: 3px 0 !important; line-height: 1.4; white-space: nowrap;
+}
+/* 网页顶栏的标签和按钮共用同一水平中轴。 */
+html body.web-lite-mode #desktop-host-actions .app-header { align-items: center !important; gap: 6px; }
+html body.web-lite-mode #desktop-host-actions .web-lite-label {
+  display: inline-flex; align-items: center; height: 34px; padding: 0 8px; line-height: 1;
+  white-space: nowrap; font-size: 12px; color: #a3a3a3; user-select: none; cursor: default;
+}
+html body.web-lite-mode #desktop-host-actions .app-more > summary {
+  display: flex; align-items: center; justify-content: center; height: 34px;
+  padding: 0 10px; line-height: 1; white-space: nowrap;
+}
+html body.web-lite-mode .topbar:has(.app-more[open]) { z-index: 35; overflow: visible; }
+html body.web-lite-mode #nas-update-hint:not([hidden]) { margin-inline-start: 6px; font-weight: 700; }
+html body.web-lite-mode #workspace-sync[data-update]:not([data-update=""]) { background: var(--ef-signal,#f3f134) !important; color: #161616 !important; }
+@media (max-width: 1100px) {
+  html body.web-lite-mode .topbar { padding-inline: 6px; }
+  html body.web-lite-mode .topbar .top-right { gap: 4px; }
+}

@@ -22,9 +22,12 @@ export function validateCostSync(rows,shop){
    shops.every(id=>Object.hasOwn(row.expected_versions,id)&&version(row.expected_versions[id]))&&
    row.expected_version===row.expected_versions[shop]&&(!tax||version(row.expected_shared_version)),'changes.expected_versions');
   const f=row.fields;
+  // 拒绝旧分库快照，允许新版 ERP 明确报告未知值。
+  if(!tax&&plain(f)&&(!Object.hasOwn(f,'stockIncomingAvailable')||!Object.hasOwn(f,'erpCategory')))
+   throw new Fault('ERP_WORKER_OUTDATED',409);
   valid(plain(f)&&(tax?Object.keys(f).length===1&&number(f.tax,0,100000000):
    Object.keys(f).every(key=>['erp','stockAvailable','name','sku','stockIncomingAvailable','erpCategory'].includes(key))&&text(f.name)&&text(f.sku)&&(f.erp===null||number(f.erp,0,100000000000))&&
-   (!Object.hasOwn(f,'erpCategory')||validErpCategory(f.erpCategory))&&stock(f.stockAvailable)&&(!Object.hasOwn(f,'stockIncomingAvailable')||stock(f.stockIncomingAvailable))),'changes.cost_sync.fields');
+   validErpCategory(f.erpCategory)&&stock(f.stockAvailable)&&stock(f.stockIncomingAvailable)),'changes.cost_sync.fields');
  }
  return action;
 }

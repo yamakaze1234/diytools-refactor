@@ -40,7 +40,7 @@ test('三店成本与 ERP 同步、手动价保护及旧报价原子失效',asyn
   await api.db.exec(await migration('028-cross-shop-cost-sync.sql'));
   // 已装旧 028 但未装 030，回执保护必须回滚三店写入。
   const oldSchema=await intel.costSyncSnapshot();
-  const oldPlan=planSharedCostSync(oldSchema,[{goodsId:'100001',name:'测试',sku:'A',erp:1,stockAvailable:-1,stockIncomingAvailable:2}],'erp','intel');
+  const oldPlan=planSharedCostSync(oldSchema,[{goodsId:'100001',name:'测试',sku:'A',erp:1,stockAvailable:-1,stockIncomingAvailable:2,erpCategory:null}],'erp','intel');
   await assert.rejects(intel.workspaceWrite('costs',{operation_id:randomUUID(),changes:oldPlan.changes}),{code:'NAS_COST_SYNC_NOT_INSTALLED'});
   assert.deepEqual(await intel.costSyncSnapshot(),oldSchema);
   await api.db.exec(await migration('029-manual-tax-protection.sql'));
@@ -156,8 +156,8 @@ test('三店成本与 ERP 同步、手动价保护及旧报价原子失效',asyn
   const reread=await intel.costSyncSnapshot();
   assert.equal(reread.common['100001'].tax,960);
   assert.equal(reread.stores.jonsbo['100001'].tax,1030);
-  const erp=planSharedCostSync(reread,[{goodsId:'9900059',erp:null,stockAvailable:0,sku:'987',name:'ERP 配件'},
-   {goodsId:'100001',erp:45,stockAvailable:-2,stockIncomingAvailable:13,sku:'654',name:'ERP 核对'}],'erp','intel');
+  const erp=planSharedCostSync(reread,[{goodsId:'9900059',erp:null,stockAvailable:0,stockIncomingAvailable:0,erpCategory:null,sku:'987',name:'ERP 配件'},
+   {goodsId:'100001',erp:45,stockAvailable:-2,stockIncomingAvailable:13,erpCategory:'硬盘',sku:'654',name:'ERP 核对'}],'erp','intel');
   await intel.workspaceWrite('costs',{operation_id:randomUUID(),changes:erp.changes});
   for(const shop of nasShopIds){
    const {document}=await shopClients[shop].resource('costs','100001');
@@ -171,7 +171,7 @@ test('三店成本与 ERP 同步、手动价保护及旧报价原子失效',asyn
    assert(activity.some(row=>row.action==='erp_sync'));
   }
   // 只有待入变动时也要生成计划，并在三店回读到同一数值。
-  const update={goodsId:'100001',name:'ERP 核对',sku:'654',erp:45,stockAvailable:-2,stockIncomingAvailable:-1};
+  const update={goodsId:'100001',name:'ERP 核对',sku:'654',erp:45,stockAvailable:-2,stockIncomingAvailable:-1,erpCategory:'硬盘'};
   const beforeIncoming=await intel.costSyncSnapshot();
   for(const shop of nasShopIds)assert.equal(beforeIncoming.stores[shop]['100001'].stockIncomingAvailable,13);
   const incomingPlan=planSharedCostSync(beforeIncoming,[update],'erp','intel');
@@ -192,8 +192,8 @@ test('三店成本与 ERP 同步、手动价保护及旧报价原子失效',asyn
   await intel.workspaceWrite('costs',{operation_id:randomUUID(),changes:repair.changes});
   assert.equal((await shopClients.gigabyte.resource('costs','100001')).document.erpName,update.name);
 
-  // 旧 worker 从未提供大类，首次明确清空即使不改价和库存也要写入；重读后无须再次提交。
-  for(const shop of nasShopIds)assert.equal(Object.hasOwn(afterIncoming.stores[shop][update.goodsId],'erpCategory'),false);
+  // 新版明确清空类别时仍写入；重读相同观察无须再次提交。
+  for(const shop of nasShopIds)assert.equal(afterIncoming.stores[shop][update.goodsId].erpCategory,'硬盘');
   const cleared={...update,erpCategory:null};
   const firstClear=planSharedCostSync(await intel.costSyncSnapshot(),[cleared],'erp','intel');
   assert.equal(firstClear.changes.length,1);
@@ -205,9 +205,9 @@ test('三店成本与 ERP 同步、手动价保护及旧报价原子失效',asyn
    assert.equal((await shopClients[shop].resource('costs',update.goodsId)).document.erpCategory,null);
   }
   assert.equal(planSharedCostSync(afterClear,[cleared],'erp','intel').changes.length,0);
-  assert.equal(planSharedCostSync(afterClear,[update],'erp','intel').changes.length,0);
+  assert.equal(planSharedCostSync(afterClear,[update],'erp','intel').changes.length,1);
 
-  // 仅分类变化有同步回执和版本，没有价格历史。旧客户端的后续同步保留分类。
+  // 仅分类变化有同步回执和版本，没有价格历史。旧客户端请求必须整批拒绝。
   const change=structuredClone(incomingPlan.changes[0]);
   const refresh=async()=>{
    const {stores}=await intel.costSyncSnapshot();
@@ -228,13 +228,32 @@ test('三店成本与 ERP 同步、手动价保护及旧报价原子失效',asyn
    assert.equal((await api.db.query(`SELECT 1 FROM ${shop}_live.price_history WHERE operation_id=$1`,[categoryOnly])).rows.length,0);
   }
   await refresh();
-  delete change.fields.erpCategory;
-  change.fields.stockAvailable=1;
-  await intel.workspaceWrite('costs',{operation_id:randomUUID(),changes:[change]});
+  const knownGood=structuredClone(change.fields);
+  for(const field of ['erpCategory','stockIncomingAvailable']){
+   change.fields={...knownGood,stockAvailable:1};
+   delete change.fields[field];
+   await assert.rejects(intel.workspaceWrite('costs',{operation_id:randomUUID(),changes:[change]}),{code:'ERP_WORKER_OUTDATED',status:409});
+  }
+  assert.deepEqual(await intel.costSyncSnapshot(),withCategory);
+  change.fields=knownGood;
   for(const shop of nasShopIds)assert.equal((await shopClients[shop].resource('costs',change.id)).document.erpCategory,'散热器');
   await refresh();
   change.fields.erpCategory=null;
   await intel.workspaceWrite('costs',{operation_id:randomUUID(),changes:[change]});
   for(const shop of nasShopIds)assert.equal((await shopClients[shop].resource('costs',change.id)).document.erpCategory,null);
+
+  // 合成缺货件与待审超量件覆盖真实 0、负值以及第二次同步不重复提交。
+  const replacement=[
+   {goodsId:'9900059',name:'隔离缺货件',sku:'FIX-SSD',erp:450,stockAvailable:0,stockIncomingAvailable:0,erpCategory:'硬盘'},
+   {goodsId:'100001',name:'隔离待审件',sku:'FIX-CASE',erp:809.11,stockAvailable:-5,stockIncomingAvailable:-5,erpCategory:'机箱'},
+  ];
+  const replacementPlan=planSharedCostSync(await intel.costSyncSnapshot(),replacement,'erp','intel');
+  await intel.workspaceWrite('costs',{operation_id:randomUUID(),changes:replacementPlan.changes});
+  for(const shop of nasShopIds)for(const sample of replacement){
+   const {document}=await shopClients[shop].resource('costs',sample.goodsId);
+   assert.deepEqual([document.erp,document.stockAvailable,document.stockIncomingAvailable,document.erpCategory],
+    [sample.erp,sample.stockAvailable,sample.stockIncomingAvailable,sample.erpCategory]);
+  }
+  assert.deepEqual(planSharedCostSync(await intel.costSyncSnapshot(),replacement,'erp','intel').changes,[]);
  }finally{await api.close();}
 });

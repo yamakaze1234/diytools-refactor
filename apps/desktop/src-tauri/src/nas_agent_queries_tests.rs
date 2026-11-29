@@ -7,6 +7,8 @@ struct Fixture {
     docs: Vec<Value>,
     index: Value,
     source_version: String,
+    modern: bool,
+    calls: std::sync::atomic::AtomicUsize,
 }
 impl Fixture {
     fn new() -> Self {
@@ -33,6 +35,8 @@ impl Fixture {
             docs,
             index,
             source_version: "1".into(),
+            modern: false,
+            calls: Default::default(),
         }
     }
     fn request(&self, method: &str, input: Value, stock: bool) -> Result<Value> {
@@ -42,6 +46,8 @@ impl Fixture {
 }
 impl SavedReads for Fixture {
     fn data(&self, route: &str, body: Option<&Value>) -> Result<Value> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         assert!(route.ends_with("?shop_id=intel"));
         let path = route
             .split('?')
@@ -51,6 +57,10 @@ impl SavedReads for Fixture {
             .unwrap();
         let wrapper = |doc: &Value| json!({"id":doc["sourceId"],"document":doc,"version":self.source_version,"owner_shop":"intel"});
         Ok(match path {
+            "workspace-source-refs" if self.modern => json!({"revision":self.index["revision"],
+                "references":self.docs.iter().map(|document|list(&document["parts"]).iter().chain(list(&document["actualParts"]))
+                    .map(|part|json!([part["goodsId"],part["sourceId"],part["slot"]])).collect::<Vec<_>>()).collect::<Vec<_>>() }),
+            "workspace-source-refs" => return Err(AgentError::new("NOT_FOUND", "旧版接口")),
             "workspace-catalog" => self.catalog.clone(),
             "catalog/shared-sources" => self.shared.clone(),
             "catalog/sources" => {
@@ -62,6 +72,7 @@ impl SavedReads for Fixture {
                 json!(rows)
             }
             "workspace/source-usage" => {
+                assert!(!self.modern, "新版聚合不应发逐来源请求");
                 let b = body.unwrap();
                 let ids = list(&b["sources"]);
                 let goods = list(&b["goods"]);
@@ -89,12 +100,75 @@ impl SavedReads for Fixture {
         })
     }
     fn index(&self) -> Result<Value> {
+        assert!(!self.modern, "新版聚合不需要配置索引");
         Ok(self.index.clone())
     }
     fn detail(&self, row: &Value) -> Result<Value> {
+        assert!(!self.modern, "新版聚合不需要配置详情");
         Ok(json!({"document":self.docs.iter().find(|d|d["id"]==row["id"]).unwrap()}))
     }
 }
+#[test]
+fn bulk_reference_queries_are_constant_and_match_legacy_categories() {
+    let old = Fixture::new();
+    let mut modern = Fixture::new();
+    modern.modern = true;
+    let args = json!({"category":"散热"});
+    let expected = old.request("sources.find", args.clone(), true).unwrap();
+    let actual = modern.request("sources.find", args, true).unwrap();
+    assert_eq!(expected["items"], actual["items"]);
+    assert_eq!(actual["items"][0]["referenceCount"], 1);
+    assert_eq!(actual["items"][0]["category"], "散热");
+    for limit in [20, 100] {
+        let before = modern.calls.load(std::sync::atomic::Ordering::Relaxed);
+        let started = Instant::now();
+        modern
+            .request("sources.find", json!({"limit":limit}), true)
+            .unwrap();
+        assert_eq!(
+            modern.calls.load(std::sync::atomic::Ordering::Relaxed) - before,
+            4
+        );
+        assert!(started.elapsed() < Duration::from_millis(3900));
+    }
+}
+
+#[test]
+fn sources_list_expands_addons_on_request_and_truncates_by_actual_bytes() {
+    let mut api = Fixture::new();
+    api.modern = true;
+    let variants=(0..25).map(|n|json!({"variantId":format!("v{n}"),"text":"方案","note":"合成".repeat(160),"showTogether":false})).collect::<Vec<_>>();
+    api.catalog["sourceCatalog"]=(0..100).map(|n|json!({
+        "shopId":"intel","sourceId":format!("source-{n:03}"),"goodsId":format!("1000{n}"),"name":"样例",
+        "addonText":"【首选】","addonShowTogether":true,"addonVariants":variants
+    })).collect();
+    let normal = api
+        .request("sources.find", json!({"limit":100}), true)
+        .unwrap();
+    assert_eq!(normal["items"].as_array().unwrap().len(), 100);
+    assert_eq!(normal["items"][0]["upgradeText"], "【首选】");
+    assert!(normal["items"][0].get("addons").is_none());
+    let page = api
+        .request(
+            "sources.find",
+            json!({"limit":100,"includeAddons":true}),
+            true,
+        )
+        .unwrap();
+    let offset = page["nextOffset"].as_u64().unwrap();
+    assert_eq!(offset as usize, page["items"].as_array().unwrap().len());
+    assert!(offset > 0 && offset < 100);
+    assert!(page.to_string().len() < diytools_agent_core::MAX_FRAME_BYTES);
+    let next = api
+        .request(
+            "sources.find",
+            json!({"limit":100,"includeAddons":true,"revision":page["revision"],"offset":offset}),
+            true,
+        )
+        .unwrap();
+    assert_eq!(next["items"][0]["sourceId"], format!("source-{offset:03}"));
+}
+
 #[test]
 fn sources_scope_alias_reference_and_categories() {
     let api = Fixture::new();

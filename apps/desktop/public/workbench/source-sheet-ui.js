@@ -15,6 +15,7 @@ import {autoCapacity} from './component-capacity.js';
 import {boardType,caseSupport} from './component-hardware.js';
 import {updateMaintenanceVisibility} from './source-maintenance-view.js';
 import {sourceExportRows,sourceExportWorkbook} from './source-export.js';
+import {saveSingleFile,sourceFileMessage,xlsxAccept} from './single-file-export.js';
 import {mountAddonAudit} from './addon-audit.js';
 import {mountSourceSync} from './source-sync-ui.js';
 import {SourceChangeSession} from './source-sync-data.js';
@@ -100,7 +101,8 @@ export function openSourceSheet(root,api){
  const $=selector=>root.querySelector(selector);
  const grid=$('[data-sheet-grid]'),table=grid.querySelector('table'),body=table.tBodies[0],drawerHost=$('.ss-drawer'),shade=$('.ss-shade');
  const combo=$('#source-sheet-erp'),options=$('#source-sheet-options'),message=text=>{
-  $('[data-sheet-message]').textContent=text;
+  const status=$('[data-sheet-message]');
+  if(status)status.textContent=text;
   const drawerStatus=drawerHost.querySelector('[data-sheet-drawer-message]');
   if(drawerStatus)drawerStatus.textContent=text;
  };
@@ -806,12 +808,8 @@ const row=views.get(item.id),addons=panel==='addons';
   drawerHost.querySelectorAll('[role="tab"]').forEach(button=>button.setAttribute('aria-selected',String(button.dataset.scope===id)));
   updateStatus();
  }
- function applyDrawer(){
-  if(!drawer||busy)return false;
-  const item=itemById(drawer.id);
-  if(!editable(item)){clearDrawer();updateStatus();return true;}
-  try{
-   const before=pending.get(item.id);
+ // 导出可复用抽屉计算，但只读取副本，不提交或清空仍打开的编辑项。
+ function drawerDraft(item,before){
    let next=before;
    const changes=[...drawer.panels.values()].filter(panelDirty).map(panel=>panel.read()).sort((a,b)=>Number(b.id==='shared')-Number(a.id==='shared'));
    for(const {id,values,restore} of changes){
@@ -824,6 +822,14 @@ const row=views.get(item.id),addons=panel==='addons';
     for(const [field,value] of Object.entries(values))next=editSourceSheetField(item,next,id,field,value);
    }
    for(const [field,{value}] of drawer.promotions)next=promoteSourceSheetField(item,next,field,value);
+   return next;
+ }
+ function applyDrawer(){
+  if(!drawer||busy)return false;
+  const item=itemById(drawer.id);
+  if(!editable(item)){clearDrawer();updateStatus();return true;}
+  try{
+   const before=pending.get(item.id),next=drawerDraft(item,before);
    clearDrawer();setDraft(item,next);message(equal(before,next)?'没有需要应用的修改':'已应用到草稿');return true;
   }catch(error){message(error.message);return false;}
  }
@@ -864,16 +870,34 @@ const row=views.get(item.id),addons=panel==='addons';
   if(editing)finishEditing(editing.field,true);
   pending.clear();created.clear();clearDrawer();readRows();refreshTable();message('已放弃未保存修改');
  }
- function sheetRows(){
-  return [...views.values()].flatMap(item=>item.aliases.filter(alias=>alias.shopId===shop).map(row=>sourceSheetEffective(item,item.draft,row)));
+ function sheetRows(includeEditing=false){
+  return [...views.values()].flatMap(item=>{
+   let draft=item.draft;
+   if(includeEditing&&editing?.id===item.id&&editing.field.value!==editing.value){
+    const field=editing.field,type=field.dataset.sheetField;
+    const value=type==='tax'?sheetTaxInput(field.value):field.value.trim();
+    if(type==='name'&&!value)throw Error('请填写展示名称');
+    draft=editSourceSheetField(itemById(item.id),draft,field.dataset.scope,type,value);
+   }
+   if(includeEditing&&drawer?.id===item.id&&dirtyDrawer())draft=drawerDraft(itemById(item.id),draft);
+   return item.aliases.filter(alias=>alias.shopId===shop).map(row=>sourceSheetEffective(item,draft,row));
+  });
  }
- function exportRows(){
+ let exporting=false;
+ async function exportRows(button){
+  if(exporting)return;
+  exporting=true;button.disabled=true;
+  const notify=text=>{message(text);api.toast?.(text);};
   try{
-   const rows=sourceExportRows(sheetRows(),api.getCosts(),shop);
+   // 在点击时保留草稿；拿到浏览器句柄之后再生成工作簿。
+   const rows=sourceExportRows(sheetRows(true),api.getCosts(),shop),hasDraft=hasPending();
    if(!rows.length)throw Error('本店没有可导出的在用输出源');
-   const stamp=new Date().toLocaleDateString('sv-SE');api.download(sourceExportWorkbook(rows),`${shopById(shop).name}_输出源_${stamp}.xlsx`);
-   message(`已开始导出本店 ${rows.length} 条输出源`);
-  }catch(error){message(error.message);}
+   const stamp=new Date().toLocaleDateString('sv-SE');
+   const result=await saveSingleFile({fileName:`${shopById(shop).name}_输出源_${stamp}.xlsx`,
+    createBlob:()=>sourceExportWorkbook(rows),download:api.download,accept:xlsxAccept});
+   notify(sourceFileMessage(result,rows.length,hasDraft));
+  }catch(error){notify('导出失败：'+(error?.message??error));}
+  finally{exporting=false;button.disabled=false;}
  }
  function childDialog(title){
   sync?.dispose();sync=null;
@@ -892,7 +916,7 @@ const row=views.get(item.id),addons=panel==='addons';
  function review(view){
   const host=childDialog(view==='automatic'?'本次变动':'待确认差异');
   let firstRead=true;
-  sync=mountSourceSync(host,{getRows:api.getReviewRows??sheetRows,getConfigs:api.getConfigs,getDraftStates:api.getDraftStates,shopId:api.shopId,isEdited:hasPending,
+  sync=mountSourceSync(host,{webLite:api.webLite,getRows:api.getReviewRows??(()=>sheetRows()),getConfigs:api.getConfigs,getDraftStates:api.getDraftStates,shopId:api.shopId,isEdited:hasPending,
    flush:async()=>{await api.flush();if(firstRead){await api.refreshAlerts?.();firstRead=false;}},
    saveSkuMode:api.saveSkuMode,apply:api.applySync,validateImage:api.validateImage,download:api.download,
    prepareExport:api.prepareExport,onChanged:api.refreshAlerts,errorText:api.errorText,message,view,deferRefresh:true});
@@ -1029,7 +1053,7 @@ const row=views.get(item.id),addons=panel==='addons';
    case 'erp-pick':void selectErp(Number(button.dataset.index));break;
    case 'add-part':openAddPart();break;
    case 'more':appendRows();break;
-   case 'export':exportRows();break;
+   case 'export':void exportRows(button);break;
    case 'audit':audit();break;
    case 'differences':review('pending');break;
    case 'automatic':review('automatic');break;

@@ -549,7 +549,8 @@ export function mountPriceProfit(root,api){
   rangePointer=event.pointerId;
   const input=event.target.closest('[data-pp-cell]'),focused=input===document.activeElement;
   dragState={pos,input,focused,x:event.clientX,y:event.clientY,moved:false,modified:event.shiftKey||event.ctrlKey||event.metaKey};
-  markRange(pos,event.shiftKey,event.ctrlKey);
+  // Mac 的 Command 与 Windows 的 Control 都可追加选择。
+  markRange(pos,event.shiftKey,event.ctrlKey||event.metaKey);
   // 原地松开才编辑，拖动从任何列启动；已聚焦输入框保留格内光标操作。
   if(!focused||dragState.modified){
    event.preventDefault();
@@ -858,7 +859,7 @@ export function mountPriceProfit(root,api){
    target.selectionStart===0&&target.selectionEnd===target.value.length))return;
   if(onGrid&&event.key==='Escape'){clearRange();paintRange();return;}
   // 阻止浏览器发起空的复制事件，保留剪贴板里已有的内容。
-  if(event.ctrlKey&&event.key.toLowerCase()==='c'&&!copyAligned){event.preventDefault();announce(copyAlignmentMessage);return;}
+  if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='c'&&!copyAligned){event.preventDefault();announce(copyAlignmentMessage);return;}
   if(!rangeBounds())return;
   const moves={ArrowLeft:[0,-1],ArrowRight:[0,1],ArrowUp:[-1,0],ArrowDown:[1,0]};
   const move=moves[event.key];if(!move)return;

@@ -12,6 +12,12 @@ fn parse_body(body: Option<&str>) -> Result<Value, String> {
     Ok(value)
 }
 
+// 校验整批 worker 快照，拒绝旧分库协议。显式 null 仍是有效观察。
+pub(crate) fn has_current_observations(rows: &[Value]) -> bool {
+    rows.iter()
+        .all(|row| row.get("stockIncomingAvailable").is_some() && row.get("erpCategory").is_some())
+}
+
 // 查询数据只能来自只读 worker；应用阶段只消费已持久化的预览编号。
 async fn dispatch(store: WorkbenchStore, worker: &ErpSessionState, method: &str, path: &str, body: Option<&str>) -> Result<Value, String> {
     match (method, path) {
@@ -49,6 +55,9 @@ async fn dispatch(store: WorkbenchStore, worker: &ErpSessionState, method: &str,
             tauri::async_runtime::spawn_blocking(move || workbench_store::sql_validate_source(&checked_store, &checked_settings)).await.map_err(|_| "核对数据库来源失败")??;
             let result = worker.sql_request(json!({"action":"sql_read","settings":settings,"password":input["password"],"remember":input["remember"]})).await?;
             let rows = result.get("rows").filter(|r| r.is_array()).cloned().ok_or("数据库返回格式无效，未应用任何结果")?;
+            if !has_current_observations(rows.as_array().unwrap()) {
+                return Err("ERP_WORKER_OUTDATED".into());
+            }
             let normalized = result.get("settings").cloned().unwrap_or(settings);
             tauri::async_runtime::spawn_blocking(move || workbench_store::sql_preview(&store, rows, &normalized, &operator)).await.map_err(|_| "生成 ERP 差异预览失败")?
         }

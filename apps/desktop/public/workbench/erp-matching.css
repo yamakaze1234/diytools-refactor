@@ -22,6 +22,9 @@
 #erp-match-login-form label {display:grid;gap:3px;max-width:38%;font-size:12px;}
 .erp-runtime-banner {justify-content:space-between;gap:8px;margin:0 0 8px;padding:8px 12px;background:var(--erp-warn-bg);border:1px solid var(--erp-warn);border-radius:4px;color:var(--erp-warn);}
 .erp-runtime-banner[hidden] {display:none;}
+/* ERP 同步分区使用直角边框，并保留组件状态的颜色提示。 */
+#erp-stock-content .erp-runtime-banner {border-radius:0;border-width:1px 1px 1px 3px;}
+#erp-stock-content .erp-runtime-banner[data-status=ready] {background:var(--erp-ok-bg);color:var(--erp-ok);border-color:var(--erp-ok);}
 .erp-summary {flex:none;justify-content:space-between;padding:8px 18px;border-bottom:1px solid var(--erp-line);}
 .erp-summary:has(#erp-filters:empty):has(#erp-match-progress:empty) {display:none;}
 #erp-filters {display:flex;flex-wrap:wrap;gap:6px;}

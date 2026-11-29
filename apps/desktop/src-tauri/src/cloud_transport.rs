@@ -671,6 +671,23 @@ impl CloudTransport {
         Some((member["workspaceId"].as_str()?.into(), member["uid"].as_str()?.into()))
     }
 
+    // 最终文件改名期间保持成员锁，防止账号切换穿过身份复核。
+    #[cfg(feature = "agent-tools")]
+    pub(crate) fn with_nas_actor<T>(
+        &self,
+        actor: &(String, String),
+        publish: impl FnOnce() -> Result<T, diytools_agent_core::AgentError>,
+    ) -> Result<T, diytools_agent_core::AgentError> {
+        let mismatch =
+            || diytools_agent_core::AgentError::new("MEMBER_CHANGED", "工作台成员已变化");
+        let state = self.state().map_err(|_| mismatch())?;
+        let member = &state.session.as_ref().ok_or_else(mismatch)?.member;
+        if member["workspaceId"] != actor.0 || member["uid"] != actor.1 {
+            return Err(mismatch());
+        }
+        publish()
+    }
+
     // 原账号令牌始终留在进程内。目标 URL 由原生 NAS 边界从本机固定配置解析。
     pub(crate) fn nas_request(
         &self,
@@ -694,6 +711,7 @@ impl CloudTransport {
         };
         let access = self.ensure_fresh(epoch, &old_access, false).map_err(|_| (401, "UNAUTHENTICATED"))?;
         self.check_epoch(epoch).map_err(|_| (401, "UNAUTHENTICATED"))?;
+        let limit=nas_response_limit(&method,endpoint.path());
         let mut request = self.nas_client.as_ref().unwrap_or(&self.client).request(method, endpoint)
             .header(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {access}"))
                 .map_err(|_| (401, "UNAUTHENTICATED"))?)
@@ -712,12 +730,7 @@ impl CloudTransport {
         }
         let status = reply.status();
         if status.is_redirection() { return Err((503, "NETWORK_OR_RESPONSE_ERROR")); }
-        let mut bytes = Vec::new();
-        const LIMIT: usize = 4 * 1024 * 1024;
-        reply.take((LIMIT + 1) as u64).read_to_end(&mut bytes)
-            .map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
-        if bytes.len() > LIMIT { return Err((503, "INVALID_API_RESPONSE")); }
-        let mut output: Value = serde_json::from_slice(&bytes).map_err(|_| (503, "INVALID_API_RESPONSE"))?;
+        let mut output=read_nas_json(reply,limit)?;
         let state = self.state().map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
         if state.epoch != epoch {
             return Err((503, "NETWORK_OR_RESPONSE_ERROR"));
@@ -936,6 +949,52 @@ fn status(member: Option<Value>) -> Value {
 }
 
 // 严格读取访问令牌、刷新令牌与主体字段，拒绝不完整或匿名身份。
+// 只给两条专用只读路径单独预算；其他接口不扩大原 4 MiB 上限。
+fn nas_response_limit(method: &reqwest::Method, path: &str) -> usize {
+    match (method, path) {
+        (&reqwest::Method::GET, "/api/v1/operations/workspace-export-snapshot") => 64 * 1024 * 1024,
+        (&reqwest::Method::GET, "/api/v1/operations/workspace-source-refs") => 16 * 1024 * 1024,
+        _ => 4 * 1024 * 1024,
+    }
+}
+
+fn read_nas_json(reply: impl std::io::Read, limit: usize) -> Result<Value, (u16, &'static str)> {
+    let mut bytes = Vec::new();
+    reply
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
+    if bytes.len() > limit {
+        return Err((503, "INVALID_API_RESPONSE"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| (503, "INVALID_API_RESPONSE"))
+}
+
+#[cfg(test)]
+#[test]
+fn only_bulk_nas_reads_allow_payload_over_four_mib() {
+    let bytes = serde_json::to_vec(&json!({"data":"a".repeat(5*1024*1024)})).unwrap();
+    let normal = nas_response_limit(
+        &reqwest::Method::GET,
+        "/api/v1/operations/workspace-catalog",
+    );
+    assert_eq!(
+        read_nas_json(bytes.as_slice(), normal).unwrap_err(),
+        (503, "INVALID_API_RESPONSE")
+    );
+    let bulk = nas_response_limit(
+        &reqwest::Method::GET,
+        "/api/v1/operations/workspace-export-snapshot",
+    );
+    assert_eq!(
+        read_nas_json(bytes.as_slice(), bulk).unwrap()["data"]
+            .as_str()
+            .unwrap()
+            .len(),
+        5 * 1024 * 1024
+    );
+}
+
 fn parse_tokens(response: &Value) -> Result<Tokens, String> {
     let field = |name, max| {
         response[name]

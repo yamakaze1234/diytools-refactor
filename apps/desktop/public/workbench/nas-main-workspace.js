@@ -110,7 +110,7 @@ export async function submitNasDraftSet(rows,{submit,isPending,onProgress=()=>{}
  return results;
 }
 
-export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,onDraftStorageError=null,onSaved,createClient=createNasApiClient,planStorage=nasPlanStorage(),requestedShop=null}){
+export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,onDraftStorageError=null,onSaved,webLite=false,createClient=createNasApiClient,planStorage=nasPlanStorage(),requestedShop=null}){
  let member=null,endpoint=null,catalogScope=null,identity=null,lookup=null,index=null,meta=null,closed=false,begin=null,catalogController=null;
  let queue=null,shopId=null,availableShops=[],capability=null;
  let client=createClient({nativeRequest,onSaved});
@@ -257,11 +257,24 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  function applyPresentation(config,transform){
   const row=editors.get(config.id);if(row?.visible)transform(row.visible);transform(config);
  }
+ // Web 表格仍按原文做差量投影。图片布局字段即使被显示态规范化，也沿用服务器原值。
+ const posterKeys=['caseImage','fontFamily','footer','layout','modules','palette','posterDesignVersion',
+  'showUpgrades','showWarranty','textStyles','theme','themePalettes','upgradeColor','upgradeSize','upgradeWeight',
+  'fixedInitialFormat','freeCanvasLayouts','caseTransforms','skuExportMode','textTransforms','moduleTransforms',
+  'productTheme','posterImages','previousSquareLayout','skuTextStyles','posterFields','posterSubtitle','autoWidth'];
+ function projectConfig({raw,visible},edited){
+  if(!webLite)return projectNasEdits(raw,visible,edited);
+  const business={...edited};
+  for(const key of posterKeys){
+   if(own(visible,key))business[key]=visible[key];else delete business[key];
+  }
+  return projectNasEdits(raw,visible,business);
+ }
  function stage(config){
   ready();
   const row=editors.get(config.id),ctrl=controllers.get(config.id);
   if(!row?.visible||!ctrl||config.shopId!==shopId)throw new NasApiError('INVALID_DRAFT');
-  const proposed=projectNasEdits(row.raw,row.visible,config);
+  const proposed=projectConfig(row,config);
   if(ctrl.needsRetry()||!equal(proposed,ctrl.read().document))ctrl.edit(proposed);
   // 后续批量文案编辑以先前已暂存的配件加购为基线，撤销也走同一份原文投影。
   if(!equal(row.visible.addons,config.addons)){
@@ -355,7 +368,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  function documentFor(config){
   const row=editors.get(config.id);
   if(!row?.visible)throw new NasApiError('INVALID_DRAFT');
-  return projectNasEdits(row.raw,row.visible,config);
+  return projectConfig(row,config);
  }
  function editorAddons(id,fallback){
   return visibleNasAddons(editors.get(id)?.effective,fallback);
@@ -507,13 +520,13 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   shop:()=>shopId,shops:()=>[...availableShops],serverVersion,serverDataTime,isCommitting:()=>client.isCommitting?.()===true,serverDisplayScope:()=>JSON.stringify([endpoint,identity]),
   editorAddons,configurationVersion:id=>controllers.get(id)?.read()?.version,
   configurationChanges,archived,canMergePriceDraft,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),
-  async readErp(kind,goodsIds=[],connection,targetShop=shopId){
+  async readErp(kind,goodsIds=[],connection,targetShop=shopId,requireSyncSnapshot=false){
    return call(async()=>{
     // Agent 可针对另一家已授权店铺建源，原生桥按实际目标店与当前账号再验权。
     if(targetShop!==shopId)await agentAccess(targetShop);
     const r=await nativeRequest('/erp-read',{method:'POST',headers:{'Content-Type':'application/json','x-workbench-nas-owner':encodeURIComponent(identity)},
-     body:JSON.stringify({kind,goodsIds,shopId:targetShop,...(connection?{connection}:{})})});
-    const data=await r.json();if(!r.ok||!data.ok)throw Error(data.error||'ERP 只读查询失败');
+     body:JSON.stringify({kind,goodsIds,shopId:targetShop,...(connection?{connection}:{}),...(requireSyncSnapshot?{requireSyncSnapshot}:{})})});
+    const data=await r.json();if(!r.ok||!data.ok)throw Object.assign(Error(data.error||'ERP 只读查询失败'),{code:data.error});
     return data;
    });
   },
@@ -550,6 +563,7 @@ export const nasErrorText=(error,configs=[])=>{
  if(error?.code==='VALIDATION_FAILED'&&typeof field==='string'&&/^[A-Za-z][A-Za-z0-9._/]{0,119}$/.test(field))
   return '配置内容未通过校验（'+field+'）。';
  return ({
+ ERP_WORKER_OUTDATED:'请将桌面工作台和 ERP 组件更新后，再重新读取 ERP 同步预览。',
  MEMBER_CHANGED:'账号已切换。请重新登录；原账号草稿仍保留在本机。',UNAUTHENTICATED:'请重新登录工作台账号，草稿仍保留。',
  FORBIDDEN:'此账号没有该店铺的 NAS 运营权限。',NAS_NOT_CONFIGURED:'请检查 NAS 工作区的可信 HTTPS 地址。',
  NAS_FEATURE_UNAVAILABLE:'此功能暂未接入 NAS 工作区。',WRITES_DISABLED:'当前 NAS 接口只读。',

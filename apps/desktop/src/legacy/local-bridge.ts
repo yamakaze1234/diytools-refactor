@@ -20,7 +20,7 @@ export type WorkbenchWindow = Window & {
   workbenchDiagnosticText?: () => string;
   workbenchRecordDiagnostic?: (stage: string, error?: unknown) => void;
   resolveWorkbenchAsset?: (url: string) => string;
-  pywebview?: { api?: { export_image_folder?: (payload: WorkbenchFolderPayload) => Promise<unknown>; export_image_folder_session?: (payload: Record<string, unknown>) => Promise<unknown> } };
+  pywebview?: { api?: { save_export_file?: (payload: {defaultName: string; base64: string}) => Promise<unknown>; export_image_folder?: (payload: WorkbenchFolderPayload) => Promise<unknown>; export_image_folder_session?: (payload: Record<string, unknown>) => Promise<unknown> } };
 };
 
 /** Inventory of the old UI's local contracts; unknown /api routes still reach the backend. */
@@ -211,11 +211,11 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
           if(request.method!=='POST'||url.search||!body)return errorResponse('NAS ERP 只读请求无效',400);
           const owner=request.headers.get('x-workbench-nas-owner');
           if(!owner)return errorResponse('NAS ERP 请求缺少已确认的身份',403);
-          const input=JSON.parse(body) as {kind?:unknown;goodsIds?:unknown;connection?:unknown;shopId?:unknown};
+          const input=JSON.parse(body) as {kind?:unknown;goodsIds?:unknown;connection?:unknown;shopId?:unknown;requireSyncSnapshot?:unknown};
           if(!['erp','erp-saved','erp-status','erp-clear','erp-form','erp-catalog','tax-file','tax-status','tax-choose','tax-read','tax-current','quote-file'].includes(String(input.kind))||!Array.isArray(input.goodsIds))
             return errorResponse('NAS ERP 查询范围无效',400);
           // 连接表单只交给本机命令，不能进入 NAS HTTP 请求或诊断记录。
-          result=await invoke<WorkbenchResponse>('nas_erp_read',{kind:input.kind,goodsIds:input.goodsIds,shopId:input.shopId??'intel',connection:input.connection??null,expectedActor:JSON.parse(decodeURIComponent(owner))});
+          result=await invoke<WorkbenchResponse>('nas_erp_read',{kind:input.kind,goodsIds:input.goodsIds,shopId:input.shopId??'intel',connection:input.connection??null,expectedActor:JSON.parse(decodeURIComponent(owner)),...(input.requireSyncSnapshot===true?{requireSyncSnapshot:true}:{})});
         } else if(nasIdentity){
           result=await invoke<WorkbenchResponse>('nas_identity_request',{action:'logout',payloadJson:'{}'});
         } else if (nas) {
@@ -252,6 +252,8 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
     targetWindow.workbenchDiagnosticText = () => diagnosticText();
     targetWindow.workbenchRecordDiagnostic = (stage, error) => { diagnostics.begin(stage)(error); };
     targetWindow.pywebview = { api: {
+      // 单文件另存为沿用用户在系统对话框里选择的位置。
+      save_export_file: payload => invoke('workbench_save_file', { payload }),
       export_image_folder: payload => invoke('workbench_export_folder', { payload }),
       export_image_folder_session: payload => invoke('workbench_export_folder', { payload })
     } };

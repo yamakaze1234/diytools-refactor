@@ -1442,6 +1442,117 @@ fn export_segment_valid(name: &str) -> bool {
             && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
+const MAX_SINGLE_EXPORT: usize = 64 * 1024 * 1024;
+
+fn single_export_extension(name: &str) -> Option<&'static str> {
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if !export_segment_valid(name)
+        || matches!(
+            stem.as_str(),
+            "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
+        )
+    {
+        return None;
+    }
+    match Path::new(name)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "xlsx" => Some("xlsx"),
+        "csv" => Some("csv"),
+        "json" => Some("json"),
+        _ => None,
+    }
+}
+
+fn single_export_bytes(encoded: &str, limit: usize) -> Result<Vec<u8>> {
+    if encoded.len() > limit.div_ceil(3) * 4 {
+        return Err("导出文件超过 64 MiB".into());
+    }
+    let bytes = STANDARD.decode(encoded).map_err(|_| "导出文件编码无效")?;
+    if bytes.len() > limit || bytes.is_empty() {
+        return Err("导出文件为空或超过 64 MiB".into());
+    }
+    Ok(bytes)
+}
+
+// 路径只能来自系统另存为。父级和目标均禁止重解析点，覆盖通过同目录原子发布。
+fn finish_single_export(path: Option<&Path>, extension: &str, bytes: &[u8]) -> Result<Value> {
+    let Some(path) = path else {
+        return Ok(json!({"ok":false,"cancelled":true}));
+    };
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or("文件名无效")?;
+    if !path.is_absolute() || single_export_extension(name) != Some(extension) {
+        return Err("文件名或扩展名无效".into());
+    }
+    fn ordinary(metadata: &fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return false;
+            }
+        }
+        !metadata.file_type().is_symlink()
+    }
+    let parent = path.parent().ok_or("保存目录无效")?;
+    for ancestor in parent.ancestors() {
+        let meta = fs::symlink_metadata(ancestor).map_err(|error| error.to_string())?;
+        if !meta.is_dir() || !ordinary(&meta) {
+            return Err("保存目录必须是普通目录".into());
+        }
+    }
+    let exists = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && ordinary(&meta) => true,
+        Ok(_) => return Err("目标必须是普通文件".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut pending = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    pending
+        .write_all(bytes)
+        .and_then(|_| pending.as_file().sync_all())
+        .map_err(|error| error.to_string())?;
+    let publish = if exists {
+        pending.persist(path)
+    } else {
+        pending.persist_noclobber(path)
+    };
+    publish.map_err(|error| error.to_string())?;
+    Ok(json!({"ok":true,"cancelled":false,"path":path,"fileName":name,"bytes":bytes.len()}))
+}
+
+#[tauri::command]
+pub async fn workbench_save_file(payload: Value) -> Result<Value> {
+    let name = payload["defaultName"].as_str().ok_or("文件名无效")?;
+    let extension = single_export_extension(name).ok_or("文件名或扩展名无效")?;
+    let bytes = single_export_bytes(
+        payload["base64"].as_str().ok_or("导出文件编码无效")?,
+        MAX_SINGLE_EXPORT,
+    )?;
+    let title = match extension {
+        "xlsx" => "Excel 表格",
+        "csv" => "CSV 表格",
+        _ => "JSON 文件",
+    };
+    let chosen = rfd::AsyncFileDialog::new()
+        .set_title("保存导出表格")
+        .set_file_name(name)
+        .add_filter(title, &[extension])
+        .save_file()
+        .await;
+    tauri::async_runtime::spawn_blocking(move || {
+        finish_single_export(chosen.as_ref().map(|file| file.path()), extension, &bytes)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 // 独占创建建议文件夹，遇同名只加序号，保留用户以前导出的所有图片。
 fn create_export_folder(directory: &Path, name: &str) -> Result<PathBuf> {
     for index in 1..=1000 {
@@ -1570,6 +1681,45 @@ pub async fn workbench_export_folder(payload: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_export_validates_and_atomically_overwrites() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("示例.xlsx");
+        assert_eq!(
+            finish_single_export(None, "xlsx", b"example").unwrap()["cancelled"],
+            true
+        );
+        assert_eq!(
+            finish_single_export(Some(&path), "xlsx", b"first").unwrap()["bytes"],
+            5
+        );
+        finish_single_export(Some(&path), "xlsx", b"last").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"last");
+        let directory = root.path().join("folder.xlsx");
+        fs::create_dir(&directory).unwrap();
+        assert!(finish_single_export(Some(&directory), "xlsx", b"data").is_err());
+        assert!(finish_single_export(Some(&path), "csv", b"data").is_err());
+        assert!(single_export_extension("../bad.xlsx").is_none());
+        assert!(single_export_extension("NUL.xlsx").is_none());
+        assert!(single_export_bytes("YWJj", 2).is_err());
+        assert_eq!(single_export_bytes("YWJj", 3).unwrap(), b"abc");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_export_rejects_links_when_supported() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original.xlsx");
+        let linked = root.path().join("linked.xlsx");
+        fs::write(&original, b"keep").unwrap();
+        // Windows 未启用开发人员模式或符号链接权限时仍覆盖普通路径测试。
+        if std::os::windows::fs::symlink_file(&original, &linked).is_ok() {
+            assert!(finish_single_export(Some(&linked), "xlsx", b"replace").is_err());
+            assert_eq!(fs::read(original).unwrap(), b"keep");
+        }
+    }
+
     #[test]
     fn partial_export_reports_only_confirmed_files() {
         // 合成写入故障验证实际交付边界，不需要操作用户目录或打开文件对话框。

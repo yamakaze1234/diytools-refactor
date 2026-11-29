@@ -15,6 +15,7 @@ use std::{
 use uuid::Uuid;
 
 const MAX_JOBS: usize = 1000;
+pub(crate) const DATA_EXPORT_NAS_REQUIRED: &str = "全量数据导出需要三店 NAS 工作台";
 mod inventory;
 pub(crate) mod steps;
 // 批量配置计划包含完整前后快照及导图上下文，32MiB 无法容纳真实批次的完成回执。
@@ -81,6 +82,7 @@ struct Runtime {
 }
 pub struct AgentJobs {
     path: PathBuf,
+    export_path: Option<PathBuf>,
     store: Option<WorkbenchStore>,
     runtime: Mutex<Runtime>,
 }
@@ -95,38 +97,31 @@ impl AgentJobs {
     }
 
     fn open(path: PathBuf, store: Option<WorkbenchStore>) -> Result<Self> {
-        let mut journal = if path.exists() {
-            let metadata = fs::metadata(&path).map_err(io_error)?;
-            if metadata.len() > MAX_BYTES as u64 {
-                return Err(error("JOBS_CAPACITY", "任务记录文件超过容量上限"));
+        let mut journal = load_journal(&path)?;
+        // 旧客户端会拒绝未知任务类型。普通任务日志继续保留原格式供回退使用。
+        let export_path = store.is_none().then(|| path.with_file_name("data-export-jobs.json"));
+        let mut migrate_exports = false;
+        if let Some(exports) = &export_path {
+            let export_journal = load_journal(exports)?;
+            if export_journal.jobs.iter().any(|job| !is_data_export(job)) {
+                return Err(error("JOBS_CORRUPT", "数据导出日志包含其他任务"));
             }
-            let journal: Journal = serde_json::from_slice(&fs::read(&path).map_err(io_error)?)
-                .map_err(|e| error("JOBS_CORRUPT", e.to_string()))?;
-            if journal.version != 1 || journal.jobs.len() > MAX_JOBS {
-                return Err(error("JOBS_CORRUPT", "任务记录版本或数量无效"));
+            migrate_exports = journal.jobs.iter().any(is_data_export);
+            if migrate_exports {
+                // 兼容开发期间的混合日志，也兼容上次迁移只完成第一份文件的情况。
+                let exported: std::collections::HashSet<_> = export_journal.jobs.iter()
+                    .map(|job| (&job.id, &job.operation_id))
+                    .collect();
+                journal.jobs.retain(|job| {
+                    !is_data_export(job) || !exported.contains(&(&job.id, &job.operation_id))
+                });
             }
-            let mut ids = std::collections::HashSet::new();
-            let mut operations = std::collections::HashSet::new();
-            for job in &journal.jobs {
-                if !ids.insert(job.id.clone()) || !operations.insert(job.operation_id.clone()) {
-                    return Err(error("JOBS_CORRUPT", "任务标识重复"));
-                }
-                if !["queued", "running", "succeeded", "failed", "interrupted"]
-                    .contains(&job.status.as_str())
-                {
-                    return Err(error("JOBS_CORRUPT", "任务状态无效"));
-                }
-                validate(&job.method, &job.params)?;
-            }
-            steps::check_journal(&journal)?;
-            journal
-        } else {
-            Journal {
-                version: 1,
-                jobs: vec![],
-            }
-        };
-        let mut changed = false;
+            journal.jobs.extend(export_journal.jobs);
+        }
+        check_journal(&journal)?;
+
+        let mut other_interrupted = false;
+        let mut export_interrupted = false;
         for job in &mut journal.jobs {
             if job.status == "queued" || job.status == "running" {
                 job.status = "interrupted".into();
@@ -134,14 +129,26 @@ impl AgentJobs {
                 job.error = Some(
                     json!({"code":"JOB_INTERRUPTED","message":"应用退出时任务未完成，可用原 operationId 重试"}),
                 );
-                changed = true;
+                if export_path.is_some() && is_data_export(job) {
+                    export_interrupted = true;
+                } else {
+                    other_interrupted = true;
+                }
             }
         }
-        if changed {
-            persist(&path, &journal)?;
+        if let Some(exports) = &export_path {
+            if export_interrupted || migrate_exports {
+                persist(exports, &journal, is_data_export)?;
+            }
+            if other_interrupted || migrate_exports {
+                persist(&path, &journal, |job| !is_data_export(job))?;
+            }
+        } else if other_interrupted {
+            persist(&path, &journal, |_| true)?;
         }
         Ok(Self {
             path,
+            export_path,
             store,
             runtime: Mutex::new(Runtime {
                 journal,
@@ -158,7 +165,14 @@ impl AgentJobs {
             .map_err(|_| error("JOBS_LOCK_FAILED", "任务状态锁不可用"))
     }
     fn commit(&self, runtime: &mut Runtime, journal: Journal) -> Result<()> {
-        persist(&self.path, &journal)?;
+        persist(&self.path, &journal, |job| self.export_path.is_none() || !is_data_export(job))?;
+        runtime.journal = journal;
+        Ok(())
+    }
+    fn commit_data_export(&self, runtime: &mut Runtime, journal: Journal) -> Result<()> {
+        let path = self.export_path.as_deref()
+            .ok_or_else(|| error("NAS_MODE_REQUIRED", DATA_EXPORT_NAS_REQUIRED))?;
+        persist(path, &journal, is_data_export)?;
         runtime.journal = journal;
         Ok(())
     }
@@ -166,6 +180,10 @@ impl AgentJobs {
         self.dispatch_at(method, params, None)
     }
     pub fn dispatch_at(&self, method: &str, params: &Value, shop: Option<&str>) -> Result<Value> {
+        // SQLite 模式只接受本机任务，全量数据导出依赖 NAS 保存快照。
+        if self.store.is_some() && method == "data.export" {
+            return Err(error("NAS_MODE_REQUIRED", DATA_EXPORT_NAS_REQUIRED));
+        }
         if self.store.is_some() && (steps::stepped(method) || steps::preview(method)) {
             return Err(error(
                 "NAS_MODE_REQUIRED",
@@ -206,6 +224,15 @@ impl AgentJobs {
         let operation = canonical_uuid(params["operationId"].as_str().unwrap())?;
         let mut params = params.clone();
         params["operationId"] = json!(operation);
+        if method == "data.export" {
+            let selected = data_selection(&params)?;
+            params["include"] = json!(selected.kinds());
+            params["includeDeleted"] = json!(selected.deleted);
+            // 默认 JSON 继续沿用旧任务的参数，允许同一 operationId 跨版本复查。
+            if selected.format == DataFormat::Json {
+                params.as_object_mut().unwrap().remove("format");
+            }
+        }
         let existing = runtime
             .journal
             .jobs
@@ -252,7 +279,7 @@ impl AgentJobs {
                 }
             }
         }
-        if !runtime.ready.is_some_and(|at| at.elapsed() < UI_LEASE) {
+        if method != "data.export" && !runtime.ready.is_some_and(|at| at.elapsed() < UI_LEASE) {
             return Err(error("UI_UNAVAILABLE", "工作台界面未连接或已停止响应"));
         }
         if method == "changes.apply" && !has_saved_receipt {
@@ -306,14 +333,24 @@ impl AgentJobs {
         job.error = None;
         job.result = None;
         job.plan = None;
-        job.export_context = None;
+        if method != "data.export" {
+            job.export_context = None;
+        }
         job.progress = None;
         // NAS 排队也绑定当前页面，换店或退出时不得跨页面自动执行。
-        job.session_id = if self.store.is_none() { runtime.session_id.clone() } else { None };
+        job.session_id = if self.store.is_none() && method != "data.export" {
+            runtime.session_id.clone()
+        } else {
+            None
+        };
         job.claim_token = None;
         job.completion_hash = None;
         let result = public(job);
-        self.commit(&mut runtime, journal)?;
+        if method == "data.export" {
+            self.commit_data_export(&mut runtime, journal)?;
+        } else {
+            self.commit(&mut runtime, journal)?;
+        }
         Ok(result)
     }
     #[cfg(any(test, feature = "review-host"))]
@@ -339,7 +376,9 @@ impl AgentJobs {
             let mut journal = runtime.journal.clone();
             let mut changed = false;
             for job in &mut journal.jobs {
-                if job.status == "running" || (self.store.is_none() && job.status == "queued") {
+                if job.method != "data.export"
+                    && (job.status == "running" || (self.store.is_none() && job.status == "queued"))
+                {
                     job.status = "interrupted".into();
                     job.updated_at = now();
                     job.progress = None;
@@ -539,7 +578,7 @@ impl AgentJobs {
             .journal
             .jobs
             .iter()
-            .position(|j| j.status == "queued")
+            .position(|j| j.status == "queued" && j.method != "data.export")
         else {
             return Ok(None);
         };
@@ -748,6 +787,88 @@ impl AgentJobs {
         job.updated_at = now();
         self.commit(&mut runtime, journal)
     }
+    // 数据导出由 Rust 串行领取，同一账户的任务共享日志和 operationId。
+    pub(crate) fn claim_data_export(&self) -> Result<Option<(String, Value, Option<Value>)>> {
+        let mut runtime = self.lock()?;
+        if runtime
+            .journal
+            .jobs
+            .iter()
+            .any(|job| job.method == "data.export" && job.status == "running")
+        {
+            return Ok(None);
+        }
+        let Some(index) = runtime
+            .journal
+            .jobs
+            .iter()
+            .position(|job| job.method == "data.export" && job.status == "queued")
+        else {
+            return Ok(None);
+        };
+        let mut journal = runtime.journal.clone();
+        let job = &mut journal.jobs[index];
+        job.status = "running".into();
+        job.updated_at = now();
+        let result = (
+            job.id.clone(),
+            job.params.clone(),
+            job.export_context.clone(),
+        );
+        self.commit_data_export(&mut runtime, journal)?;
+        Ok(Some(result))
+    }
+
+    // 先保存预期摘要，进程在公布和结束回执之间退出时可用原任务号查证文件。
+    pub(crate) fn stage_data_export(&self, id: &str, receipt: &Value) -> Result<()> {
+        let mut runtime = self.lock()?;
+        let mut journal = runtime.journal.clone();
+        let job = journal
+            .jobs
+            .iter_mut()
+            .find(|job| job.method == "data.export" && job.id == id && job.status == "running")
+            .ok_or_else(|| error("JOB_NOT_RUNNING", "数据导出任务已结束"))?;
+        job.export_context = Some(receipt.clone());
+        self.commit_data_export(&mut runtime, journal)
+    }
+
+    pub(crate) fn finish_data_export(&self, id: &str, result: Result<Value>) -> Result<()> {
+        let mut runtime = self.lock()?;
+        let mut journal = runtime.journal.clone();
+        let job = journal
+            .jobs
+            .iter_mut()
+            .find(|job| job.method == "data.export" && job.id == id && job.status == "running")
+            .ok_or_else(|| error("JOB_NOT_RUNNING", "数据导出任务已结束"))?;
+        job.updated_at = now();
+        match result {
+            Ok(receipt) => {
+                job.status = "succeeded".into();
+                job.result = Some(receipt);
+            }
+            Err(failure) => {
+                job.status = "failed".into();
+                job.error = Some(json!(failure));
+            }
+        }
+        if self.commit_data_export(&mut runtime, journal.clone()).is_err() {
+            // 公布前检查点已持久化。尾部磁盘故障仍可在本次会话查询，重启后按摘要恢复。
+            runtime.journal = journal;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn export_selection(&self, id: &str) -> Result<DataSelection> {
+        let runtime = self.lock()?;
+        let job = runtime
+            .journal
+            .jobs
+            .iter()
+            .find(|job| job.method == "data.export" && job.id == id)
+            .ok_or_else(|| error("JOB_NOT_FOUND", "未找到数据导出任务"))?;
+        data_selection(&job.params)
+    }
+
     pub fn export_params(&self, id: &str) -> Result<Value> {
         let runtime = self.lock()?;
         let job = runtime
@@ -1186,6 +1307,26 @@ fn validate(method: &str, params: &Value) -> Result<()> {
                 )?;
             }
         }
+        "data.export" => {
+            fields(
+                params,
+                &[
+                    "shopId",
+                    "outputDir",
+                    "operationId",
+                    "include",
+                    "includeDeleted",
+                    "format",
+                ],
+                &["shopId", "outputDir", "operationId"],
+            )?;
+            data_export_shops(params["shopId"].as_str().unwrap_or_default())?;
+            text(params, "outputDir")?;
+            if !Path::new(params["outputDir"].as_str().unwrap()).is_absolute() {
+                return Err(error("INVALID_PARAMS", "outputDir 必须为绝对目录"));
+            }
+            data_selection(params)?;
+        }
         "sync.run" => {
             fields(params, &["operationId"], &["operationId"])?;
         }
@@ -1195,12 +1336,146 @@ fn validate(method: &str, params: &Value) -> Result<()> {
     canonical_uuid(params["operationId"].as_str().unwrap())?;
     Ok(())
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DataFormat {
+    Json,
+    Csv,
+    Both,
+}
+impl DataFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Csv => "csv",
+            Self::Both => "both",
+        }
+    }
+}
+
+pub(crate) fn data_export_shops(shop_id: &str) -> Result<Vec<&'static str>> {
+    let shops: Vec<_> = crate::agent_queries::SHOPS
+        .iter()
+        .map(|&(id, _)| id)
+        .filter(|&id| shop_id == "all" || id == shop_id)
+        .collect();
+    if shops.is_empty() {
+        return Err(error("INVALID_PARAMS", "shopId 必须为有效店铺或 all"));
+    }
+    Ok(shops)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DataSelection {
+    pub sources: bool,
+    pub configs: bool,
+    pub deleted: bool,
+    pub format: DataFormat,
+}
+impl DataSelection {
+    pub fn kinds(self) -> Vec<&'static str> {
+        [(self.sources, "sources"), (self.configs, "configs")]
+            .into_iter()
+            .filter_map(|(selected, name)| selected.then_some(name))
+            .collect()
+    }
+    pub fn allowed(self, flags: &crate::agent_permissions::Flags) -> bool {
+        (!self.sources || flags.read_sources) && (!self.configs || flags.read_configs)
+    }
+}
+pub(crate) fn data_selection(params: &Value) -> Result<DataSelection> {
+    let bad = || {
+        error(
+            "INVALID_PARAMS",
+            "include 必须为 sources、configs 的非空子集，includeDeleted 必须为布尔值",
+        )
+    };
+    let mut selection = DataSelection {
+        sources: true,
+        configs: true,
+        deleted: false,
+        format: match params.get("format").map(Value::as_str) {
+            None | Some(Some("json")) => DataFormat::Json,
+            Some(Some("csv")) => DataFormat::Csv,
+            Some(Some("both")) => DataFormat::Both,
+            _ => return Err(error("INVALID_PARAMS", "format 必须为 json、csv 或 both")),
+        },
+    };
+    if let Some(include) = params.get("include") {
+        selection.sources = false;
+        selection.configs = false;
+        for kind in include
+            .as_array()
+            .filter(|rows| !rows.is_empty())
+            .ok_or_else(bad)?
+        {
+            match kind.as_str() {
+                Some("sources") if !selection.sources => selection.sources = true,
+                Some("configs") if !selection.configs => selection.configs = true,
+                _ => return Err(bad()),
+            }
+        }
+    }
+    selection.deleted = params
+        .get("includeDeleted")
+        .map(|value| value.as_bool().ok_or_else(bad))
+        .transpose()?
+        .unwrap_or(false);
+    Ok(selection)
+}
+
 fn io_error(e: std::io::Error) -> AgentError {
     error("JOBS_PERSIST_FAILED", e.to_string())
 }
-fn persist(path: &Path, journal: &Journal) -> Result<()> {
+fn is_data_export(job: &Job) -> bool {
+    job.method == "data.export"
+}
+
+fn load_journal(path: &Path) -> Result<Journal> {
+    if !path.exists() {
+        return Ok(Journal { version: 1, jobs: vec![] });
+    }
+    let metadata = fs::metadata(path).map_err(io_error)?;
+    if metadata.len() > MAX_BYTES as u64 {
+        return Err(error("JOBS_CAPACITY", "任务记录文件超过容量上限"));
+    }
+    let journal: Journal = serde_json::from_slice(&fs::read(path).map_err(io_error)?)
+        .map_err(|e| error("JOBS_CORRUPT", e.to_string()))?;
+    if journal.version != 1 || journal.jobs.len() > MAX_JOBS {
+        return Err(error("JOBS_CORRUPT", "任务记录版本或数量无效"));
+    }
+    Ok(journal)
+}
+
+fn check_journal(journal: &Journal) -> Result<()> {
+    if journal.jobs.len() > MAX_JOBS {
+        return Err(error("JOBS_CORRUPT", "任务记录数量无效"));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut operations = std::collections::HashSet::new();
+    for job in &journal.jobs {
+        if !ids.insert(&job.id) || !operations.insert(&job.operation_id) {
+            return Err(error("JOBS_CORRUPT", "任务标识重复"));
+        }
+        if !["queued", "running", "succeeded", "failed", "interrupted"].contains(&job.status.as_str()) {
+            return Err(error("JOBS_CORRUPT", "任务状态无效"));
+        }
+        validate(&job.method, &job.params)?;
+    }
+    steps::check_journal(journal)
+}
+
+fn persist(path: &Path, journal: &Journal, keep: impl Fn(&Job) -> bool) -> Result<()> {
+    #[derive(Serialize)]
+    struct JournalPartition<'a> {
+        version: u32,
+        jobs: Vec<&'a Job>,
+    }
+    let partition = JournalPartition {
+        version: journal.version,
+        jobs: journal.jobs.iter().filter(|job| keep(job)).collect(),
+    };
     let bytes =
-        serde_json::to_vec(journal).map_err(|e| error("JOBS_PERSIST_FAILED", e.to_string()))?;
+        serde_json::to_vec(&partition).map_err(|e| error("JOBS_PERSIST_FAILED", e.to_string()))?;
     if bytes.len() > MAX_BYTES {
         return Err(error("JOBS_CAPACITY", "任务记录超过 256MiB；未丢弃任何回执"));
     }

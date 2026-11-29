@@ -1,6 +1,8 @@
 //! NAS Agent 复用当前登录会话和正式 HTTPS 查询，任务记录以部署、账号隔离。
 #[path = "nas_agent_access.rs"]
 mod access;
+#[path = "nas_agent_export.rs"]
+mod data_export;
 use crate::agent_permissions::Policy;
 use access::{gate, operating_shops, scope_key};
 #[path = "nas_agent_queries.rs"]
@@ -128,7 +130,7 @@ impl NasAgent {
         }
         self.dispatch_inner(instance, request)
     }
-    fn dispatch_inner(&self, instance: &str, request: Request) -> Response {
+    fn dispatch_inner(self: &Arc<Self>, instance: &str, request: Request) -> Response {
         let started = Instant::now();
         let result = request.validate().and_then(|_| {
             let (endpoint, actor) = self.scope()?;
@@ -153,6 +155,7 @@ impl NasAgent {
                     | "changes.preview"
                     | "changes.apply"
                     | "export.start"
+                    | "data.export"
                     | "sync.run"
                     | "inventory.check"
             );
@@ -180,15 +183,18 @@ impl NasAgent {
             }
             let me = self.cloud.nas_agent_read("/api/v1/me", &actor, None)?;
             let (enabled, flags) = self.policy.get(&key)?;
-            gate(
-                enabled,
-                &flags,
-                &me,
-                method,
-                target.as_deref(),
-                recover,
-                false,
-            )?;
+            if method == "data.export" {
+                data_export::export_gate(
+                    enabled,
+                    &flags,
+                    &me,
+                    target.as_deref().unwrap_or_default(),
+                    crate::agent_jobs::data_selection(input)?,
+                    false,
+                )?;
+            } else {
+                gate(enabled, &flags, &me, method, target.as_deref(), recover, false)?;
+            }
             if !recover && let Some(queue) = &jobs {
                 access::source_gate(
                     &flags,
@@ -203,6 +209,9 @@ impl NasAgent {
                     return Err(AgentError::new("QUERY_TIMEOUT", "权限核对超时，任务未入队"));
                 }
                 let mut result = queue.dispatch_at(method, input, target.as_deref())?;
+                if method == "data.export" && result["status"] == "queued" {
+                    self.start_data_exports(queue.clone(), endpoint.clone(), actor.clone())?;
+                }
                 if method == "jobs.status"
                     || (method == "sources.preview" && result["status"] == "succeeded")
                     || (recover && crate::agent_jobs::steps::stepped(method))
@@ -214,26 +223,22 @@ impl NasAgent {
                     let shop_visible = original_shop
                         .as_deref()
                         .is_some_and(|shop| operating_shops(&me).iter().any(|(id, _)| *id == shop));
-                    if !shop_visible
-                        || access::source_gate(
-                            &flags,
-                            &me,
-                            original_shop.as_deref(),
-                            spec.as_ref(),
-                            false,
-                        )
-                        .is_err()
-                        || gate(
+                    // 三店任务回执包括各店汇总，缺一家店的当前权限就隐藏完整回执。
+                    let result_visible = if job_method == "data.export" {
+                        data_export::export_gate(
                             enabled,
                             &flags,
                             &me,
-                            job_method,
-                            original_shop.as_deref(),
+                            original_shop.as_deref().unwrap_or_default(),
+                            queue.export_selection(result["jobId"].as_str().unwrap_or(""))?,
                             false,
-                            false,
-                        )
-                        .is_err()
-                    {
+                        ).is_ok()
+                    } else {
+                        shop_visible
+                            && access::source_gate(&flags, &me, original_shop.as_deref(), spec.as_ref(), false).is_ok()
+                            && gate(enabled, &flags, &me, job_method, original_shop.as_deref(), false, false).is_ok()
+                    };
+                    if !result_visible {
                         // apply 的公开结果已经裁成正式回执元数据，原店仍可见时允许核对已发出的单据。
                         if shop_visible && crate::agent_jobs::steps::stepped(job_method) {
                             // 撤权后仅返回原步骤的编号与状态，不公开预览正文、业务内容或已失去运营权限的店铺。
@@ -344,17 +349,17 @@ impl NasAgent {
         let indexes = std::thread::scope(|workers| {
             scope
                 .iter()
-                .map(|shop| workers.spawn(move || self.index(actor, shop)))
+                .map(|shop| workers.spawn(move || self.config_query_index(actor, shop)))
                 .collect::<Vec<_>>()
                 .into_iter()
                 .map(|work| work.join().map_err(|_| bad_response())?)
                 .collect::<Result<Vec<_>>>()
         })?;
-        let revision = revision_for(
+        let revision = config_revision(
             scope
                 .iter()
                 .zip(&indexes)
-                .map(|(shop, index)| (*shop, index["revision"].as_str().unwrap())),
+                .map(|(shop, index)| (*shop, index)),
         );
         if filter.revision.is_some_and(|value| value != revision) {
             return Err(stale());
@@ -382,10 +387,10 @@ impl NasAgent {
             };
             let detail = self.detail(actor, shop, row)?;
             let config = &detail["document"];
-            let mut projected = nas_config(config, true);
+            let mut projected = query::with_coupon(nas_config(config, true), &index["shopCoupon"]);
             projected["nasVersion"] = detail["version"].clone();
             return Ok(
-                json!({"revision":revision_for([(shop,index["revision"].as_str().unwrap())]),
+                json!({"revision":config_revision([(shop,index)]),
                 "config":projected,"shop":query::shop(&json!(shop)),
                 "link":{"id":config["productId"],"name":config["product"],"url":config["productUrl"],"spu":config["spu"]}}),
             );
@@ -467,7 +472,8 @@ impl NasAgent {
                 for (row, matched) in group.iter().zip(matches) {
                     if matched {
                         if count >= filter.offset {
-                            let mut item = nas_config(row, false);
+                            let mut item =
+                                query::with_coupon(nas_config(row, false), &index["shopCoupon"]);
                             if let Some(version) = row.get("nasVersion") {
                                 item["nasVersion"] = version.clone();
                             }
@@ -493,6 +499,24 @@ impl NasAgent {
             json!({"revision":revision,"items":items,"limit":filter.limit,"offset":filter.offset,
             "hasMore":more,"nextOffset":if more { filter.offset.checked_add(filter.limit) } else { None }}),
         )
+    }
+
+    fn config_query_index(&self, actor: &Actor, shop: &str) -> Result<Value> {
+        let mut index = self.index(actor, shop)?;
+        if index.get("shopCoupon").is_none() {
+            // 0.2.58 的索引没有券字段，仍通过现有目录读取生效设置。
+            let catalog = self.cloud.nas_agent_read(
+                &format!("/api/v1/operations/workspace-catalog?shop_id={shop}"),
+                actor,
+                None,
+            )?;
+            index["shopCoupon"] = catalog["data"]["shopSettings"][shop]
+                .get("coupon")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .unwrap_or(json!(0));
+        }
+        Ok(index)
     }
 
     fn index(&self, actor: &Actor, shop: &str) -> Result<Value> {
@@ -580,8 +604,28 @@ fn has_goods(document: &Value, goods: &str) -> bool {
         .or_else(|| document["parts"].as_array())
         .is_some_and(|parts| parts.iter().any(|part| part["goodsId"] == goods))
 }
-fn revision_for<'a>(versions: impl IntoIterator<Item = (&'a str, &'a str)>) -> i64 {
-    // 与界面导出共用可精确表示的整数协议。截取 52 位，同时纳入店铺，避免重名配置串店。
-    let bytes = Sha256::digest(json!(versions.into_iter().collect::<Vec<_>>()).to_string());
+// 查询分页也包含券金额，单独改券时重开第一页，避免混用两套售价。
+fn config_revision<'a>(heads: impl IntoIterator<Item = (&'a str, &'a Value)>) -> i64 {
+    let values = heads
+        .into_iter()
+        .map(|(shop, index)| {
+            (
+                shop,
+                &index["revision"],
+                query::money_cents(&index["shopCoupon"]),
+            )
+        })
+        .collect::<Vec<_>>();
+    let bytes = Sha256::digest(json!(values).to_string());
     (u64::from_be_bytes(bytes[..8].try_into().unwrap()) >> 12) as i64
+}
+
+#[test]
+fn config_revision_changes_when_only_the_shop_coupon_changes() {
+    let before = json!({"revision":"same","shopCoupon":0});
+    let after = json!({"revision":"same","shopCoupon":1});
+    assert_ne!(
+        config_revision([("intel", &before)]),
+        config_revision([("intel", &after)])
+    );
 }

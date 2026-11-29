@@ -1,5 +1,5 @@
 import {nasShopIds} from './nas-api-client.js';
-import {erpCategoryFields} from './erp-sync.js';
+import {requireErpSyncObservation} from './erp-sync.js';
 import {shopById} from './shops.js';
 import {applyNasPartCost} from './nas-effective-cost.js';
 
@@ -23,14 +23,14 @@ export function planNasErpRows(rows,before,kind,at){
   const stock=v=>v===null||typeof v==='number'&&Number.isFinite(v);
   let fields;
   if(kind==='erp'){
-   const category=erpCategoryFields(row);
+   const category=requireErpSyncObservation(row);
    if(!amount(row.erp)||!stock(row.stockAvailable)||!stock(row.stockIncomingAvailable??null)||typeof row.name!=='string'||typeof row.sku!=='string')
     throw Error('ERP 结果缺少完整成本或库存字段。');
    // 兼容只存 name 的旧行；已存的 ERP 原名与本次观察不一致时也要写回。
    const staleName=Object.hasOwn(old.document,'erpName')&&old.document.erpName!==row.name;
    if(old.document.nasErpOverride&&row.erp===old.document.erp&&row.stockAvailable===old.document.stockAvailable&&(row.stockIncomingAvailable??null)===(old.document.stockIncomingAvailable??null)&&
     !staleName&&(row.erpCategory===undefined||old.document.erpCategory===row.erpCategory)&&row.name===old.document.name&&row.sku===old.document.sku)continue;
-   fields={...category,erp:row.erp,stockAvailable:row.stockAvailable,stockIncomingAvailable:row.stockIncomingAvailable??null,name:row.name,sku:row.sku,stockUpdatedAt:at};
+   fields={...category,erp:row.erp,stockAvailable:row.stockAvailable,stockIncomingAvailable:row.stockIncomingAvailable,name:row.name,sku:row.sku,stockUpdatedAt:at};
   }else{
    if(!amount(row.tax))throw Error('成本表金额无效。');
    // 手动价只有逐项恢复后才重新进入成本表同步。
@@ -60,7 +60,7 @@ export function planSharedCostSync(snapshot,rows,kind,shop){
   const amount=value=>value===null||Number.isFinite(value)&&value>=0;
   if(erp?(!amount(row.erp)||row.stockAvailable!==null&&!Number.isFinite(row.stockAvailable)||row.stockIncomingAvailable!=null&&!Number.isFinite(row.stockIncomingAvailable)||typeof row.name!=='string'||typeof row.sku!=='string'):
    !Number.isFinite(row.tax)||row.tax<0)throw Error('读取结果包含无效成本或库存。');
-  const category=erp?erpCategoryFields(row):{};
+  const category=erp?requireErpSyncObservation(row):{};
   const common=snapshot.common[id];
   const expected_versions={};
   const differences=[];
@@ -71,7 +71,8 @@ export function planSharedCostSync(snapshot,rows,kind,shop){
    expected_versions[store]=before.version??null;
    const label=shopById(store).shortName;
    if(erp){
-    const categoryChanged=row.erpCategory!==undefined&&before.erpCategory!==row.erpCategory;
+    // 031 在剔除空值后单独追加类别，首次观察为 null 也应写入一次。
+    const categoryChanged=before.erpCategory!==row.erpCategory;
     if(categoryChanged||!before.erpOverride||before.erpMissing||before.stockMissing||Boolean(before.erpUnknown)!==(row.erp===null)||(before.erp??null)!==row.erp||
      (before.stockAvailable??null)!==row.stockAvailable||(before.stockIncomingAvailable??null)!==(row.stockIncomingAvailable??null)||before.name!==row.name||before.sku!==row.sku||
      Object.hasOwn(before,'erpName')&&before.erpName!==row.name)
@@ -87,7 +88,7 @@ export function planSharedCostSync(snapshot,rows,kind,shop){
   if(!differences.length)continue;
   changes.push({id,action:erp?'erp_sync':'tax_sync',expected_version:expected_versions[shop],expected_versions,
    ...(erp?{}:{expected_shared_version:common?.version??null}),
-   fields:erp?{...category,erp:row.erp,stockAvailable:row.stockAvailable,stockIncomingAvailable:row.stockIncomingAvailable??null,name:row.name,sku:row.sku}:{tax:row.tax}});
+   fields:erp?{...category,erp:row.erp,stockAvailable:row.stockAvailable,stockIncomingAvailable:row.stockIncomingAvailable,name:row.name,sku:row.sku}:{tax:row.tax}});
   examples.push(...differences);
  }
  return {changes,examples,protectedRows,missing:goods.size-seen.size};
