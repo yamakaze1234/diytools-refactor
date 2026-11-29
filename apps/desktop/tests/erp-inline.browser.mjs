@@ -5,7 +5,7 @@ import {createRequire} from 'node:module';
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 let settings={mode:'cloud',path:'',sheet:'库存数据',goodsColumn:54,taxColumn:67},calls=[],fail=false,cancelPick=false;
 const server=createServer(async(req,res)=>{try{
- if(req.url==='/'||req.url.startsWith('/?')){res.setHeader('content-type','text/html');res.end(`<meta charset="UTF-8"><button id="erp-sync">ERP 同步</button><span id="erp-last"></span><dialog id="dialog"></dialog><script type="module">import {bindErpSync} from '/workbench/erp-ui.js';window.messages=[];window.received=[];window.paused=0;window.workbenchPauseCloud=async()=>paused++;let component=new URLSearchParams(location.search).get('runtime');window.runtimeCalls=[];
+ if(req.url==='/'||req.url.startsWith('/?')){res.setHeader('content-type','text/html');res.end(`<meta charset="UTF-8"><button id="erp-sync">ERP 同步</button><span id="erp-last"></span><dialog id="dialog"></dialog><script type="module">import {bindErpSync} from '/workbench/erp-ui.js';window.messages=[];window.received=[];window.paused=0;window.workbenchPauseCloud=async()=>paused++;let component=new URLSearchParams(location.search).get('runtime');const rejectApply=component==='apply-outdated';if(rejectApply)component='ready';window.runtimeCalls=[];
  if(component)window.workbenchErpRuntime=async action=>{
   runtimeCalls.push(action);if(action==='install')component='ready';
   return {status:component,hasLocal:component!=='missing'};
@@ -16,8 +16,8 @@ const server=createServer(async(req,res)=>{try{
     if(component==='missing')throw Error('当前缺组件');
     return {saved:true,settings:{server:'fixture',port:1433,database:'fixture',user:'reader',encrypt:true,trustServerCertificate:false}};
    }
-   if(component!=='ready')throw Object.assign(Error('旧组件'),{code:'ERP_WORKER_OUTDATED'});
-   return {id:'fixture-erp',total:1,matched:1,unmatched:0,unknown:0,changes:[]};
+   if(component!=='ready'||rejectApply&&route==='apply')throw Object.assign(Error('旧组件'),{code:'ERP_WORKER_OUTDATED'});
+   return {id:'fixture-erp',total:1,matched:1,unmatched:0,unknown:0,changes:rejectApply?[{goodsId:'1',name:'fixture',before:1,after:2}]:[]};
   },
   costRequest:async()=>({mode:'nas',path:'fixture.xlsx',sheet:'fixture',goodsColumn:1,taxColumn:2})}:{};
  const ui=bindErpSync({...fixtureRuntime,context:()=>received.length,operator:()=>"fixture",flush:async()=>{},hasPending:()=>false,receive:async v=>received.push(v),toast:m=>messages.push(m),openDialog:(title,html)=>{const d=document.querySelector('dialog');d.innerHTML='<div class="dialog-title"><h2>'+title+'</h2></div><div id="dialog-body">'+html+'</div>';if(!d.open)d.showModal();}},()=>{document.querySelector('dialog').close();window.sqlOpened=true;});window.ready=true;</script>`);return;}
@@ -47,21 +47,33 @@ try{
    assert.equal(await runtime.getByRole('button',{name:/选用原工作台保存的连接/}).count(),0);
    assert.equal(await runtime.locator('#cost-read').isEnabled(),true);
    const banner=runtime.locator('#erp-stock-content [data-runtime-banner]'),read=runtime.locator('#sql-read');
+   const oldWorker=/当前本机 ERP 组件版本过旧/;
    if(mode==='unavailable'){
     await runtime.waitForFunction(()=>!document.querySelector('#sql-read').disabled);
     assert.equal(await banner.isVisible(),false);
     await read.click();
     await banner.getByRole('button',{name:'重新检查并一键更新'}).waitFor();
+    assert.match(await runtime.locator('#sql-message').textContent(),oldWorker);
    }else await banner.getByRole('button',{name:mode==='missing'?'一键安装组件':'一键更新组件'}).waitFor();
    assert.equal(await read.isDisabled(),true);
    assert.equal(await runtime.locator('#cost-read').isEnabled(),true);
    await banner.getByRole('button').click();
    await runtime.waitForFunction(()=>!document.querySelector('#sql-read').disabled&&document.querySelector('#sql-server').value==='fixture');
    assert.match(await banner.textContent(),/组件已更新/);
+   assert.equal(await banner.getAttribute('data-status'),'ready');
+   assert.doesNotMatch(await runtime.locator('#sql-message').textContent(),oldWorker);
+   if(mode==='unavailable')assert.match(await runtime.locator('#sql-message').textContent(),/已保存本机加密连接/);
    assert.deepEqual(await runtime.evaluate(()=>runtimeCalls),['check','install','check']);
    await read.click();
    await runtime.locator('#sql-apply').waitFor();
   }finally{await runtime.close();}
  }
- console.log(JSON.stringify({status:'passed',inlineErpAndCost:true,runtimeGuard:true,settingsPreservedAcrossErpPreview:true,applyWithoutNavigation:true,narrowLayout:true,pageErrors:errors}));
+ await page.goto(`http://127.0.0.1:${server.address().port}/?runtime=apply-outdated`);
+ await page.click('#erp-sync');
+ await page.click('#sql-read');await page.click('#sql-apply');
+ await page.getByRole('button',{name:'重新检查并一键更新'}).click();
+ await page.getByText('ERP 组件已更新。请点「重新读取」生成新预览，再确认应用。',{exact:true}).waitFor();
+ assert.equal(await page.locator('#sql-apply').isDisabled(),true);
+ assert.equal(await page.locator('#sql-preview-refresh').isEnabled(),true);
+ console.log(JSON.stringify({status:'passed',inlineErpAndCost:true,runtimeGuard:true,oldWarningCleared:true,rejectedPreviewRequiresReread:true,settingsPreservedAcrossErpPreview:true,applyWithoutNavigation:true,narrowLayout:true,pageErrors:errors}));
 }finally{await browser.close();await new Promise(r=>server.close(r));}

@@ -81,6 +81,7 @@ try{
  const saved=dialog.getByText('已保存并生效',{exact:true}),badge=dialog.locator('.ap-status');
  assert.deepEqual(await dialog.getByRole('group',{name:'快捷预设'}).getByRole('button').allTextContents(),['纯只读','完整维护']);
  assert.equal(await button('同事写草稿').count(),0);
+ assert.equal(await dialog.getByText('将已保存配置的图片、报告以及单店或三店全量业务数据导出到指定目录。',{exact:true}).isVisible(),true);
  assert.equal(await readonly.getAttribute('aria-pressed'),'true');
  assert.equal(await draft.isEnabled(),true);
  assert.equal(await get('允许修改三店共用输出源与新建特殊配件').isDisabled(),true);

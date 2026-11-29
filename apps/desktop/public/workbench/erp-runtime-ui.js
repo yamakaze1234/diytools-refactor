@@ -8,7 +8,7 @@ export function bindRuntimeBanner(root,refreshSession,onAvailability=()=>{},{syn
  const attached=()=>banner.isConnected&&root.closest('dialog')?.open;
  function draw(info){
   const missing=info.status==='missing',outdated=info.status==='outdated',offline=info.status==='unavailable';
-  onAvailability(!required&&!missing&&(!offline||info.hasLocal)&&!(blockOutdated&&outdated));
+  onAvailability(!required&&!missing&&(!offline||info.hasLocal)&&!(blockOutdated&&outdated),info.status);
   banner.hidden=!(required||missing||outdated||offline&&!info.hasLocal||sync&&updated);
   button.hidden=!(required||missing||outdated);
   button.disabled=false;button.textContent=missing?'一键安装组件':required?'重新检查并一键更新':'一键更新组件';

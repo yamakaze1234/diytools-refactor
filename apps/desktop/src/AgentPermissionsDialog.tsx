@@ -22,7 +22,7 @@ const rows:Record<Key,[string,string,string]>={
  writeSources:['输出源维护写入（单店）','维护本店输出源的展示资料、核算价与加购。','单店'],
  writeSourcesShared:['允许修改三店共用输出源与新建特殊配件','修改共用基准、恢复共用字段，或在三店新建配件。','三店共用'],
  writeSourcesFollowConfigs:['允许输出源保存后联动更新关联配置','仅在明确请求联动时，更新目标店铺中自动跟随的配置。','关联配置'],
- allowExport:['导出图片与报告','将已保存配置的图片和报告写入指定目录。','本机文件'],
+ allowExport:['导出图片与报告','将已保存配置的图片、报告以及单店或三店全量业务数据导出到指定目录。','本机文件'],
  allowSync:['刷新当前工作台','刷新当前店铺，保留本机配置草稿。','当前店铺']
 };
 const keys=Object.keys(rows) as Key[];

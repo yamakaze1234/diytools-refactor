@@ -3,6 +3,7 @@ import {bindRuntimeBanner,runtimeBannerHtml} from './erp-runtime-ui.js';
 import {isOutdatedErp,outdatedErpMessage} from './erp-sync.js';
 
 const esc=value=>String(value??'未知').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const savedConnectionMessage='已保存本机加密连接；留空密码即可直接读取。';
 
 // Adapted from the original SQL dialog. Passwords live only in this dialog/request.
 /** 绑定连接、预览与确认入口；业务更新通过受控本机接口执行。 */
@@ -34,8 +35,17 @@ export function bindSqlSync(api){
   const checkSettings=()=>({...Object.fromEntries(fields.map(k=>[k,form.querySelector('#sql-'+k).value])),encrypt:form.querySelector('#sql-encrypt').checked,trustServerCertificate:form.querySelector('#sql-trust').checked});
   const reuse=()=>api.nas&&savedSettings&&Object.entries(checkSettings()).every(([key,value])=>String(value)===String(savedSettings[key]));
   form.addEventListener('input',()=>{formEdited=true;if(api.nas)form.querySelector('#sql-password').required=!reuse();});
-  const loadCredentials=()=>request('credentials').then(saved=>{if(!live()||formEdited||busy)return;if(saved.saved){settings=saved.settings;for(const key of ['server','port','database','user'])form.querySelector('#sql-'+key).value=settings[key];form.querySelector('#sql-encrypt').checked=settings.encrypt;form.querySelector('#sql-trust').checked=settings.trustServerCertificate;if(api.nas){savedSettings=settings;form.querySelector('#sql-password').required=false;message.textContent='已保存本机加密连接；留空密码即可直接读取。';}else{form.querySelector('#sql-password').value=saved.password||'';message.textContent='已从本机加密存储填入连接信息';}const details=form.querySelector('#sql-connection-details');if(api.inline&&details)details.open=false;}}).catch(error=>{if(live())message.textContent=error.message;}).finally(()=>{if(live()){credentialsReady=true;syncButtons();}});
-  const banner=mountRuntime(value=>{available=value;syncButtons();},loadCredentials);
+  const loadCredentials=()=>request('credentials').then(saved=>{if(!live()||formEdited||busy)return;if(saved.saved){settings=saved.settings;for(const key of ['server','port','database','user'])form.querySelector('#sql-'+key).value=settings[key];form.querySelector('#sql-encrypt').checked=settings.encrypt;form.querySelector('#sql-trust').checked=settings.trustServerCertificate;if(api.nas){savedSettings=settings;form.querySelector('#sql-password').required=false;message.textContent=savedConnectionMessage;}else{form.querySelector('#sql-password').value=saved.password||'';message.textContent='已从本机加密存储填入连接信息';}const details=form.querySelector('#sql-connection-details');if(api.inline&&details)details.open=false;}}).catch(error=>{if(live())message.textContent=error.message;}).finally(()=>{if(live()){credentialsReady=true;syncButtons();}});
+  // 组件就绪时只清理旧版提示，保留表单输入及其他连接错误。
+  const clearOutdatedRead=()=>{
+   if(!live())return;
+   if(readError.startsWith(outdatedErpMessage))readError='';
+   if(message.textContent.startsWith(outdatedErpMessage))message.textContent=reuse()?savedConnectionMessage:'';
+  };
+  const banner=mountRuntime((value,status)=>{available=value;if(value&&status==='ready')clearOutdatedRead();syncButtons();},()=>{
+   clearOutdatedRead();
+   return loadCredentials();
+  });
   void loadCredentials();
   form.querySelector('#sql-forget').onclick=async()=>{if(busy||api.canStart?.()===false)return;formEdited=true;api.busy?.(true);lock(true);try{await request('credentials/clear',{});if(!live())return;for(const key of ['server','database','user','password'])form.querySelector('#sql-'+key).value='';form.querySelector('#sql-remember').checked=false;if(api.nas){savedSettings=null;form.querySelector('#sql-password').required=true;}message.textContent='已清除本机保存的连接';const details=form.querySelector('#sql-connection-details');if(details)details.open=true;}catch(error){if(live())message.textContent=error.message;}finally{if(live())lock(false);api.busy?.(false);}};
   form.querySelector('#sql-cancel').onclick=()=>dialog.close();
@@ -59,8 +69,11 @@ export function bindSqlSync(api){
   const live=()=>token===generation&&dialog.open&&button.isConnected;
   let diffPage=retained?.page||0;const drawDiff=()=>{if(retained)retained.page=diffPage;const pages=Math.max(1,Math.ceil(plan.changes.length/100));document.querySelector('.sql-diff-table tbody').innerHTML=plan.changes.slice(diffPage*100,(diffPage+1)*100).map(c=>`<tr><td>${esc(c.area)}</td><td>${esc(c.goodsId)}</td><td>${esc(c.name)}${Object.hasOwn(c,'categoryAfter')?`<br><small>类别：${esc(c.categoryBefore===undefined?'未采集':c.categoryBefore??'未分类')} → ${esc(c.categoryAfter??'未分类')}</small>`:''}</td><td>${esc(c.before)} / ${esc(c.incomingBefore)} / ¥${esc(c.erpBefore)}</td><td>${esc(c.after)} / ${esc(c.incomingAfter)} / ¥${esc(c.erpAfter)}</td></tr>`).join('');document.querySelector('#sql-diff-page').textContent=`第 ${diffPage+1} / ${pages} 页，共 ${plan.changes.length} 处变化`;document.querySelector('#sql-diff-prev').disabled=diffPage===0;document.querySelector('#sql-diff-next').disabled=diffPage>=pages-1;document.querySelector('.sql-diff-scroll').scrollTop=0;};document.querySelector('#sql-diff-prev').onclick=()=>{diffPage--;drawDiff();};document.querySelector('#sql-diff-next').onclick=()=>{diffPage++;drawDiff();};drawDiff();
   const valid=()=>unchanged(stamp)&&Date.now()-(retained?.createdAt||0)<600000;
-  let mustRefresh=false;
-  const banner=mountRuntime(available=>{if(live()&&!busy)button.disabled=!available||mustRefresh||!valid()||!!(api.nas&&!plan.changes.length);});
+  let mustRefresh=false,needsPlanReview=false;
+  const banner=mountRuntime(available=>{if(live()&&!busy)button.disabled=!available||mustRefresh||!valid()||!!(api.nas&&!plan.changes.length);},()=>{
+   // 更新组件后，已被服务端拒绝的预览仍需重新生成。
+   if(live()&&mustRefresh)message.textContent=needsPlanReview?'ERP 组件已更新。请先在「NAS 批量操作」核对并结束剩余批次，再点「重新读取」。':'ERP 组件已更新。请点「重新读取」生成新预览，再确认应用。';
+  });
   const refresh=document.querySelector('#sql-preview-refresh');refresh.onclick=()=>{if(!busy){retained=null;readError='';setup();}};
   if(!valid()){button.disabled=true;message.textContent='预览已过期或配置已变化，可以继续查看，应用前请重新读取。';}else if(api.nas&&!plan.changes.length){button.disabled=true;message.textContent='没有需要应用的变化。';}
   cancel.onclick=()=>{if(!busy)dialog.close();};
@@ -75,7 +88,7 @@ export function bindSqlSync(api){
     api.toast(`ERP 成本与库存已更新：${plan.changes.length} 处变化，人工核算价保留。${api.nas?'已保存到服务端。':'结果仅保存在本机。'}`);
     // 配置回载及输入解锁已完成，再尝试本次价格提示；不让明细读取占用回载锁。
     await api.afterApply?.(result);
-   }catch(error){if(isOutdatedErp(error)){mustRefresh=true;banner?.requireUpdate();}if(live()){message.textContent=errorMessage(error);button.disabled=mustRefresh||!valid();}else api.toast(errorMessage(error));}finally{busy=false;lockClose(false);api.busy?.(false);if(live()){cancel.disabled=false;refresh.disabled=false;if(api.nas&&retained)button.disabled=mustRefresh||!valid()||!plan.changes.length;}}
+   }catch(error){if(isOutdatedErp(error)){mustRefresh=true;needsPlanReview=!!error.nasPlanId;banner?.requireUpdate();}if(live()){message.textContent=errorMessage(error);button.disabled=mustRefresh||!valid();}else api.toast(errorMessage(error));}finally{busy=false;lockClose(false);api.busy?.(false);if(live()){cancel.disabled=false;refresh.disabled=false;if(api.nas&&retained)button.disabled=mustRefresh||!valid()||!plan.changes.length;}}
   };
  }
  return{setup,preview:setup};
