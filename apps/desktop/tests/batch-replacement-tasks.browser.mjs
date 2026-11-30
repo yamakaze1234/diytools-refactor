@@ -24,11 +24,11 @@ state.sourceCatalog.push(otherCpu);state.costSource.push({...otherCpu,stockAvail
 const unchanged={...structuredClone(state.configs[0]),id:'c4',name:'配置0'};
 for(const parts of [unchanged.parts,unchanged.actualParts]){Object.assign(parts[0],otherCpu);Object.assign(parts[3],state.sourceCatalog[3]);}
 state.configs.push(unchanged);
-async function exportedPngs(zip){
+async function exportedFiles(zip){
  const bytes=await fs.readFile(await zip.path()),files=[];
  for(let offset=0;bytes.readUInt32LE(offset)===0x04034b50;){
   const nameSize=bytes.readUInt16LE(offset+26),name=bytes.toString('utf8',offset+30,offset+30+nameSize);
-  if(name.endsWith('.png'))files.push(name.split('/').at(-1));
+  files.push(name);
   offset+=30+nameSize+bytes.readUInt16LE(offset+28)+bytes.readUInt32LE(offset+18);
  }
  return files;
@@ -130,10 +130,13 @@ try{
  await page.locator('#stock-export-scope').selectOption('all');
  await page.evaluate(()=>{HTMLCanvasElement.prototype.toBlob=window.originalStockEncoder;});
  const [zip]=await Promise.all([page.waitForEvent('download'),page.locator('#stock-retry').click()]);
- assert.match(zip.suggestedFilename(),/库存替换配置图.*\.zip$/);
+ assert.match(zip.suggestedFilename(),/^批量替换_\d{4}-\d{2}-\d{2}\.zip$/);
  assert.equal(await zip.failure(),null);
  // 库存替换导图沿用分层导出的两位文件编号；只导出变动项时保留原编号。
- assert.deepEqual(await exportedPngs(zip),['02_配置1.png','03_配置2.png']);
+ const batch=zip.suggestedFilename().slice(0,-4);
+ assert.deepEqual(await exportedFiles(zip),[
+  batch+'/隔离链接0/sku图/02_配置1.png',batch+'/隔离链接0/sku图/03_配置2.png',batch+'/导出结果.json',
+ ]);
  await page.waitForFunction(()=>document.querySelector('#stock-message').textContent.includes('导出 2/2'));
 
  assert.equal(savedCount()-stockCount,2);
@@ -151,6 +154,10 @@ try{
  assert.match(await page.locator('#stock-message').innerText(),/1 个链接、1 套配置/);
  const [allZip]=await Promise.all([page.waitForEvent('download'),page.locator('#stock-apply').click()]);
  assert.equal(await allZip.failure(),null);
- assert.deepEqual(await exportedPngs(allZip),['01_配置0.png','02_配置1.png','03_配置2.png']);
+ const allBatch=allZip.suggestedFilename().slice(0,-4);
+ assert.deepEqual(await exportedFiles(allZip),[
+  allBatch+'/隔离链接0/sku图/01_配置0.png',allBatch+'/隔离链接0/sku图/02_配置1.png',
+  allBatch+'/隔离链接0/sku图/03_配置2.png',allBatch+'/导出结果.json',
+ ]);
  assert.deepEqual(errors,[]);console.log(JSON.stringify({status:'passed',checks:['global draft switch and independent link selection','global two replacements in one save','global undo','global conflicting tasks and delete','preview invalidation','stock draft switch','stock replaces display and actual in one save','stock current link scope','candidate filters and display alias','ZIP retry without a second save','1300/760px layout','completed queue reset','no page errors']}));
 }finally{await browser.close();}

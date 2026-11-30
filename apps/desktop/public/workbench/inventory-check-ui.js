@@ -28,17 +28,21 @@ export function openInventoryCheck(api){
   path.textContent=folder?.directory||(native?'未选路径 · 保存时选择文件夹':'将下载 ZIP 文件');
   path.title=folder?.directory||'';path.classList.toggle('has-path',!!folder?.directory);
  };
+ const pickExportParent=()=>openImageFolderSession('批量替换',{direct:true});
  const releaseFolder=async()=>{const unused=folder;folder=null;if(unused)await unused.finish();};
  for(const box of root.querySelectorAll('[data-stock-layout]'))box.onchange=showFolder;
  $('#stock-pick-folder').onclick=async()=>{
   lock(true);
-  try{const opened=await openImageFolderSession('库存替换配置图',{direct:true});if(opened&&!opened.cancelled){const prior=folder;folder=opened;await prior?.finish();showFolder();}}
+  try{const opened=await pickExportParent();if(opened&&!opened.cancelled){const prior=folder;folder=opened;await prior?.finish();showFolder();}}
   catch(error){message(error.message);}finally{lock(false);}
  };
  $('#stock-clear-folder').onclick=async()=>{try{await releaseFolder();}catch(error){message(error.message);}finally{showFolder();}};
  showFolder();
  const lock=value=>{busy=value;root.inert=value;$('#stock-scan').disabled=value;};
- const clearRetry=()=>{retry=null;$('#stock-retry').hidden=true;};
+ const clearRetry=()=>{
+  const previous=retry;retry=null;$('#stock-retry').hidden=true;
+  void previous?.native?.finish().catch(()=>{});
+ };
  const snapshot=()=>checkInventory(getConfigs(),getCosts(),shop.id,threshold,getCatalog());
  const tasks=stockTaskEditor({$,esc,getCatalog,getCosts,getConfigs:getAllConfigs,shop,invalidate,drawReport});
  function drawHistory(){
@@ -151,36 +155,47 @@ export function openInventoryCheck(api){
   const configs=inventoryLinks(getConfigs(),shop.id).filter(g=>saved.productIds.includes(g.id)).flatMap(g=>g.configs);
   const entries=sourceImageEntries(configs,saved.exportScope==='changed'?saved.changedIds:null,saved.skuMode,saved.layouts,{nested:true});
   if(!entries.length)throw Error('当前没有可导出的配置图');
-  let native=folder;if(native){folder=null;showFolder();}
-  else if(canOpenImageFolder())native=await openImageFolderSession('库存替换配置图',{direct:true});
-  if(native?.cancelled){message('配置已保存，已取消选择文件夹。可重试导出。');return false;}
-  if(saved.directory!==native?.directory){saved.exported.clear();saved.directory=native?.directory;}
+  let native=saved.native;
+  if(folder||(!native&&canOpenImageFolder())){
+   const selected=folder||await pickExportParent();
+   if(selected.cancelled){message('配置已保存，已取消选择文件夹。可重试导出。');return false;}
+   try{await selected.openSubfolder(saved.batchName);}
+   catch(error){if(selected!==folder) await selected.finish().catch(()=>{});throw error;}
+   // 重试继续使用已创建的目录；主动改选父目录时，新建一批并重新出图。
+   void native?.finish().catch(()=>{});
+   native=saved.native=selected;
+   folder=null;showFolder();
+   saved.exported.clear();saved.manifests=0;
+  }
   const failures=[],files=[];
-  try{
-   for(const [i,entry] of entries.entries()){
-    if(native&&saved.exported.has(entry.name))continue;
-    message('修改已保存，正在生成 '+(i+1)+'/'+entries.length+'：'+entry.config.name);
-    try{
-     const result=await renderPoster(entry.config,1400);if(result.overflow)throw Error('内容超出画布，请调整版式');
-     const blob=await new Promise(resolve=>result.canvas.toBlob(resolve,'image/png'));if(!blob)throw Error('图片生成失败');
-     const file={name:entry.name,bytes:new Uint8Array(await blob.arrayBuffer())};
-     if(native){const receipt=await native.append(file);if(!receipt.ok||!receipt.files?.length)throw Error(receipt.error||'未收到图片保存回执');saved.exported.set(entry.name,receipt.files.at(-1));}
-     else files.push(file);
-    }catch(error){failures.push({name:entry.name,error:error.message});}
-   }
-   const success=native?[...saved.exported.values()]:files.map(file=>file.name);
-   const summary={createdAt:new Date().toISOString(),expected:entries.length,success,failures};
-   const manifest={name:'导出结果.json',bytes:new TextEncoder().encode(JSON.stringify(summary,null,2))};
-   if(native){
-    const receipt=await native.append(manifest);if(!receipt.ok)failures.push({name:manifest.name,error:receipt.error||'未收到导出明细回执'});
-   }else{
-    files.push(manifest);download(makeZip(files),'库存替换配置图_'+Date.now()+'.zip');
-   }
-   updateHistory(saved,{directory:saved.directory||'',images:success.length});
-   message('修改已保存，导出 '+success.length+'/'+entries.length+' 张图片。'+(failures.length?'可查看导出明细并重试。':''));
-   if(failures.length)throw Error(failures.length+' 项导出失败：'+failures[0].error);
-   return true;
-  }finally{await native?.finish();}
+  for(const [i,entry] of entries.entries()){
+   if(native&&saved.exported.has(entry.name))continue;
+   message('修改已保存，正在生成 '+(i+1)+'/'+entries.length+'：'+entry.config.name);
+   try{
+    const result=await renderPoster(entry.config,1400);if(result.overflow)throw Error('内容超出画布，请调整版式');
+    const blob=await new Promise(resolve=>result.canvas.toBlob(resolve,'image/png'));if(!blob)throw Error('图片生成失败');
+    const file={name:entry.name,bytes:new Uint8Array(await blob.arrayBuffer())};
+    if(native){const receipt=await native.append(file);if(!receipt.ok||!receipt.files?.length)throw Error(receipt.error||'未收到图片保存回执');saved.exported.set(entry.name,receipt.files.at(-1));}
+    else files.push(file);
+   }catch(error){failures.push({name:entry.name,error:error.message});}
+  }
+  const success=native?[...saved.exported.values()]:files.map(file=>file.name);
+  const summary={createdAt:new Date().toISOString(),expected:entries.length,success,failures};
+  // 每次尝试留下自己的明细，既保留失败证据，也不覆盖上次写入的文件。
+  const manifest={name:saved.manifests?'导出结果_'+(saved.manifests+1)+'.json':'导出结果.json',
+   bytes:new TextEncoder().encode(JSON.stringify(summary,null,2))};
+  if(native){
+   const receipt=await native.append(manifest);
+   if(receipt.ok&&receipt.files?.length)saved.manifests++;
+   else failures.push({name:manifest.name,error:receipt.error||'未收到导出明细回执'});
+  }else{
+   files.push(manifest);
+   download(makeZip(files.map(file=>({...file,name:saved.batchName+'/'+file.name}))),saved.batchName+'.zip');
+  }
+  updateHistory(saved,{directory:native?.directory||'',images:success.length});
+  message('修改已保存，导出 '+success.length+'/'+entries.length+' 张图片。'+(failures.length?'可查看导出明细并重试。':''));
+  if(failures.length)throw Error(failures.length+' 项导出失败：'+failures[0].error);
+  return true;
  }
  // 保存回执和导出分别记录。重复读取回执或重试图片不生成新的任务记录。
  function updateHistory(saved,fields){
@@ -201,7 +216,8 @@ export function openInventoryCheck(api){
   if(busy||!plan)return;
   const approved=plan;
   const saved={count:plan.changes.length,productIds:plan.productIds,changedIds:plan.changes.map(c=>c.id),
-   exportScope:$('#stock-export-scope').value,layouts:layouts(),skuMode:$('#stock-sku-mode').value,record:stockHistoryRecord(approved,shop),exported:new Map()};
+   exportScope:$('#stock-export-scope').value,layouts:layouts(),skuMode:$('#stock-sku-mode').value,record:stockHistoryRecord(approved,shop),
+   batchName:'批量替换_'+stockTime(Date.now()).slice(0,10),exported:new Map(),manifests:0};
   lock(true);clearRetry();
   try{
    validateStockReplacement(approved,getConfigs(),getCosts(),getCatalog());
@@ -230,5 +246,5 @@ export function openInventoryCheck(api){
   }finally{lock(false);}
  };
  scan();
- return {busy:()=>busy,dispose:()=>{void releaseFolder().catch(()=>{});root.replaceChildren();}};
+ return {busy:()=>busy,dispose:()=>{void retry?.native?.finish().catch(()=>{});void releaseFolder().catch(()=>{});root.replaceChildren();}};
 }

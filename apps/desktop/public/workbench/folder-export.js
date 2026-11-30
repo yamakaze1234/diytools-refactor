@@ -12,6 +12,11 @@ export async function openImageFolderSession(name,{direct=false}={}){
  if(!opened?.token)throw Error('未能创建图片导出会话');
  return {
   directory:opened.directory,
+  async openSubfolder(name){
+   const result=await session({phase:'subfolder',token:opened.token,name});
+   if(!result?.ok||!result.directory)throw Error(result?.error||'未能创建批次导出文件夹');
+   this.directory=result.directory;
+  },
   async append(file){
    if(file.bytes.byteLength>128*1024*1024)throw Error('单个导出文件超过128 MiB');
    return session({phase:'append',token:opened.token,files:[await encodeExportFile(file)]});

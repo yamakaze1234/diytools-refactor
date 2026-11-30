@@ -6,6 +6,7 @@ use std::time::Instant;
 struct Session {
     folder: PathBuf,
     direct: bool,
+    batch_name: Option<String>,
     saved: Vec<String>,
     names: HashSet<String>,
     parents: HashSet<String>,
@@ -27,7 +28,7 @@ pub(super) fn begin(payload: &Value, directory: &Path) -> Result<Value> {
     ensure_directory(directory)?;
     let folder=if direct {directory.to_path_buf()} else {create_export_folder(directory,name)?};
     let token=uuid::Uuid::new_v4().to_string();
-    all.insert(token.clone(),Session{folder:folder.clone(),direct,saved:Vec::new(),names:HashSet::new(),parents:HashSet::new(),error:None,touched:Instant::now()});
+    all.insert(token.clone(),Session{folder:folder.clone(),direct,batch_name:None,saved:Vec::new(),names:HashSet::new(),parents:HashSet::new(),error:None,touched:Instant::now()});
     Ok(json!({"ok":true,"token":token,"directory":folder,"files":[]}))
 }
 pub(super) fn dispatch(payload: &Value) -> Result<Value> {
@@ -37,9 +38,23 @@ pub(super) fn dispatch(payload: &Value) -> Result<Value> {
         let session=all.remove(token).ok_or("导出会话已结束，请重新导出")?;
         return Ok(receipt(&session));
     }
-    if payload["phase"]!="append" {return Err("未知导出阶段".into());}
     let session=all.get_mut(token).ok_or("导出会话已结束，请重新导出")?;
     session.touched=Instant::now();
+    if payload["phase"]=="subfolder" {
+        let name=payload["name"].as_str().filter(|name|export_segment_valid(name)).ok_or("导出文件夹名称无效")?;
+        // 只在开始导出时，从用户已选的父目录创建独立批次；同令牌重读返回原目录。
+        if session.batch_name.as_deref()==Some(name) {
+            return Ok(receipt(session));
+        }
+        if !session.direct || session.batch_name.is_some() || !session.saved.is_empty() {
+            return Err("该导出会话不能新建批次文件夹".into());
+        }
+        ensure_directory(&session.folder)?;
+        session.folder=create_export_folder(&session.folder,name)?;
+        session.batch_name=Some(name.to_owned());
+        return Ok(receipt(session));
+    }
+    if payload["phase"]!="append" {return Err("未知导出阶段".into());}
     // 直出逐张记录失败，后续图片和结果回执仍可继续写入；旧批量保留中止语义。
     if session.direct { session.error=append(session,payload).err(); }
     else if session.error.is_none() {
@@ -191,6 +206,30 @@ mod tests {
         assert_eq!(result["ok"],false);
         assert!(external.path().read_dir().unwrap().next().is_none());
         dispatch(&json!({"phase":"finish","token":token})).unwrap();
+    }
+    #[test]
+    fn inventory_export_creates_a_new_batch_and_reuses_it_for_retry() {
+        let directory=tempfile::tempdir().unwrap();
+        let root=directory.path();
+        let parent=begin(&json!({"name":"批量替换","direct":true}),root).unwrap();
+        assert!(root.read_dir().unwrap().next().is_none());
+        let token=&parent["token"];
+        let start=|token:&Value| dispatch(&json!({"phase":"subfolder","token":token,"name":"批量替换_2026-11-30"})).unwrap();
+        assert!(dispatch(&json!({"phase":"subfolder","token":token,"name":"../外部"})).is_err());
+        let batch=start(token);
+        let target=root.join("批量替换_2026-11-30");
+        assert_eq!(batch["directory"],json!(target));
+        let append=|name:&str|dispatch(&json!({"phase":"append","token":token,"files":[{"name":name,"base64":STANDARD.encode(b"png")}]})).unwrap();
+        assert_eq!(append("链接/配置图/01_配置1.png")["ok"],true);
+        assert_eq!(append("链接/附加/外部/01_配置1.png")["ok"],false);
+        assert_eq!(append("链接/sku图/01_配置1.png")["ok"],true);
+        assert_eq!(start(token)["directory"],json!(target));
+        let next=begin(&json!({"name":"批量替换","direct":true}),root).unwrap();
+        assert_eq!(start(&next["token"])["directory"],json!(root.join("批量替换_2026-11-30_2")));
+        assert!(target.join("链接/配置图/01_配置1.png").is_file());
+        assert!(target.join("链接/sku图/01_配置1.png").is_file());
+        assert!(!root.join("链接").exists());
+        for session in [parent,next] {dispatch(&json!({"phase":"finish","token":session["token"]})).unwrap();}
     }
     #[test]
     fn direct_export_reuses_nested_folders_and_keeps_existing_pngs() {

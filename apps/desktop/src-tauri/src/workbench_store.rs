@@ -1676,7 +1676,7 @@ pub async fn workbench_export_folder(payload: Value) -> Result<Value> {
         }
     }
     let chosen = rfd::AsyncFileDialog::new()
-        .set_title(if payload["phase"]=="begin" && payload["direct"]==true {"选择批量替换图片的导出目录"} else {"选择导出目录（将在其中新建独立文件夹）"})
+        .set_title(if payload["phase"]=="begin" && payload["direct"]==true {"选择导出目录（将在其中新建批量替换文件夹）"} else {"选择导出目录（将在其中新建独立文件夹）"})
         .pick_folder()
         .await;
     let Some(chosen) = chosen else {

@@ -220,17 +220,23 @@ try{
  await page.locator('#stock-adjustment').fill('-100.5');
  assert.match(await page.locator('.price-impact-preview').innerText(),/2 套配置.*5,000 → ¥4,899.5/);
  // 模拟桌面导出回执，验证路径选择、清空和保存记录，所有图片留在浏览器内存。
- const directory='D:/导出/批量替换工作台/很长的目录名称用于验证单行省略显示/库存替换配置图';
+ const directory='D:/导出/很长的父目录名称用于验证单行省略显示及批量替换保存目录';
  await page.evaluate(directory=>{
-  window.exportPhases=[];
+  window.exportPhases=[];window.exportedNames=[];
+  let failSku=true;
   (window.pywebview??={}).api??={};
-  window.pywebview.api.export_image_folder_session=async({phase,files})=>{
+  window.pywebview.api.export_image_folder_session=async({phase,files,name})=>{
    window.exportPhases.push(phase);
    if(phase==='begin')return {token:'mock-folder',directory};
-   return {ok:true,files:files?.map(file=>file.name)||[]};
+   if(phase==='subfolder'){window.batchName=name;return {ok:true,directory:directory+'/'+name};}
+   const names=files?.map(file=>file.name)||[];
+   if(failSku&&names.some(file=>file.includes('/sku图/'))){failSku=false;return {ok:false,error:'模拟单张保存失败'};}
+   window.exportedNames.push(...names);
+   return {ok:true,files:names};
   };
  },directory);
  await page.locator('[data-stock-layout="long"]').check();
+ await page.locator('[data-stock-layout="square"]').check();
  const path=page.locator('#stock-folder-controls.export-path-row #stock-folder-path');
  const pickFolder=page.locator('#stock-pick-folder.wb-btn.wb-btn-sm');
  const clearFolder=page.locator('#stock-clear-folder.wb-link');
@@ -242,6 +248,7 @@ try{
  await clearFolder.click();
  assert.match(await path.innerText(),/未选路径/);
  await pickFolder.click();
+ assert.deepEqual(await page.evaluate(()=>window.exportPhases),['begin','finish','begin']);
  for(const theme of ['light','dark']){
   await setTheme(theme);
   const styles=await inventory.evaluate(el=>Object.fromEntries(
@@ -261,7 +268,9 @@ try{
  assert.match(await page.locator('#stock-diff').innerText(),/到手价.*5,000.*4,899.5/);
  await page.locator('#stock-apply').click();
  await page.getByRole('button',{name:'任务记录（1/3）'}).waitFor();
- await page.waitForFunction(()=>document.querySelector('#stock-message')?.textContent.startsWith('修改已保存，导出 2/2'));
+ await page.getByText(/修改已保存.*模拟单张保存失败/).waitFor();
+ await page.locator('#stock-retry').click();
+ await page.waitForFunction(()=>document.querySelector('#stock-message')?.textContent.startsWith('修改已保存，导出 4/4'));
  for(const c of state.configs.slice(0,2)){
   assert.equal(c.price,4899.5);
   for(const parts of [c.parts,c.actualParts])assert.equal(parts.find(p=>p.goodsId==='2001').qty,3);
@@ -269,8 +278,14 @@ try{
  await page.locator('#stock-history-tab').click();
  const record=page.locator('#stock-history .history-card');
  await record.locator('.history-item-box').getByText('统一 ×3').waitFor();
- assert.match(await record.locator('.history-export-note').innerText(),/已导出 2 张图片/);
- assert.deepEqual(await page.evaluate(()=>window.exportPhases),['begin','finish','begin','append','append','append','finish']);
+ const {phases,names,batchName}=await page.evaluate(()=>({phases:window.exportPhases,names:window.exportedNames,batchName:window.batchName}));
+ assert.match(batchName,/^批量替换_\d{4}-\d{2}-\d{2}$/);
+ assert.equal(await record.locator('.history-export-note').innerText(),'已导出 4 张图片 · '+directory+'/'+batchName);
+ assert.deepEqual(phases,['begin','finish','begin','subfolder','append','append','append','append','append','append','append','finish']);
+ assert.deepEqual(names,[
+  'MF400 银色/配置图/01_配置1.png','MF400 银色/配置图/02_配置2.png','MF400 银色/sku图/02_配置2.png',
+  '导出结果.json','MF400 银色/sku图/01_配置1.png','导出结果_2.json',
+ ]);
  const details=record.locator('.history-links-toggle');
  assert.equal(await record.locator('.history-links-detail').isVisible(),false);
  await details.click();
