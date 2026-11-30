@@ -154,10 +154,10 @@
  html[data-workbench-design] .continuous-sheet th[data-col-id=display] {width:auto!important;}
  html[data-workbench-design] [data-card-color] {background:var(--card-swatch)!important;border:1px solid color-mix(in srgb,var(--card-swatch),#000 25%)!important;}
  html[data-workbench-design] .sidebar #config-list [data-link-colored]>.compact-link-card {background:color-mix(in srgb,var(--link-card-color) 24%,var(--ef-panel))!important;border-left:3px solid var(--link-card-color)!important;}
- html[data-workbench-design] .sidebar .sidebar-list-heading {display:grid!important;grid-template-columns:max-content max-content minmax(24px,1fr)!important;gap:6px!important;align-items:center!important;}
+ html[data-workbench-design] .sidebar .sidebar-list-heading {display:grid!important;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 24px!important;gap:6px!important;align-items:center!important;}
  html[data-workbench-design] .links-eyebrow {grid-column:1/-1!important;width:100%;font-size:9px;letter-spacing:1.4px;color:var(--ef-ink-2);white-space:nowrap;}
- html[data-workbench-design] .sidebar-list-heading .side-title {grid-column:1/-1!important;width:100%!important;min-width:0!important;display:flex!important;justify-content:space-between;align-items:center;white-space:nowrap!important;gap:8px;}
- html[data-workbench-design] .sidebar-list-heading #count {display:inline!important;font-size:10px!important;font-weight:400;white-space:nowrap!important;}
+ html[data-workbench-design] .sidebar-list-heading .side-title {grid-column:1/-1!important;width:100%!important;min-width:0!important;display:flex!important;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;}
+ html[data-workbench-design] .sidebar-list-heading #count {display:inline!important;font-size:10px!important;font-weight:400;min-width:0;max-width:100%;overflow-wrap:anywhere;white-space:normal!important;}
  html[data-workbench-design] .sidebar-list-heading>button {width:auto!important;min-width:0!important;white-space:nowrap!important;padding:6px 9px!important;}
  html[data-workbench-design] .sidebar-list-heading .list-actions-menu {justify-self:end;}
  html[data-workbench-design] .sidebar-list-heading #new-product {background:var(--ef-panel)!important;color:var(--ef-ink)!important;border-left:1px solid var(--ef-signal)!important;}

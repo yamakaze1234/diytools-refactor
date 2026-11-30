@@ -5,6 +5,7 @@ use std::time::Instant;
 
 struct Session {
     folder: PathBuf,
+    direct: bool,
     saved: Vec<String>,
     names: HashSet<String>,
     parents: HashSet<String>,
@@ -21,9 +22,12 @@ pub(super) fn begin(payload: &Value, directory: &Path) -> Result<Value> {
     let mut all=sessions().lock().map_err(|e|e.to_string())?;
     all.retain(|_,session|session.touched.elapsed()<Duration::from_secs(3600));
     if all.len()>=16 { return Err("同时导出的任务过多，请等待已有任务完成".into()); }
-    let folder=create_export_folder(directory,name)?;
+    // 原生选择器传入可信目录；前端只持有本进程的会话令牌。
+    let direct=payload["direct"]==true;
+    ensure_directory(directory)?;
+    let folder=if direct {directory.to_path_buf()} else {create_export_folder(directory,name)?};
     let token=uuid::Uuid::new_v4().to_string();
-    all.insert(token.clone(),Session{folder:folder.clone(),saved:Vec::new(),names:HashSet::new(),parents:HashSet::new(),error:None,touched:Instant::now()});
+    all.insert(token.clone(),Session{folder:folder.clone(),direct,saved:Vec::new(),names:HashSet::new(),parents:HashSet::new(),error:None,touched:Instant::now()});
     Ok(json!({"ok":true,"token":token,"directory":folder,"files":[]}))
 }
 pub(super) fn dispatch(payload: &Value) -> Result<Value> {
@@ -36,7 +40,9 @@ pub(super) fn dispatch(payload: &Value) -> Result<Value> {
     if payload["phase"]!="append" {return Err("未知导出阶段".into());}
     let session=all.get_mut(token).ok_or("导出会话已结束，请重新导出")?;
     session.touched=Instant::now();
-    if session.error.is_none() {
+    // 直出逐张记录失败，后续图片和结果回执仍可继续写入；旧批量保留中止语义。
+    if session.direct { session.error=append(session,payload).err(); }
+    else if session.error.is_none() {
         if let Err(error)=append(session,payload) { session.error=Some(error); }
     }
     Ok(receipt(session))
@@ -50,26 +56,83 @@ fn append(session: &mut Session, payload: &Value) -> Result<()> {
     for row in rows {
         let name=row["name"].as_str().ok_or("导出文件名无效")?;
         let segments=name.split('/').collect::<Vec<_>>();
-        if segments.len()>2 || !segments.iter().all(|s|export_segment_valid(s)) || !names.insert(name.to_lowercase()) {return Err("导出文件名重复或包含路径".into());}
+        if segments.len()>3 || !segments.iter().all(|s|export_segment_valid(s)) || !names.insert(name.to_lowercase()) {return Err("导出文件名重复或包含路径".into());}
         let data=row["base64"].as_str().ok_or("导出文件编码无效")?;
         encoded=encoded.checked_add(data.len()).ok_or("导出编码大小无效")?;
         if encoded>180*1024*1024 {return Err("单批导出数据过大，请拆分后重试".into());}
         decoded.push((name.to_owned(),decode_limited(data,MAX_GENERATED_IMAGE_BYTES)?));
     }
     for (name,_) in &decoded {
-        if let Some((parent,_))=name.split_once('/') && names.contains(&parent.to_lowercase()) {return Err("导出目录与文件同名".into());}
-    }
-    if fs::symlink_metadata(&session.folder).map_err(|e|e.to_string())?.file_type().is_symlink() {return Err("导出目录已被替换".into());}
-    for (name,raw) in decoded {
-        if let Some((parent,_))=name.split_once('/') {
-            if session.parents.insert(parent.to_lowercase()) {fs::create_dir(session.folder.join(parent)).map_err(|e|e.to_string())?;}
-            let meta=fs::symlink_metadata(session.folder.join(parent)).map_err(|e|e.to_string())?;
-            if !meta.is_dir()||meta.file_type().is_symlink(){return Err("导出子目录已被替换".into());}
+        let lower=name.to_lowercase();
+        if session.parents.contains(&lower) || lower.match_indices('/').any(|(pos,_)|names.contains(&lower[..pos])) {
+            return Err("导出目录与文件同名".into());
         }
-        write_new(&session.folder.join(&name),&raw)?;
-        session.names.insert(name.to_lowercase());session.saved.push(name);
+    }
+    ensure_directory(&session.folder)?;
+    for (name,raw) in decoded {
+        for (pos,_) in name.match_indices('/') {
+            let parent=&name[..pos];
+            let path=session.folder.join(parent);
+            if !session.parents.contains(&parent.to_lowercase()) {
+                match fs::create_dir(&path) {
+                    Ok(())=>(),
+                    Err(error) if session.direct && error.kind()==std::io::ErrorKind::AlreadyExists=>(),
+                    Err(error)=>return Err(error.to_string()),
+                }
+            }
+            ensure_directory(&path)?;
+            session.parents.insert(parent.to_lowercase());
+        }
+        let saved=write_export(&session.folder,&name,&raw,session.direct)?;
+        session.names.insert(name.to_lowercase());
+        session.names.insert(saved.to_lowercase());
+        session.saved.push(saved);
     }
     Ok(())
+}
+
+// Windows junction 等重解析点也按链接拒绝。逐级检查到盘符根，不跟随外部路径。
+fn ensure_directory(path: &Path) -> Result<()> {
+    for parent in path.ancestors().filter(|parent| !parent.as_os_str().is_empty()) {
+        let meta=fs::symlink_metadata(parent).map_err(|error|error.to_string())?;
+        if !meta.is_dir() || is_link(&meta) {
+            return Err("导出目录含链接、重解析点或非目录".into());
+        }
+    }
+    Ok(())
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    let reparse={use std::os::windows::fs::MetadataExt; meta.file_attributes() & 0x400 != 0};
+    #[cfg(not(windows))]
+    let reparse=false;
+    reparse || meta.file_type().is_symlink()
+}
+
+// 先在目标目录写完临时文件，再以独占名称落盘，不覆盖同名 PNG 或回执。
+fn write_export(folder: &Path, name: &str, raw: &[u8], allow_suffix: bool) -> Result<String> {
+    let (relative_dir,leaf)=name.rsplit_once('/').unwrap_or(("",name));
+    let parent=folder.join(relative_dir);
+    ensure_directory(&parent)?;
+    let mut pending=tempfile::NamedTempFile::new_in(&parent).map_err(|e|e.to_string())?;
+    pending.write_all(raw).map_err(|e|e.to_string())?;
+    pending.as_file().sync_all().map_err(|e|e.to_string())?;
+    let (stem,ext)=leaf.rsplit_once('.').map_or((leaf,String::new()),|(stem,ext)|(stem,format!(".{ext}")));
+    for ordinal in 1..=1000 {
+        ensure_directory(&parent)?;
+        let target=if ordinal==1 {leaf.to_string()} else {format!("{stem}_{ordinal}{ext}")};
+        let path=parent.join(&target);
+        if let Ok(meta)=fs::symlink_metadata(&path) {
+            if is_link(&meta) || !meta.is_file() { return Err("导出文件名与链接或目录冲突".into()); }
+        }
+        match pending.persist_noclobber(path) {
+            Ok(_)=>return Ok(if relative_dir.is_empty(){target}else{format!("{relative_dir}/{target}")}),
+            Err(failed) if allow_suffix && failed.error.kind()==std::io::ErrorKind::AlreadyExists=>pending=failed.file,
+            Err(failed)=>return Err(failed.error.to_string()),
+        }
+    }
+    Err("同名导出文件过多，请选择其他目录".into())
 }
 
 #[cfg(test)]
@@ -77,8 +140,8 @@ mod tests {
     use super::*;
     #[test]
     fn chunks_share_folder_and_finish_invalidates_token() {
-        let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../sandbox/upgrade-batch-20261015/native-export").join(uuid::Uuid::new_v4().to_string());
-        fs::create_dir_all(&root).unwrap();
+        let directory=tempfile::tempdir().unwrap();
+        let root=directory.path();
         let opened=begin(&json!({"name":"分批验证"}),&root).unwrap();
         let token=&opened["token"];
         for name in ["链接_配置图/1_配置1.png","链接_配置图/2_配置2.png"] {
@@ -90,7 +153,8 @@ mod tests {
     }
     #[test]
     fn collision_preserves_saved_receipt_and_rejects_path_escape() {
-        let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../sandbox/upgrade-batch-20261015/native-export").join(uuid::Uuid::new_v4().to_string());fs::create_dir_all(&root).unwrap();
+        let directory=tempfile::tempdir().unwrap();
+        let root=directory.path();
         for invalid in ["1.png","../escape.png","C:/escape.png"] {
             let opened=begin(&json!({"name":"保护验证"}),&root).unwrap();let token=&opened["token"];
             let put=|name:&str|dispatch(&json!({"phase":"append","token":token,"files":[{"name":name,"base64":STANDARD.encode(b"first")}]})).unwrap();
@@ -98,5 +162,51 @@ mod tests {
             assert_eq!(fs::read(Path::new(opened["directory"].as_str().unwrap()).join("1.png")).unwrap(),b"first");
             dispatch(&json!({"phase":"finish","token":token})).unwrap();
         }
+    }
+    #[test]
+    fn direct_export_rejects_linked_directory() {
+        let directory=tempfile::tempdir().unwrap();
+        let external=tempfile::tempdir().unwrap();
+        let link=directory.path().join("链接");
+        #[cfg(windows)]
+        let linked=std::os::windows::fs::symlink_dir(external.path(),&link).or_else(|error|{
+            if !matches!(error.raw_os_error(),Some(1314|5)) { return Err(error); }
+            // Windows 无建符号链接权限时，用目录联接验证同一重解析点边界。
+            use std::os::windows::process::CommandExt;
+            let status=std::process::Command::new("pwsh.exe")
+                .creation_flags(0x08000000)
+                .args(["-NoProfile","-NonInteractive","-Command",
+                    "New-Item -ItemType Junction -Path $env:DIYTOOLS_EXPORT_TEST_LINK -Target $env:DIYTOOLS_EXPORT_TEST_TARGET -ErrorAction Stop | Out-Null"])
+                .env("DIYTOOLS_EXPORT_TEST_LINK",&link)
+                .env("DIYTOOLS_EXPORT_TEST_TARGET",external.path())
+                .status()?;
+            if status.success() { Ok(()) } else { Err(error) }
+        });
+        #[cfg(unix)]
+        let linked=std::os::unix::fs::symlink(external.path(),&link);
+        linked.unwrap();
+        let opened=begin(&json!({"name":"验证直出","direct":true}),directory.path()).unwrap();
+        let token=&opened["token"];
+        let result=dispatch(&json!({"phase":"append","token":token,"files":[{"name":"链接/sku图/01.png","base64":STANDARD.encode(b"png")}]})).unwrap();
+        assert_eq!(result["ok"],false);
+        assert!(external.path().read_dir().unwrap().next().is_none());
+        dispatch(&json!({"phase":"finish","token":token})).unwrap();
+    }
+    #[test]
+    fn direct_export_reuses_nested_folders_and_keeps_existing_pngs() {
+        let directory=tempfile::tempdir().unwrap();
+        let root=directory.path();
+        let name="链接/sku图/01_配置.png";
+        fs::create_dir_all(root.join("链接/sku图")).unwrap();
+        fs::write(root.join(name),b"existing").unwrap();
+        let opened=begin(&json!({"name":"批量替换","direct":true}),root).unwrap();
+        let token=&opened["token"];
+        let put=|name:&str|dispatch(&json!({"phase":"append","token":token,"files":[{"name":name,"base64":STANDARD.encode(b"new")}]})).unwrap();
+        assert_eq!(put(name)["files"],json!(["链接/sku图/01_配置_2.png"]));
+        assert_eq!(fs::read(root.join(name)).unwrap(),b"existing");
+        assert_eq!(fs::read(root.join("链接/sku图/01_配置_2.png")).unwrap(),b"new");
+        assert_eq!(put("链接/配置图/附加/01.png")["ok"],false);
+        assert_eq!(put("导出结果.json")["ok"],true);
+        dispatch(&json!({"phase":"finish","token":token})).unwrap();
     }
 }

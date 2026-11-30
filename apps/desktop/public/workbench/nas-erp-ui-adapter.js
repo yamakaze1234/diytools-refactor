@@ -11,22 +11,22 @@ export async function lookupNasSourceProduct(read,goodsId){
  return {row:result.rows.find(row=>row.goodsId===goodsId)};
 }
 
-export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,shopId,context,apply,shopName='英特尔',now=()=>Date.now(),id=()=>crypto.randomUUID()}){
+export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,sharedTaxes=Boolean(readSyncSnapshot),shopId,context,apply,shopName='英特尔',now=()=>Date.now(),id=()=>crypto.randomUUID()}){
  const plans=new Map();
  let layout={sheet:REPAIRED_HOST_COST.sheet,goodsColumn:13,taxColumn:26};
  const settings=fields=>({mode:'nas',path:'',...layout,...fields});
  async function preview(kind,mode,input){
-  if(readSyncSnapshot){
+  if(readSyncSnapshot&&(kind==='erp'||sharedTaxes)){
    const stamp=context(),before=await readSyncSnapshot(),goods=sharedCostGoods(before);
    if(!goods.length)throw Error('三店没有可同步的商品 ID。');
    const source=await read(mode,goods,input,undefined,kind==='erp');
    if(source.cancelled)return {cancelled:true};
    const plan=planSharedCostSync(before,source.rows,kind,shopId),key=id();
-   plans.set(kind,{id:key,at:now(),stamp,changes:plan.changes,protectedCount:plan.protectedRows.length});
+   plans.set(kind,{id:key,at:now(),stamp,changes:plan.changes,protectedCount:plan.protectedRows.length,autoFollow:plan.autoFollowRows.length});
    return {id:key,source:source.settings||input?.settings,total:source.rows.length,matched:source.rows.length,
     unmatched:plan.missing,unknown:kind==='erp'?source.rows.filter(row=>row.stockAvailable===null).length:0,
     changes:plan.examples,examples:plan.examples.slice(0,80),changed:plan.changes.length,
-    invalidCount:source.invalidCount||0,protectedCount:plan.protectedRows.length,protectedRows:plan.protectedRows};
+    invalidCount:source.invalidCount||0,protectedCount:plan.protectedRows.length,protectedRows:plan.protectedRows,autoFollowRows:plan.autoFollowRows};
   }
   const before=snapshot();
   if(!before.size)throw Error('本店没有可核对的商品 ID。');
@@ -41,10 +41,11 @@ export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,shopId,con
     after:row.fields.stockAvailable,incomingBefore:old.stockIncomingAvailable??null,incomingAfter:row.fields.stockIncomingAvailable??null,erpBefore:old.erp??null,erpAfter:row.fields.erp}:
     {goodsId:row.id,before:old.tax??null,after:row.fields.tax};
   });
-  plans.set(kind,{id:key,at,stamp,changes:plan.changes});
+  plans.set(kind,{id:key,at,stamp,changes:plan.changes,protectedCount:plan.protectedCount,autoFollow:plan.autoFollowRows.length});
   return {id:key,source:source.settings||input?.settings,total:source.rows.length,matched:source.rows.length,unmatched:plan.missing,
    unknown:kind==='erp'?source.rows.filter(row=>row.stockAvailable===null).length:0,changes:table,
-   examples:table.slice(0,80),changed:table.length,invalidCount:source.invalidCount||0,protectedCount:plan.protectedCount};
+   examples:table.slice(0,80),changed:table.length,invalidCount:source.invalidCount||0,protectedCount:plan.protectedCount,
+   protectedRows:plan.protectedRows,autoFollowRows:plan.autoFollowRows};
  }
  async function confirm(kind,input){
   const draft=plans.get(kind);
@@ -53,10 +54,10 @@ export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,shopId,con
   const outcome=await apply(draft.changes,kind);
   if(!outcome)return {cancelled:true};
   const skipped=draft.protectedCount??outcome.batches?.flatMap(batch=>batch.result?.changes??[]).filter(row=>row.skipped==='manual_tax').length??0;
-  plans.delete(kind);return {committed:true,skipped};
+  plans.delete(kind);return {committed:true,skipped,autoFollow:draft.autoFollow};
  }
  return {
-  sharedCosts:Boolean(readSyncSnapshot),
+  sharedCosts:sharedTaxes,
   async sqlRequest(route,data){
    if(route==='credentials')return read('erp-status');
    if(route==='credentials/clear'){plans.delete('erp');return read('erp-clear');}

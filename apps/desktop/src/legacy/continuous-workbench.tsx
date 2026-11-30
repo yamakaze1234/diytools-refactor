@@ -1,4 +1,5 @@
 import {memo,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ClipboardEvent,type KeyboardEvent,type ReactNode} from 'react';
+import {createPortal} from 'react-dom';
 import {useVirtualizer,defaultRangeExtractor} from '@tanstack/react-virtual';
 import {Autocomplete,AutocompleteContent,AutocompleteEmpty,AutocompleteInput,AutocompleteItem,AutocompleteList} from '@/components/reui/autocomplete';
 import type {Row} from './editor-controls';
@@ -9,27 +10,57 @@ const precise=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
 const amount=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)?integers.format(value):'—';
 const normalize=(value:string)=>value.normalize('NFKC').replace(/[,，\s]/g,'');
 type Draft={field:'price'|'rate'|'tax';index?:number;value:number}|null;
-type Position={row:number;col:0|1};
+// 数据列：0=实际型号、1=数量；2=中间的配件类型列（只参与框选，不存数据）。
+type Position={row:number;col:0|1|2};
+/** 列在屏幕上的左右顺序：数量 0、配件类型 1、实际型号 2。 */
+const visual=(col:number)=>col===1?0:col===2?1:2;
 type RowSelection={slots:string[];anchor:string|null};
 
+/** 简称框按实际宽度排字：先在一行里从 24px 往下缩，缩到 16px 还放不下就换成两行继续缩（最小 12px）。 */
+function fitWidth(el:HTMLTextAreaElement|HTMLInputElement){
+ if(!el.clientWidth)return;
+ const css=getComputedStyle(el),padY=parseFloat(css.paddingTop)+parseFloat(css.paddingBottom);
+ for(let size=24;size>=12;size--){
+  const lines=size>=16?1:2;el.style.fontSize=size+'px';el.style.height=Math.ceil(size*1.25*lines+padY+2)+'px';
+  if(el.scrollHeight<=el.clientHeight+1&&el.scrollWidth<=el.clientWidth+1)break;
+ }
+}
+
+/** 11-30：简称框只是显示时折行，数据里不留换行——粘贴进来的换行当场换成空格，光标位置跟着挪。 */
+function singleLine(el:HTMLTextAreaElement|HTMLInputElement){
+ if(!/[\r\n]/.test(el.value))return;
+ const caret=el.selectionStart??el.value.length,flat=(text:string)=>text.replace(/\s*[\r\n]+\s*/g,' ');
+ const head=flat(el.value.slice(0,caret));el.value=flat(el.value);el.setSelectionRange(head.length,head.length);
+}
+
 /** 编辑以回车或失焦提交，取消或无效输入恢复最后一次已确认的值。 */
-function CommitInput({value,label,className='',fallback='',numeric=false,onCommit,onDraft,onAdvance}:
- {value:unknown;label:string;className?:string;fallback?:string;numeric?:boolean;onCommit:(value:string)=>unknown;onDraft?:(value:number|null)=>void;onAdvance?:(direction:number)=>void}){
- const node=useRef<HTMLInputElement>(null),before=useRef(''),cancelled=useRef(false),mouseSelect=useRef(false);
+function CommitInput({value,label,className='',fallback='',numeric=false,onCommit,onDraft,onAdvance,fit=false}:
+ {value:unknown;label:string;className?:string;fallback?:string;numeric?:boolean;onCommit:(value:string)=>unknown;onDraft?:(value:number|null)=>void;onAdvance?:(direction:number)=>void;fit?:boolean}){
+ const node=useRef<HTMLInputElement&HTMLTextAreaElement>(null),before=useRef(''),cancelled=useRef(false),mouseSelect=useRef(false);
  const text=String(value??'');
  const advance=useRef(0);
  const displayed=numeric?(value==null?'':amount(Number(value))):text;
  const latestDisplay=useRef(displayed);latestDisplay.current=displayed;
  useLayoutEffect(()=>{if(node.current&&node.current!==node.current.ownerDocument.activeElement)node.current.value=displayed;},[displayed]);
- return <input ref={node} className={className} aria-label={label} placeholder={fallback} inputMode={numeric?'decimal':undefined} defaultValue={displayed}
+ // fit：字太长就按框的实际宽度缩小字号；框变宽变窄（窗口缩放、侧栏开合）也跟着重算，整句始终在框里。
+ useLayoutEffect(()=>{
+  const el=node.current;if(!fit||!el)return;
+  let width=el.clientWidth;fitWidth(el);
+  const view=el.ownerDocument.defaultView as (Window&typeof globalThis)|null;if(!view?.ResizeObserver)return;
+  // 字号和高度变化也会触发观察器，仅在实际宽度变化后重新排字。
+  const ro=new view.ResizeObserver(()=>{const next=el.clientWidth;if(next!==width){width=next;fitWidth(el);}});
+  ro.observe(el);return()=>ro.disconnect();
+ },[fit,displayed]);
+ const Field=(fit?'textarea':'input') as 'input';
+ return <Field ref={node} className={className} {...(fit?{rows:1}:{})} onInput={fit?e=>{singleLine(e.currentTarget);fitWidth(e.currentTarget);}:undefined} aria-label={label} placeholder={fallback} inputMode={numeric?'decimal':undefined} defaultValue={displayed}
   onPointerDown={e=>{mouseSelect.current=e.currentTarget!==e.currentTarget.ownerDocument.activeElement;}}
   onMouseUp={e=>{if(mouseSelect.current){e.preventDefault();e.currentTarget.select();mouseSelect.current=false;}}}
   onFocus={e=>{cancelled.current=false;before.current=text;e.currentTarget.value=text;e.currentTarget.select();}}
   onChange={e=>{const changed=normalize(e.currentTarget.value);onDraft?.(/^\d+(?:\.\d*)?$|^\.\d+$/.test(changed)&&Number.isFinite(Number(changed))?Number(changed):null);}}
   onKeyDown={e=>{if(e.nativeEvent.isComposing||!['Enter','Escape'].includes(e.key))return;e.preventDefault();cancelled.current=e.key==='Escape';advance.current=e.key==='Enter'?(e.shiftKey?-1:1):0;e.currentTarget.blur();}}
-  onBlur={async e=>{const input=e.currentTarget,next=input.value.trim(),direction=advance.current;advance.current=0;onDraft?.(null);
+  onBlur={async e=>{const input=e.currentTarget,next=(fit?input.value.replace(/\s*[\r\n]+\s*/g,' '):input.value).trim(),direction=advance.current;advance.current=0;onDraft?.(null);
    const result=!cancelled.current&&next!==before.current?await onCommit(numeric?normalize(next):next):true;
-   input.value=latestDisplay.current;
+   input.value=latestDisplay.current;if(fit)fitWidth(input);
    // 等异步写入和 React 局部绘制完成后，再进入同列下一条普通配件。
    if(result!==false&&direction&&onAdvance)requestAnimationFrame(()=>onAdvance(direction));
   }} />;
@@ -142,22 +173,32 @@ function DisplayPart({row,c,model,addons}:{row:Row;c:Row;model:Row;addons:boolea
  </div>}</>;
 }
 
-function HeadLine({c,model,draft,onDraft,actual,mobile=false}:{c:Row;model:Row;draft:Draft;onDraft:(draft:Draft)=>void;actual:boolean;mobile?:boolean}){
+function HeadLine({c,model,draft,onDraft,actual,addons,view,mobile=false}:{c:Row;model:Row;draft:Draft;onDraft:(draft:Draft)=>void;actual:boolean;addons?:boolean;view?:ViewToggles;mobile?:boolean}){
  const raw=draft?.field==='tax'&&c.raw.tax!=null?{...c.raw,tax:c.raw.tax+(draft.value-(c.rows[draft.index!].actual?.tax??0))*(c.rows[draft.index!].actual?.qty??1)}:c.raw;
  const current=overviewTableTotals(c,raw,c.pricing,{price:draft?.field==='price'?draft.value:undefined,rate:draft?.field==='rate'&&draft.value<=30?draft.value:undefined});
  const rate=draft?.field==='rate'&&draft.value<=30?draft.value:c.totals.rate;
  const terms=c.pricing.term>0, allSame=model.configs.every((config:Row)=>config.loading||config.id===c.id||config.totals.rate===c.totals.rate);
  const summaries=[['ERP总价',current.erp,'cost'],['含税总价',current.tax,'cost'],[rate+'%+100',current.fee,'fee'],['核算利润',current.taxProfit,'profit'],['ERP利润',current.erpProfit,'profit']];
  const styles=(_:unknown,value:unknown,type:unknown)=>'ov-sum ov-'+type+(type==='profit'&&Number(value)<0?' ov-loss':'');
+ // 11-29：显示开关（实际配件、显示加购）和整链设置（分期、取 99）放进每套配置的黑色区，和运营费率在一起；
+ // 显示开关对全部配置生效，整链设置对整条链接生效，任意一套里点都一样。
+ const toggles=view&&<div className="ov-view-toggles">
+  <label><input type="checkbox" checked={actual} onChange={e=>view.setActual(e.currentTarget.checked)}/>实际配件</label>
+  <label><input type="checkbox" checked={!!addons} onChange={e=>view.setAddons(e.currentTarget.checked)}/>显示加购</label>
+  <label title={model.term===null?'当前链接分期设置不一致':'整链开启按 24 期、到手价 10% 计算'}><input type="checkbox" disabled={model.loading} checked={model.term>0} onChange={e=>model.installment(e.currentTarget.checked)}/>整链分期（10%）</label>
+  <label className="ov-price99"><input type="checkbox" disabled={model.loading} checked={model.price99On} onChange={e=>model.price99(e.currentTarget.checked)}/>整链取 99</label>
+ </div>;
  const controls=<div className="ov-controls"><div><label>运营费率 <CommitInput value={c.totals.rate} label={c.name+'运营费率'} className="ov-rate" onCommit={value=>model.fee(c.id,value)} onDraft={value=>onDraft(value==null?null:{field:'rate',value})}/>%</label>
-  <button disabled={allSame||model.loading} onClick={()=>model.fee(c.id,c.totals.rate,true)}>应用全部</button></div>
-  {terms&&<small>分期手续费 −{amount(current.interest)}</small>}</div>;
+  <button disabled={allSame||model.loading} onClick={()=>model.fee(c.id,c.totals.rate,true)}>应用全部</button>
+  {/* 分期手续费跟在「应用全部」右边，开分期时表头不再多出一行。 */}
+  {terms&&<small className="ov-interest">分期手续费 −{amount(current.interest)}</small>}</div>
+  {toggles}</div>;
  const versions=Array.from(new Set([String(c.version||''),'标准版','进阶版','豪华版'].filter(Boolean)));
  const titleBar=<div className="ov-title-bar">{!actual&&!mobile&&controls}
     <div className="ov-config-badge"><label><input type="checkbox" aria-label={'选择'+c.name} checked={c.selected} onChange={e=>model.select(c.id,e.currentTarget.checked)}/>{c.name}</label>
     <select aria-label={c.name+'版本'} value={c.version||''} onChange={e=>model.field(c.id,'version',e.currentTarget.value)}>
      {!c.version&&<option value="">未设置</option>}{versions.map(version=><option key={version}>{version}</option>)}
-    </select></div><CommitInput value={c.shortName||c.name} label={c.name+'简称'} className="ov-short-name" onCommit={value=>model.field(c.id,'shortName',value)}/>
+    </select></div><CommitInput value={c.shortName||c.name} label={c.name+'简称'} className="ov-short-name" fit onCommit={value=>model.field(c.id,'shortName',value)}/>
    </div>;
  const priceLabel=<>到手价<span className="ov-price-tags">{terms?' · 分期':''}{c.overviewPrice99?' · 99':''}</span></>;
  const profit=(label:unknown,value:unknown)=>label==='核算利润'||label==='ERP利润'?<CommitInput numeric className="ov-profit-input" value={value} label={c.name+label} onCommit={text=>model.targetProfit(c.id,label==='核算利润'?'tax':'erp',text)}/>:amount(value);
@@ -179,7 +220,8 @@ function HeadLine({c,model,draft,onDraft,actual,mobile=false}:{c:Row;model:Row;d
  </thead>;
 }
 
-const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{c:Row;model:Row;actual:boolean;addons:boolean;selections:Map<string,RowSelection>}){
+type ViewToggles={setActual:(value:boolean)=>void;setAddons:(value:boolean)=>void};
+const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections,view}:{c:Row;model:Row;actual:boolean;addons:boolean;selections:Map<string,RowSelection>;view?:ViewToggles}){
  // 仅保留槽位身份，不保留配置文档或DOM；离屏卸载后仍可恢复行选区。
  const cached=selections.get(c.id);
  const [selectedSlots,setSelectedSlots]=useState<string[]>(()=>cached?.slots||[]);
@@ -192,7 +234,7 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
  };
  const [draft,setDraft]=useState<Draft>(null);
  const [range,setRange]=useState<{anchor:Position;end:Position}|null>(null);
- const [copied,setCopied]=useState<{top:number;bottom:number;left:number;right:number}|null>(null);
+ const [copied,setCopied]=useState<{top:number;bottom:number;vl:number;vr:number}|null>(null);
  const [picker,setPicker]=useState<{row:number;input:string}|null>(null);
  const dragging=useRef(false),table=useRef<HTMLTableElement>(null);
  const advance=(index:number,column:string,direction:number)=>{
@@ -204,8 +246,10 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
    if(input){input.focus({preventScroll:true});input.select();input.scrollIntoView({block:'nearest'});return;}
   }
  };
- const position=(target:HTMLElement)=>{const td=target.closest<HTMLElement>('[data-ov-cell]');return td?{row:Number(td.dataset.ovRow),col:Number(td.dataset.ovCell) as 0|1}:null;};
- const bounds=range&&{top:Math.min(range.anchor.row,range.end.row),bottom:Math.max(range.anchor.row,range.end.row),left:Math.min(range.anchor.col,range.end.col),right:Math.max(range.anchor.col,range.end.col)};
+ const position=(target:HTMLElement)=>{const td=target.closest<HTMLElement>('[data-ov-cell]');return td?{row:Number(td.dataset.ovRow),col:Number(td.dataset.ovCell) as 0|1|2}:null;};
+ // 11-29：框选按屏幕顺序（数量 → 配件类型 → 型号）连成一块；复制粘贴仍只取数量和型号两列。
+ const vbox=range&&{top:Math.min(range.anchor.row,range.end.row),bottom:Math.max(range.anchor.row,range.end.row),vl:Math.min(visual(range.anchor.col),visual(range.end.col)),vr:Math.max(visual(range.anchor.col),visual(range.end.col))};
+ const bounds=vbox&&(vbox.vl===0||vbox.vr===2)?{top:vbox.top,bottom:vbox.bottom,left:vbox.vr===2?0:1,right:vbox.vl===0?1:0}:null;
 
  // 复制框随来源选区保留；别处复制或 Escape 时清除，支持连续粘贴。
  // 桌面程序里工作台在 iframe 中、React 宿主在外层窗口，事件只在表格所在的文档里冒泡，监听必须挂在 ownerDocument 上。
@@ -215,10 +259,13 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
   doc.addEventListener('copy',clear);doc.addEventListener('keydown',clear);
   return()=>{doc.removeEventListener('copy',clear);doc.removeEventListener('keydown',clear);};
  },[]);
+ // 选中框只留在当前操作的那套配置里：别的配置被激活后，这里的选区清掉（复制框不受影响，仍可连续粘贴）。
+ useEffect(()=>{if(model.active!==c.id)setRange(null);},[model.active,c.id]);
  function focusCell(pos:Position){
   table.current?.querySelector<HTMLElement>('[data-ov-row="'+pos.row+'"][data-ov-cell="'+pos.col+'"]')?.focus({preventScroll:true});
  }
  function startEditing(pos:Position,value?:string){
+  if(pos.col===2)return;
   if(pos.col===0)setPicker({row:pos.row,input:value??c.rows[pos.row].actual?.name??''});
   else{
    const input=table.current?.querySelector<HTMLInputElement>('[data-ov-row="'+pos.row+'"][data-ov-cell="1"] input');
@@ -227,20 +274,24 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
  }
  function onGridKey(e:KeyboardEvent<HTMLTableElement>){
   const target=e.target as HTMLElement;
-  if(!target.matches('[data-ov-cell]')||e.ctrlKey||e.metaKey||e.altKey||e.nativeEvent.isComposing)return;
-  const pos=position(target)!;
+  const pos=position(target);
+  if(!pos||target.closest('input,textarea,select,[contenteditable="true"]')||e.ctrlKey||e.metaKey||e.altKey||e.nativeEvent.isComposing)return;
+  // 配件类型按钮只接管方向键，保留 Enter/空格的原生选行行为。
+  if(target.closest('button')&&!e.key.startsWith('Arrow'))return;
   // 清空复用网格粘贴的事务和撤销记录，编辑框内按键照常输入。
   if(e.key==='Backspace'||e.key==='Delete'){
    e.preventDefault();
-   const box=bounds&&pos.row>=bounds.top&&pos.row<=bounds.bottom&&pos.col>=bounds.left&&pos.col<=bounds.right?
-    bounds:{top:pos.row,bottom:pos.row,left:pos.col,right:pos.col};
+   if(pos.col===2&&!bounds)return;
+   const box=bounds&&pos.row>=bounds.top&&pos.row<=bounds.bottom&&(pos.col===2||pos.col>=bounds.left&&pos.col<=bounds.right)?
+    bounds:{top:pos.row,bottom:pos.row,left:pos.col as 0|1,right:pos.col as 0|1};
    const row=Array<string>(box.right-box.left+1).fill(' ').join('\t');
    model.pasteActual(c.id,box.top,box.left,Array<string>(box.bottom-box.top+1).fill(row).join('\n'));
    return;
   }
   const delta:Record<string,[number,number]>={ArrowUp:[-1,0],ArrowDown:[1,0],ArrowLeft:[0,1],ArrowRight:[0,-1]};
   const move=delta[e.key];
-  if(move){e.preventDefault();const next={row:Math.max(0,Math.min(c.rows.length-1,pos.row+move[0])),col:Math.max(actual?0:1,Math.min(1,pos.col+move[1])) as 0|1};
+  if(move){e.preventDefault();const order=[1,2,0] as const,v=Math.max(0,Math.min(actual?2:1,visual(pos.col)-move[1]));
+   const next={row:Math.max(0,Math.min(c.rows.length-1,pos.row+move[0])),col:order[v]};
    setRange(old=>({anchor:e.shiftKey&&old?old.anchor:next,end:next}));focusCell(next);
   }else if(e.key==='Process'&&pos.col===0){
    // 中文输入法起笔：先打开搜索框，让拼音直接落进框里。
@@ -253,9 +304,11 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
   const target=e.target as HTMLElement;
   if(target.matches('input,textarea,select'))return;
   const row=target.closest<HTMLElement>('[data-row-slot]');
-  if(row){
+  // 只框了配件类型列：等同于选中这几行，按整行复制。11-30：焦点须在配件类型列（按钮或格子）上，卡片里别的按钮上按 Ctrl+C 不接管。
+  const slotRows=!bounds&&vbox&&(row||position(target)?.col===2)?c.rows.slice(vbox.top,vbox.bottom+1).map((item:Row)=>item.index):null;
+  if(row||slotRows){
    setCopied(null);
-   const payload=model.copy(c.id,selected.length?selected:[Number(row.dataset.rowSlot)]);
+   const payload=model.copy(c.id,slotRows&&(!row||slotRows.length>1)?slotRows:selected.length?selected:[Number(row!.dataset.rowSlot)]);
    if(!payload)return;
    e.preventDefault();e.clipboardData.setData('application/x-diy-workbench-rows',JSON.stringify(payload));
    e.clipboardData.setData('text/plain',payload.rows.map((item:Row)=>[item.actual?.name||'',item.actual?.qty??1].join('\t')).join('\r\n'));
@@ -263,35 +316,45 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
    e.preventDefault();
    const data=c.rows.slice(bounds.top,bounds.bottom+1).map((item:Row)=>[item.actual?.name||'',item.actual?.qty??1].slice(bounds.left,bounds.right+1).join('\t'));
    e.clipboardData.setData('text/plain',data.join('\r\n'));
-   const sourceData=c.rows.slice(bounds.top,bounds.bottom+1).map((item:Row)=>[item.actual?.sourceId||item.actual?.name||'',item.actual?.qty??1].slice(bounds.left,bounds.right+1).join('\t'));
-   e.clipboardData.setData('application/x-diy-workbench-cells',JSON.stringify({text:data.join('\r\n'),sourceText:sourceData.join('\r\n')}));
-   setCopied({...bounds});
+   const cells=c.rows.slice(bounds.top,bounds.bottom+1).map((item:Row)=>[model.clipboardPart(item.actual),item.actual?.qty??1].slice(bounds.left,bounds.right+1));
+   e.clipboardData.setData('application/x-diy-workbench-cells',JSON.stringify({text:data.join('\r\n'),cells}));
+   setCopied({...vbox!});
   }
  }
  // 粘贴文本：工作台内部复制带输出源 ID 时按 ID 精确对应，外部（Excel / WPS）按文本匹配。
  function pasteText(e:ClipboardEvent,row:number,col:number){
   e.preventDefault();let text=e.clipboardData.getData('text/plain');
-  try{const cells=JSON.parse(e.clipboardData.getData('application/x-diy-workbench-cells'));if(cells.text===text&&typeof cells.sourceText==='string')text=cells.sourceText;}catch{}
-  model.pasteActual(c.id,row,col,text);
+  // 11-29：Windows 剪贴板会改换行符/去掉末尾换行，按规整后的文本比对，避免跨链接粘贴时退回按名称匹配（同名货源会报「无法唯一匹配」）。
+  const same=(a:string,b:string)=>a.replace(/\r\n?/g,'\n').replace(/\n+$/,'')===b.replace(/\r\n?/g,'\n').replace(/\n+$/,'');
+  let cells:unknown[][]|undefined;
+  try{
+   const payload=JSON.parse(e.clipboardData.getData('application/x-diy-workbench-cells'));
+   if(typeof payload.text==='string'&&same(payload.text,text)){
+    if(Array.isArray(payload.cells)&&payload.cells.length&&payload.cells.every(Array.isArray))cells=payload.cells;
+    else if(typeof payload.sourceText==='string')text=payload.sourceText;
+   }
+  }catch{}
+  model.pasteActual(c.id,row,col,text,cells);
  }
  function paste(e:ClipboardEvent){
   const target=e.target as HTMLElement;
   if(target.matches('input,textarea,select'))return;
   const pos=position(target),row=target.closest<HTMLElement>('[data-row-slot]');
-  if(pos)pasteText(e,pos.row,pos.col);
-  else if(row){
+  const slotIndex=row?Number(row.dataset.rowSlot):pos?.col===2?c.rows[pos.row]?.index:undefined;
+  if(pos&&pos.col!==2&&!row)pasteText(e,pos.row,pos.col);
+  else if(slotIndex!==undefined){
    const raw=e.clipboardData.getData('application/x-diy-workbench-rows');
-   if(raw){e.preventDefault();try{model.paste(c.id,Number(row.dataset.rowSlot),JSON.parse(raw));}catch{model.notice('剪贴板配件数据无效');}}
+   if(raw){e.preventDefault();try{model.paste(c.id,slotIndex,JSON.parse(raw));}catch{model.notice('剪贴板配件数据无效');}}
    // 配件标题格按型号格处理：单列粘型号，两列粘型号和数量。
-   else if(e.clipboardData.getData('text/plain'))pasteText(e,Number(row.dataset.rowSlot),0);
+   else if(e.clipboardData.getData('text/plain'))pasteText(e,slotIndex,0);
   }
  }
  // 逻辑列顺序为型号、数量，画面顺序相反；配件标题属于两者之间的连续选区。
  const selectionProps=(row:number,col:number)=>{
-  const inside=(box:typeof copied)=>box&&row>=box.top&&row<=box.bottom&&(col===2?box.left===0&&box.right===1:col>=box.left&&col<=box.right);
-  const selectedCell=inside(bounds),copiedCell=inside(copied);
-  const edge=(box:NonNullable<typeof copied>,side:string)=>side==='t'?row===box.top:side==='b'?row===box.bottom:side==='l'?col===box.right:col===box.left;
-  return {'data-ov-selected':selectedCell||undefined,...Object.fromEntries(['t','b','l','r'].map(side=>['data-sel-'+side,selectedCell&&edge(bounds!,side)||undefined])),
+  const v=visual(col),inside=(box:typeof copied)=>box&&row>=box.top&&row<=box.bottom&&v>=box.vl&&v<=box.vr;
+  const selectedCell=inside(vbox),copiedCell=inside(copied);
+  const edge=(box:NonNullable<typeof copied>,side:string)=>side==='t'?row===box.top:side==='b'?row===box.bottom:side==='l'?v===box.vl:v===box.vr;
+  return {'data-ov-selected':selectedCell||undefined,...Object.fromEntries(['t','b','l','r'].map(side=>['data-sel-'+side,selectedCell&&edge(vbox!,side)||undefined])),
    'data-cp':copiedCell||undefined,...Object.fromEntries(['t','b','l','r'].map(side=>['data-cp-'+side,copiedCell&&edge(copied!,side)||undefined]))};
  };
  const gridProps=(row:number,col:0|1)=>({'data-ov-cell':col,'data-ov-row':row,tabIndex:0,...selectionProps(row,col)});
@@ -302,7 +365,7 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
   {c.taxOverrides?.length>0&&<div className="ov-tax-reminder"><strong>本套单独核算价：{c.taxOverrides.length} 项</strong>
    <span>{c.taxOverrides.map((line:any)=>`${line.slot} ${line.value} / 共用 ${line.base??'待补基准'}`).join('；')}</span>
    <button type="button" onClick={()=>model.restoreTaxes(c.id)}>恢复本套共用价</button></div>}
-  <HeadLine c={c} model={model} draft={draft} onDraft={setDraft} actual={actual} mobile/>
+  <HeadLine c={c} model={model} draft={draft} onDraft={setDraft} actual={actual} addons={addons} view={view} mobile/>
   {benefits.length>0&&<section className="addon-pack-overview"><strong>福利点</strong>
    {benefits.map((text:string,i:number)=><p key={i}>{text}</p>)}
   </section>}
@@ -310,19 +373,22 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
    onPointerDown={e=>{
     const target=e.target as HTMLElement,pos=position(target);
     model.activate(c.id);
-    if(!pos||target.closest('input,textarea,button'))return;
-    e.preventDefault();dragging.current=true;
-    setRange(old=>({anchor:e.shiftKey&&old?old.anchor:pos,end:pos}));focusCell(pos);
+    if(!pos||target.closest('input,textarea,button')&&pos.col!==2)return;
+    // 配件类型列：按钮照常获得焦点（单击仍是选中整行），同时作为框选起点，拖到数量/型号列就连成一块。
+    if(pos.col!==2){e.preventDefault();focusCell(pos);}
+    dragging.current=true;
+    // 11-30：Shift+点配件类型＝选连续几行，选框也只框配件类型列（和要复制的整行一致），不再和别的列的旧选框拼成一块。
+    setRange(old=>({anchor:e.shiftKey&&old?(pos.col===2?{row:old.anchor.row,col:2}:old.anchor):pos,end:pos}));
    }}
    onPointerMove={e=>{
     if(!dragging.current||!(e.buttons&1))return;
-    const pos=position(e.target as HTMLElement);if(pos){setRange(old=>old?{anchor:old.anchor,end:pos}:{anchor:pos,end:pos});focusCell(pos);}
+    const pos=position(e.target as HTMLElement);if(pos){setRange(old=>old?{anchor:old.anchor,end:pos}:{anchor:pos,end:pos});if(pos.col!==2)focusCell(pos);}
    }} onPointerUp={()=>{dragging.current=false;}} onPointerCancel={()=>{dragging.current=false;}}
    onDoubleClick={e=>{const pos=position(e.target as HTMLElement);if(pos)startEditing(pos);}}
    onKeyDown={onGridKey}>
    <colgroup><col className="ov-unit" span={2}/><col className="ov-good"/><col className="ov-stock"/><col className="ov-qty"/><col className="ov-slot"/>
     {actual&&<col className="ov-actual-col"/>}<col/></colgroup>
-   <HeadLine c={c} model={model} draft={draft} onDraft={setDraft} actual={actual}/>
+   <HeadLine c={c} model={model} draft={draft} onDraft={setDraft} actual={actual} addons={addons} view={view}/>
    <tbody>{c.rows.map((row:Row,index:number)=>{
     const part=row.actual,stock=part?.name||part?.goodsId||part?.specialComponent?model.stock(part):null;
     const manualTax=part&&model.manualTax?.(part);
@@ -348,7 +414,7 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
      <td className="ov-number ov-quantity" data-metric="数量" {...gridProps(index,1)}>
       <CommitInput value={part?.qty??1} label={label+'实际数量'} numeric onCommit={value=>model.partField(c.id,row.slot,true,'qty',value)} onAdvance={direction=>advance(index,'.ov-quantity input',direction)}/>
      </td>
-     <th scope="row" {...selectionProps(index,2)}><button type="button" data-row-slot={row.index} aria-pressed={selected.includes(row.index)} onClick={e=>{
+     <th scope="row" data-ov-cell={2} data-ov-row={index} tabIndex={-1} {...selectionProps(index,2)}><button type="button" data-row-slot={row.index} aria-pressed={selected.includes(row.index)} onClick={e=>{
       const anchor=c.rows.find((item:Row)=>item.slot===rowAnchor.current)?.index??row.index;
       setSelected(old=>e.shiftKey?c.rows.filter((item:Row)=>item.index>=Math.min(anchor,row.index)&&item.index<=Math.max(anchor,row.index)).map((item:Row)=>item.index):e.ctrlKey||e.metaKey?old.includes(row.index)?old.filter(i=>i!==row.index):[...old,row.index]:[row.index]);
       if(!e.shiftKey){rowAnchor.current=row.slot;const saved=selections.get(c.id);if(saved)saved.anchor=row.slot;}
@@ -363,15 +429,48 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections}:{
   <div className="ov-row-tools">
    <button className="ov-add-row" aria-label={c.name+' 新增配件'} onClick={()=>model.addRow(c.id)}>＋ 增加配件</button>
    <button onClick={()=>model.removeLastRow(c.id)}>－ 减少配件</button>
-   <span className="ov-row-tools-gap"/>
+   <CountButton label="批量设定配件数" unit="行" prefix="每套配件" initial={c.rows.filter((row:Row)=>/^配件\d/.test(String(row.slot))).length} min={0} max={20} title="本链接每套配置的配件行都调成 N 行；减少时从最后一行起删" onApply={n=>model.setRowsAll(n)}/>
+   <span className="ov-row-tools-gap"><ConfigNotices c={c}/></span>
    <button onClick={()=>model.duplicate(c.id)}>复制当前配置</button>
    <button onClick={()=>model.insertBlank(c.id)}>＋ 插入空白配置</button>
    <button className="ov-delete-config" onClick={()=>model.remove(c.id)}>删除当前配置</button>
+   <CountButton label="批量设定配置数" unit="套" prefix="本链接共" initial={model.configCount||1} min={1} max={60} title="不足的在链接末尾补空白配置；多出的从末尾起移入回收站" onApply={n=>model.setConfigCount(c.id,n)}/>
   </div>
-  {!!(c.extras.parts.length+c.extras.actualParts.length)&&<p className="ov-notice">含额外或重复槽位，原配置数据保留。</p>}
-  {c.hardwareIssues?.map((issue:Row,index:number)=><p key={index} className="ov-notice">{issue.label}：{issue.message}</p>)}
  </section>;
 });
+
+/** 11-29：点开后就地输入一个数，回车或「确定」执行，Esc 取消；不弹窗。 */
+function CountButton({label,prefix,unit,initial,min,max,title,onApply}:{label:string;prefix:string;unit:string;initial:number;min:number;max:number;title:string;onApply:(value:number)=>unknown}){
+ const [open,setOpen]=useState(false),[value,setValue]=useState(String(initial)),[error,setError]=useState('');
+ if(!open)return <button type="button" title={title} onClick={()=>{setValue(String(initial));setError('');setOpen(true);}}>{label}</button>;
+ // 11-30：超出范围或不是整数时就地提示，不再点了没反应。
+ const apply=()=>{const n=Number(value);if(value.trim()===''||!Number.isInteger(n)||n<min||n>max){setError(`请输入 ${min}–${max} 的整数`);return;}setOpen(false);onApply(n);};
+ return <span className="ov-count-form" title={title}>
+  <span>{prefix}</span>
+  <input type="number" aria-label={label} aria-invalid={error?true:undefined} min={min} max={max} value={value} autoFocus onFocus={e=>e.currentTarget.select()}
+   onChange={e=>{setValue(e.currentTarget.value);setError('');}} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();apply();}else if(e.key==='Escape'){e.preventDefault();setOpen(false);}}}/>
+  <span>{unit}</span>
+  <button type="button" className="ov-count-ok" onClick={apply}>确定</button>
+  <button type="button" onClick={()=>setOpen(false)}>取消</button>
+  {error&&<span className="ov-count-error" role="alert">{error}</span>}
+ </span>;
+}
+
+/** 卡片底部提示：原来每条单独占一行（展示、实际各一行），现在合并成工具条中间的提示条，点名缺资料的配件。 */
+function ConfigNotices({c}:{c:Row}){
+ const merged=new Map<string,{status:string;labels:string[];text:string}>();
+ for(const issue of (c.hardwareIssues||[]) as Row[]){
+  const parts=(issue.parts||[]) as Row[];
+  // 展示名和实际名常不同，按配件 ID 合并；名字取较短的那个（一般是 ERP 名）。
+  const key=issue.status+'|'+(parts.length?parts.map(p=>p.slot+p.goodsId).join(','):String(issue.message)),old=merged.get(key);
+  const text=issue.status==='unknown'&&parts.length?'缺板型资料：'+parts.map(p=>p.slot+'「'+p.name+'」').join('、')+'，在「维护」里补上后自动消失':String(issue.message);
+  if(old){old.labels.push(String(issue.label));if(text.length<old.text.length)old.text=text;}else merged.set(key,{status:String(issue.status),labels:[String(issue.label)],text});
+ }
+ const notes=[...merged.values()].map(n=>({tone:n.status==='error'?'error':'warn',text:(n.labels.length>1?'':n.labels[0]+'：')+n.text}));
+ if(c.extras.parts.length+c.extras.actualParts.length)notes.push({tone:'info',text:'含额外或重复槽位，原配置数据保留'});
+ if(!notes.length)return null;
+ return <>{notes.map((note,index)=><span key={index} className={'ov-notice ov-notice-'+note.tone} title={note.text}>{note.tone==='error'?'✕ ':note.tone==='warn'?'⚠ ':''}{note.text}</span>)}</>;
+}
 
 /** 价格展开区挂载的就是总表卡片，选择记录随该 React root 一起释放。 */
 export function ConfigurationCard({model}:{model:Row}){
@@ -387,6 +486,10 @@ export function ContinuousWorkbench({model}:{model:Row}){
  useEffect(()=>{const ids=new Set(model.configs.map((c:Row)=>c.id));for(const id of selections.current.keys())if(!ids.has(id))selections.current.delete(id);},[model.configs]);
  const [focusedId,setFocusedId]=useState<string|null>(null);
  const [actual,setActual]=useState(true),[addons,setAddons]=useState(true),[query,setQuery]=useState(''),[locateId,setLocateId]=useState<string|null>(null);
+ const view=useMemo<ViewToggles>(()=>({setActual,setAddons}),[]);
+ // 搜索、撤销重做、快捷操作放到页签行（图片样式右边），不再单独占一行；找不到页签行时仍放在表格上方。
+ const [tabsSlot,setTabsSlot]=useState<HTMLElement|null>(null);
+ useLayoutEffect(()=>{setTabsSlot(sheet.current?.ownerDocument.getElementById('ov-tabs-tools')??null);},[]);
  const list=useMemo(()=>{const text=query.trim().toLowerCase();return text?model.configs.filter((c:Row)=>(c.name+' '+(c.shortName||'')+' '+(c.version||'')+' '+JSON.stringify(c.rows||[])).toLowerCase().includes(text)):model.configs;},[model.configs,query]);
  const virtual=list.length>6,focusedIndex=list.findIndex((c:Row)=>c.id===focusedId);
  // 大链接按整套配置测高，保留焦点所在表格。
@@ -406,7 +509,24 @@ export function ContinuousWorkbench({model}:{model:Row}){
   const target=[...node.querySelectorAll<HTMLElement>('[data-continuous-config]')].find(item=>item.dataset.continuousConfig===locateId);
   if(target){node.scrollTo({top:node.scrollTop+target.getBoundingClientRect().top-node.getBoundingClientRect().top-2,left:0});setLocateId(null);}
  },[locateId,list,virtual,virtualizer]);
- const renderConfig=(c:Row):ReactNode=>c.loading?<p role="status">正在加载 {c.name}</p>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current}/>;
+ const renderConfig=(c:Row):ReactNode=>c.loading?<p role="status">正在加载 {c.name}</p>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current} view={view}/>;
+ const toolbarContent=<>
+  <div className="ov-toolbar">
+   <div className="ov-search"><input type="search" aria-label="筛选当前链接配置" placeholder="搜索当前链接配置 / 配件名称" value={query} onChange={e=>setQuery(e.currentTarget.value)}/></div>
+   <div className="ov-history" role="group" aria-label="配置总表编辑记录">
+    <button type="button" title="撤销（Ctrl / ⌘ + Z）" aria-keyshortcuts="Control+Z Meta+Z" disabled={!model.canUndo} onClick={model.undo}>撤销</button>
+    <button type="button" aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z" disabled={!model.canRedo} onClick={model.redo}>重做</button>
+   </div>
+   {/* 操作说明原来单独占一行，收成提示图标，鼠标停留显示。 */}
+   <span className="ov-hint" tabIndex={0} role="note" aria-label="总表快捷操作说明">快捷操作 ?<span className="ov-hint-pop">
+    <b>编辑</b>双击格子或直接打字，改实际配件、数量、含税单价<br/>
+    <b>清除</b>把型号删空，这一格就清掉<br/>
+    <b>选区</b>按住 Shift 点格子，或按住鼠标拖动<br/>
+    <b>复制粘贴</b>Ctrl+C（Mac 为 ⌘+C）复制选区；两列数据（型号＋数量）点数量格、配件格或实际配件格都能贴<br/>
+    <b>撤销</b>Ctrl+Z 撤销，Ctrl+Shift+Z 重做（Mac 用 ⌘）；Esc 取消复制框
+   </span></span>
+  </div>
+ </>;
  return <div className="reui-continuous" onKeyDown={event=>{
   // 表内快捷键复用配置撤销，输入框和可编辑文字保留浏览器自己的撤销。
   if(event.defaultPrevented||event.nativeEvent.isComposing||!(event.ctrlKey||event.metaKey)||event.altKey||event.key.toLowerCase()!=='z')return;
@@ -418,18 +538,7 @@ export function ContinuousWorkbench({model}:{model:Row}){
   if(event.shiftKey){if(model.canRedo)model.redo();}
   else if(model.canUndo)model.undo();
  }}>
-  <div className="ov-toolbar">
-   <div className="ov-search"><input type="search" aria-label="筛选当前链接配置" placeholder="搜索当前链接配置 / 配件名称" value={query} onChange={e=>setQuery(e.currentTarget.value)}/></div>
-   <div className="ov-history" role="group" aria-label="配置总表编辑记录">
-    <button type="button" title="撤销（Ctrl / ⌘ + Z）" aria-keyshortcuts="Control+Z Meta+Z" disabled={!model.canUndo} onClick={model.undo}>撤销</button>
-    <button type="button" aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z" disabled={!model.canRedo} onClick={model.redo}>重做</button>
-   </div>
-   <label><input type="checkbox" checked={actual} onChange={e=>setActual(e.currentTarget.checked)}/>实际配件</label>
-   <label><input type="checkbox" checked={addons} onChange={e=>setAddons(e.currentTarget.checked)}/>显示加购</label>
-   <label title={model.term===null?'当前链接分期设置不一致':'整链开启按 24 期、到手价 10% 计算'}><input type="checkbox" disabled={model.loading} checked={model.term>0} onChange={e=>model.installment(e.currentTarget.checked)}/>整链分期（10%）</label>
-   <label className="ov-price99"><input type="checkbox" disabled={model.loading} checked={model.price99On} onChange={e=>model.price99(e.currentTarget.checked)}/>整链取 99</label>
-  </div>
-  <p className="ov-hint">实际配件和数量可双击或键入编辑，删空型号即清除。用 <kbd>Shift</kbd> 选区，两列粘贴点数量格、配件格或实际配件格均可。</p>
+  {tabsSlot?createPortal(toolbarContent,tabsSlot):toolbarContent}
   {model.error&&<p role="alert">{model.error} <button onClick={()=>model.retry()}>重试加载</button></p>}
   {!list.length&&<p>没有匹配的配置 <button onClick={()=>setQuery('')}>清空搜索</button></p>}
   <div ref={sheet} className="ov-sheet-scroll" data-product-id={model.productId} data-last-configuration={list.at(-1)?.id} aria-label="连续配置表" tabIndex={0}

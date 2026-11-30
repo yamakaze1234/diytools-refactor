@@ -23,7 +23,7 @@ test('默认同类现货候选识别 ERP 原名、型号和本店实际部位，
  const configs=[config('本店',[part('内存','13'),part('CPU','15')]),config('也在用',[part('内存','15')]),
   {...config('异店',[part('内存','14')]),shopId:'jonsbo'}];
  const nodes=new Map(),$=selector=>{
-  if(!nodes.has(selector))nodes.set(selector,{});
+  if(!nodes.has(selector))nodes.set(selector,{setAttribute(){}});
   return nodes.get(selector);
  };
  const editor=stockTaskEditor({$,esc:String,getCatalog:()=>catalog,getCosts:()=>catalog.map(r=>stock(r.goodsId,r.sourceId==='out'?0:35)),

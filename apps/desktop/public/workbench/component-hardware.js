@@ -45,7 +45,8 @@ export function caseSupport(row){
 }
 export function boardCaseIssue(board,box){
  const type=boardType(board),support=caseSupport(box);
- if(!type||!support.known)return {status:'unknown',message:'主板或机箱板型资料未识别，请在维护数据中补充'};
+ // missing 标出具体缺哪一项（主板 / 机箱），界面据此点名配件，不再笼统说「主板或机箱」。
+ if(!type||!support.known)return {status:'unknown',message:'主板或机箱板型资料未识别，请在维护数据中补充',missing:[!type&&'主板',!support.known&&'机箱'].filter(Boolean)};
  // ERP 常只有机箱最大板型，不能据此保证所有小板型都兼容；仅明确超尺寸时判错。
  const rank={'ITX':0,'MATX':1,'ATX':2,'E-ATX':3};
  const bad=support.exact?!support.exact.includes(type):rank[type]>rank[support.type];
@@ -54,7 +55,7 @@ export function boardCaseIssue(board,box){
 export function configHardwareIssues(config){
  const result=[];for(const [field,label] of [['parts','展示配件'],['actualParts','实际配件']]){
  const parts=config[field]||[],board=parts.find(p=>p.slot==='主板'&&p.goodsId),box=parts.find(p=>p.slot==='机箱'&&p.goodsId);
- if(board&&box){const issue=boardCaseIssue(board,box);if(issue.status!=='ok')result.push({...issue,label});}
+ if(board&&box){const issue=boardCaseIssue(board,box);if(issue.status!=='ok')result.push({...issue,label,parts:(issue.missing||[]).map(slot=>({slot,goodsId:String((slot==='主板'?board:box).goodsId),name:String((slot==='主板'?board:box).name||'')}))});}
  }return result;
 }
 export function copyHardware(source,part){

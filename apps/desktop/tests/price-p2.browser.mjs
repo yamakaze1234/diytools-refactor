@@ -25,7 +25,7 @@ const configs=[0,6,12,24].map((term,i)=>{
 });
 let saved=normalizeWorkspaceState({revision:1,dataVersion:3,configs,sourceCatalog:sources,costSource:sources,shopSettings:{intel:{coupon:400,pricingRule:{fee6:3.25,fee12:6.75}}},templates:[],caseGallery:[],logs:[]},[]);
 const queueRoot=await fs.mkdtemp(join(tmpdir(),'diy-erp-match-browser-'));
-const python=fileURLToPath(new URL('../../../services/erp-worker/.venv/Scripts/python.exe',import.meta.url));
+const python=process.env.WORKBENCH_TEST_PYTHON||fileURLToPath(new URL('../../../services/erp-worker/.venv/Scripts/python.exe',import.meta.url));
 const worker=spawn(python,['-B','-u',fileURLToPath(new URL('./fixtures/matching-worker.py',import.meta.url))],{windowsHide:true,env:{...process.env,DIYTOOLS_ERP_OPERATIONS:queueRoot,PYTHONIOENCODING:'utf-8'}});
 const pending=new Map();let seq=0,stderr='';worker.stderr.on('data',data=>stderr+=data);
 createInterface({input:worker.stdout}).on('line',line=>{const result=JSON.parse(line);const entry=pending.get(result.id);if(entry){pending.delete(result.id);entry.resolve(result);}});
@@ -222,8 +222,9 @@ try{
  await checks('c0').uncheck();await checks('c1').uncheck();await page.locator('[data-erp-task]').click();
  await page.locator('#erp-match-session[data-connected="true"]').waitFor();
  assert.equal(await page.locator('#erp-match-summary').innerText(),'当前表格已勾选 0 套 · 本次任务 2 套');
- assert.equal(await page.locator('#erp-match-preview').isDisabled(),true);
- assert.equal(await page.locator('#erp-match-preview.primary').count(),0);
+ // 从浮条恢复已完成任务时保留其原范围，预览可重开，已执行回执不可再次确认。
+ assert.equal(await page.locator('#erp-match-preview').isEnabled(),true);
+ assert.equal(await page.locator('#erp-match-execute').isDisabled(),true);
  await page.locator('.erp-bom summary').first().click();assert.match(await page.locator('.erp-bom[open]').innerText(),/#9001\s*×5/);
  await page.locator('#erp-match-close').click();await page.locator('.erp-match-floating').waitFor({state:'hidden'});
  assert.equal((await control({})).result.writes.length,12);

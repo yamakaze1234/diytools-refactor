@@ -1,27 +1,90 @@
 // 库存全屏页按同一报告筛选和分组，替换业务继续使用统一预览与保存校验。
 import {replacementDiff} from './global-batch.js';
-import {checkInventory,stockReplacementTasksPlan,validateStockReplacement,inventoryThreshold,savedInventoryThreshold,inventoryCategories} from './inventory-check-data.js';
+import {checkInventory,stockReplacementTasksPlan,validateStockReplacement,inventoryThreshold,savedInventoryThreshold,inventoryCategories,stockMoney} from './inventory-check-data.js';
 import {inventoryShell,drawInventoryResults,stockTime} from './inventory-check-view.js';
 import {stockTaskEditor} from './inventory-check-tasks.js';
 import {inventoryLinks} from './inventory-export.js';
 import {sourceImageEntries} from './source-sync-data.js';
 import {renderPoster} from './poster.js';
 import {makeZip} from './zip.js';
+import {openImageFolderSession,canOpenImageFolder} from './folder-export.js';
+import {stockHistory,stockHistoryRecord} from './inventory-check-history.js';
 
 export function openInventoryCheck(api){
  const {root,esc,getConfigs:getAllConfigs,getCosts,shop,product,download,getCatalog}=api;
  const $=selector=>root.querySelector(selector);
- let single=!!api.single,threshold=savedInventoryThreshold(),report,plan,retry,busy=false,visible=[];
+ let single=!!api.single,threshold=savedInventoryThreshold(),report,plan,retry,busy=false,visible=[],folder=null;
+ const history=stockHistory(shop.id);
  const filters={status:'issues',category:'',group:'status'},expanded=new Set();
  const getConfigs=()=>single?inventoryLinks(getAllConfigs(),shop.id).find(g=>g.id===product?.id)?.configs||[]:getAllConfigs();
  root.innerHTML=inventoryShell(api,threshold);
  const message=text=>$('#stock-message').textContent=text;
  const invalidate=()=>{plan=null;$('#stock-apply').disabled=true;$('#stock-diff').replaceChildren();};
  const layouts=()=>[...root.querySelectorAll('[data-stock-layout]:checked')].map(el=>el.dataset.stockLayout);
+ const showFolder=()=>{
+  const native=canOpenImageFolder();$('#stock-folder-controls').hidden=!layouts().length;
+  $('#stock-pick-folder').hidden=!native;$('#stock-clear-folder').hidden=!folder;
+  const path=$('#stock-folder-path');
+  path.textContent=folder?.directory||(native?'未选路径 · 保存时选择文件夹':'将下载 ZIP 文件');
+  path.title=folder?.directory||'';path.classList.toggle('has-path',!!folder?.directory);
+ };
+ const releaseFolder=async()=>{const unused=folder;folder=null;if(unused)await unused.finish();};
+ for(const box of root.querySelectorAll('[data-stock-layout]'))box.onchange=showFolder;
+ $('#stock-pick-folder').onclick=async()=>{
+  lock(true);
+  try{const opened=await openImageFolderSession('库存替换配置图',{direct:true});if(opened&&!opened.cancelled){const prior=folder;folder=opened;await prior?.finish();showFolder();}}
+  catch(error){message(error.message);}finally{lock(false);}
+ };
+ $('#stock-clear-folder').onclick=async()=>{try{await releaseFolder();}catch(error){message(error.message);}finally{showFolder();}};
+ showFolder();
  const lock=value=>{busy=value;root.inert=value;$('#stock-scan').disabled=value;};
  const clearRetry=()=>{retry=null;$('#stock-retry').hidden=true;};
  const snapshot=()=>checkInventory(getConfigs(),getCosts(),shop.id,threshold,getCatalog());
  const tasks=stockTaskEditor({$,esc,getCatalog,getCosts,getConfigs:getAllConfigs,shop,invalidate,drawReport});
+ function drawHistory(){
+  const records=history.read();$('#stock-history-count').textContent=records.length+'/3';
+  $('#stock-history-tab').setAttribute('aria-label','任务记录（'+records.length+'/3）');
+  const cost=p=>esc(p.name)+' <small>#'+esc(p.goodsId)+' · ERP ¥'+stockMoney(p.erp)+' · 核算 ¥'+stockMoney(p.tax)+'</small>';
+  const delta=value=>Number.isFinite(value)?(value>0?'+':'')+stockMoney(value)+' 元':'未知';
+  const cards=records.map(row=>{
+   // 同名链接按 ID 区分，旧记录缺少 ID 时仍能按链接名展示。
+   const links=Map.groupBy(row.configs,c=>c.productId??c.product);
+   return `<article class="history-card"><header class="history-card-head"><div><strong>${esc(stockTime(Date.parse(row.savedAt)))}</strong>
+    ${row.shopName?`<span class="badge badge-cat">${esc(row.shopName)}</span>`:''}</div><small>${links.size} 个链接 · ${row.configs.length} 套</small></header>
+    <div class="history-card-body">${row.tasks.map(task=>{
+     const sample=task.comparisons[0];
+     return `<div class="history-item-box"><div><b>${cost(task.before)}</b></div><div class="history-arrow">↳ 替换为：<b>${cost(task.after)}</b></div>
+      <div class="history-tags"><span class="badge badge-cat">${task.qty==null?'保持数量':'统一 ×'+esc(task.qty)}</span>
+       ${sample?`<span class="badge badge-transit">ERP 价差 ${delta(sample.erp)}</span><span class="badge badge-transit">核算价差 ${delta(sample.tax)}</span>${task.comparisons.length>1?'<small>首条示例</small>':''}`:''}
+       ${task.adjustment?`<span class="badge badge-low">到手价 ${delta(task.adjustment)}</span>`:''}</div></div>`;
+    }).join('')}
+    <p class="history-export-note">${row.images?`已导出 ${esc(row.images)} 张图片 · ${esc(row.directory||'ZIP 下载')}`:'本次未导出图片'}</p>
+    <details><summary class="history-links-toggle">涉及链接与配置</summary><ul class="history-links-detail">${[...links.values()].map(configs=>
+     `<li>${esc(configs[0].product)} · ${esc(configs.map(c=>c.name).join('、'))}</li>`).join('')}</ul></details>
+    ${api.rematch?`<div class="history-card-actions"><small>在 ERP 匹配任务中查看进度</small><button type="button" class="wb-btn wb-btn-primary wb-btn-sm" data-stock-rematch="${esc(row.id)}">一键重新匹配对应配置（${row.configs.length} 套）</button></div>`:''}
+    </div></article>`;
+  }).join('');
+  $('#stock-history').innerHTML=`<div class="history-tip"><span>仅保留最近 <b>3 次</b>已保存任务${api.rematch?'，可在后台重新匹配对应配置':''}。</span><span class="badge badge-cat">${records.length} / 3</span></div>
+   ${cards||'<p>暂无已保存的替换记录。</p>'}`;
+ }
+ const showHistory=view=>{
+  const historyMode=view==='history';$('#stock-history').hidden=!historyMode;
+  for(const selector of ['#stock-task-tabs','.stock-editor','#stock-task-actions'])$(selector).hidden=historyMode;
+  for(const button of root.querySelectorAll('[data-stock-view]'))button.setAttribute('aria-pressed',String(button.dataset.stockView===view));
+  drawHistory();
+ };
+ for(const button of root.querySelectorAll('[data-stock-view]'))button.onclick=()=>showHistory(button.dataset.stockView);
+ $('#stock-erp-tasks').hidden=!api.openMatching;
+ $('#stock-erp-tasks').onclick=()=>api.openMatching?.();
+ $('#stock-history').onclick=async event=>{
+  const id=event.target.closest('[data-stock-rematch]')?.dataset.stockRematch;
+  const record=history.read().find(row=>row.id===id);if(!record||!api.rematch||busy)return;
+  lock(true);
+  try{await api.rematch({configIds:record.configs.map(c=>c.id),shopId:shop.id,sourceLabel:'来自替换记录 '+stockTime(Date.parse(record.savedAt))});}
+  catch(error){api.toast?.(error.message);}
+  finally{lock(false);}
+ };
+ drawHistory();
  function drawReport(){
   visible=drawInventoryResults({$,esc,issues:report?.issues||[],threshold,filters,categories:inventoryCategories,expanded,drafts:tasks.drafts,active:tasks.active});
  }
@@ -82,36 +145,68 @@ export function openInventoryCheck(api){
   plan=stockReplacementTasksPlan(getConfigs(),getCosts(),getCatalog(),report,tasks.drafts);
   $('#stock-diff').innerHTML=`<pre>${esc(replacementDiff(plan))}</pre>`;
   $('#stock-apply').disabled=!plan.changes.length;
-  message(`${plan.taskCount} 条任务，将修改 ${plan.productIds.length} 个链接、${plan.changes.length} 套配置。`);
+  message(`${plan.taskCount} 条任务，将修改 ${plan.productIds.length} 个链接、${plan.changes.length} 套配置。`+(plan.skippedPrices?' '+plan.skippedPrices+' 套售价为空，跳过调价。':''));
  }catch(error){invalidate();message(error.message);}};
  async function exportImages(saved){
-  if(!saved.layouts.length)return;
   const configs=inventoryLinks(getConfigs(),shop.id).filter(g=>saved.productIds.includes(g.id)).flatMap(g=>g.configs);
-  // 先按整条链接编号，再筛选已保存的变动配置；重试沿用同一组参数。
-  const entries=sourceImageEntries(configs,saved.exportScope==='changed'?saved.changedIds:null,saved.skuMode,saved.layouts),files=[],failures=[];
-  for(const [i,entry] of entries.entries()){message(`修改已保存，正在生成 ${i+1}/${entries.length}：${entry.config.name}`);try{const result=await renderPoster(entry.config,1400);if(result.overflow)throw Error('内容超出画布，请调整版式');const blob=await new Promise(resolve=>result.canvas.toBlob(resolve,'image/png'));if(!blob)throw Error('图片生成失败');files.push({name:entry.name,bytes:new Uint8Array(await blob.arrayBuffer())});}catch(e){failures.push({name:entry.name,error:e.message});}}
+  const entries=sourceImageEntries(configs,saved.exportScope==='changed'?saved.changedIds:null,saved.skuMode,saved.layouts,{nested:true});
   if(!entries.length)throw Error('当前没有可导出的配置图');
-  if(!files.length)throw Error('没有成功生成图片：'+failures.map(f=>f.error).join('；'));
-  const summary={createdAt:new Date().toISOString(),expected:entries.length,success:files.map(f=>f.name),failures};files.push({name:'导出结果.json',bytes:new TextEncoder().encode(JSON.stringify(summary,null,2))});download(makeZip(files),`库存替换配置图_${Date.now()}.zip`);message(`修改已保存，导出 ${summary.success.length}/${entries.length} 张图片${failures.length?'；失败项见 ZIP 内导出结果.json，可重试。':'。'}`);
-  if(failures.length)throw Error('部分图片生成失败，详情见 ZIP 内导出结果。');
+  let native=folder;if(native){folder=null;showFolder();}
+  else if(canOpenImageFolder())native=await openImageFolderSession('库存替换配置图',{direct:true});
+  if(native?.cancelled){message('配置已保存，已取消选择文件夹。可重试导出。');return false;}
+  if(saved.directory!==native?.directory){saved.exported.clear();saved.directory=native?.directory;}
+  const failures=[],files=[];
+  try{
+   for(const [i,entry] of entries.entries()){
+    if(native&&saved.exported.has(entry.name))continue;
+    message('修改已保存，正在生成 '+(i+1)+'/'+entries.length+'：'+entry.config.name);
+    try{
+     const result=await renderPoster(entry.config,1400);if(result.overflow)throw Error('内容超出画布，请调整版式');
+     const blob=await new Promise(resolve=>result.canvas.toBlob(resolve,'image/png'));if(!blob)throw Error('图片生成失败');
+     const file={name:entry.name,bytes:new Uint8Array(await blob.arrayBuffer())};
+     if(native){const receipt=await native.append(file);if(!receipt.ok||!receipt.files?.length)throw Error(receipt.error||'未收到图片保存回执');saved.exported.set(entry.name,receipt.files.at(-1));}
+     else files.push(file);
+    }catch(error){failures.push({name:entry.name,error:error.message});}
+   }
+   const success=native?[...saved.exported.values()]:files.map(file=>file.name);
+   const summary={createdAt:new Date().toISOString(),expected:entries.length,success,failures};
+   const manifest={name:'导出结果.json',bytes:new TextEncoder().encode(JSON.stringify(summary,null,2))};
+   if(native){
+    const receipt=await native.append(manifest);if(!receipt.ok)failures.push({name:manifest.name,error:receipt.error||'未收到导出明细回执'});
+   }else{
+    files.push(manifest);download(makeZip(files),'库存替换配置图_'+Date.now()+'.zip');
+   }
+   updateHistory(saved,{directory:saved.directory||'',images:success.length});
+   message('修改已保存，导出 '+success.length+'/'+entries.length+' 张图片。'+(failures.length?'可查看导出明细并重试。':''));
+   if(failures.length)throw Error(failures.length+' 项导出失败：'+failures[0].error);
+   return true;
+  }finally{await native?.finish();}
  }
-// 保存回执和导出分别记录。出图失败只重试导出，避免再次提交替换。
+ // 保存回执和导出分别记录。重复读取回执或重试图片不生成新的任务记录。
+ function updateHistory(saved,fields){
+  try{
+   if(!saved.recorded){history.save(saved.record);saved.recorded=true;}
+   if(fields)history.update(saved.record.id,fields);
+   drawHistory();
+  }catch(error){api.toast?.('配置已保存，任务记录无法写入本机：'+error.message);}
+ }
  async function finishSaved(saved){
+  updateHistory(saved);
   await api.load(single?product?.id:null);
   showSnapshot();
-  if(saved.layouts.length){await exportImages(saved);}
-  else message(`已保存 ${saved.count} 套配置的展示配件、实际配件与逐项升级说明修改。`);
+  if(saved.layouts.length)return exportImages(saved);
+  message('已保存 '+saved.count+' 套配置。');return true;
  }
  async function apply(){
   if(busy||!plan)return;
   const approved=plan;
   const saved={count:plan.changes.length,productIds:plan.productIds,changedIds:plan.changes.map(c=>c.id),
-   exportScope:$('#stock-export-scope').value,layouts:layouts(),skuMode:$('#stock-sku-mode').value};
+   exportScope:$('#stock-export-scope').value,layouts:layouts(),skuMode:$('#stock-sku-mode').value,record:stockHistoryRecord(approved,shop),exported:new Map()};
   lock(true);clearRetry();
   try{
    validateStockReplacement(approved,getConfigs(),getCosts(),getCatalog());
    await api.apply(approved);invalidate();retry=saved;
-   await finishSaved(saved);clearRetry();
+   if(await finishSaved(saved))clearRetry();else{$('#stock-retry').textContent='重试导出';$('#stock-retry').hidden=false;}
   }catch(error){
    if(error.retryStockSave){
     invalidate();retry={...saved,save:error.retryStockSave};message('保存待确认：'+error.message);$('#stock-retry').textContent='重试原保存并导出';
@@ -128,12 +223,12 @@ export function openInventoryCheck(api){
   try{
    // 原保存确认后移除保存回调，后续导图失败只重试出图。
    if(retry.save){await retry.save();delete retry.save;}
-   await finishSaved(retry);clearRetry();
+   if(await finishSaved(retry))clearRetry();
   }catch(error){
    message((retry.save?'保存待确认：':'修改已保存，刷新或导出未完成：')+error.message);
    if(!retry.save)$('#stock-retry').textContent='重试刷新与导出';
   }finally{lock(false);}
  };
  scan();
- return {busy:()=>busy,dispose:()=>{root.replaceChildren();}};
+ return {busy:()=>busy,dispose:()=>{void releaseFolder().catch(()=>{});root.replaceChildren();}};
 }

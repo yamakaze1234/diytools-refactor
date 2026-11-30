@@ -114,6 +114,7 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    if(!['start','status','history','reset'].includes(action))throw new NasApiError('INVALID_ACTION');
    return (await request('operations/workspace/profit/'+action,{shop_id:shopId},'POST',body)).data;
   },
+  async sourceReferenceSnapshot(){return (await request('operations/workspace-source-refs',{shop_id:shopId})).data;},
   async sourceUsage(sources,goods){return (await request('operations/workspace/source-usage',{shop_id:shopId},'POST',{sources,goods})).data;},
   async priceHistory(action,body){
    if(!['list','detail','day','handle'].includes(action))throw new NasApiError('INVALID_ACTION');

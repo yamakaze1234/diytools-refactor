@@ -1153,10 +1153,10 @@ fn validate(method: &str, params: &Value) -> Result<()> {
                     text(target, "configId")?;
                     let expected = &target["expected"];
                     let changes = &target["changes"];
-                    fields(expected, &["spu", "shortName", "price", "skuId"], &["spu", "shortName"])?;
+                    fields(expected, &["spu", "shortName", "price", "skuId", "overviewFeeRate"], &["spu", "shortName"])?;
                     text(expected, "spu")?;
                     text(expected, "shortName")?;
-                    fields(changes, &["price", "skuId"], &[])?;
+                    fields(changes, &["price", "skuId", "overviewFeeRate"], &[])?;
                     if changes.as_object().unwrap().is_empty() || targets.len() > 64 {
                         return Err(error("INVALID_PARAMS", "变更不能为空，每批最多 64 个配置"));
                     }
@@ -1174,6 +1174,9 @@ fn validate(method: &str, params: &Value) -> Result<()> {
                         if !value.as_str().is_some_and(|v| !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_digit())) {
                             return Err(error("INVALID_PARAMS", "SKU 必须是 1 至 64 位数字字符串"));
                         }
+                    }
+                    if changes.get("overviewFeeRate").is_some_and(|value| !crate::workbench_store::valid_overview_fee_rate(value)) {
+                        return Err(error("INVALID_PARAMS", "运营费率须为 0–30 的数值，最多四位小数"));
                     }
                     continue;
                 }

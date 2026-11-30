@@ -274,3 +274,16 @@ html.dark #source-sheet-page :is(.ss-override-card strong,.ss-override-tag) {
 .ss-store-price { padding:0 10px;height:31px;justify-content:space-between;border:1px solid var(--wb-rule);border-radius:2px;background:var(--wb-control);color:var(--wb-ink);font-size:12px; }
 .ss-drawer[data-kind=addons] > footer { padding:10px 16px;gap:8px; }
 @media(max-width:600px){.ss-store-fields{grid-template-columns:minmax(0,1fr);} .ss-addon-title{gap:4px;flex-wrap:wrap;}}
+/* 人工核算价用固定勾选列和等宽价格列，缺价行仍保留 ERP 对比。 */
+.ss-manual-tools { display:flex; flex-wrap:wrap; align-items:center; gap:7px; padding:7px 9px; border:1px solid var(--ss-line); background:var(--ss-panel); }
+.ss-manual-tools [data-manual-count] { white-space:nowrap; }
+.ss-manual-tools [data-manual-workbook] { color:var(--ss-muted); overflow-wrap:anywhere; }
+.ss-nav [data-filter=manual-tax][data-has-count] small { color:var(--ss-draft); font-weight:750; opacity:1; }
+.ss-grid table[data-view=manual-tax] { min-width:650px; --ss-tax-width:92px; }
+.ss-grid table[data-view=manual-tax] .ss-col-0 { width:clamp(160px,26%,254px); }
+.ss-grid table[data-view=manual-tax] td > small { display:block; color:var(--ss-muted); margin-top:3px; }
+.ss-manual-pick { display:flex; gap:4px; align-items:center; }
+.ss-manual-marker { display:inline-block; margin-left:5px; color:var(--ss-high-ink); font-size:11px; }
+.ss-manual-preview { max-height:44vh; overflow:auto; }
+.ss-manual-preview table { width:100%; }
+.ss-manual-preview td,.ss-manual-preview th { text-align:left; padding:5px 7px; }

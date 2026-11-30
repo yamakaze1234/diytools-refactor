@@ -1,5 +1,6 @@
 /** 全屏输出源维护与通用弹窗分离。编辑草稿、子弹窗和批量回执都属于当前工作表会话。 */
 import {shopById} from './shops.js';
+import {sameTaxCents} from './pricing.js';
 import {isSpecialComponent} from './special-components.js';
 import {mountAddPart} from './source-sheet-add.js';
 import {mountDeletedSources} from './source-deleted-ui.js';
@@ -47,6 +48,13 @@ const storeFields=(row,id)=>row.differences.find(diff=>diff.scope===id)?.fields?
 const restorableFields=(row,id)=>new Set(sourceSheetRestorePlan(row).targets.filter(target=>target.scope===id).map(target=>target.field));
 const taxLabel=value=>value==null?'待填':'¥'+value;
 const signedMoney=cents=>(cents<0?'-':'+')+money(Math.abs(cents)).replace(/\.00$/,'');
+const validManualPrice=value=>Number.isFinite(value)&&value>=0;
+const manualMoney=value=>validManualPrice(value)?money(Math.round(value*100)):'—';
+const manualDifference=(left,right)=>{
+ if(!validManualPrice(left)||!validManualPrice(right))return '';
+ const diff=Math.round(left*100)-Math.round(right*100);
+ return diff?(diff>0?'高于 ':'低于 ')+signedMoney(diff):'持平 ¥0';
+};
 const priceOptions=[['all','全部'],['high','高于ERP'],['low','低于ERP']];
 const restoreLabel=plan=>plan.targets.length&&plan.blocked.length?'恢复可用共用值':'全部恢复共用';
 
@@ -56,13 +64,15 @@ export function openSourceSheet(root,api){
  previous?.dispose();
  const controller=new AbortController(),events={signal:controller.signal};
  const workspace=root.closest('.workspace'),shop=api.shopId(),shopIds=api.shopIds;
- const scope=api.sharedSources?.defaultScope??(shopIds.length>1?'shared':shop);
+ const scope=shopIds.length===1?shop:api.sharedSources?.defaultScope??'shared';
  const drawerScopes=api.sharedSources?.scopes??(scope==='shared'?['shared',...shopIds]:shopIds);
  const pending=new Map(),created=new Map(),collapsed=new Set();
  let base=new Map(),views=new Map(),category='全部配件',filter='active',priceFilter='all',query='',mode='common';
  let display=[],cursor=0,groupAt='',marked='',busy=false,disposed=false,drawer=null,sideScopes=new Map(),editing=null;
  let comboTimer=0,comboSerial=0,comboItems=[],comboIndex=-1,comboActive=false;
  let deletedCount=0;
+ const manual={prices:new Map(),selected:new Set(),source:null,refs:null,busy:false,error:'',serial:0,key:null,timer:0};
+ const inManual=()=>filter==='manual-tax';
  const automatic=api.automatic??new SourceChangeSession(shop);
  let sync=null;
  const adoptOnly=!!api.adoptErp&&!api.sharedSources?.canCreate;
@@ -87,6 +97,13 @@ export function openSourceSheet(root,api){
     <div class="ss-price-filter" role="group" aria-label="核算价对比"><span>核算价对比</span>
      ${priceOptions.map(([id,label])=>action('price-filter',`${label} (<small>0</small>)`,`data-price-filter="${id}"`)).join('')}</div>
     <div class="ss-segments" role="group" aria-label="表格视图">${action('common','共用精简','aria-pressed="true"')}${action('stores','三店并排','aria-pressed="false"')}</div>
+   </div>
+   <div class="ss-manual-tools" data-sheet-manual hidden>
+    ${action('manual-all','全选可恢复项')}${action('manual-clear','取消全选')}<strong data-manual-count>已选 0 项</strong>
+    ${action('manual-read','重新读取成本表')}
+    ${action('manual-restore','一键恢复为成本表核算价','class="primary" disabled')}
+    ${api.prepareManualTaxRestore&&api.manualRestoreShared?'<label>恢复范围 <select data-manual-scope><option value="shared">三店共用视角</option><option value="shop">仅本店</option></select></label>':''}
+    <span data-manual-workbook role="status"></span>
    </div>
    <div class="ss-grid" data-sheet-grid tabindex="0" aria-label="输出源数据表">
     <table><colgroup></colgroup><thead></thead><tbody></tbody></table>
@@ -128,7 +145,7 @@ export function openSourceSheet(root,api){
   const rows=api.getAllRows();
   deletedCount=rows.filter(row=>row.deletedAt!=null&&(api.nas||row.shopId===shop)).length;
   base=new Map(buildSourceSheet({rows,entries:api.sharedSources?.entries?.()??[],costs:api.getCosts(),
-   configs:(api.getSheetConfigs??api.getConfigs)(),shop,shops:shopIds}).map(item=>[item.id,item]));
+   configs:(api.getSheetConfigs??api.getConfigs)(),shop,shops:shopIds,nas:api.nas===true}).map(item=>[item.id,item]));
   views=new Map([...base,...created].map(([id,item])=>[id,project(item,pending.get(id))]));
  }
  function panelDirty(panel){try{return panel.dirty();}catch{return true;}}
@@ -146,6 +163,7 @@ export function openSourceSheet(root,api){
   resume.hidden=!drawerPending||!drawerHost.hidden;
   resume.title=drawerPending?drawer.label:'';
   for(const name of ['save','discard'])$('[data-sheet-action="'+name+'"]').disabled=busy||!count;
+  updateManualToolbar();
  }
  function setDraft(item,next){
   if(next)pending.set(item.id,next);else pending.delete(item.id);
@@ -275,6 +293,39 @@ export function openSourceSheet(root,api){
   return `<div class="ss-override-row">${card}${action('restore-store','恢复共用',
    `data-scope="${id}"${canRestore&&editable(row)?'':' disabled'} title="${esc(blocked.length?restoreHint(blocked):'恢复本店可用的共用设置')}"`)}</div>`;
  }
+ function manualSelectable(row){
+  return api.canManage!==false&&!!api.prepareManualTaxRestore&&!manual.busy&&validManualPrice(manual.prices.get(row.base.goodsId));
+ }
+ function updateManualToolbar(){
+  $('[data-sheet-manual]').hidden=!inManual();
+  if(!inManual())return;
+  const count=manual.selected.size;
+  $('[data-manual-count]').textContent='已选 '+count+' 项';
+  $('[data-sheet-action="manual-all"]').disabled=busy||!display.some(manualSelectable);
+  $('[data-sheet-action="manual-clear"]').disabled=busy||manual.selected.size===0;
+  $('[data-sheet-action="manual-read"]').disabled=busy||manual.busy||!api.readManualTax;
+  $('[data-sheet-action="manual-restore"]').disabled=busy||manual.busy||!count||!api.prepareManualTaxRestore;
+  const file=manual.source;
+  $('[data-manual-workbook]').textContent=!api.readManualTax?'请在桌面端读取成本表后恢复':
+   manual.busy?'正在读取成本表…':manual.error||(!display.length?'当前无人工核算价':
+    file?file.name+' · '+(file.modified==null?'修改时间未知':new Date(file.modified).toLocaleString('zh-CN')):'成本表已读取');
+ }
+ function manualRow(row,identity,isMarked){
+  const goods=row.base.goodsId,tax=manual.prices.get(goods),erp=row.erp==null?null:row.erp/100,previous=row.manualValue;
+  const storeTax=row.entry.stores[shop]?.some(alias=>Object.hasOwn(alias.fields??{},'tax')||Array.isArray(alias.legacy)&&alias.legacy.includes('tax'));
+  const marker=(row.cost?.globalTax||!api.nas&&row.base.globalTax)?'[全局]':storeTax?'[单店独享]':'';
+  const refs=manual.refs?manual.refs.get(goods)??0:row.manualReferences;
+  const compare=(left,right,label)=>{const delta=manualDifference(left,right);return delta?'<small>'+label+esc(delta)+'</small>':'';};
+  const workbook=manual.busy?'读取中…':validManualPrice(tax)?manualMoney(tax):
+   !api.readManualTax||manual.error?'未读取成本表':'成本表无有效价';
+  return '<tr data-sheet-row="'+esc(row.id)+'" tabindex="-1" class="'+(isMarked?'is-marked':'')+'">'+identity+
+   '<td><label class="ss-manual-pick"><input type="checkbox" data-manual-pick aria-label="勾选 '+esc(row.erpName)+'"'+
+    (manual.selected.has(row.id)&&manualSelectable(row)?' checked':'')+(manualSelectable(row)?'':' disabled')+'> 恢复</label></td>'+
+   '<td><strong>'+manualMoney(previous)+'</strong>'+ (marker?'<span class="ss-manual-marker">'+marker+'</span>':'')+
+    '<small>本店引用 '+refs+' 套配置</small></td>'+
+   '<td><strong>'+esc(workbook)+'</strong>'+(sameTaxCents(tax,previous)?'<small>已与成本表持平</small>':compare(tax,previous,'与人工价相比 '))+ '</td>'+
+   '<td><strong>'+money(row.erp)+'</strong>'+compare(previous,erp,'人工价 ')+compare(tax,erp,'成本表价 ')+ '</td></tr>';
+ }
  function rowHtml(row){
   const special=isSpecialComponent(row.base),isMarked=row.id===marked;
   const stock=stockText(row);
@@ -282,6 +333,7 @@ export function openSourceSheet(root,api){
    <small>${special?'特殊配件':esc(row.base.goodsId)} · ${esc(row.category)} · 引用 ${row.references} 套</small>
    <small>${special?'成本固定为 0':`ERP ${money(row.erp)} · <span class="${/缺货|停售|停产/.test(stock)?'ss-stock-alert':''}">${esc(stock)}</span>`}</small>
    <span class="ss-draft-flag">${row.draft?.created?'新增 · 待保存':'待保存'}</span></div></td>`;
+  if(inManual())return manualRow(row,identity,isMarked);
   const {status,diffCents}=row.taxCompare;
   const delta=diffCents?(diffCents>0?'↑ 高于 ':'↓ 低于 ')+`<span>${signedMoney(diffCents)}</span>`:status==='equal'?'= 持平':'';
   const tax=`<td class="ss-tax is-${status}"><input type="text" inputmode="decimal" data-sheet-field="tax" data-scope="${scope}" aria-label="核算价" value="${esc(special?0:row.common.tax)}" placeholder="待填"${special||!editable(row)?' readonly':''}>${delta?`<small class="ss-tax-delta">${delta}</small>`:''}</td>`;
@@ -298,7 +350,7 @@ export function openSourceSheet(root,api){
    ${mode==='stores'?restoreControls:''}
    ${action('reset-row','↺ 还原此行','class="ss-reset-row"')}</td></tr>`;
  }
- const columnCount=()=>mode==='common'?6:3+shopIds.length;
+ const columnCount=()=>inManual()?5:mode==='common'?6:3+shopIds.length;
  const groupSelector=name=>`[data-sheet-group="${CSS.escape(name)}"]`;
  const rowHidden=row=>category==='全部配件'&&collapsed.has(row.category);
  const emptyRow=()=>`<tr><td colspan="${columnCount()}" class="ss-empty">没有匹配的输出源</td></tr>`;
@@ -402,18 +454,20 @@ export function openSourceSheet(root,api){
   nav();
   const inDeleted=filter==='deleted';
   $('.ss-tools').hidden=grid.hidden=inDeleted;deletedHost.hidden=!inDeleted;
+  $('.ss-segments').hidden=inManual();
   if(inDeleted){display=[];cursor=0;deleted.show(category);updateStatus();return;}
   deleted.hide();
   display=[...views.values()].filter(row=>sourceSheetMatches(row,{category,filter,priceFilter,query}))
    .sort((a,b)=>groups.get(a.category)-groups.get(b.category)||Number(!!b.draft?.created)-Number(!!a.draft?.created));
   const before=reset?0:cursor;
   const target=before&&display.length>chunk?before:chunk;
-  const names=mode==='common'?['ERP 配件','核算价',scope==='shared'?'共用展示名称':'本店展示名称',scope==='shared'?'共用升级项':'本店升级项','三店差异覆盖','基础信息']:
+  scheduleManualRead();
+  const names=inManual()?['ERP 配件','勾选恢复','人工核算价','成本表核算价','ERP 价格']:mode==='common'?['ERP 配件','核算价',scope==='shared'?'共用展示名称':'本店展示名称',scope==='shared'?'共用升级项':'本店升级项','三店差异覆盖','基础信息']:
    ['ERP 配件','核算价',...shopIds.map(scopeName),'基础信息'];
-  table.dataset.view=mode;
+  table.dataset.view=inManual()?'manual-tax':mode;
   table.querySelector('colgroup').innerHTML=names.map((_,index)=>`<col class="ss-col-${index}">`).join('');
   table.tHead.innerHTML=`<tr>${names.map((name,index)=>{
-   const store=mode==='stores'&&index>=2?shopIds[index-2]:null;
+   const store=!inManual()&&mode==='stores'&&index>=2?shopIds[index-2]:null;
    const label=store?`<span class="ss-store-title" data-shop="${esc(store)}">${esc(name)} <small data-store-count="${esc(store)}"></small></span>`:esc(name);
    return `<th scope="col"${index?'':' class="ss-frozen"'}>${label}</th>`;
   }).join('')}</tr>`;
@@ -424,6 +478,80 @@ export function openSourceSheet(root,api){
   $('[data-sheet-more]').hidden=cursor>=display.length;
   if(reset)grid.scrollTop=0;
   updateStatus();
+ }
+ // 选择或搜索改变时，旧读取结果和勾选不能用于新范围。
+ function scheduleManualRead(force=false){
+  if(!inManual())return;
+  const ids=[...new Set(display.map(row=>row.base.goodsId))].sort(),key=ids.join(',');
+  if(!force&&manual.key===key)return;
+  manual.key=key;
+  manual.prices.clear();manual.selected.clear();manual.source=null;manual.error='';
+  const serial=++manual.serial;
+  clearTimeout(manual.timer);
+  manual.busy=!!api.readManualTax&&ids.length>0;
+  if(!ids.length)return;
+  manual.timer=setTimeout(async()=>{
+   const latest=()=>!disposed&&serial===manual.serial&&inManual();
+   if(api.readTaxReferences&&!manual.refs){
+    api.readTaxReferences().then(result=>{
+     if(!latest()||!Array.isArray(result?.references))return;
+     const counters=new Map();
+     for(const parts of result.references){
+      if(!Array.isArray(parts))continue;
+      for(const goods of new Set(parts.map(part=>part?.[0]).filter(Boolean)))
+       counters.set(goods,(counters.get(goods)??0)+1);
+     }
+     manual.refs=counters;refreshTable();
+    }).catch(()=>{});
+   }
+   if(!api.readManualTax)return;
+   try{
+    const {prices,source}=await api.readManualTax(ids);
+    if(latest()){manual.prices=prices;manual.source=source;}
+   }catch(error){if(latest())manual.error='成本表读取失败 · '+(error.message||String(error))+'。请在桌面端读取成本表后恢复。';}
+   finally{if(latest()){manual.busy=false;refreshTable();}}
+  },120);
+ }
+ async function confirmManualRestore(){
+  if(hasPending()){message('请先保存或放弃待保存修改');return;}
+  const selected=display.filter(row=>manual.selected.has(row.id)&&manualSelectable(row)).map(row=>({
+   goodsId:row.base.goodsId,name:splitErpName(row.erpName).main||row.common.name,
+   before:row.manualValue,tax:manual.prices.get(row.base.goodsId)}));
+  if(!selected.length)return;
+  const serial=manual.serial;
+  busy=true;updateStatus();
+  try{
+   const restoreScope=$('[data-manual-scope]')?.value==='shop'?shop:scope;
+   const plan=await api.prepareManualTaxRestore(selected,restoreScope);
+   if(disposed||serial!==manual.serial||!inManual())return;
+   api.openDialog('确认恢复成本表核算价',`<p><strong>${esc(plan.scopeLabel)}</strong> · ${selected.length} 项配件</p>
+    <p>确认后取消手动保护，清除全局改价标记，下次同步时自动跟随成本表。</p>
+    <div class="ss-manual-preview"><table><thead><tr><th>店铺</th><th>配件 / 货号</th><th>原人工价 → 成本表价</th></tr></thead><tbody>
+    ${plan.impacts.map(row=>'<tr><td>'+esc(row.shopLabel)+'</td><td>'+esc(row.name)+' · '+esc(row.goodsId)+'</td><td>'+manualMoney(row.before)+' → '+manualMoney(row.tax)+'</td></tr>').join('')}
+    </tbody></table></div><p data-manual-result role="status"></p><div class="actions">
+    <button id="ss-manual-cancel" type="button">取消</button><button id="ss-manual-confirm" class="primary" type="button">确认恢复</button></div>`);
+   const cancel=document.querySelector('#ss-manual-cancel'),confirm=document.querySelector('#ss-manual-confirm');
+   cancel.onclick=()=>api.closeDialog();
+   confirm.onclick=async()=>{
+    const result=document.querySelector('[data-manual-result]');
+    if(disposed||serial!==manual.serial||!inManual()||hasPending()){
+     result.textContent='工作表已变化，请关闭后重新确认。';return;
+    }
+    busy=true;confirm.disabled=cancel.disabled=true;updateStatus();
+    try{await plan.execute();}
+    catch(error){
+     if(result.isConnected){result.textContent=api.errorText?.(error)??error.message;cancel.disabled=false;}
+     else message(api.errorText?.(error)??error.message);
+     busy=false;updateStatus();return;
+    }
+    busy=false;manual.selected.clear();manual.refs=null;
+    if(result.isConnected)api.closeDialog();
+    try{await refreshSaved();}
+    catch(error){readRows();refreshTable();message('恢复已保存，目录读取失败 · '+error.message);}
+    api.toast?.('已恢复 '+selected.length+' 项成本表核算价');
+   };
+  }catch(error){message(api.errorText?.(error)??error.message);}
+  finally{busy=false;updateStatus();}
  }
  function locate(id,{focusName=false}={}){
   const row=views.get(id)??[...views.values()].find(item=>item.aliases.some(alias=>alias.sourceId===id)||item.base.goodsId===id);
@@ -938,7 +1066,7 @@ const row=views.get(item.id),addons=panel==='addons';
  }
  function dispose(){
   if(disposed)return;
-  disposed=true;deleted.hide();closeCombo();controller.abort();observer.disconnect();sync?.dispose();clearDrawer();root.replaceChildren();
+  disposed=true;clearTimeout(manual.timer);deleted.hide();closeCombo();controller.abort();observer.disconnect();sync?.dispose();clearDrawer();root.replaceChildren();
   workspace.classList.remove('source-sheet-active');root.hidden=true;
   if(globalThis.workbenchSourceEditor===editor)delete globalThis.workbenchSourceEditor;
   api.onClose?.();
@@ -966,6 +1094,11 @@ const row=views.get(item.id),addons=panel==='addons';
   else if(event.target.matches('[data-sheet-field]')){previewRestore(event.target);updateStatus();}
  },events);
  root.addEventListener('change',event=>{
+  if(event.target.matches('[data-manual-pick]')){
+   const id=event.target.closest('[data-sheet-row]')?.dataset.sheetRow,row=views.get(id);
+   if(row&&manualSelectable(row))event.target.checked?manual.selected.add(id):manual.selected.delete(id);
+   updateManualToolbar();return;
+  }
   if(event.target.id!=='source-sheet-shop')return;
   const id=event.target.value;
   if(id===shop)return;
@@ -1016,7 +1149,20 @@ const row=views.get(item.id),addons=panel==='addons';
    case 'back':leave();break;
    case 'category':category=button.dataset.category;refreshTable(true);break;
    case 'price-filter':priceFilter=button.dataset.priceFilter;refreshTable(true);break;
-   case 'filter':filter=button.dataset.filter;if(filter==='deleted')category='全部配件';refreshTable(true);break;
+   case 'filter':
+    if(filter!==button.dataset.filter&&(inManual()||button.dataset.filter==='manual-tax')){
+     manual.key=null;manual.selected.clear();clearTimeout(manual.timer);manual.serial++;
+    }
+    filter=button.dataset.filter;
+    if(filter==='deleted')category='全部配件';
+    if(inManual())priceFilter='all';
+    refreshTable(true);break;
+   case 'manual-all':
+    for(const row of display)if(manualSelectable(row))manual.selected.add(row.id);
+    refreshTable();break;
+   case 'manual-clear':manual.selected.clear();refreshTable();break;
+   case 'manual-read':scheduleManualRead(true);refreshTable();break;
+   case 'manual-restore':void confirmManualRestore();break;
    case 'toggle-group':{const key=button.dataset.category;collapsed.has(key)?collapsed.delete(key):collapsed.add(key);refreshTable();break;}
    case 'common':case 'stores':mode=name;root.querySelectorAll('.ss-segments button').forEach(control=>control.setAttribute('aria-pressed',String(control===button)));refreshTable(true);break;
    case 'name-scope':{

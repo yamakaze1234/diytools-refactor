@@ -1,6 +1,16 @@
 //! 店内目录、实际 BOM、权限联动和 033/034 兼容性均用合成数据核验。
 use super::*;
 
+#[test]
+fn nas_config_projection_preserves_explicit_fee_rate() {
+    for detail in [false, true] {
+        assert!(nas_config(&json!({"id":"missing"}), detail).get("overviewFeeRate").is_none());
+        for rate in [json!(0),json!(2.1234),json!(30)] {
+            assert_eq!(nas_config(&json!({"id":"saved","overviewFeeRate":rate}), detail)["overviewFeeRate"],rate);
+        }
+    }
+}
+
 struct Fixture {
     catalog: Value,
     shared: Value,

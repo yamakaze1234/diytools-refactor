@@ -100,8 +100,35 @@ fn normalize(rows: &Value) -> Result<Vec<Value>> {
         .map(|(id, tax)| json!({"goods_id":id,"tax":tax}))
         .collect())
 }
+// 本机成本和历史来源上存在手改标记时，预览与提交使用同一组货号。
+fn protected_tax(metadata: &Value) -> HashMap<&str, &Value> {
+    let mut result=HashMap::new();
+    for key in ["costSource","sourceCatalog"] {
+        for row in metadata[key].as_array().into_iter().flatten() {
+            if !row["deletedAt"].is_null() || row["specialComponent"]==true { continue; }
+            let Some(id)=row["goodsId"].as_str() else { continue; };
+            let global=&row["globalTax"];
+            if row["manualTax"]==true || row["nasManualTax"]==true ||
+                global.get("base").is_some() && global.get("value")==row.get("tax") {
+                result.entry(id).or_insert(&row["tax"]);
+            }
+        }
+    }
+    result
+}
+// 预览和应用回执从同一份成本表生成手动保护明细。
+fn protected_rows(rows: &[Value], protected: &HashMap<&str, &Value>) -> Vec<Value> {
+    rows.iter()
+        .filter_map(|row| {
+            let id = row["goods_id"].as_str()?;
+            let before = protected.get(id)?;
+            Some(json!({"shop":"本机共用","goodsId":id,"before":before,"after":row["tax"]}))
+        })
+        .collect()
+}
 fn plan(before: &Value, rows: &[Value]) -> Result<(Value, Value)> {
     let mut after = before.clone();
+    let protected=protected_tax(before);
     let at = now();
     let prices: HashMap<_, _> = rows
         .iter()
@@ -115,6 +142,7 @@ fn plan(before: &Value, rows: &[Value]) -> Result<(Value, Value)> {
         let Some(id) = r["goodsId"].as_str().map(str::to_owned) else {
             return false;
         };
+        if protected.contains_key(id.as_str()) { return false; }
         let Some(price) = prices.get(id.as_str()) else {
             return false;
         };
@@ -184,7 +212,8 @@ fn plan(before: &Value, rows: &[Value]) -> Result<(Value, Value)> {
         .collect();
     let mut added = 0usize;
     for r in rows {
-        if !existing.contains(r["goods_id"].as_str().unwrap()) {
+        let id=r["goods_id"].as_str().unwrap();
+        if !protected.contains_key(id) && !existing.contains(id) {
             added += 1;
             after["costSource"]
                 .as_array_mut()
@@ -195,15 +224,17 @@ fn plan(before: &Value, rows: &[Value]) -> Result<(Value, Value)> {
     after["costSync"]["updatedAt"] = at.into();
     Ok((
         after,
-        json!({"total":rows.len(),"added":added,"matched":matched,"changed":changed,"examples":examples,"configIds":ids}),
+        json!({"total":rows.len(),"added":added,"matched":matched,"changed":changed,"examples":examples,"configIds":ids,"protectedRows":protected_rows(rows,&protected)}),
     ))
 }
 // 逐套读取配置并只计算差异摘要；预览不构造完整修改后副本。
 fn summarize(c:&Connection, metadata:&Value, rows:&[Value])->Result<Value> {
+    let protected=protected_tax(metadata);
     let prices:HashMap<_,_>=rows.iter().map(|r|(r["goods_id"].as_str().unwrap(),r["tax"].clone())).collect();
     let mut matched=0usize;let mut changed=0usize;let mut examples=Vec::new();let mut ids=Vec::new();
     let mut inspect=|r:&Value,config:bool| {
         let Some(id)=r["goodsId"].as_str() else{return false;};
+        if protected.contains_key(id){return false;}
         let Some(price)=prices.get(id) else{return false;};
         if r["specialComponent"].is_object()||r["specialComponent"]==true{return false;}
         matched+=1;
@@ -221,8 +252,8 @@ fn summarize(c:&Connection, metadata:&Value, rows:&[Value])->Result<Value> {
         if hit{ids.push(config["id"].clone());}
     }
     let existing:HashSet<_>=metadata["costSource"].as_array().into_iter().flatten().filter_map(|r|r["goodsId"].as_str()).collect();
-    let added=rows.iter().filter(|r|!existing.contains(r["goods_id"].as_str().unwrap())).count();
-    Ok(json!({"total":rows.len(),"added":added,"matched":matched,"changed":changed,"examples":examples,"configIds":ids}))
+    let added=prices.keys().filter(|id|!existing.contains(*id)&&!protected.contains_key(*id)).count();
+    Ok(json!({"total":rows.len(),"added":added,"matched":matched,"changed":changed,"examples":examples,"configIds":ids,"protectedRows":protected_rows(rows,&protected)}))
 }
 pub fn preview(store: &WorkbenchStore, rows: Value, expected: &Value) -> Result<Value> {
     validate(expected)?;
@@ -339,6 +370,20 @@ mod tests {
         json!([{"goods_id":"1","tax":450},{"goods_id":"3","tax":0}])
     }
     #[test]
+    fn local_manual_tax_protection_survives_table_sync() {
+        let mut old=source();
+        old["costSource"][0]["manualTax"]=json!(true);
+        let prices=normalize(&prices()).unwrap();
+        let (protected,summary)=plan(&old,&prices).unwrap();
+        assert_eq!(protected["configs"],old["configs"]);
+        assert_eq!(protected["sourceCatalog"],old["sourceCatalog"]);
+        assert_eq!(protected["costSource"][0],old["costSource"][0]);
+        assert_eq!(summary["matched"],0);
+        old["costSource"][0].as_object_mut().unwrap().remove("manualTax");
+        let (restored,_)=plan(&old,&prices).unwrap();
+        assert_eq!(restored["costSource"][0]["tax"],450);
+    }
+    #[test]
     fn preserves_override_erp_unmatched_deleted_and_special() {
         let old = source();
         let (new, summary) = plan(&old, &normalize(&prices()).unwrap()).unwrap();
@@ -369,6 +414,11 @@ mod tests {
     fn streaming_preview_matches_full_plan_and_settings_never_rewrites_configs() {
         let store=fixture();let c=db(&store.path).unwrap();let original=state(&c).unwrap();
         let rows=normalize(&prices()).unwrap();assert_eq!(summarize(&c,&original,&rows).unwrap(),plan(&original,&rows).unwrap().1);
+        let mut protected = original.clone();
+        protected["costSource"][0]["manualTax"] = json!(true);
+        let preview = summarize(&c, &protected, &rows).unwrap();
+        assert_eq!(preview, plan(&protected, &rows).unwrap().1);
+        assert_eq!(preview["protectedRows"], json!([{"shop":"本机共用","goodsId":"1","before":400,"after":450}]));
         let seq:i64=c.query_row("SELECT max(sequence) FROM workbench_history",[],|r|r.get(0)).unwrap();
         c.execute_batch("CREATE TRIGGER deny_config_update BEFORE UPDATE ON workbench_configs BEGIN SELECT RAISE(ABORT,'no config writes'); END; CREATE TRIGGER deny_config_delete BEFORE DELETE ON workbench_configs BEGIN SELECT RAISE(ABORT,'no config writes'); END; CREATE TRIGGER deny_config_insert BEFORE INSERT ON workbench_configs BEGIN SELECT RAISE(ABORT,'no config writes'); END;").unwrap();
         save_settings(&store,&original["costSync"]).unwrap();assert_eq!(state(&c).unwrap(),original);

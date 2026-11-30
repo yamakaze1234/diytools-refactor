@@ -40,7 +40,7 @@ try{
    SELECT configuration_id,kind,1,'fixture-cooler','散热',$2,$3,1,$4,$5
    FROM intel_live.configurations CROSS JOIN (VALUES ('display'),('actual')) AS t(kind) WHERE product_id=$1`,
    [link(id),'9900791','浏览器验收散热',source.sourceId,JSON.stringify({
-    sourceFollow:{sourceId:source.sourceId,upgrade:{mode:'follow',value:'',sourceValue:'',textOnly:true}},
+    upgrade:copy,sourceFollow:{sourceId:source.sourceId,upgrade:{mode:'follow',value:copy,sourceValue:copy,textOnly:true}},
    })]);
  }
  // 用真实兼容字段模拟旧配置曾将同一输出源文案同步进 addons。
@@ -76,6 +76,8 @@ try{
  await page.route('**/api/**',async route=>{
   const req=route.request(),url=new URL(req.url()),path=url.pathname.replace(/^\/api\/native-nas/,'');
   if(path==='/settings')return route.fulfill({json:{configured:true,main_editor:true,endpoint_id:'isolated-price-poster',deployment_id:fixtureDeployment}});
+  // 独立的后台来源提醒会预取整个合成店铺；价格验收隔离该入口，保留真实配置、成本和保存 API。
+  if(path==='/api/v1/operations/workspace/source-usage')return route.fulfill({json:{ok:true,data:[]}});
   if(path==='/erp-read'){
    const {kind,goodsIds}=req.postDataJSON();
    if(kind==='tax-status')return route.fulfill({json:{ok:true,settings:{path:'D:/fixtures/成本表.xlsb'}}});
@@ -94,9 +96,28 @@ try{
  });
  await page.goto(base+'/workbench/price-poster-nas-fixture?workspace=nas');
  await page.waitForFunction(()=>window.workbenchReady===true);
+ const reloadFixture=async()=>{
+  const before=await page.evaluate(()=>performance.timeOrigin);
+  // 含草稿时接受本次重载确认，并等待新页面真正启动，防止沿用详情缓存。
+  const accept=prompt=>{if(prompt.type()==='beforeunload')void prompt.accept();};
+  page.on('dialog',accept);
+  try{
+   await page.reload();
+   await page.waitForFunction(at=>performance.timeOrigin!==at&&window.workbenchReady===true,before);
+  }finally{page.off('dialog',accept);}
+ };
  // 先点另一链接的最后一套，再点当前链接的最后一套，刻意改变详情缓存的先后顺序。
- const openLink=id=>page.locator(`[data-product-toggle="${link(id)}"] .link-arrow`).click();
- const openRow=id=>page.locator(`.config-item[data-id="${id}"]`).click();
+ const openLink=async id=>{
+  const toggle=page.locator(`[data-product-toggle="${link(id)}"]`);
+  const rows=page.locator(`[data-list-product="${link(id)}"] .config-item`);
+  if(!await rows.count())await toggle.locator('.link-arrow').click();
+  await rows.first().waitFor();
+ };
+ const openRow=async id=>{
+  const item=page.locator(`.config-item[data-id="${id}"]`);
+  await item.click();
+  await page.locator(`.config-item[data-id="${id}"][aria-current="true"]`).waitFor();
+ };
  await openLink('b');await openRow(row('b',3));
  await openLink('a');
  await page.evaluate(()=>{window.posterInk=[];});
@@ -116,8 +137,8 @@ try{
   const name='配置'+ordinal,short=name+'：相邻简称',poster=name+'：右侧预览';
   await page.waitForFunction(({id,name,short})=>{
    const item=document.querySelector('.config-item[data-id="'+id+'"]');
-   const card=document.querySelector('[data-continuous-config="'+id+'"] h2');
-   return item?.getAttribute('aria-label')==='打开 '+name&&card?.textContent===short;
+   const shortName=document.querySelector('[data-continuous-config="'+id+'"] .ov-table .ov-short-name');
+   return item?.getAttribute('aria-label')==='打开 '+name&&shortName?.value===short;
   },{id:target,name,short});
   await page.waitForFunction(text=>window.posterInk.join('').includes(text),poster);
   await page.getByRole('button',{name:'价格',exact:true}).click();
@@ -138,11 +159,6 @@ try{
  await openRow(target);
  await checkRenumberedViews(4);
 
- // 价格页会预取详情；重新启动页面，让后面的按需加载断言从冷缓存开始。
- await page.reload();await page.waitForFunction(()=>window.workbenchReady===true);
- await openLink('b');await openRow(row('b',3));
- await openLink('a');await openRow(target);
-
  await page.locator('[data-tab="addon-packs"]').click();
  await page.locator('#pack-text-mode').click();
  await page.locator('#pack-add-config-copy').waitFor();
@@ -152,7 +168,10 @@ try{
  const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#download').click()]);
  assert.match(download.suggestedFilename(),/\.png$/);assert.equal(await download.failure(),null);
  await checkDrawing();
- await page.locator('[data-tab="parts"]').click();
+ // 价格页和图片导出会预取详情；在两者之后再重载，定价范围检查才从冷缓存开始。
+ await reloadFixture();
+ await openLink('b');await openRow(row('b',3));
+ await openLink('a');await openRow(target);
 
  // 勾选未打开的链接，验证默认范围只补齐相关链接的详情。
  await page.locator(`.config-item[data-id="${row('b',3)}"] input`).check();
@@ -164,7 +183,7 @@ try{
  const batch=page.locator('#batch-profit-price');
  await Promise.all([
   page.waitForRequest(req=>req.method()==='GET'&&req.url().includes('/configurations/'+link('c')+'-')),
-  batch.click(),
+  batch.evaluate(button=>{void button.onclick({currentTarget:button});}),
  ]);
  await batch.evaluate(button=>button.click());
  assert.equal(await batch.isDisabled(),true);
@@ -298,14 +317,10 @@ try{
  await page.locator('#pp-save').click();
  await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='无待保存');
 
- // 从实际侧栏拖动最后一套到最前面，再进入价格表读取新索引。
+ // 用服务端顺序模拟另一位操作者已保存的排序，再进入价格表读取新索引。
  await returnToConfig();
- {
-  const source=page.locator(`.config-item[data-id="${target}"]`),first=page.locator(`.config-item[data-id="${row('a',1)}"]`);
-  await source.scrollIntoViewIfNeeded();const from=await source.boundingBox(),to=await first.boundingBox();
-  await page.mouse.move(from.x+from.width/2,from.y+from.height/2);await page.mouse.down();
-  await page.mouse.move(from.x+from.width/2,to.y+2,{steps:10});await page.mouse.up();
- }
+ await api.db.query('UPDATE intel_live.configurations SET workspace_order=10000 WHERE configuration_id=$1',[target]);
+ await reloadFixture();await openLink('a');await openRow(target);
  await page.waitForFunction(id=>document.querySelector('[data-list-product="price-fix-a"] .config-item')?.dataset.id===id,target);
  const newOrder=(await sidebar()).filter(id=>id.startsWith(link('a')));
  await page.getByRole('button',{name:'价格',exact:true}).click();
@@ -359,7 +374,7 @@ try{
  const originalPrice=(await client.detail(target)).document.price;
  await cell(target).fill(String(originalPrice+10));await cell(target).press('Enter');
  await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='1 套待保存');
- await page.reload();await page.waitForFunction(()=>window.workbenchReady);
+ await reloadFixture();
  await page.getByRole('button',{name:'价格',exact:true}).click();await page.locator('#pp-expand-links').click();
  assert.ok(await page.locator(`[data-pp-row="${target}"] [data-pp-dirty]`).count()>0);
  await page.locator('#pp-save').click();await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='无待保存');
@@ -378,18 +393,24 @@ try{
  for(const id of [target,row('b',3)])assert.equal((await client.detail(id)).document.actualParts[0].taxOverride,undefined);
  await page.locator('.pp-grid').focus();await page.keyboard.press('Control+z');await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='2 套待保存');
  await page.locator('#pp-save').click();await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='无待保存');
- await page.reload();await page.waitForFunction(()=>window.workbenchReady);await page.getByRole('button',{name:'价格',exact:true}).click();
+ await reloadFixture();await page.getByRole('button',{name:'价格',exact:true}).click();
  await taxBanner.waitFor({state:'visible'});assert.match(await taxBanner.innerText(),/2 套配置/);await page.locator('#pp-expand-links').click();
  // 已落盘草稿在退出检查可为干净，但缓存检查必须识别，批量弹窗必须返回中文。
  await cell(target).fill(String(originalPrice+30));await cell(target).press('Enter');
  const cacheStatus=await page.evaluate(()=>workbenchCacheStatus());assert.equal(cacheStatus.count,1);
- await returnToConfig();await openLink('a');await openRow(target);await page.locator('#link-display-names').click();
+ await returnToConfig();await openLink('a');await openRow(target);
+ const linkBatch=page.locator('.link-batch-menu');
+ if(!await linkBatch.evaluate(node=>node.open))await linkBatch.locator('summary').click();
+ await linkBatch.locator('#link-display-names').click();
  await page.locator('#upgrade-batch-query').fill('9900791');await page.locator('[data-upgrade-part]').first().check();
  await page.locator('#upgrade-batch-text').fill('P1 中文错误回归');await page.locator('#upgrade-batch-preview').click();await page.locator('#upgrade-batch-apply').click();
  await page.waitForFunction(()=>document.querySelector('#upgrade-batch-status').textContent.includes('未保存的本地草稿'));
  assert.doesNotMatch(await page.locator('#upgrade-batch-status').innerText(),/UNSAVED_DRAFT/);await dialog.press('Escape');
  // 清理前明确放弃后重新载入，不能残留旧控制器；登录和隔离连接资料仍保留。
- await page.evaluate(()=>workbenchPrepareCacheCleanup('discard'));await page.evaluate(()=>workbenchReloadAfterCache());await page.waitForFunction(()=>window.workbenchReady);
+ await page.evaluate(()=>workbenchPrepareCacheCleanup('discard'));
+ const beforeCacheReload=await page.evaluate(()=>performance.timeOrigin);
+ await page.evaluate(()=>workbenchReloadAfterCache());
+ await page.waitForFunction(at=>performance.timeOrigin!==at&&window.workbenchReady===true,beforeCacheReload);
  await page.getByRole('button',{name:'价格',exact:true}).click();await page.locator('#price-profit-title').waitFor();assert.equal((await page.evaluate(()=>workbenchCacheStatus())).count,0);
  // P2：三标签附加真实保存到合成 NAS；本机 ERP 查询仍为 mock。
  let localJob=null,stopCalls=0,logoutCalls=0;

@@ -83,15 +83,16 @@ test('三店全局核算价事务：版本、原价恢复、持久标记、其�
   assert.deepEqual(await readCosts(),before);
   await global(await plan({tax:40}));
   await local('gigabyte',7,'erp_snapshot');
-  assert.equal((await call('gigabyte','costs/100001')).document.globalTax,undefined);
-  const brokenRestore=await plan({restore:true}),beforeRestore=await readCosts();
-  assert.equal(await call('intel','workspace/costs',{body:brokenRestore,status:409}),'GLOBAL_TAX_RESTORE_CONFLICT');
-  assert.deepEqual(await readCosts(),beforeRestore);
+  assert.equal((await call('gigabyte','costs/100001')).document.globalTax.value,40);
+  await global(await plan({restore:true}));
   await global(await plan({tax:45}));
   const shared=await call('intel','catalog/shared-sources/100001');
   await call('intel','catalog/shared-sources/100001',{method:'PUT',body:{operation_id:randomUUID(),expected_version:shared.version,
    document:{id:'100001',edits:{gigabyte:{values:{tax:46},restore:[]}}}}});
   assert.equal((await call('gigabyte','costs/100001')).document.globalTax,undefined);
+  const brokenRestore=await plan({restore:true}),beforeRestore=await readCosts();
+  assert.equal(await call('intel','workspace/costs',{body:brokenRestore,status:409}),'GLOBAL_TAX_RESTORE_CONFLICT');
+  assert.deepEqual(await readCosts(),beforeRestore);
   await global(await plan({tax:47}));
   await local('jonsbo',48,'tax_edit');
   assert.equal((await call('jonsbo','costs/100001')).document.globalTax,undefined);

@@ -80,6 +80,47 @@ test('归档和恢复中间配置一次同步简称与两种海报，单次递�
      FROM ${schema}.configurations WHERE product_id=$1`,[product]);
     assert.ok(rows.every(r=>r.f==='9007199254740993123'&&r.d===r.f));
    }
+   // 精准撤销允许归档与显式编号恢复同批，旧客户端仅归档仍使用上面的自动编号规则。
+   const numberedProduct=randomUUID(),kept=randomUUID(),copy=randomUUID(),shifted=randomUUID();
+   const numberedDoc=(id,name,order)=>({id,shopId:shop,productId:numberedProduct,name,workspaceOrder:order,skuId:'',spu:'',price:null,
+    parts:[],actualParts:[],addons:[],shortNameAuto:false,shortName:name+' 手工简称',posterSubtitle:name+' 海报',
+    textStyles:{'header.subtitle':{text:name+' 大图',size:17}},skuTextStyles:{'header.subtitle':{text:name+' 小图',color:'#555'}}});
+   const copies=[numberedDoc(kept,'配置1',1),numberedDoc(copy,'配置2',2),numberedDoc(shifted,'配置4',3)];
+   const deps={sources:{},costs:{}};
+   await readBatch({operation_id:randomUUID(),changes:copies.map(document=>({action:'create',id:document.id,document,dependencies:deps}))});
+   const beforeName=numberedDoc(shifted,'配置3',3),group={product_id:numberedProduct,configuration_ids:[kept,copy,shifted]};
+   const archive={id:copy,action:'archive_numbered',expected_version:'1'};
+   const rename={id:shifted,action:'replace',expected_version:'1',document:beforeName,dependencies:deps};
+   const failedBefore=await Promise.all([detail(copy),detail(shifted)]);
+   await call(shop,'workspace/configurations',{operation_id:randomUUID(),group,changes:[archive,{...rename,expected_version:'999999'}]},409);
+   assert.deepEqual(await Promise.all([detail(copy),detail(shifted)]),failedBefore);
+   const mixed={operation_id:randomUUID(),group,changes:[archive,rename]};
+   const exact=await readBatch(mixed);
+   assert.ok(exact.changes.every(row=>!row.reordered));assert.deepEqual(await readBatch(mixed),exact);
+   const restoredBefore=(await detail(shifted)).document;
+   for(const key of ['name','shortName','posterSubtitle','textStyles','skuTextStyles'])assert.deepEqual(restoredBefore[key],beforeName[key]);
+   const replay=await readBatch({operation_id:randomUUID(),group:{...group,configuration_ids:[kept,shifted]},changes:[
+    {id:copy,action:'restore_numbered',expected_version:exact.changes[0].version},{...rename,expected_version:exact.changes[1].version,document:copies[2]}]});
+   assert.ok(replay.changes.every(row=>!row.reordered));assert.equal((await detail(shifted)).document.name,'配置4');
+   // 旧端可以混合归档与改价；未声明精准回放时必须继续返回自动编号回执。
+   const legacy=await readBatch({operation_id:randomUUID(),group,changes:[
+    {id:copy,action:'archive',expected_version:replay.changes[0].version},
+    {...rename,expected_version:replay.changes[1].version,document:{...copies[2],price:99}}]});
+   assert.equal(legacy.changes[0].reordered[0].name,'配置2');
+   assert.equal((await detail(shifted)).document.price,99);
+   const duplicate=randomUUID();
+   await call(shop,'workspace/configurations',{operation_id:randomUUID(),group:{...group,configuration_ids:[kept,shifted]},changes:[
+    {id:duplicate,action:'create_numbered',document:numberedDoc(duplicate,'配置一：同一编号',4),dependencies:deps}]},409);
+   await call(shop,'configurations/'+duplicate,undefined,404);
+   // 归档后若另一操作占用了待恢复编号，精准重做应原子失败。
+   await call(shop,'workspace/configurations',{operation_id:randomUUID(),group:{...group,configuration_ids:[kept,shifted]},changes:[
+    {id:copy,action:'restore_numbered',expected_version:legacy.changes[0].version}]},409);
+   await call(shop,'configurations/'+copy,undefined,404);
+   // 链接成员没有变化但最大号改了，旧追加计划即使没有重号也应拒绝。
+   const staleAppend=randomUUID();
+   await call(shop,'workspace/configurations',{operation_id:randomUUID(),group:{...group,configuration_ids:[kept,shifted]},changes:[
+    {id:staleAppend,action:'append_numbered',document:{...numberedDoc(staleAppend,'配置9',103),installment:0},dependencies:deps}]},409);
+   await call(shop,'configurations/'+staleAppend,undefined,404);
    // 在隔离数据中使最后一项版本溢出，确认先前的归档、自动更名和回执均随整个事务回滚。
    await api.db.query(`UPDATE ${schema}.configurations SET version=9223372036854775807 WHERE configuration_id=$1`,[ids[3]]);
    const before=await Promise.all(ids.map(detail)),failedOp=randomUUID();

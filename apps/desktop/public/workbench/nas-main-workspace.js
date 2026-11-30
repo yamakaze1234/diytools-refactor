@@ -8,6 +8,7 @@ import {syncPosterAddonText} from './batch-content.js';
 import {isPosterExtraRow} from './config-extras.js';
 import {visibleNasCosts} from './nas-cost-overlay.js';
 import {isSpecialComponent} from './special-components.js';
+import {restoreConfigNumbering,numberedBaseAction} from './config-order.js';
 const dup=value=>structuredClone(value);
 const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
 const own=(o,k)=>Object.hasOwn(o,k);
@@ -389,7 +390,8 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   const memo=new Map();
   const resolved=[];
   for(const row of rows){
-   const {id,action}=row,record=controllers.get(id)?.read();
+   const {id,action:requested}=row,record=controllers.get(id)?.read();
+   const action=numberedBaseAction(requested)??requested;
    if(action==='archive'||action==='replace'){
     // 删除只提交原服务端版本，不提交草稿；若已有保存请求在途，仍需先核实结果。
     if(action==='archive'&&record?.pending)throw new NasApiError('ARCHIVE_SAVE_PENDING');
@@ -398,10 +400,12 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
     if(row.expected_version!=null&&record.version!==row.expected_version)throw new NasApiError('VERSION_CONFLICT',409);
    }
    if(action==='restore'||action==='archive'||action==='purge'){
-    resolved.push({id,action,expected_version:row.expected_version||record?.version});continue;
+    resolved.push({id,action:requested,expected_version:row.expected_version||record?.version});continue;
    }
    const document=action==='create'?dup(row.document):documentFor(row.document);
    guard('INVALID_DRAFT',document?.shopId===shopId);
+   // 历史回放使用原始文档中的编号叶值，避免总表投影或图片显示默认值盖掉原样式。
+   if(action==='replace'&&row.numberingFields)restoreConfigNumbering(document,row.numberingFields);
    if(action==='replace'&&row.posterAddonText){
     // 按服务端原文同步底部文案，避免条目增减时把界面派生的加购值写回配件记录。
     const savedAddons={addons:dup(editors.get(id).raw.addons)};
@@ -414,7 +418,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    const known=row.dependencyOverrides?Object.fromEntries(['sources','costs'].map(kind=>
     [kind,{...prior[kind],...Object.fromEntries(Object.entries(row.dependencyOverrides[kind]).filter(([id])=>Object.hasOwn(prior[kind],id)))}])):prior;
    const dependencies=await nasDependencies(owned,document,known,memo);
-   resolved.push({id,action,document,dependencies,...(action==='create'?{}:{expected_version:record.version})});
+   resolved.push({id,action:requested,document,dependencies,...(action==='create'?{}:{expected_version:record.version})});
   }
   if(sourceSync){
    // 读取依赖期间也可能产生新草稿或开始保存；入队前按实际命中的配置再检查一次。
@@ -514,6 +518,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   flushDrafts:()=>draftStorage?.flush()??Promise.resolve(),hasPendingDraftWrites:()=>!!draftStorage?.hasPendingWrites(),
   // 角标读取已确认 base，不能把飞行期间的新草稿当作保存回执。
   acceptedDocument:id=>dup(controllers.get(id)?.read()?.base??null),
+  acceptedBaseRef:id=>controllers.get(id)?.baseRef()??null,
   acceptSourceVersions:(ids,versions)=>{ready();return each(ids,id=>after(controllers.get(id)?.acceptSourceVersions(versions),ok=>{if(!ok)throw new NasApiError('UNSAVED_DRAFT');}));},
   acceptObservedDependencies,
   agentAccess,agentIndexes,agentActor:()=>closed||!member?null:[member.workspace_id,member.uid],
@@ -530,6 +535,14 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
     return data;
    });
   },
+  // 后台 ERP 提交核对服务端最新版本和成本名称，读取期间不接续本机草稿。
+  async matchingBasis(){
+   const [head,catalog]=await Promise.all([call(()=>client.workspaceIndex()),call(()=>client.workspaceCatalog())]);
+   guard('INVALID_API_RESPONSE',Array.isArray(head?.summaries)&&catalog?.shopSettings?.[shopId]&&Array.isArray(catalog?.costSource));
+   return {versions:new Map(head.summaries.filter(row=>!row.productDraft&&!row.emptyLinkDraft).map(row=>[row.id,row.nasVersion])),
+    shopSettings:catalog.shopSettings,costs:catalog.costSource};
+  },
+  sourceReferenceSnapshot:()=>call(()=>client.sourceReferenceSnapshot()),
   costSyncSnapshot:()=>call(()=>client.costSyncSnapshot()),
   costVersion:id=>meta?.costVersions?.[id]??null,settingsVersion:()=>meta?.settingsVersion??null,
   supportsAddonPacks:()=>meta?.addonPacksSupported===true,

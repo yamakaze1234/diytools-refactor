@@ -152,7 +152,7 @@ test('Web Lite 构建产物的真实三店 HTTPS 工作流', {timeout: 210000}, 
   });
   const frame = page.frameLocator('.legacy-workbench-frame');
   const table = frame.locator('[data-continuous-config="' + configId + '"]');
-  const short = picker(table, 'input.ov-short-name');
+  const short = picker(table, '.ov-short-name');
   const total = picker(table, 'input[aria-label$="到手价"]');
   const readConfig = async () => (await app.read(detailPath)).document;
   const initial = await readConfig();

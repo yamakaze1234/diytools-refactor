@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn saved_config_query_exposes_only_explicit_fee_rates() {
+    let (s, c) = fixture();
+    let missing = dispatch(&s, "configs.get", &json!({"configId":"01"})).unwrap();
+    assert!(missing["config"].get("overviewFeeRate").is_none());
+    // 局部查询读取持久正文，零值和四位小数都按原值透出。
+    for rate in [json!(0), json!(2.1234)] {
+        c.execute(
+            "UPDATE workbench_configs SET document=json_set(document,'$.overviewFeeRate',json(?1)) WHERE id='01'",
+            [rate.to_string()],
+        ).unwrap();
+        let result = dispatch(&s, "configs.get", &json!({"configId":"01"})).unwrap();
+        assert_eq!(result["config"]["overviewFeeRate"],rate);
+    }
+}
+
+#[test]
 fn coupon_rounds_each_component_to_cents() {
     let result = with_coupon(json!({"price":2.675}), &json!(0.015));
     assert_eq!(result["shopCoupon"], 0.02);

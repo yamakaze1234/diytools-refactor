@@ -205,19 +205,19 @@ body.overview-mode .preview-side:not(.preview-expanded) .ov-preview-footer butto
 .reui-continuous { display: flex; flex-direction: column; color: var(--ov-ink); font: 14px/1.45 'PingFang SC','Microsoft YaHei UI','Segoe UI',sans-serif; }
 /* 虚拟表自行对齐配置，浏览器的滚动锚点会在卡片重新测高时移走定位目标。 */
 :is(#continuous-workbench,[data-pp-card]) .ov-sheet-scroll { flex: 1; min-height: 0; overflow: auto; padding: 12px var(--ov-gutter) 20px; overscroll-behavior: contain; overflow-anchor: none; scrollbar-width: thin; background: var(--ov-page); }
-:is(#continuous-workbench,[data-pp-card]) .ov-toolbar { display: flex; align-items: stretch; gap: 7px; padding: 8px var(--ov-gutter) 7px; background: var(--ov-sheet); }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar { display: flex; align-items: stretch; gap: 7px; padding: 8px var(--ov-gutter) 7px; background: var(--ov-sheet); }
 /* 编辑历史与搜索同一行，窄屏换行时两枚按钮保持一组。 */
-:is(#continuous-workbench,[data-pp-card]) .ov-history { display: flex; flex: none; }
-:is(#continuous-workbench,[data-pp-card]) .ov-history button { min-height: 30px; padding: 3px 9px; font-size: 12px; white-space: nowrap; }
-:is(#continuous-workbench,[data-pp-card]) .ov-search { flex: 1; min-width: 120px; position: relative; }
-:is(#continuous-workbench,[data-pp-card]) .ov-search::before { content: ''; position: absolute; top: 11px; left: 13px; width: 10px; height: 10px; border: 1.5px solid var(--ov-muted); border-radius: 50%; pointer-events: none; }
-:is(#continuous-workbench,[data-pp-card]) .ov-search::after { content: ''; position: absolute; top: 22px; left: 23px; width: 5px; border-top: 1.5px solid var(--ov-muted); transform: rotate(45deg); pointer-events: none; }
-:is(#continuous-workbench,[data-pp-card]) .ov-search input { width: 100%; min-height: 36px; padding: 6px 10px 6px 34px; background: var(--ov-sheet); border: 1px solid var(--ov-line); border-radius: 0; font-size: 13px; color: inherit; }
-:is(#continuous-workbench,[data-pp-card]) .ov-toolbar label { display: flex; align-items: center; gap: 7px; border: 1px solid var(--ov-line); padding: 0 10px; font-size: 12px; white-space: nowrap; cursor: pointer; }
-:is(#continuous-workbench,[data-pp-card]) .ov-toolbar input[type=checkbox] { width: 14px; height: 14px; margin: 0; accent-color: #262c26; }
-:is(#continuous-workbench,[data-pp-card]) .ov-hint { margin: 0; padding: 0 var(--ov-gutter) 11px; background: var(--ov-sheet); border-bottom: 1px solid var(--ov-line); color: var(--ov-muted); font-size: 11px; }
-:is(#continuous-workbench,[data-pp-card]) .ov-hint kbd { font: 500 11px/1.3 var(--ov-numbers); }
-:is(#continuous-workbench,[data-pp-card]) .ov-hint, :is(#continuous-workbench,[data-pp-card]) .ov-notice { margin: 0 0 6px; font-size: 11px; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-history { display: flex; flex: none; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-history button { min-height: 30px; padding: 3px 9px; font-size: 12px; white-space: nowrap; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-search { flex: 1; min-width: 120px; position: relative; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-search::before { content: ''; position: absolute; top: 11px; left: 13px; width: 10px; height: 10px; border: 1.5px solid var(--ov-muted); border-radius: 50%; pointer-events: none; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-search::after { content: ''; position: absolute; top: 22px; left: 23px; width: 5px; border-top: 1.5px solid var(--ov-muted); transform: rotate(45deg); pointer-events: none; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-search input { width: 100%; min-height: 36px; padding: 6px 10px 6px 34px; background: var(--ov-sheet); border: 1px solid var(--ov-line); border-radius: 0; font-size: 13px; color: inherit; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar label { display: flex; align-items: center; gap: 7px; border: 1px solid var(--ov-line); padding: 0 10px; font-size: 12px; white-space: nowrap; cursor: pointer; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar input[type=checkbox] { width: 14px; height: 14px; margin: 0; accent-color: #262c26; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-hint { margin: 0; padding: 0 var(--ov-gutter) 11px; background: var(--ov-sheet); border-bottom: 1px solid var(--ov-line); color: var(--ov-muted); font-size: 11px; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-hint kbd { font: 500 11px/1.3 var(--ov-numbers); }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-hint, :is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-notice { margin: 0 0 6px; font-size: 11px; }
 :is(#continuous-workbench,[data-pp-card]) .ov-config { min-width: 790px; margin-bottom: 15px; border: 1px solid var(--ov-line); background: var(--ov-sheet); }
 :is(#continuous-workbench,[data-pp-card]) .ov-config[data-active] { box-shadow: 0 0 0 2px var(--ov-ink); }
 :is(#continuous-workbench,[data-pp-card]) .ov-table { width: 100%; table-layout: fixed; border-collapse: collapse; font: inherit; }
@@ -240,14 +240,14 @@ body.overview-mode .preview-side:not(.preview-expanded) .ov-preview-footer butto
 :is(#continuous-workbench,[data-pp-card]) .ov-dark { background: #181a18; color: #fff; padding: 0; text-align: left; }
 :is(#continuous-workbench,[data-pp-card]) .ov-title-bar { display: flex; min-height: 66px; align-items: stretch; }
 :is(#continuous-workbench,[data-pp-card]) .ov-title-bar h2 { align-self: center; flex: 1; margin: 0; padding: 4px 8px; text-align: center; color: #fff; font: 700 14px/1.25 'Microsoft YaHei UI','Segoe UI',sans-serif; overflow-wrap: anywhere; }
-html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar input.ov-short-name {
+html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar .ov-short-name {
   align-self: center; flex: 1; min-width: 0; width: 0; margin: 4px; padding: 4px 8px;
   background: transparent !important; color: #fff !important; border: 1px solid transparent !important;
   box-shadow: none !important; text-align: center; font: 700 14px/1.25 'Microsoft YaHei UI','Segoe UI',sans-serif;
 }
-html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar input.ov-short-name:hover { border-color: #fff5 !important; }
-html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar input.ov-short-name:focus { border-color: #f3f134 !important; outline: none !important; }
-html.dark body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar input.ov-short-name { color: var(--ef-ink) !important; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar .ov-short-name:hover { border-color: #fff5 !important; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar .ov-short-name:focus { border-color: #f3f134 !important; outline: none !important; }
+html.dark body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar .ov-short-name { color: var(--ef-ink) !important; }
 /* 配置名称与版本固定使用黄色，同一规则覆盖桌面和窄屏表头。 */
 :is(#continuous-workbench,[data-pp-card]) .ov-config-badge { flex: 0 0 115px; font-size: 14px; display: grid; place-content: center; gap: 2px; padding: 4px; color: #181a18; background: #f3f134; text-align: center; }
 :is(#continuous-workbench,[data-pp-card]) th.ov-title { height: 1px; }
@@ -315,9 +315,9 @@ html.dark :is(.overview-manual-tax:not([hidden]),.manual-tax-sync-warning) { bac
  body.overview-mode .workspace > .preview-side:not(.preview-expanded) { position: absolute; inset: 0 0 0 auto; width: min(350px,95%); z-index: 15; }
 }
 @container (max-width:821px) {
- :is(#continuous-workbench,[data-pp-card]) .ov-toolbar { flex-wrap: wrap; }
- :is(#continuous-workbench,[data-pp-card]) .ov-search { flex-basis: 100%; }
- :is(#continuous-workbench,[data-pp-card]) .ov-toolbar label { min-height: 32px; }
+ :is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar { flex-wrap: wrap; }
+ :is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-search { flex-basis: 100%; }
+ :is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar label { min-height: 32px; }
  :is(#continuous-workbench,[data-pp-card]) .ov-config { min-width: 0; }
  :is(#continuous-workbench,[data-pp-card]) .ov-mobile-head { display: block; }
  :is(#continuous-workbench,[data-pp-card]) .ov-mobile-head :is(.ov-title-bar,.ov-controls) { background: #181a19; }
@@ -593,12 +593,14 @@ html.ui-font-system :is(#continuous-workbench,[data-pp-card]) :is(.ov-number,.ov
 .gtax .gtax-price span{color:#888;margin:0 6px}.gtax .gtax-price b{color:#217346}
 .gtax ul{margin:6px 0 8px 18px}.gtax .actions{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
 /* 11-19：含税单价「全局 / 恢复」两个按钮并排 */
-.ov-tax-actions{display:flex;gap:4px;justify-content:flex-end;margin-top:3px}
-.ov-tax-actions .ov-tax-global{display:inline-block;margin:0}
+.ov-tax-actions{display:flex;align-items:center;justify-content:center;gap:4px;margin-top:3px}
+.ov-tax-actions:has(> .ov-tax-global-tag):has(>button:nth-of-type(3)){display:grid;grid-template-columns:max-content max-content;justify-items:center;align-content:center;gap:2px 4px}
+.ov-tax-actions :is(.ov-tax-global,.ov-tax-global-tag){display:inline-flex;flex:none;align-items:center;margin:0;min-height:0}
 /* 两列垂直居中。含税有操作时，ERP 列预留同样的高度，保持金额两行齐平。 */
 :is(#continuous-workbench,[data-pp-card]) .ov-multiple-qty { --ov-tax-actions-height:24px; }
+:is(#continuous-workbench,[data-pp-card]) .ov-multiple-qty:has(.ov-tax-actions > button:nth-of-type(3)) { --ov-tax-actions-height:38px; }
 :is(#continuous-workbench,[data-pp-card]) .ov-multiple-qty .ov-tax-actions { block-size:var(--ov-tax-actions-height); align-items:center; justify-content:center; }
-:is(#continuous-workbench,[data-pp-card]) .ov-multiple-qty .ov-tax-actions .ov-tax-global { min-height:0; height:100%; padding-block:0; }
+:is(#continuous-workbench,[data-pp-card]) .ov-multiple-qty .ov-tax-actions .ov-tax-global { padding-block:0; }
 :is(#continuous-workbench,[data-pp-card]) .ov-multiple-qty > .ov-number:first-child:has(+ .ov-tax > .ov-tax-actions)::after {
  content:""; display:block; block-size:var(--ov-tax-actions-height); margin-top:3px;
 }
@@ -1081,4 +1083,78 @@ html body.web-lite-mode #workspace-sync[data-update]:not([data-update=""]) { bac
 @media (max-width: 1100px) {
   html body.web-lite-mode .topbar { padding-inline: 6px; }
   html body.web-lite-mode .topbar .top-right { gap: 4px; }
+}
+
+/* 11-29 紧凑页头：总表上方原来约 300px，压到一半左右，把纵向空间还给配置表。
+   标题和说明同一行；批量修改收进链接操作行的下拉菜单；操作说明收成工具栏里的提示。 */
+body.overview-mode .main #product-panel { padding-top: 8px; }
+body.overview-mode .main .page-heading, body.overview-mode .main .page-heading:has(.action-menu[open]) { top: 8px; }
+body.overview-mode.continuous-mode .main #product-panel .product-heading { padding-right: min(262px, 45%); }
+body.overview-mode .main .product-heading > div { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 14px; row-gap: 2px; }
+body.overview-mode .main .product-heading strong { font-size: clamp(20px,1.5vw,24px); line-height: 1.3; }
+html body.overview-mode .main .product-heading strong::before { content: none; }
+body.overview-mode .main .product-heading small { display: inline; margin: 0; }
+body.overview-mode .main .product-actions { margin: 6px 0 8px; }
+.product-actions > .link-batch-menu { margin: 0; padding: 0; border: 0; background: none; }
+.product-actions > .link-batch-menu > .link-batch-body { left: 0; right: auto; min-width: 190px; }
+body.overview-mode .main .link-batch-menu > summary { padding: 4px 7px; font-size: 11px; border-radius: 0; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar { padding-block: 5px; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar .ov-hint { display: flex; align-items: center; margin: 0 0 0 auto; padding: 0 4px; font-size: 12px; color: var(--ov-muted, #6b7280); white-space: nowrap; cursor: help; border-bottom: 1px dashed currentColor; align-self: center; }
+
+/* 11-29 配置卡片表头压矮：到手价的 ▲▼ 原来被通用按钮最小高度撑到 32px，整行跟着变成 72px。 */
+html body :is(#continuous-workbench,[data-pp-card]) .ov-price-step button { min-height: 0; height: 15px; line-height: 13px; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar { min-height: 0; }
+:is(#continuous-workbench,[data-pp-card]) .ov-controls { display: flex; flex-direction: column; justify-content: center; gap: 5px; height: 100%; padding: 4px 10px; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-controls input.ov-rate { min-height: 0; height: 24px; padding-block: 0; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-controls button { min-height: 0; height: 22px; }
+
+/* 11-29 卡片底部提示并入工具条中间空位；「快捷操作」悬停即显示说明，不等系统提示的延迟。 */
+:is(#continuous-workbench,[data-pp-card]) .ov-row-tools-gap { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; padding-inline: 6px; }
+:is(#continuous-workbench,[data-pp-card]) .ov-row-tools-gap .ov-notice { margin: 0; padding: 3px 8px; font-size: 12px; line-height: 1.4; border-radius: 3px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(#continuous-workbench,[data-pp-card]) .ov-notice-warn { background: #fff6d6; color: #7a5a00; }
+:is(#continuous-workbench,[data-pp-card]) .ov-notice-error { background: #fde8e7; color: #a1282c; font-weight: 700; }
+:is(#continuous-workbench,[data-pp-card]) .ov-notice-info { background: #eef1f5; color: #555; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar .ov-hint { position: relative; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-hint-pop { display: none; position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; width: 460px; padding: 10px 12px; background: #181a18; color: #e6eae4; font-size: 12px; line-height: 1.75; white-space: normal; cursor: default; box-shadow: 0 8px 24px #0004; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-hint-pop b { display: inline-block; min-width: 64px; color: #f3f134; }
+:is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-hint:is(:hover,:focus,:focus-within) .ov-hint-pop { display: block; }
+
+/* 11-29 搜索、撤销重做、快捷操作并入页签行（图片样式右边），总表上方不再单独占一行。 */
+body.overview-mode .main > .tabs { align-items: center; flex-wrap: wrap; overflow: visible; }
+.main > .tabs > #ov-tabs-tools { display: none; }
+body.continuous-mode .main > .tabs > #ov-tabs-tools { display: block; flex: 1 1 280px; min-width: 0; }
+#ov-tabs-tools .ov-toolbar { padding: 4px 0; background: none; align-items: center; }
+#ov-tabs-tools .ov-search input { min-height: 32px; }
+#ov-tabs-tools .ov-search::before { top: 9px; }
+#ov-tabs-tools .ov-search::after { top: 20px; }
+/* 显示开关和整链设置放进每套配置的黑色区，跟运营费率在一起。 */
+:is(#continuous-workbench,[data-pp-card]) .ov-view-toggles { display: flex; flex-wrap: wrap; gap: 3px 12px; font-size: 12px; color: #e6eae4; }
+:is(#continuous-workbench,[data-pp-card]) .ov-view-toggles label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-view-toggles input[type=checkbox] { width: 13px; height: 13px; min-height: 0; margin: 0; accent-color: #f3f134; }
+:is(#continuous-workbench,[data-pp-card]) .ov-view-toggles .ov-price99 { margin-left: 0; font-weight: 400; font-size: 12px; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-controls small.ov-interest { display: inline; padding: 0 0 0 8px; color: #ffdf8a; font-size: 12px; white-space: nowrap; }
+
+/* 11-29 批量增加配件 / 批量设定配置数：就地输入框。 */
+:is(#continuous-workbench,[data-pp-card]) .ov-count-form { display: inline-flex; align-items: center; gap: 5px; padding: 0 6px; border: 1px solid #181a18; background: #fffbe0; font-size: 12px; white-space: nowrap; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-count-form input { width: 52px; min-height: 0; height: 26px; padding: 0 4px; text-align: center; font-size: 13px; }
+:is(#continuous-workbench,[data-pp-card]) .ov-count-form button { min-height: 26px; padding: 2px 8px; }
+:is(#continuous-workbench,[data-pp-card]) .ov-count-form .ov-count-ok { background: #181a18 !important; color: #f3f134 !important; }
+
+/* 11-29 简称框改为可两行的文本框：字号由程序按框宽设定，太长时自动折成两行，不再超出框。 */
+html body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar textarea.ov-short-name { resize: none; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.25; min-height: 0; field-sizing: fixed; }
+/* 11-30 批量设定数字超范围时的就地提示。 */
+:is(#continuous-workbench,[data-pp-card]) .ov-count-error { color: #b42318; font-weight: 700; }
+html body :is(#continuous-workbench,[data-pp-card]) .ov-count-form input[aria-invalid] { border-color: #b42318 !important; }
+
+/* 窄窗让操作区占独立一行，页签与工具栏依据主栏实际宽度换行。 */
+@container (max-width:821px) {
+ body.overview-mode .main > .page-heading, body.overview-mode .main > .page-heading:has(.action-menu[open]) {
+  position: relative; inset: auto; align-self: stretch; padding: 4px var(--ov-gutter); justify-content: flex-end;
+ }
+ body.overview-mode .main > .page-heading .heading-actions { flex-wrap: wrap; justify-content: flex-end; }
+ body.overview-mode .main #product-panel .product-heading { padding-right: 0; }
+ body.overview-mode.continuous-mode .main #product-panel .product-heading { padding-right: 0; }
+ body.continuous-mode .main > .tabs > #ov-tabs-tools { flex-basis: 100%; }
+ #ov-tabs-tools .ov-search { min-width: 0; }
+ #ov-tabs-tools .ov-hint-pop { width: min(460px, calc(100cqw - 2 * var(--ov-gutter))); }
 }

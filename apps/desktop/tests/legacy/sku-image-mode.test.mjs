@@ -26,3 +26,10 @@ test('目标丢失时整批拒绝，避免部分配置保存样式',()=>{
  assert.throws(()=>applySkuImageMode(rows,['a','b'],'dedicated'),/目标已变化/);
  assert.deepEqual(rows,before);
 });
+
+test('库存替换使用安全链接名和独立的 SKU 图、配置图子目录，旧调用仍按原格式',()=>{
+ const config={id:'a',shopId:'intel',productId:'p',product:'A/链接',name:'配置1',parts:[]};
+ const paths=options=>sourceImageEntries([config],null,null,['long','square'],options).map(entry=>entry.name);
+ assert.deepEqual(paths({nested:true}),['A_链接/配置图/01_配置1.png','A_链接/sku图/01_配置1.png']);
+ assert.deepEqual(paths(),['A_链接_配置图/1_配置1.png','A_链接_sku图/1_配置1.png']);
+});

@@ -6,7 +6,7 @@ export function inventoryShell({esc,shop,product,fromPrice},threshold){
    <div id="stock-scope" class="wb-segments" aria-label="检查范围"><button data-scope-btn="shop">全店链接</button>${product?`<button data-scope-btn="link" title="${esc(product.name)}">当前链接：${esc(product.name)}</button>`:''}</div>
    <span id="stock-summary"></span></div>
   <div class="stock-scan-controls"><label>低库存阈值 ≤ <input id="stock-threshold" class="wb-input" type="number" min="0" max="100000000" step="1" value="${threshold}"></label>
-   <button id="stock-scan" class="wb-btn wb-btn-primary wb-cut">重新检查</button></div></header>
+   <button id="stock-scan" class="wb-btn wb-btn-primary wb-cut">重新检查</button><button type="button" id="stock-erp-tasks" class="wb-btn" hidden>ERP 匹配任务</button></div></header>
  <div class="stock-body">
   <nav class="stock-filters" aria-label="库存筛选"><h2>库存状态</h2><div id="stock-statuses"></div>
    <div class="category-heading"><h2>配件类别 (ERP)</h2><button id="stock-reset-cat" class="wb-link" hidden>重置</button></div><div id="stock-categories"></div></nav>
@@ -18,19 +18,35 @@ export function inventoryShell({esc,shop,product,fromPrice},threshold){
     <button id="stock-expand-all" class="wb-btn">全部展开</button><button id="stock-collapse-all" class="wb-btn">全部收起</button></div></div>
    <div id="stock-results"></div></section>
   <aside class="stock-side" aria-label="批量替换任务台">
-   <header><div><strong>批量替换任务台</strong><small>展示配件与实际配件按槽位同步替换</small></div><span id="stock-task-count" class="badge badge-cat">0 条任务</span></header>
-   <div id="stock-task-tabs"></div><div class="stock-editor"><div id="stock-empty"><b>⇄</b><strong>尚未选择替换任务</strong><small>在左侧列表中点击任意「无库存」或「低库存」配件的 <strong>「展示和实际一起替换」</strong>，可在此批量勾选链接、选择有货替代件并一次预览保存。</small></div>
-    <div id="stock-work" hidden><div id="stock-original"></div>
+   <header><div><strong>批量替换任务台</strong><small>展示配件与实际配件按槽位同步替换</small></div></header>
+   <div class="side-mode-bar"><div class="side-mode-tabs" role="group" aria-label="替换任务视图">
+    <button type="button" data-stock-view="current" aria-pressed="true">当前任务 <span id="stock-task-count" class="count-dot">0</span></button>
+    <button type="button" id="stock-history-tab" data-stock-view="history" aria-pressed="false">任务记录 <span id="stock-history-count" class="count-dot">0/3</span></button>
+   </div><small>只保留近 3 次记录</small></div>
+   <div id="stock-history" hidden></div><div id="stock-task-tabs"></div><div class="stock-editor"><div id="stock-empty"><b>⇄</b><strong>尚未选择替换任务</strong><small>在左侧列表中点击任意「无库存」或「低库存」配件的 <strong>「展示和实际一起替换」</strong>，可在此批量勾选链接、选择有货替代件并一次预览保存。</small></div>
+    <div id="stock-work" hidden><div id="stock-original" class="original-card"></div>
      <section><div class="task-section-title"><strong id="stock-links-title"></strong><span><button class="wb-link" id="stock-select-all">全选</button> <button class="wb-link" id="stock-select-none">清空</button></span></div>
       <div id="stock-links"></div></section>
      <section><strong>2. 选择同品类有货替代件</strong><div class="stock-picker-controls"><label><input type="checkbox" id="stock-same">仅看同大类</label><label><input type="checkbox" id="stock-available">仅看有货</label>
       <input class="wb-input" id="stock-new-query" type="search" placeholder="搜索输出源名、ERP 名或 GoodID" aria-label="搜索替代件"></div><div id="stock-picker"></div></section>
-     <section id="stock-name-editor" hidden><label for="stock-display-name"><strong>3. 展示名称（可选）</strong></label><div class="stock-name-controls"><input class="wb-input" id="stock-display-name"><button class="wb-btn" id="stock-default-name">恢复默认名</button></div>
+     <section id="stock-task-prices" hidden><strong>3. 数量、价差与配置调价</strong><div class="adjust-card">
+      <div class="qty-row"><div class="qty-mode-choice"><strong>替换数量</strong><div id="stock-qty-mode" class="wb-segments" role="group" aria-label="替换数量方式">
+       <button id="stock-qty-keep" type="button" aria-pressed="true">保持原数量</button><button id="stock-qty-set" type="button" aria-pressed="false">统一改为</button>
+      </div></div><div id="stock-qty-stepper" class="qty-editor"><button id="stock-qty-down" class="qty-step" type="button" aria-label="减少数量" disabled>−</button><input id="stock-target-qty" class="wb-input qty-input" type="number" min="1" max="1000" step="1" aria-label="统一数量" disabled><button id="stock-qty-up" class="qty-step" type="button" aria-label="增加数量" disabled>+</button></div></div>
+      <small id="stock-qty-hint"></small><div id="stock-price-difference" class="delta-grid"></div>
+      <div class="price-adjust-box"><label class="price-adjust-toggle"><input id="stock-adjust-price" type="checkbox">同时调整对应配置的到手价（加/减固定值）</label>
+       <div id="stock-adjust-controls" hidden><div class="price-adjust-controls">
+        <label class="fixed-delta-wrap"><span class="fixed-delta-prefix">每套加减</span><input id="stock-adjustment" inputmode="decimal" aria-label="固定加减金额" placeholder="正加负减"><span class="fixed-delta-unit">元</span></label>
+        <button type="button" id="stock-use-tax-delta" class="wb-btn wb-btn-sm">填入核算价差</button><button type="button" id="stock-clear-adjustment" class="wb-btn wb-btn-sm">清零</button>
+       </div><small id="stock-adjust-preview" class="price-impact-preview"></small></div></div>
+     </div></section>
+     <section id="stock-name-editor" hidden><label for="stock-display-name"><strong>4. 展示名称（可选）</strong></label><div class="stock-name-controls"><input class="wb-input" id="stock-display-name"><button class="wb-btn" id="stock-default-name">恢复默认名</button></div>
       <small>仅修改海报/配置表展示名，实际 BOM 与成本仍按所选新配件核算。</small></section></div><div id="stock-diff"></div></div>
    <footer id="stock-task-actions"><strong>保存后可选导出图片：</strong><div class="stock-export">
     <label><input type="checkbox" data-stock-layout="long">配置图</label><label><input type="checkbox" data-stock-layout="square">SKU 图</label>
     <select class="wb-input" id="stock-export-scope" aria-label="导出范围"><option value="changed">仅本次变动配置</option><option value="all">所选链接全部配置</option></select>
     <select class="wb-input" id="stock-sku-mode" aria-label="SKU 图样式"><option value="padded">详情图补白至 1:1</option><option value="dedicated">缩略图（专用 SKU 排版）</option></select></div>
+    <div id="stock-folder-controls" class="export-path-row" hidden><output id="stock-folder-path" class="export-path-text"></output><button id="stock-pick-folder" class="wb-btn wb-btn-sm" type="button">选择文件夹…</button><button id="stock-clear-folder" class="wb-link" type="button" hidden>清空</button></div>
     <div class="stock-save"><button class="wb-btn" id="stock-preview" disabled>预览全部任务</button><button class="wb-btn wb-btn-primary wb-cut" id="stock-apply" disabled>应用全部并保存</button></div>
     <button class="wb-btn" id="stock-retry" hidden>重试</button><p id="stock-message" role="status" aria-live="polite"></p></footer></aside></div>`;
 }

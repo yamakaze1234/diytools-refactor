@@ -2,6 +2,7 @@
 import {clickWorkbenchControl,closeWorkbenchDialog} from './review-frontend-visible-ui.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import {join} from 'node:path';
 import {createRequire} from 'node:module';
 import {blankConfig} from '../public/workbench/core.js';
 import {normalizeWorkspaceState} from '../public/workbench/shops.js';
@@ -21,12 +22,19 @@ state.sourceCatalog=[{shopId:'intel',sourceId:'s-cpu',goodsId:'1001',name:'技�
 // 库存时间、在途量和替代件来自同一组合成 ERP 快照。
 state.sourceCatalog.push({shopId:'intel',sourceId:'new-gpu',goodsId:'2001',name:'技嘉 RTX 5060 Ti 雪鹰 OC 16G 白',erpCategory:'显卡',erp:3190,tax:3280});
 state.costSource=state.sourceCatalog.map((p,i)=>({...p,stockAvailable:[0,3,36][i],stockIncomingAvailable:[18,3,50][i],stockUpdatedAt:'2026-11-26T15:40:00+08:00'}));
+state.costSource[0].nasManualTax=true;
 for(const c of state.configs){const item=state.sourceCatalog[c.productId==='p1'?1:0];const slot=c.productId==='p1'?3:5;Object.assign(c.parts[slot],item);Object.assign(c.actualParts[slot],item);}
 // 单套负库存与两套共用的零库存次序不同，用于区分两种排序；未知件只能定位。
 const fan={shopId:'intel',sourceId:'s-fan',goodsId:'1003',name:'利民 TL-C12 反叶风扇',erpCategory:'散热风扇',erp:25,tax:28};
 state.sourceCatalog.push(fan);state.costSource.push({...fan,stockAvailable:-2,stockIncomingAvailable:0,stockUpdatedAt:state.costSource[0].stockUpdatedAt});
 for(const parts of [state.configs[0].parts,state.configs[0].actualParts])parts.push({...fan,slot:'风扇',qty:1});
 for(const parts of [state.configs[2].parts,state.configs[2].actualParts])Object.assign(parts[2],{name:'微星 PRO B760M-A WIFI DDR5',goodsId:'881204'});
+for(const [i,c] of state.configs.entries()){
+ c.skuId=String(500+i);
+ c.actualParts=c.actualParts.filter(part=>part.goodsId);
+}
+const matchingCalls=[];
+let matchingJob=null,matchingConflict=false;
 const errors=[],requests=[],browser=await chromium.launch({channel:'msedge',headless:true});
 try{
  const topPage=await browser.newPage({viewport:{width:1500,height:1000},bypassCSP:true});let page=topPage;page.on('pageerror',e=>{errors.push(e.message);console.error(e.stack)});
@@ -37,7 +45,19 @@ try{
  await page.route('**/catalog.json',r=>r.fulfill({json:[]}));
  await page.route('**/api/**',async route=>{
   const req=route.request(),path=new URL(req.url()).pathname,payload=req.method()==='POST'?req.postDataJSON():null;requests.push({method:req.method(),path,ids:payload?.ids});let value={};
-  if(path==='/api/workspace/index'){const {configs,...metadata}=state;value={revision:state.revision,updatedAt:state.updatedAt,metadata,summaries:configs.map(summaryOf)};}
+  if(path==='/api/erp-matching'){
+   const {action,payload}=req.postDataJSON();matchingCalls.push({action,payload});
+   if(action==='status')value={connected:true};
+   else if(action==='match_preview'){
+    const count=payload.items.length,actions=matchingConflict?{conflict:count}:{update:count};
+    matchingJob={id:'mock-'+matchingCalls.length,phase:'preview',previewDigest:'sealed',hasConflicts:matchingConflict,total:count,actionCounts:actions,active:false,items:[]};
+    value={job:matchingJob};
+   }else if(action==='match_execute'){
+    matchingJob={...matchingJob,phase:'done',finished:matchingJob.total};
+    value={job:matchingJob};
+   }else value={job:matchingJob};
+  }
+  else if(path==='/api/workspace/index'){const {configs,...metadata}=state;value={revision:state.revision,updatedAt:state.updatedAt,metadata,summaries:configs.map(summaryOf)};}
   else if(path==='/api/configs/load')value={revision:state.revision,configs:state.configs.filter(c=>payload.ids.includes(c.id))};
   else if(path==='/api/state'&&req.method()==='GET')value=state;
   else if(path==='/api/state'&&req.method()==='POST'){state={...state,...Object.fromEntries(['caseGallery','configs','templates','sourceCatalog','costSource','shopSettings'].map(key=>[key,structuredClone(payload[key])])),revision:state.revision+1,updatedAt:new Date().toISOString()};value={...state,state:structuredClone(state)};}
@@ -113,9 +133,11 @@ try{
  assert.equal(await page.locator('[data-stock-locate]').count(),0);
  await page.locator('[data-stock-toggle="1001"]').click();
  const inventory=page.locator('#inventory-check-page');
+ const screenshotDir=process.env.STOCK_CHECK_SCREENSHOTS;
+ const setTheme=theme=>page.evaluate(theme=>window.dispatchEvent(new CustomEvent('workbench-ui-theme-change',{detail:theme})),theme);
  for(const [theme,canvas] of [['dark','rgb(22, 22, 22)'],['light','rgb(244, 244, 241)']]){
   // 独立工作台页面接收与宿主主题按钮相同的主题事件。
-  await page.evaluate(theme=>window.dispatchEvent(new CustomEvent('workbench-ui-theme-change',{detail:theme})),theme);
+  await setTheme(theme);
   assert.equal(await inventory.evaluate(el=>getComputedStyle(el).backgroundColor),canvas);
   const colors=await inventory.evaluate(el=>['#stock-scan','[data-stock-kpi="out"]','[data-stock-kpi="low"]'].map(sel=>getComputedStyle(el.querySelector(sel)).backgroundColor));
   assert.deepEqual(colors,theme==='light'?['rgb(255, 250, 0)','rgb(253, 240, 240)','rgb(255, 246, 224)']:['rgb(255, 250, 0)','rgb(59, 32, 35)','rgb(55, 45, 24)']);
@@ -124,10 +146,14 @@ try{
   const box=sel=>el.querySelector(sel).getBoundingClientRect();
   return {left:box('.stock-filters').width,right:box('.stock-side').width,footer:box('#stock-task-actions').bottom,bottom:el.getBoundingClientRect().bottom,extraWidth:el.scrollWidth-el.clientWidth,extraHeight:el.scrollHeight-el.clientHeight};
  });
- assert.equal(layout.left,188);assert.equal(layout.right,360);
+ assert.equal(layout.left,188);assert.equal(layout.right,416);
  assert.ok(layout.footer<=900&&Math.abs(layout.footer-layout.bottom)<=1,JSON.stringify(layout));
  assert.equal(layout.extraWidth,0);assert.equal(layout.extraHeight,0);
  if(process.env.STOCK_CHECK_SCREENSHOT)await inventory.screenshot({path:process.env.STOCK_CHECK_SCREENSHOT});
+ assert.equal(await page.locator('.stock-scan-controls .wb-btn#stock-erp-tasks').isVisible(),true);
+ assert.equal(await page.locator('.side-mode-bar #stock-task-count').innerText(),'1');
+ assert.equal(await page.locator('.side-mode-bar #stock-history-count').innerText(),'0/3');
+ assert.match(await page.locator('.side-mode-bar').innerText(),/只保留近 3 次记录/);
 
 // 通过真实入口核对冗余按钮、回收站、价格角标以及返回时的筛选。
  await page.locator('#stock-back').click();
@@ -137,6 +163,7 @@ try{
  await closeWorkbenchDialog(page);
  await page.locator('.rail-navigation button[title="价格与利润"]').click();
  await page.locator('#pp-stock-check:visible').waitFor();
+ await page.getByText('2 套配置含手动核算价 · 同步成本表时保留').waitFor();
  assert.equal(await page.locator('#pp-stock-badge').innerText(),'缺2 · 低1 · 未知1');
  assert.equal(await page.locator('#pp-erp-match + #pp-stock-check + #pp-export-price-template').count(),1);
  assert.equal((await page.locator('#pp-stock-check').boundingBox()).height,(await page.locator('#pp-erp-match').boundingBox()).height);
@@ -168,6 +195,102 @@ try{
  await page.locator('[data-continuous-config="c1"]').first().waitFor();
 
  assert.deepEqual(state,baseline);
+ await check('#product-stock-check',/检查 1 个链接、2 套配置/);
+ await page.locator('[data-stock-edit="1001"]').click();
+ assert.match(await page.locator('#stock-original .original-meta-row small').innerText(),/GoodID 1001 · 原数量 ×1/);
+ assert.deepEqual(await page.locator('#stock-original .price-chip').allTextContents(),['ERP ¥800','核算 ¥850']);
+ assert.equal(await page.locator('#stock-task-prices + #stock-name-editor').count(),1);
+ const qty=page.getByRole('spinbutton',{name:'统一数量'});
+ const modes=page.getByRole('group',{name:'替换数量方式'});
+ assert.equal(await modes.getByRole('button',{name:'保持原数量'}).getAttribute('aria-pressed'),'true');
+ assert.equal(await qty.isDisabled(),true);
+ await modes.getByRole('button',{name:'统一改为'}).press('Space');
+ assert.equal(await modes.getByRole('button',{name:'统一改为'}).getAttribute('aria-pressed'),'true');
+ await qty.fill('3');
+ await page.getByRole('button',{name:'增加数量'}).click();
+ assert.equal(await qty.inputValue(),'4');
+ await page.getByRole('button',{name:'减少数量'}).click();
+ assert.equal(await qty.inputValue(),'3');
+ assert.deepEqual(await page.locator('.delta-grid .delta-up').allTextContents(),['+¥8,770','+¥8,990']);
+ await page.locator('#stock-adjust-price').check();
+ await page.locator('#stock-use-tax-delta').click();
+ assert.equal(await page.locator('#stock-adjustment').inputValue(),'8990');
+ await page.locator('#stock-clear-adjustment').click();
+ assert.equal(await page.locator('#stock-adjustment').inputValue(),'0');
+ await page.locator('#stock-adjustment').fill('-100.5');
+ assert.match(await page.locator('.price-impact-preview').innerText(),/2 套配置.*5,000 → ¥4,899.5/);
+ // 模拟桌面导出回执，验证路径选择、清空和保存记录，所有图片留在浏览器内存。
+ const directory='D:/导出/批量替换工作台/很长的目录名称用于验证单行省略显示/库存替换配置图';
+ await page.evaluate(directory=>{
+  window.exportPhases=[];
+  (window.pywebview??={}).api??={};
+  window.pywebview.api.export_image_folder_session=async({phase,files})=>{
+   window.exportPhases.push(phase);
+   if(phase==='begin')return {token:'mock-folder',directory};
+   return {ok:true,files:files?.map(file=>file.name)||[]};
+  };
+ },directory);
+ await page.locator('[data-stock-layout="long"]').check();
+ const path=page.locator('#stock-folder-controls.export-path-row #stock-folder-path');
+ const pickFolder=page.locator('#stock-pick-folder.wb-btn.wb-btn-sm');
+ const clearFolder=page.locator('#stock-clear-folder.wb-link');
+ await pickFolder.click();
+ assert.equal(await path.getAttribute('title'),directory);
+ assert.equal(await path.evaluate(el=>getComputedStyle(el).textOverflow==='ellipsis'&&el.scrollWidth>el.clientWidth),true);
+ const footer=page.locator('#stock-task-actions');
+ assert.equal(await footer.evaluate(el=>el.scrollWidth-el.clientWidth),0);
+ await clearFolder.click();
+ assert.match(await path.innerText(),/未选路径/);
+ await pickFolder.click();
+ for(const theme of ['light','dark']){
+  await setTheme(theme);
+  const styles=await inventory.evaluate(el=>Object.fromEntries(
+   [['chip','.price-chip'],['delta','.delta-box'],['impact','.price-impact-preview'],['path','.export-path-row']].map(([name,selector])=>[name,getComputedStyle(el.querySelector(selector)).backgroundColor])));
+  const panel=theme==='light'?'rgb(255, 255, 255)':'rgb(31, 31, 31)';
+  assert.deepEqual(styles,{chip:panel,delta:panel,impact:theme==='light'?'rgb(255, 246, 224)':'rgb(55, 45, 24)',path:panel});
+  if(screenshotDir){
+   await page.locator('.stock-editor').evaluate(el=>{el.scrollTop=0;});
+   await page.locator('.stock-side').screenshot({path:join(screenshotDir,'task-'+theme+'.png')});
+   await inventory.screenshot({path:join(screenshotDir,'inventory-'+theme+'.png')});
+   await page.locator('#stock-task-prices').evaluate(el=>el.scrollIntoView({block:'center'}));
+   await page.locator('.stock-side').screenshot({path:join(screenshotDir,'adjust-'+theme+'.png')});
+  }
+ }
+ await setTheme('light');
+ await page.locator('#stock-preview').click();
+ assert.match(await page.locator('#stock-diff').innerText(),/到手价.*5,000.*4,899.5/);
+ await page.locator('#stock-apply').click();
+ await page.getByRole('button',{name:'任务记录（1/3）'}).waitFor();
+ await page.waitForFunction(()=>document.querySelector('#stock-message')?.textContent.startsWith('修改已保存，导出 2/2'));
+ for(const c of state.configs.slice(0,2)){
+  assert.equal(c.price,4899.5);
+  for(const parts of [c.parts,c.actualParts])assert.equal(parts.find(p=>p.goodsId==='2001').qty,3);
+ }
+ await page.locator('#stock-history-tab').click();
+ const record=page.locator('#stock-history .history-card');
+ await record.locator('.history-item-box').getByText('统一 ×3').waitFor();
+ assert.match(await record.locator('.history-export-note').innerText(),/已导出 2 张图片/);
+ assert.deepEqual(await page.evaluate(()=>window.exportPhases),['begin','finish','begin','append','append','append','finish']);
+ const details=record.locator('.history-links-toggle');
+ assert.equal(await record.locator('.history-links-detail').isVisible(),false);
+ await details.click();
+ assert.match(await record.locator('.history-links-detail').innerText(),/MF400 银色 · 配置1、配置2/);
+ const rematch=record.locator('.history-card-actions .wb-btn.wb-btn-primary.wb-btn-sm[data-stock-rematch]');
+ assert.equal(await rematch.count(),1);
+ for(const theme of ['light','dark']){
+  await setTheme(theme);
+  assert.equal(await record.locator('.history-export-note').evaluate(el=>getComputedStyle(el).backgroundColor),theme==='light'?'rgb(234, 245, 237)':'rgb(30, 53, 40)');
+  if(screenshotDir)await page.locator('.stock-side').screenshot({path:join(screenshotDir,'history-'+theme+'.png')});
+ }
+ await rematch.click();
+ await page.locator('.erp-match-floating').getByText(/已完成/).waitFor();
+ const submit=matchingCalls.filter(row=>row.action==='match_execute');
+ assert.equal(submit.length,1);assert.equal(submit[0].payload.previewDigest,'sealed');
+ assert.deepEqual(matchingCalls.find(row=>row.action==='match_preview').payload.items.map(row=>row.configId),['c0','c1']);
+ matchingConflict=true;
+ await rematch.click();
+ await page.locator('.erp-match-floating').getByText(/发现冲突/).waitFor();
+ assert.equal(matchingCalls.filter(row=>row.action==='match_execute').length,1);
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({status:'passed',checks:['current link all configurations','rescan scope','replacement scope','global entry unchanged','price badge, shop and link restoration','direct recycle bin and removed controls','locate from price page','switch link','双主题和分组颜色','1360×900 三栏与固定底栏','影响数及库存排序','默认替代件和在途筛选','1300/900px toolbar','workspace unchanged','no page errors']}));
 }finally{await browser.close();}

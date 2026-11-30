@@ -2,6 +2,7 @@ import {nasShopIds} from './nas-api-client.js';
 import {requireErpSyncObservation} from './erp-sync.js';
 import {shopById} from './shops.js';
 import {applyNasPartCost} from './nas-effective-cost.js';
+import {sameTaxCents} from './pricing.js';
 
 /** 将有效成本应用到传入的副本；提交配件时仅校准 ERP 字段。 */
 export function visibleNasCosts(config,byId,{erpOnly=false}={}){
@@ -12,8 +13,7 @@ export function visibleNasCosts(config,byId,{erpOnly=false}={}){
 /** ERP 快照只能应用当前店明确请求且存在的 ID；缺行保留原样，真实零与 null 分开。 */
 export function planNasErpRows(rows,before,kind,at){
  if(!Array.isArray(rows))throw Error('查询结果无效。');
- const seen=new Set(),changes=[];
- let protectedCount=0;
+ const seen=new Set(),changes=[],protectedRows=[],autoFollowRows=[];
  for(const row of rows){
   const id=kind==='erp'?row?.goodsId:row?.goods_id;
   if(!before.has(id)||!/^\d{1,20}$/.test(id)||seen.has(id))throw Error('结果含非预期或重复的商品 ID。');
@@ -33,14 +33,16 @@ export function planNasErpRows(rows,before,kind,at){
    fields={...category,erp:row.erp,stockAvailable:row.stockAvailable,stockIncomingAvailable:row.stockIncomingAvailable,name:row.name,sku:row.sku,stockUpdatedAt:at};
   }else{
    if(!amount(row.tax))throw Error('成本表金额无效。');
-   // 手动价只有逐项恢复后才重新进入成本表同步。
-   if(old.document.nasManualTax===true){protectedCount++;continue;}
-   if(old.document.nasTaxOverride&&old.document.nasProvisionalTax!==true&&row.tax===old.document.tax)continue;
+   if(old.document.nasManualTax===true){
+    const item={goodsId:id,before:old.document.tax??null,after:row.tax};
+    if(!sameTaxCents(old.document.tax,row.tax)){protectedRows.push(item);continue;}
+    autoFollowRows.push(item);
+   }else if(old.document.nasTaxOverride&&old.document.nasProvisionalTax!==true&&row.tax===old.document.tax)continue;
    fields={tax:row.tax,taxUpdatedAt:at};
   }
   changes.push({id,action:kind==='erp'?'erp_snapshot':'tax_file',expected_version:old.version,fields});
  }
- return {changes,missing:before.size-seen.size,protectedCount};
+ return {changes,missing:before.size-seen.size,protectedCount:protectedRows.length,protectedRows,autoFollowRows};
 }
 
 // NAS 每次从服务端读取三店基线，再用同一份 Excel 或 ERP 快照生成计划。
@@ -51,7 +53,7 @@ export function sharedCostGoods(snapshot){
 
 export function planSharedCostSync(snapshot,rows,kind,shop){
  const goods=new Set(sharedCostGoods(snapshot)),seen=new Set();
- const changes=[],examples=[],protectedRows=[];
+ const changes=[],examples=[],protectedRows=[],autoFollowRows=[];
  const erp=kind==='erp';
  for(const row of rows){
   const id=erp?row.goodsId:row.goods_id;
@@ -64,6 +66,7 @@ export function planSharedCostSync(snapshot,rows,kind,shop){
   const common=snapshot.common[id];
   const expected_versions={};
   const differences=[];
+  const follows=[];
   if(!erp&&common&&(common.tax??null)!==row.tax)
    differences.push({goodsId:id,shop:'三店共用',before:common.tax??null,after:row.tax});
   for(const store of nasShopIds){
@@ -80,16 +83,19 @@ export function planSharedCostSync(snapshot,rows,kind,shop){
       ...(categoryChanged?{categoryBefore:before.erpCategory,categoryAfter:row.erpCategory}:{}),before:before.stockAvailable??null,after:row.stockAvailable,
       incomingBefore:before.stockIncomingAvailable??null,incomingAfter:row.stockIncomingAvailable??null,erpBefore:before.erp??null,erpAfter:row.erp});
    }else if(before.manual===true){
-    protectedRows.push({goodsId:id,shop:label,before:before.tax??null,after:row.tax});
+    const item={goodsId:id,shop:label,before:before.tax??null,after:row.tax};
+    if(sameTaxCents(before.tax,row.tax))follows.push(item);
+    else protectedRows.push(item);
    }else if(before.tax!==row.tax||before.taxOverride!==true||before.provisional===true||common?.overrideShops?.includes(store)){
     differences.push({goodsId:id,shop:label,before:before.tax??null,after:row.tax});
    }
   }
-  if(!differences.length)continue;
+  if(!differences.length&&!follows.length)continue;
+  autoFollowRows.push(...follows);
   changes.push({id,action:erp?'erp_sync':'tax_sync',expected_version:expected_versions[shop],expected_versions,
    ...(erp?{}:{expected_shared_version:common?.version??null}),
    fields:erp?{...category,erp:row.erp,stockAvailable:row.stockAvailable,stockIncomingAvailable:row.stockIncomingAvailable,name:row.name,sku:row.sku}:{tax:row.tax}});
   examples.push(...differences);
  }
- return {changes,examples,protectedRows,missing:goods.size-seen.size};
+ return {changes,examples,protectedRows,autoFollowRows,missing:goods.size-seen.size};
 }

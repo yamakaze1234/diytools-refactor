@@ -1,6 +1,6 @@
 # DIY 配置工作台 Web Lite
 
-使用桌面工作台 0.2.59 的同一套配置、价格、输出源、加购、库存和操作记录界面。用 NAS 本地账号登录，有运营权限的店铺出现在店铺选择器中。浏览器以同源 Cookie 访问 Web 服务，NAS 令牌由服务端内存持有。
+使用桌面工作台 0.2.61 的同一套配置、价格、输出源、加购、库存和操作记录界面。用 NAS 本地账号登录，有运营权限的店铺出现在店铺选择器中。浏览器以同源 Cookie 访问 Web 服务，NAS 令牌由服务端内存持有。
 
 登录后直接进入配置总表。点击标题栏可编辑简称，回车或失焦保存至草稿，按 Escape 取消。Windows 用 Ctrl，macOS 用 Command 执行表格快捷键。顶部“更多”提供自动保存和编辑器缓存清理。
 
@@ -23,7 +23,7 @@ pnpm --filter @diytools/web-lite test:browser
 在已构建前端的仓库根目录执行以下命令生成独立镜像。将镜像导入目标 DPanel 所在主机，并创建 `diy-workbench-web` 项目，使用这里的 `compose.yaml`。
 
 ```sh
-docker build -t diy-workbench-web:0.2.59 apps/web-lite
+docker build -t diy-workbench-web:0.2.61 apps/web-lite
 ```
 
 | 变量 | 示例 | 用途 |

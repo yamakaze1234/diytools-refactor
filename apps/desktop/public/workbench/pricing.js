@@ -17,6 +17,8 @@ export function nonnegativeScaled(value,digits=2){
  return scaled<=BigInt(Number.MAX_SAFE_INTEGER)?Number(scaled):null;
 }
 export const moneyCents=value=>nonnegativeScaled(value);
+// 成本表与人工价按显示精度比较，空值不会当作零。
+export const sameTaxCents=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.round(a*100)===Math.round(b*100);
 const rateUnits=value=>nonnegativeScaled(value,4);
 const isFixed=key=>key.endsWith('Fixed');
 const keys=Object.keys(DEFAULT_PRICING_RULE);

@@ -69,6 +69,8 @@ export async function nasDependencies(client,document,prior={sources:{},costs:{}
 export function createNasDraftController({client,storage,draftStorage=null,endpointId,shopId='intel',uuid=()=>crypto.randomUUID(),onStorageError=null,alignDraftCosts=null}){
  let owner=null,key=null,record=null,configurationId=null,remote=null,working=false;
  const read=()=>record?clone(record):null;
+ // 价格表仅按引用读取已保存基线，调用方不得修改这份对象。
+ const baseRef=()=>record?.base??null;
  let serialized=null;
  const summaries=new Map();
  const persist=(value,immediate=false)=>{
@@ -367,5 +369,5 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
   // 只替换当前窗口的依赖映射，保留配置原文和其他窗口的持久草稿。
   record={...record,dependencies};return true;
  }
- return {verify,open,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies};
+ return {verify,open,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies};
 }

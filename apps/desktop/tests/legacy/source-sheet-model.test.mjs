@@ -159,8 +159,8 @@ test('快捷筛选分别统计当前分类和关键词，草稿投影改变差�
  const view=sourceSheetView(item),saved=sourceSheetView(item,draft);
  const archived={...view,base:{...view.base,deletedAt:'2026-01-01'}},other={...view,category:'CPU'};
  const count=row=>Object.fromEntries(sourceSheetNavCounts([row,archived,other],{category:'内存',query:'501',filter:'different'}).filters);
- assert.deepEqual(count(view),{active:1,different:1,addons:0,unavailable:0,'missing-tax':1,'tax-high':0,'tax-low':0,pending:0,deleted:1});
- assert.deepEqual(count(saved),{active:1,different:1,addons:0,unavailable:0,'missing-tax':0,'tax-high':0,'tax-low':1,pending:1,deleted:1});
+ assert.deepEqual(count(view),{active:1,different:1,addons:0,unavailable:0,'missing-tax':1,'manual-tax':0,'tax-high':0,'tax-low':0,pending:0,deleted:1});
+ assert.deepEqual(count(saved),{active:1,different:1,addons:0,unavailable:0,'missing-tax':0,'manual-tax':0,'tax-high':0,'tax-low':1,pending:1,deleted:1});
 });
 
 test('ERP 新增在草稿中使用清洗名称、参考价和观察值，跨店创建保持原请求契约',()=>{

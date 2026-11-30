@@ -59,11 +59,11 @@ try{
  const edit=async(field,value)=>{await field.fill(value);await field.press('Enter');};
  await waitCount(0);
  for(const id of ['c0','c1'])assert.equal(await card(id).locator('.ov-config-badge:visible').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(243, 241, 52)');
- assert.equal(await page.locator('.maintenance-tools').evaluate(el=>el.open),true);
+ assert.equal(await page.locator('.product-actions > .link-batch-menu').evaluate(el=>el.open),false);
  await card('c0').locator('.ov-columns').waitFor();
  if(screenshots)await page.screenshot({path:join(screenshots,'workbench-overview.png')});
  // 加购福利作为独立入口显示，原有总表与图片样式顺序继续保持。
- assert.deepEqual(await page.locator('.tabs button:visible').allTextContents(),['配置总表','加购选配和福利','图片样式']);
+ assert.deepEqual(await page.locator('.tabs > [role=tab]:visible').allTextContents(),['配置总表','加购选配和福利','图片样式']);
  assert.deepEqual(await card('c0').locator('.ov-columns th').allTextContents(),['ERP 单价','含税单价','GoodID','库存','数量','配件','实际配件','展示明细']);
  assert.equal(await card('c0').locator('.ov-sum-labels th').first().evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(211, 232, 196)');
  assert.equal(await card('c0').locator('.ov-sum-labels .ov-dark').first().evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(24, 26, 24)');
@@ -363,7 +363,7 @@ try{
  await card('c0').getByRole('button',{name:'应用全部'}).click();
  await page.waitForFunction(()=>document.querySelector('[data-continuous-config="c1"] .ov-sum-values .ov-fee')?.textContent==='1,191');
  assert.equal(await card('c1').locator('.ov-sum-values .ov-fee').textContent(),'1,191');
- await page.getByRole('checkbox',{name:/整链分期/}).click();
+ await page.getByRole('checkbox',{name:/整链分期/}).first().click();
  await page.waitForFunction(()=>window.overviewProbe.snapshot().configs.every(c=>c.installment===24));
  await card('c1').locator('.ov-controls small:visible').waitFor();
  assert.match(await card('c1').locator('.ov-controls small:visible').textContent(),/200/);
@@ -377,7 +377,7 @@ try{
  assert.equal(await expand.getAttribute('aria-expanded'),'false');
  assert.equal(await sheet.locator('[data-pp-collapse]').first().getAttribute('aria-expanded'),'true');
  await expand.click();
- assert.equal(await sheet.locator('[data-continuous-config="c0"] .ov-table tbody tr').count(),9);
+ assert.equal(await sheet.locator('[data-continuous-config="c0"] .ov-table tbody tr').count(),13);
  if(screenshots)await page.screenshot({path:join(screenshots,'workbench-price.png')});
  await edit(sheet.locator('[data-continuous-config="c0"]').getByRole('textbox',{name:'配置1 CPU实际数量'}),'2');
  await waitQuantity(2);

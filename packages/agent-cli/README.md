@@ -43,15 +43,17 @@ $agent = 'D:\diytools\packages\agent-cli\target\release\diytools-agent.exe'
 
 ## 输出和退出码
 
-### 配置到手价与 SKU 批量维护
+### 配置到手价、SKU 与运营费率批量维护
 
 通过原有 `changes preview --input` / `changes apply --plan-id` 使用 `configFields` 操作；每批 1–64 套，各配置可设置不同值：
 
 ```json
-{"shopId":"intel","action":{"type":"configFields"},"targets":[{"configId":"真实配置ID","expected":{"spu":"完整SPU","shortName":"完整配置简称","price":6999,"skuId":""},"changes":{"price":6899,"skuId":"12345678901234567890"}}]}
+{"shopId":"intel","action":{"type":"configFields"},"targets":[{"configId":"真实配置ID","expected":{"spu":"完整SPU","shortName":"完整配置简称","price":6999,"skuId":"","overviewFeeRate":null},"changes":{"price":6899,"skuId":"12345678901234567890","overviewFeeRate":2.1234}}]}
 ```
 
-`changes` 只允许 `price` 和 `skuId`，可单独提供其中一个。`price` 是最终到手价，不再扣店铺券，非负且最多两位小数。SKU 必须是 1–64 位数字字符串，保留前导零和长整数，不接受数值或清空。`expected` 必须包含 SPU、完整简称和每个待改字段的原值；原字段缺失用 `null`，空 SKU 用 `""`，不混用。调用者先完成来源匹配，接口按配置 ID 定点修改，不进行模糊匹配。
+`changes` 允许 `price`、`skuId`、`overviewFeeRate`，可单独或组合提交。`price` 是最终到手价，非负且最多两位小数。SKU 为 1–64 位数字字符串，保留前导零。`overviewFeeRate` 为 0–30 的数值，最多四位小数，例如 4 表示 4%。
+
+先用 `configs get` 读取已保存配置，再在 `expected` 写入 SPU、完整简称和每个待改字段的原值。未显式设置费率的配置在查询结果中缺少该字段，`expected.overviewFeeRate` 填 `null`。SKU 原字段缺失填 `null`，已保存的空 SKU 填 `""`。操作按配置 ID 定点执行。
 
 预览拒绝原值变化、跨店铺、删除/未加载配置、重复目标及同店铺同 SPU 下重复 SKU；保存复核完整计划与工作区版本。只改指定字段，保留配件、简称、样式和导入时间。保存任务必须查询最终回执，并回读配置；失败或结果未知时先按原 operationId 查询，不盲目重试。NAS 保存回执包含目标店铺及各配置的正式版本。旧版客户端不支持此 action，需要更新主程序；无需新增 CLI 子命令。
 

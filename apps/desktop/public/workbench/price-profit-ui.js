@@ -85,7 +85,10 @@ export function mountPriceProfit(root,api){
  let pendingWrites=0,writeTail=Promise.resolve(),savedState=null,saving=false,fullDrawRequested=false;
  const pendingInputResults=new Set();let inputRejected=null;
  const pendingInputs=new WeakSet(),dirtyRows=new Set();
- let rowCache=new Map(),stockIndex=new Map(),linkScope=[];
+ let rowCache=new Map(),stockIndex=new Map(),linkScopeIds=new Set();
+ let viewLinks=new Map(),viewTerms=new Map(),sourceOrder=new Map(),scopeIds=new Set(),basicIds=new Set(),summaryCounts=null;
+ const acceptedRowCache=new Map();
+ let manualCounts=new Map();
  const focusClass=index=>index===0?' pp-frozen-number':index===3?' pp-frozen-config':'';
  const colClass=index=>(index>=defaultVisibleColumns?' pp-extra':'')+focusClass(index);
  const $=selector=>root.querySelector(selector);
@@ -99,16 +102,21 @@ export function mountPriceProfit(root,api){
   return groups;
  };
  const installmentByLink=groups=>new Map(Array.from(groups,([key,list])=>[key,productInstallment(list)]));
- const rows=(groups=groupedConfigs(),changedIds=null)=>{
-  const terms=installmentByLink(groups);
+ const rows=(terms,changedIds=null)=>{
   return api.rows().filter(config=>shop==='all'||config.shopId===shop).map(config=>{
    if(changedIds&&!changedIds.has(config.id)&&rowCache.has(config.id))return rowCache.get(config.id);
-   const row=priceProfitRow(config,{...api.settings(config.shopId),linkInstallment:terms.get(linkKey(config))});
-   return {...row,flags:flagsFor(row)};
+   return getPriceRow(config,terms);
   });
  };
  const match=(row,needle)=>[row.config.name,row.config.shortName,row.config.product,row.config.productUrl,row.config.spu,row.config.skuId,shopName(row.config.shopId)].some(v=>String(v??'').toLowerCase().includes(needle));
- const currentPriceRow=id=>{const c=api.rows().find(c=>c.id===id);return c?priceProfitRow(c,{...api.settings(c.shopId),linkInstallment:productInstallment(api.links().filter(link=>linkKey(link)===linkKey(c)))}):null;};
+ const getPriceRow=(config,terms)=>{
+  const row=priceProfitRow(config,{...api.settings(config.shopId),linkInstallment:terms.get(linkKey(config))});
+  return {...row,flags:flagsFor(row)};
+ };
+ const priceConfig=id=>api.rowById?api.rowById(id):api.rows().find(c=>c.id===id);
+ const currentPriceRow=id=>{const c=priceConfig(id);return c?priceProfitRow(c,{...api.settings(c.shopId),linkInstallment:productInstallment(api.links().filter(link=>linkKey(link)===linkKey(c)))}):null;};
+ const inLinkScope=(row,needle)=>(!product||product===linkKey(row.config))&&(!needle||match(row,needle));
+ const passesStatus=row=>(filter==='all'||row.flags[filter])&&(!statusFilter.size||statusKeys(row.flags).some(key=>statusFilter.has(key)));
 
  root.innerHTML=`
  <header class="pp-header">
@@ -171,6 +179,7 @@ export function mountPriceProfit(root,api){
  const table=$('.pp-table'),partPanel=$('#pp-part-panel');
  const taxTools=mountTaxOverrideTools(root,{
   refresh:()=>refresh({force:true}),openDialog:api.openDialog,closeDialog:api.closeDialog,errorText:api.errorText??(error=>error.message),
+  configName:id=>{const c=rowCache.get(id)?.config;return c?.shortName||c?.name;},
   restore:entries=>mutate(()=>api.restoreTaxes(entries)),
   locate:id=>{
    // 定位仍停留在价格页；展开后聚焦该套首个独立含税价输入。
@@ -189,8 +198,11 @@ export function mountPriceProfit(root,api){
   for(const attr of ['data-expanded','data-selected'])old.toggleAttribute(attr,next.hasAttribute(attr));
   for(let i=0;i<next.cells.length;i++){
    const cell=old.cells[i],fresh=next.cells[i],input=cell.querySelector('[data-pp-cell]'),replacement=fresh.querySelector('[data-pp-cell]');
-   cell.className=fresh.className;
-   if(fresh.hasAttribute('data-profit-tone'))cell.dataset.profitTone=fresh.dataset.profitTone;
+   if(cell.className!==fresh.className)cell.className=fresh.className;
+   if(cell.dataset.profitTone!==fresh.dataset.profitTone){
+    if(fresh.hasAttribute('data-profit-tone'))cell.dataset.profitTone=fresh.dataset.profitTone;
+    else cell.removeAttribute('data-profit-tone');
+   }
    if(input&&replacement){
     if(!pendingInputs.has(input)&&!(document.activeElement===input&&isEdited(input))){
      const focused=document.activeElement===input;
@@ -200,6 +212,8 @@ export function mountPriceProfit(root,api){
     }
     const button=cell.querySelector('[data-pp-expand]'),freshButton=fresh.querySelector('[data-pp-expand]');
     if(button){button.setAttribute('aria-expanded',freshButton.getAttribute('aria-expanded'));button.setAttribute('aria-label',freshButton.getAttribute('aria-label'));}
+   }else if(!cell.childElementCount&&!fresh.childElementCount){
+    if(cell.textContent!==fresh.textContent)cell.textContent=fresh.textContent;
    }else if(cell.innerHTML!==fresh.innerHTML)cell.replaceChildren(...fresh.childNodes);
   }
  }
@@ -231,20 +245,36 @@ export function mountPriceProfit(root,api){
   for(const row of wanted){if(row!==cursor)body.insertBefore(row,cursor);cursor=row.nextElementSibling;}
   for(const [id,item] of cards)api.renderCard?.(item.container,id);
  }
- function markDirtyCells(){
-  const accepted=api.accepted?.()??[],base=new Map(accepted.map(c=>[c.id,c]));
-  // 基线独立按链接汇总，已保存的混合分期与当前行使用相同的计算入口。
-  const terms=installmentByLink(groupedConfigs(accepted));
-  for(const [id,tr] of renderedRows){
-   const row=rowCache.get(id),before=base.get(id);if(!row||!before)continue;
-   const old=priceProfitRow(before,{...api.settings(before.shopId),linkInstallment:terms.get(linkKey(before))});
-   const values=r=>({1:r.config.spu||'',2:r.config.skuId||'',3:r.config.shortName||r.config.name,4:r.quote.listPrice,5:r.quote.arrival,6:overviewFeeRate(r.config),7:r.metrics.taxProfitAfter,8:r.metrics.erpProfitAfter,11:r.metrics.tax,12:r.metrics.erp,15:r.metrics.basis});
-   const original=values(old),current=values(row);
+ const dirtyValues=r=>({1:r.config.spu||'',2:r.config.skuId||'',3:r.config.shortName||r.config.name,4:r.quote.listPrice,5:r.quote.arrival,6:overviewFeeRate(r.config),7:r.metrics.taxProfitAfter,8:r.metrics.erpProfitAfter,11:r.metrics.tax,12:r.metrics.erp,15:r.metrics.basis});
+ function markDirtyCells(targetIds=null){
+  const accepted=api.acceptedById?null:api.accepted?.()??[];
+  const base=accepted&&new Map(accepted.map(c=>[c.id,c])),terms=accepted&&installmentByLink(groupedConfigs(accepted));
+  const settingsByShop=new Map(),termsByLink=new Map();
+  for(const id of targetIds??renderedRows.keys()){
+   const tr=renderedRows.get(id),row=rowCache.get(id);if(!tr||!row)continue;
+   const before=api.acceptedById?api.acceptedById(id):base.get(id);
+   let original=null;
+   if(before){
+    const key=linkKey(before),shopId=before.shopId;
+    if(!termsByLink.has(key))termsByLink.set(key,api.acceptedLinkInstallment?api.acceptedLinkInstallment(key):terms?.get(key));
+    if(!settingsByShop.has(shopId)){
+     const settings=api.settings(shopId);
+     settingsByShop.set(shopId,{settings,key:JSON.stringify(settings)});
+    }
+    const {settings,key:settingsKey}=settingsByShop.get(shopId),linkInstallment=termsByLink.get(key);
+    const cached=acceptedRowCache.get(id);
+    if(cached?.before===before&&cached.settingsKey===settingsKey&&cached.linkInstallment===linkInstallment)original=cached.values;
+    else{
+     original=dirtyValues(priceProfitRow(before,{...settings,linkInstallment}));
+     acceptedRowCache.set(id,{before,settingsKey,linkInstallment,values:original});
+    }
+   }else acceptedRowCache.delete(id);
+   const current=dirtyValues(row);
    for(const [col,value] of Object.entries(current)){
-    const cell=tr.cells[col],dirty=original[col]!==value;
+    const cell=tr.cells[col],dirty=original!==null&&original[col]!==value;
     cell.toggleAttribute('data-pp-dirty',dirty);
-    cell.title=dirty?'未保存：'+(original[col]??'空')+' → '+(value??'空'):(col==='4'||col==='5')&&row.quote.coupon>0?'售价 '+money(row.quote.listPrice)+' = 到手价 + 店铺券 '+money(row.quote.coupon):'';
-    if(col==='15'&&!dirty&&value!=null)cell.title='按 99 结尾显示，利润核算使用 '+money(value);
+    const title=dirty?'未保存：'+(original[col]??'空')+' → '+(value??'空'):(col==='4'||col==='5')&&row.quote.coupon>0?'售价 '+money(row.quote.listPrice)+' = 到手价 + 店铺券 '+money(row.quote.coupon):col==='15'&&value!=null?'按 99 结尾显示，利润核算使用 '+money(value):'';
+    if(cell.title!==title)cell.title=title;
    }
   }
  }
@@ -266,7 +296,8 @@ export function mountPriceProfit(root,api){
  }
  function collectPartChoices(){
   const partsByKey=new Map();
-  for(const {config} of linkScope){
+  for(const id of linkScopeIds){
+   const {config}=rowCache.get(id);
    const seen=new Set();
    for(const part of actualParts(config)){
     if(!part.name||part.qty<=0||isSpecialComponent(part))continue;
@@ -288,33 +319,158 @@ export function mountPriceProfit(root,api){
   header.querySelector('[data-pp-jump-link]').hidden=!selected;
   header.querySelector('[data-pp-edit-link]').hidden=!selected;
   const spu=header.querySelector('[data-pp-link-spu]');spu.hidden=hidden&&!selected;
-  if(config)spu.textContent='SPU '+(config.spu||'—');
+  if(config){
+   const text='SPU '+(config.spu||'—');
+   if(spu.textContent!==text)spu.textContent=text;
+   const rate=header.querySelector('[data-pp-link-rate]');
+   if(rate!==document.activeElement&&rate.value!==String(overviewFeeRate(config)))rate.value=overviewFeeRate(config);
+  }
  }
 
- function refresh({force=false,ids=null,baselineOnly=false}={}){
+ function rowHTML(row,number,span){
+  const {config:c,quote:p,metrics:t,flags:f}=row;
+  const overrides=taxTools.info(c.id),difference=taxDelta(overrides);
+  const status=[...f.hits.loss.map(key=>['destructive',(key==='erp'?'ERP':'核算')+'亏损预警']),f.missing?['muted','资料缺失']:null,f.fallback?['warning','ERP 成本代入']:null].filter(Boolean);
+  if(!status.length)status.push(['success','正常']);
+  const id=esc(c.id),picked=chosen.has(c.id),open=expanded.has(c.id);
+  const editor=(key,value)=>'<input class="pp-cell '+(key==='price'?'pp-price-cell':key==='shortName'?'pp-name-cell':['rate','taxTarget','erpTarget'].includes(key)?'pp-number-cell':'pp-id-cell')+'" aria-label="'+esc(c.name)+' '+fieldNames[key]+'" data-row-id="'+id+'" data-pp-cell="'+key+'" inputmode="'+(key==='price'?'decimal':key==='shortName'?'text':'numeric')+'" autocomplete="off" spellcheck="false"'+(preciseKeys.has(key)?' data-pp-precise="'+esc(value)+'"':'')+' value="'+esc(preciseKeys.has(key)&&value!=null?whole(value):value)+'">';
+  const cell=(col,text,classes='',profit)=>'<td data-pp-col="'+col+'" class="'+classes+colClass(col)+'"'+(profit!==undefined?' data-profit-tone="'+profitTone(profit)+'"':'')+'>'+text+'</td>';
+  const numeric=(col,value,tone=false)=>cell(col,whole(value),'pp-number',tone?value:undefined);
+  const {stockAvailable:stock,stockIncomingAvailable:incoming}=configurationStock(c,stockIndex);
+  const inTransit=stock!=null&&stock<=0&&incoming>0;
+  const stockLabel=whole(stock)+(inTransit?'<small class="pp-incoming" title="有货在途">待入'+whole(incoming)+'</small>':'');
+  const chassis=actualParts(c).find(part=>part.slot==='机箱');
+  // 改核算价胶囊优先显示，不能被前面的“正常”占满状态列而隐藏。
+  const badge=(overrides.length?'<button class="pp-tax-pill" data-tax-locate="'+esc(c.id)+'">改核算价×'+overrides.length+' ('+deltaLabel(difference)+')</button>':'')+status.filter(([,label])=>!overrides.length||label!=='正常').map(([kind,label])=>'<span class="pp-badge" data-variant="'+kind+'">'+esc(label)+'</span>').join('');
+  const main='<tr data-pp-row="'+id+'"'+(picked?' data-selected':'')+(open?' data-expanded':'')+'>'+
+    cell(0,'<label class="pp-seq"><input type="checkbox" data-pp-pick="'+id+'" aria-label="勾选 '+esc(c.name)+'"'+(picked?' checked':'')+'><span>'+number+'</span></label>')+
+    cell(1,editor('spu',c.spu))+cell(2,editor('sku',c.skuId))+
+    cell(3,'<div class="pp-config-cell"><button type="button" class="pp-config-link" aria-label="'+(open?'收起':'展开')+esc(c.name)+'实际配件" data-pp-expand="'+id+'" aria-expanded="'+open+'"><i class="pp-chevron" aria-hidden="true"></i></button>'+editor('shortName',c.shortName||c.name)+'</div>')+
+    numeric(4,p.listPrice)+cell(5,editor('price',p.arrival))+cell(6,editor('rate',overviewFeeRate(c)))+
+    cell(7,editor('taxTarget',t.taxProfitAfter),'pp-number',t.taxProfitAfter)+cell(8,editor('erpTarget',t.erpProfitAfter),'pp-number',t.erpProfitAfter)+cell(9,percent(t.taxMargin),'pp-number',t.taxProfitAfter)+cell(10,stockLabel,'pp-number'+(stock===0&&!inTransit?' pp-out':''))+cell(11,overrides.length?'<button class="pp-tax-cost" data-tax-locate="'+esc(c.id)+'">'+whole(t.tax)+'<small>'+deltaLabel(difference)+'</small></button>':whole(t.tax),'pp-number'+(overrides.length?' pp-tax-changed':''))+numeric(12,t.erp)+
+    // 费率成本仅在价格表按 99 结尾展示；缺失成本保留为空值。
+    cell(13,badge,'pp-status-cell')+cell(14,esc(chassis?.name||'—'),'pp-chassis')+numeric(15,t.basis==null?null:snap99(t.basis))+
+    cell(16,percent(t.erpMargin),'pp-number',t.erpProfitAfter)+numeric(17,t.taxDeduction)+numeric(18,t.erpDeduction)+numeric(19,p.fee)+numeric(20,incoming)+'</tr>';
+  if(!open)return main;
+  return main+'<tr data-pp-detail="'+id+'" class="pp-expanded"><td colspan="'+span+'"><section class="pp-detail"><div data-pp-card="'+id+'"></div></section></td></tr>';
+ };
+ function patchRows(ids,span){
+  for(const id of ids){
+   const row=rowCache.get(id);if(!row)continue;
+   const key=linkKey(row.config),header=viewLinks.get(key);
+   updateLinkHeader(renderedLinks.get(key),key,rowCache.get(header?.id)?.config??header);
+   const old=renderedRows.get(id);if(!old)continue;
+   const fragment=document.createRange();fragment.selectNode(old);
+   const replacement=fragment.createContextualFragment(rowHTML(row,old.querySelector('.pp-seq span').textContent,span));
+   patchMainRow(old,replacement.firstElementChild);
+   syncDetail(id,old,replacement.querySelector('[data-pp-detail]'));
+  }
+ }
+ function compareRows(a,b){
+  const x=sort.key==='arrival'?a.quote.arrival:a.metrics[sort.key],y=sort.key==='arrival'?b.quote.arrival:b.metrics[sort.key];
+  return (x==null?+(y!=null):y==null?-1:(x-y)*sort.direction)||sourceOrder.get(a.config.id)-sourceOrder.get(b.config.id);
+ }
+ function reorderRows(previous,ordered,updates){
+  const next=ordered.map(row=>row.config.id);
+  const first=previous.findIndex((id,i)=>id!==next[i]);
+  if(first<0)return;
+  let last=next.length-1;
+  while(previous[last]===next[last])last--;
+  const tail=id=>cards.get(id)?.row??renderedRows.get(id);
+  let anchor=tail(previous[last]).nextElementSibling;
+  // 已支持原子移动的 WebView 会保留输入焦点，避免为移走的行强制同步布局。
+  const move=body.moveBefore?.bind(body)??body.insertBefore.bind(body);
+  // 原有未编辑行的相对顺序不变；从后向前只移动被编辑的主行和对应展开卡片。
+  for(let i=last;i>=first;i--){
+   const id=next[i],main=renderedRows.get(id),detail=cards.get(id)?.row;
+   if(updates.has(id)&&tail(id).nextElementSibling!==anchor){
+    move(main,anchor);
+    if(detail)move(detail,anchor);
+   }
+   anchor=main;
+  }
+  const start=drawnIds.indexOf(previous[0]);
+  for(let i=first;i<=last;i++){
+   drawnIds[start+i]=next[i];
+   const number=renderedRows.get(next[i]).querySelector('.pp-seq span'),text=String(start+i+1);
+   if(number.textContent!==text)number.textContent=text;
+  }
+ }
+ function refreshCellRows(ids,needle,span){
+  if(partFilters.size||taxTools.active()||!summaryCounts)return false;
+  const updates=new Map(),links=new Set();
+  for(const id of ids){
+   const before=rowCache.get(id),config=priceConfig(id);
+   if(!before||!config||linkKey(before.config)!==linkKey(config))return false;
+   const after=getPriceRow(config,viewTerms),inScope=inLinkScope(after,needle);
+   if(basicIds.has(id)!==(inScope&&passesStatus(after)))return false;
+   updates.set(id,{before,after,inScope});links.add(linkKey(config));
+  }
+  let scopeChanged=false;
+  for(const [id,{before,after,inScope}] of updates){
+   const wasInScope=scopeIds.has(id);
+   for(const [key] of filters)
+    summaryCounts[key]+=Number(inScope&&(key==='all'||after.flags[key]))-Number(wasInScope&&(key==='all'||before.flags[key]));
+   if(wasInScope!==inScope){
+    scopeChanged=true;
+    if(inScope){scopeIds.add(id);linkScopeIds.add(id);}else{scopeIds.delete(id);linkScopeIds.delete(id);}
+   }
+   rowCache.set(id,after);
+  }
+  for(const [key] of filters){
+   const count=$(`[data-pp-filter="${key}"] strong`),text=String(summaryCounts[key]);
+   if(count.textContent!==text)count.textContent=text;
+  }
+  if(scopeChanged&&partPanel.matches(':popover-open'))collectPartChoices();
+  if(sort&&!grouped)reorderRows(drawnIds,drawnIds.map(id=>rowCache.get(id)).sort(compareRows),updates);
+  for(const key of links){
+   const previous=visibleGroups.get(key);if(!previous)continue;
+   const ordered=previous.map(row=>rowCache.get(row.config.id));
+   if(sort&&grouped){
+    ordered.sort(compareRows);
+    if(!activeCollapsed.has(key))reorderRows(previous.map(row=>row.config.id),ordered,updates);
+   }
+   visibleGroups.set(key,ordered);
+  }
+  patchRows(ids,span);historyButtons();markDirtyCells(ids);paintRange();
+  return true;
+ }
+ function refresh({force=false,ids=null,baselineOnly=false,cellEdit=false,restoreFocus=true}={}){
   if(!visible()||rendering)return;
   // 回执只更新已绘制单元格的角标和提示，编辑或框选期间也能安全执行。
   if(baselineOnly){markDirtyCells();return;}
-  if(pendingWrites){if(force)fullDrawRequested=true;return;}
-  if(!force&&(isEdited(document.activeElement)||pointerDown))return;
+  if(pendingWrites||!force&&(isEdited(document.activeElement)||pointerDown)){
+   if(!cellEdit){fullDrawRequested=true;deferredDraw=true;}
+   return;
+  }
   const existingFocus=document.activeElement,focused=body.contains(existingFocus)&&existingFocus.matches('[data-pp-cell]')?[existingFocus.dataset.rowId,existingFocus.dataset.ppCell]:null;
   const activeSummary=existingFocus?.dataset.ppFilter;
   const needle=$('#pp-search').value.trim().toLowerCase();
-  // 活跃筛选或排序可能改变可见行及其位置，普通编辑只替换受影响的行。
-  const patch=ids&&rowCache.size&&!sort&&filter==='all'&&!needle&&!statusFilter.size&&!partFilters.size&&!taxTools.active();
+  const reuseRows=ids?.size&&rowCache.size;
+  const cellUpdate=cellEdit&&reuseRows;
+  const patch=!cellEdit&&reuseRows&&!sort&&filter==='all'&&!needle&&!statusFilter.size&&!partFilters.size&&!taxTools.active();
+  const span=moreColumns?columns.length:defaultVisibleColumns;
   rendering=true;
   try{
-   const groups=groupedConfigs(),inShop=rows(groups,patch?ids:null);
+   if(cellUpdate&&refreshCellRows(ids,needle,span)){
+    if(restoreFocus&&focused&&document.activeElement!==existingFocus)focusCell(...focused);
+    return;
+   }
+   const groups=groupedConfigs();
+   viewTerms=installmentByLink(groups);
+   const inShop=rows(viewTerms,patch||cellUpdate?ids:null);
    rowCache=new Map(inShop.map(row=>[row.config.id,row]));
    const links=new Map(Array.from(groups).filter(([,list])=>shop==='all'||list[0].shopId===shop).map(([key,list])=>[key,list[0]]));
+   viewLinks=links;sourceOrder=new Map(inShop.map((row,index)=>[row.config.id,index]));
    if(!links.has(product))product='';
    // 角标按当前店铺的配件货号去重。单链接入口继承筛选，也允许切回全店。
-   const stockShop=shop==='all'?links.get(product)?.shopId:shop;
-   const badge=$('#pp-stock-badge');
-   $('#pp-stock-check').disabled=!stockShop;
-   const stock=priceInventoryBadge(inShop.map(r=>r.config),api.costs?.()??[],stockShop);
-   badge.dataset.status=stock.status;badge.textContent=stock.text;
-   if(!patch){
+   if(!cellUpdate){
+    const stockShop=shop==='all'?links.get(product)?.shopId:shop,badge=$('#pp-stock-badge');
+    $('#pp-stock-check').disabled=!stockShop;
+    const stock=priceInventoryBadge(inShop.map(r=>r.config),api.costs?.()??[],stockShop);
+    badge.dataset.status=stock.status;badge.textContent=stock.text;
+   }
+   if(!patch&&!cellUpdate){
     const shops=api.shops.map(s=>[s.id,s.name]);
     $('#pp-shop').innerHTML=options(api.nas?shops:[['all','全部店铺'],...shops],shop);
     $('#pp-product').innerHTML=options([['','全部链接'],...Array.from(links,([key,c])=>[key,(shop==='all'?shopName(c.shopId)+' · ':'')+(c.product||'未命名链接')])],product);
@@ -325,26 +481,40 @@ export function mountPriceProfit(root,api){
    $('#pp-alert').title=shop==='all'?'请选择需要修改的店铺':'';
    exportButton.disabled=shop==='all';
    exportButton.title=shop==='all'?'请选择需要导出的店铺':'导出当前店铺完整的抖店批量改价模板';
-   linkScope=inShop.filter(r=>(!product||product===linkKey(r.config))&&match(r,needle));
+   const linkScope=inShop.filter(r=>inLinkScope(r,needle));
+   linkScopeIds=new Set(linkScope.map(row=>row.config.id));
    if(partPanel.matches(':popover-open'))collectPartChoices();
    const scope=linkScope.filter(r=>matchesParts(r.config));
+   scopeIds=new Set(scope.map(row=>row.config.id));
    const counts=Object.fromEntries(filters.map(([key])=>[key,key==='all'?scope.length:scope.filter(r=>r.flags[key]).length]));
-   if(patch){for(const [key] of filters)$(`[data-pp-filter="${key}"] strong`).textContent=counts[key];}
+   summaryCounts=counts;
+   if(patch||cellUpdate){for(const [key] of filters)$(`[data-pp-filter="${key}"] strong`).textContent=counts[key];}
    else{
     $('#pp-summary').innerHTML=filters.map(([key,label])=>'<button type="button" data-pp-filter="'+key+'" aria-pressed="'+String(filter===key)+'"><span>'+label+'</span><strong>'+counts[key]+'</strong></button>').join('');
     if(activeSummary)$('#pp-summary').querySelector('[data-pp-filter="'+activeSummary+'"]')?.focus({preventScroll:true});
    }
-   const basicFiltered=scope.filter(r=>(filter==='all'||r.flags[filter])&&(!statusFilter.size||statusKeys(r.flags).some(key=>statusFilter.has(key))));
-   taxTools.update(basicFiltered.map(row=>row.config),api.costs?.()??[]);
+   const basicFiltered=scope.filter(passesStatus),costs=api.costs?.()??[];
+   const nextBasicIds=new Set(basicFiltered.map(row=>row.config.id));
+   // 预警或搜索的命中集合改变时，独立核算价横幅也要跟随新范围。
+   if(!cellUpdate||basicIds.size!==nextBasicIds.size||basicFiltered.some(row=>!basicIds.has(row.config.id)))
+    taxTools.update(basicFiltered.map(row=>row.config),costs);
+   basicIds=nextBasicIds;
+   const manualCostIds=new Set(),seenCostIds=new Set();
+   if(!cellUpdate){
+    manualCounts=new Map();
+    // 与配置总表一致，使用同一货号的首条有效成本记录。
+    for(const cost of costs){
+     const id=String(cost.goodsId??'');
+     if(seenCostIds.has(id))continue;
+     seenCostIds.add(id);
+     if(cost.nasManualTax===true)manualCostIds.add(id);
+    }
+   }
    const filtered=basicFiltered.filter(row=>taxTools.matches(row.config));
    $('#pp-status-filter').textContent=(statusFilter.size?'已选 '+statusFilter.size+' 项':'全部状态')+' ▾';
    // 结果数量包含折叠组中的匹配配置；底部可见数量仍表示可操作行。
    $('#pp-result-count').textContent='筛选结果：'+filtered.length+' 套配置';
-   const sortRows=list=>{
-    if(!sort)return;
-    const value=r=>sort.key==='arrival'?r.quote.arrival:r.metrics[sort.key];
-    list.sort((a,b)=>{const x=value(a),y=value(b);return x==null?+(y!=null):y==null?-1:(x-y)*sort.direction;});
-   };
+   const sortRows=list=>{if(sort)list.sort(compareRows);};
    table.querySelectorAll('[data-pp-sort]').forEach(button=>{
     const active=sort?.key===button.dataset.ppSort;
     button.querySelector('span').textContent=active?(sort.direction===1?'↑':'↓'):'↕';
@@ -365,54 +535,17 @@ export function mountPriceProfit(root,api){
     }
    }
    // 可销按实际配件及用量折算；缺少库存时显示未知。
-   if(!patch){
+   if(!patch&&!cellUpdate){
     stockIndex=new Map();
-    for(const part of api.costs?.()??[]){if(!stockIndex.has(part.goodsId))stockIndex.set(part.goodsId,[]);stockIndex.get(part.goodsId).push(part);}
+    for(const part of costs){if(!stockIndex.has(part.goodsId))stockIndex.set(part.goodsId,[]);stockIndex.get(part.goodsId).push(part);}
    }
    let sequence=0;
-   const span=moreColumns?columns.length:defaultVisibleColumns;
    applyWidths();
-   const rowHTML=(row,number)=>{
-    const {config:c,quote:p,metrics:t,flags:f}=row;
-    const overrides=taxTools.info(c.id),difference=taxDelta(overrides);
-    const status=[...f.hits.loss.map(key=>['destructive',(key==='erp'?'ERP':'核算')+'亏损预警']),f.missing?['muted','资料缺失']:null,f.fallback?['warning','ERP 成本代入']:null].filter(Boolean);
-    if(!status.length)status.push(['success','正常']);
-    const id=esc(c.id),picked=chosen.has(c.id),open=expanded.has(c.id);
-    const editor=(key,value)=>'<input class="pp-cell '+(key==='price'?'pp-price-cell':key==='shortName'?'pp-name-cell':['rate','taxTarget','erpTarget'].includes(key)?'pp-number-cell':'pp-id-cell')+'" aria-label="'+esc(c.name)+' '+fieldNames[key]+'" data-row-id="'+id+'" data-pp-cell="'+key+'" inputmode="'+(key==='price'?'decimal':key==='shortName'?'text':'numeric')+'" autocomplete="off" spellcheck="false"'+(preciseKeys.has(key)?' data-pp-precise="'+esc(value)+'"':'')+' value="'+esc(preciseKeys.has(key)&&value!=null?whole(value):value)+'">';
-    const cell=(col,text,classes='',profit)=>'<td data-pp-col="'+col+'" class="'+classes+colClass(col)+'"'+(profit!==undefined?' data-profit-tone="'+profitTone(profit)+'"':'')+'>'+text+'</td>';
-    const numeric=(col,value,tone=false)=>cell(col,whole(value),'pp-number',tone?value:undefined);
-    const {stockAvailable:stock,stockIncomingAvailable:incoming}=configurationStock(c,stockIndex);
-    const inTransit=stock!=null&&stock<=0&&incoming>0;
-    const stockLabel=whole(stock)+(inTransit?'<small class="pp-incoming" title="有货在途">待入'+whole(incoming)+'</small>':'');
-    const chassis=actualParts(c).find(part=>part.slot==='机箱');
-    // 改核算价胶囊优先显示，不能被前面的“正常”占满状态列而隐藏。
-    const badge=(overrides.length?'<button class="pp-tax-pill" data-tax-locate="'+esc(c.id)+'">改核算价×'+overrides.length+' ('+deltaLabel(difference)+')</button>':'')+status.filter(([,label])=>!overrides.length||label!=='正常').map(([kind,label])=>'<span class="pp-badge" data-variant="'+kind+'">'+esc(label)+'</span>').join('');
-    const main='<tr data-pp-row="'+id+'"'+(picked?' data-selected':'')+(open?' data-expanded':'')+'>'+
-      cell(0,'<label class="pp-seq"><input type="checkbox" data-pp-pick="'+id+'" aria-label="勾选 '+esc(c.name)+'"'+(picked?' checked':'')+'><span>'+number+'</span></label>')+
-      cell(1,editor('spu',c.spu))+cell(2,editor('sku',c.skuId))+
-      cell(3,'<div class="pp-config-cell"><button type="button" class="pp-config-link" aria-label="'+(open?'收起':'展开')+esc(c.name)+'实际配件" data-pp-expand="'+id+'" aria-expanded="'+open+'"><i class="pp-chevron" aria-hidden="true"></i></button>'+editor('shortName',c.shortName||c.name)+'</div>')+
-      numeric(4,p.listPrice)+cell(5,editor('price',p.arrival))+cell(6,editor('rate',overviewFeeRate(c)))+
-      cell(7,editor('taxTarget',t.taxProfitAfter),'pp-number',t.taxProfitAfter)+cell(8,editor('erpTarget',t.erpProfitAfter),'pp-number',t.erpProfitAfter)+cell(9,percent(t.taxMargin),'pp-number',t.taxProfitAfter)+cell(10,stockLabel,'pp-number'+(stock===0&&!inTransit?' pp-out':''))+cell(11,overrides.length?'<button class="pp-tax-cost" data-tax-locate="'+esc(c.id)+'">'+whole(t.tax)+'<small>'+deltaLabel(difference)+'</small></button>':whole(t.tax),'pp-number'+(overrides.length?' pp-tax-changed':''))+numeric(12,t.erp)+
-      // 费率成本仅在价格表按 99 结尾展示；缺失成本保留为空值。
-      cell(13,badge,'pp-status-cell')+cell(14,esc(chassis?.name||'—'),'pp-chassis')+numeric(15,t.basis==null?null:snap99(t.basis))+
-      cell(16,percent(t.erpMargin),'pp-number',t.erpProfitAfter)+numeric(17,t.taxDeduction)+numeric(18,t.erpDeduction)+numeric(19,p.fee)+numeric(20,incoming)+'</tr>';
-    if(!open)return main;
-    return main+'<tr data-pp-detail="'+id+'" class="pp-expanded"><td colspan="'+span+'"><section class="pp-detail"><div data-pp-card="'+id+'"></div></section></td></tr>';
-   };
    $('#pp-expand-links').disabled=!grouped||!displayedGroups.some(([key])=>activeCollapsed.has(key));
    $('#pp-collapse-links').disabled=!grouped||!displayedGroups.some(([key])=>!activeCollapsed.has(key));
    if(patch){
-    for(const id of ids){
-     const row=rowCache.get(id);if(!row)continue;
-     const key=linkKey(row.config);
-     updateLinkHeader(renderedLinks.get(key),key,links.get(key));
-     const old=renderedRows.get(id);if(!old)continue;
-     const fragment=document.createRange();fragment.selectNode(old);
-     const replacement=fragment.createContextualFragment(rowHTML(row,old.querySelector('.pp-seq span').textContent));
-     patchMainRow(old,replacement.firstElementChild);
-     syncDetail(id,old,replacement.querySelector('[data-pp-detail]'));
-    }
-    historyButtons();markDirtyCells();paintRange();
+    patchRows(ids,span);
+    historyButtons();markDirtyCells(ids);paintRange();
     if(focused&&!existingFocus.isConnected)focusCell(...focused);
     return;
    }
@@ -424,18 +557,22 @@ export function mountPriceProfit(root,api){
      if(!hidden)shown.push(...group);
      const term=productInstallment(groups.get(key)),hint='息点跟随店铺 · '+(term===null?'分期设置不一致':term?term+' 期免息':'不分期');
      const current=activeLink===key,groupOverrides=taxTools.group(group.map(row=>row.config.id)),changedConfigs=new Set(groupOverrides.map(line=>line.configId));
+     if(!cellUpdate&&manualCostIds.size)
+      manualCounts.set(key,groups.get(key).filter(config=>actualParts(config).some(part=>!isSpecialComponent(part)&&manualCostIds.has(String(part.goodsId??'')))).length);
+     const manualCount=manualCounts.get(key)??0;
+     const manualTag=manualCount?'<span class="pp-manual-tax">'+manualCount+' 套配置含手动核算价 · 同步成本表时保留</span>':'';
      const taxTag=groupOverrides.length?'<button class="pp-tax-pill" data-tax-group="'+esc(JSON.stringify([...changedConfigs]))+'">单独核算 '+changedConfigs.size+' 套 ('+deltaLabel(taxDelta(groupOverrides))+')</button>':'';
-     return '<tr class="pp-link-group" data-pp-group="'+k+'"'+(current?' data-current-link':'')+'><td class="pp-frozen-number"><input type="checkbox" data-pp-pick-link="'+k+'" aria-label="整链全选 '+esc(c.product||'未命名链接')+'"></td><td colspan="3"><div class="pp-group-id"><button type="button" data-pp-collapse="'+k+'" aria-expanded="'+String(!hidden)+'" aria-label="'+(hidden?'展开':'收起')+esc(c.product||'未命名链接')+'"><i class="pp-chevron" aria-hidden="true"></i></button><button type="button" data-pp-select-link="'+k+'" aria-pressed="'+current+'"><strong>'+esc(c.product||'未命名链接')+'</strong><small>'+group.length+' 套</small></button>'+taxTag+'<button type="button" data-pp-jump-link="'+k+'"'+(current?'':' hidden')+'>编辑配置</button></div></td><td colspan="'+(span-4)+'"><div class="pp-group-meta"><span data-pp-link-spu'+(hidden&&!current?' hidden':'')+'>SPU '+esc(c.spu||'—')+'</span><div class="pp-link-controls"><label>整链费率 <input data-pp-link-rate="'+k+'" aria-label="整链运营费率" value="'+overviewFeeRate(c)+'" size="3">%</label><label><input type="checkbox" data-pp-link99="'+k+'"'+(groups.get(key).every(c=>c.overviewPrice99)?' checked':'')+'>整链99结尾</label><label>整链分期 <select data-pp-link-term="'+k+'">'+options([[0,'不分期'],[6,'6 期'],[12,'12 期'],[24,'24 期（10%）']],term)+'</select></label><button type="button" data-pp-edit-link="'+k+'" title="'+esc(hint)+'"'+(current?'':' hidden')+'>链接设置</button></div></div></td></tr>'+
-       (hidden?'':group.length?group.map(row=>rowHTML(row,++sequence)).join(''):'<tr><td colspan="'+span+'" class="pp-empty">此链接尚无配置价格，可在配置页继续编辑。</td></tr>');
+     return '<tr class="pp-link-group" data-pp-group="'+k+'"'+(current?' data-current-link':'')+'><td class="pp-frozen-number"><input type="checkbox" data-pp-pick-link="'+k+'" aria-label="整链全选 '+esc(c.product||'未命名链接')+'"></td><td colspan="3"><div class="pp-group-id"><button type="button" data-pp-collapse="'+k+'" aria-expanded="'+String(!hidden)+'" aria-label="'+(hidden?'展开':'收起')+esc(c.product||'未命名链接')+'"><i class="pp-chevron" aria-hidden="true"></i></button><button type="button" data-pp-select-link="'+k+'" aria-pressed="'+current+'"><strong>'+esc(c.product||'未命名链接')+'</strong><small>'+group.length+' 套</small></button>'+taxTag+manualTag+'<button type="button" data-pp-jump-link="'+k+'"'+(current?'':' hidden')+'>编辑配置</button></div></td><td colspan="'+(span-4)+'"><div class="pp-group-meta"><span data-pp-link-spu'+(hidden&&!current?' hidden':'')+'>SPU '+esc(c.spu||'—')+'</span><div class="pp-link-controls"><label>整链费率 <input data-pp-link-rate="'+k+'" aria-label="整链运营费率" value="'+overviewFeeRate(c)+'" size="3">%</label><label><input type="checkbox" data-pp-link99="'+k+'"'+(groups.get(key).every(c=>c.overviewPrice99)?' checked':'')+'>整链99结尾</label><label>整链分期 <select data-pp-link-term="'+k+'">'+options([[0,'不分期'],[6,'6 期'],[12,'12 期'],[24,'24 期（10%）']],term)+'</select></label><button type="button" data-pp-edit-link="'+k+'" title="'+esc(hint)+'"'+(current?'':' hidden')+'>链接设置</button></div></div></td></tr>'+
+       (hidden?'':group.length?group.map(row=>rowHTML(row,++sequence,span)).join(''):'<tr><td colspan="'+span+'" class="pp-empty">此链接尚无配置价格，可在配置页继续编辑。</td></tr>');
     }).join('');
     reconcileRows(markup,span);
-   }else{sortRows(filtered);shown.push(...filtered);reconcileRows(filtered.map(row=>rowHTML(row,++sequence)).join(''),span);}
+   }else{sortRows(filtered);shown.push(...filtered);reconcileRows(filtered.map(row=>rowHTML(row,++sequence,span)).join(''),span);}
    drawnIds=shown.map(r=>r.config.id);
    renderedRows=new Map(Array.from(body.rows).filter(row=>row.hasAttribute('data-pp-row')).map(row=>[row.dataset.ppRow,row]));
    renderedLinks=new Map(Array.from(body.rows).filter(row=>row.hasAttribute('data-pp-group')).map(row=>[row.dataset.ppGroup,row]));
    chosen=new Set(drawnIds.filter(id=>chosen.has(id)));
    syncSelection();historyButtons();markDirtyCells();paintRange();
-   if(focused)focusCell(...focused);
+   if(restoreFocus&&focused)focusCell(...focused);
   }finally{rendering=false;}
  }
  function historyButtons(){
@@ -469,11 +606,11 @@ export function mountPriceProfit(root,api){
   writeTail=result.catch(()=>{});
   return result;
  }
- function flushRowRefresh(){
+ function flushRowRefresh(restoreFocus=true){
   if(!visible()||pendingWrites||pointerDown||isEdited(document.activeElement))return;
   const ids=fullDrawRequested?null:new Set(dirtyRows);
   dirtyRows.clear();deferredDraw=false;fullDrawRequested=false;
-  if(!ids||ids.size)refresh({ids});
+  if(!ids||ids.size)refresh({ids,cellEdit:!!ids,restoreFocus});
  }
  function scheduleRefresh(ids=[]){
   ids.forEach(id=>dirtyRows.add(id));deferredDraw=true;
@@ -489,18 +626,18 @@ export function mountPriceProfit(root,api){
   inputRejected=null;
   const {ppCell:key,rowId:id}=el.dataset;
   try{
-   const current=currentPriceRow(id);if(!current)throw Error('配置范围已变化，请重新选择。');
+   const current=priceConfig(id);if(!current)throw Error('配置范围已变化，请重新选择。');
    // 单格与矩阵复用完整校验，目标利润复用总表 priceForTarget/snap99。
    const value=el.value;
-   let plan=planPriceMatrix(api.allConfigs(),[id],[key],[[value]],api.settings);
+   let plan=planPriceMatrix(key==='spu'||key==='sku'?api.allConfigs():[current],[id],[key],[[value]],api.settings);
    if(!plan.length){el.value=el.defaultValue;return true;}
    pendingInputs.add(el);el.readOnly=true;
    const result=mutate(()=>api.apply(configs=>{
     plan=planPriceMatrix(configs,[id],[key],[[value]],api.settings);return plan;
-   },key==='price'?'调整到手价':'修改 '+fieldNames[key],{scopeIds:[id]})).then(()=>{
+   },key==='price'?'调整到手价':'修改 '+fieldNames[key],{scopeIds:[id],cellEdit:true})).then(()=>{
     if(preciseKeys.has(key)){
      // 目标利润经过反推及整链取整，提交后显示实际核算值。
-     const updated=currentPriceRow(id);
+     const updated=getPriceRow(priceConfig(id),viewTerms);
      const precise=key==='price'?updated.quote.arrival:updated.metrics[key==='taxTarget'?'taxProfitAfter':'erpProfitAfter'];
      el.value=el.dataset.ppPrecise=String(precise??'');
     }
@@ -595,10 +732,13 @@ export function mountPriceProfit(root,api){
    if(editor){pendingInputs.add(editor);editor.readOnly=true;}
    const unlock=()=>{if(editor){pendingInputs.delete(editor);editor.readOnly=false;}};
    // 载入所有 linkId 后才整批验证；统一提交一次，Ctrl+Z 一步撤销。
-   mutate(()=>api.apply(configs=>planPriceMatrix(configs,ids,keys,matrix,api.settings),'表格矩阵粘贴',{scopeIds:ids})).then(()=>{
+   let plan=[];
+   mutate(()=>api.apply(configs=>{
+    plan=planPriceMatrix(configs,ids,keys,matrix,api.settings);return plan;
+   },'表格矩阵粘贴',{scopeIds:ids,cellEdit:true})).then(()=>{
     if(editor)editor.value=editor.defaultValue;
     unlock();
-    fullDrawRequested=true;scheduleRefresh();flushRowRefresh();announce('已粘贴 '+matrix.length+' 行，可撤销。');
+    scheduleRefresh(plan.map(row=>row.id));flushRowRefresh();announce('已粘贴 '+matrix.length+' 行，可撤销。');
    },error=>{unlock();announce(api.errorText?.(error)||error.message);});
   }catch(error){announce(api.errorText?.(error)||error.message);}
  });
@@ -606,7 +746,7 @@ export function mountPriceProfit(root,api){
   const el=event.target,key=el.dataset.ppCell,id=el.dataset.rowId;
   if(!key||event.isComposing)return;
   if(pendingInputs.has(el)){if(['Escape','Enter','Tab','ArrowUp','ArrowDown'].includes(event.key))event.preventDefault();return;}
-  if(event.key==='Escape'){event.preventDefault();el.value=el.defaultValue;el.select();return;}
+  if(event.key==='Escape'){event.preventDefault();el.value=el.defaultValue;el.select();if(deferredDraw)scheduleRefresh();return;}
   if(!['Enter','Tab','ArrowUp','ArrowDown'].includes(event.key))return;
   const idx=drawnIds.indexOf(id),oldOrder=drawnIds.slice(),col=fields.indexOf(key);
   let row=idx,fieldIndex=col;
@@ -619,7 +759,7 @@ export function mountPriceProfit(root,api){
   const result=commitInput(el),success=typeof result==='boolean'?result:await result;
   if(document.activeElement!==el)return;
   if(!success){el.select();return;}
-  flushRowRefresh();
+  flushRowRefresh(false);
   if(!oldOrder[row]&&event.key==='Tab'){(event.shiftKey?selectAll:$('#pp-batch').disabled?$('#pp-save'):$('#pp-batch')).focus();return;}
   if(!focusCell(oldOrder[Math.max(0,Math.min(oldOrder.length-1,row))],fields[fieldIndex]))focusCell(drawnIds[Math.min(row,drawnIds.length-1)],fields[fieldIndex]);
  });
@@ -914,9 +1054,10 @@ export function mountPriceProfit(root,api){
  }
  function hasUnsavedPrices(configs,targetShop){
   if(savedState?.count>0)return true;
-  if(!api.accepted)return false;
+  const readAccepted=api.acceptedRaw??api.accepted;
+  if(!readAccepted)return false;
   const inShop=c=>(c.shopId||'intel')===targetShop&&!c.deletedAt&&!c.emptyLinkDraft;
-  const current=configs.filter(inShop),accepted=new Map(api.accepted().filter(inShop).map(c=>[c.id,c]));
+  const current=configs.filter(inShop),accepted=new Map(readAccepted().filter(inShop).map(c=>[c.id,c]));
   return current.length!==accepted.size||current.some(c=>{
    const before=accepted.get(c.id);
    return !before||['spu','skuId','price','productDraft'].some(key=>c[key]!==before[key]);
@@ -1071,5 +1212,10 @@ export function mountPriceProfit(root,api){
   }catch(error){announce(api.errorText?.(error)||error.message);}
   finally{leaving=false;}
  }
- return {show,hide,visible,refresh,historyButtons,saveStatus,selectedIds:()=>[...chosen],flush,clearCaches:()=>{for(const id of cards.keys())releaseCard(id);rowCache.clear();stockIndex.clear();}};
+ return {show,hide,visible,refresh,historyButtons,saveStatus,selectedIds:()=>[...chosen],flush,clearCaches:()=>{
+  for(const id of cards.keys())releaseCard(id);
+  rowCache.clear();stockIndex.clear();acceptedRowCache.clear();linkScopeIds.clear();
+  viewLinks.clear();viewTerms.clear();sourceOrder.clear();scopeIds.clear();basicIds.clear();manualCounts.clear();summaryCounts=null;
+  api.clearAcceptedCache?.();
+ }};
 }

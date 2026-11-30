@@ -14,7 +14,7 @@ import {sameNasDocument as equal} from './nas-main-workspace.js';
 import {addonItems,choiceText,sourceAddonOptions} from './addon-data.js';
 
 export const sourceSheetCategories=['全部配件','CPU','主板','显卡','内存','硬盘','散热','风扇','机箱','电源','其他配件','特殊配件'];
-export const sourceSheetFilters=[['active','全部在用'],['different','三店有差异'],['addons','有升级项'],['unavailable','缺货 / 停产'],['missing-tax','待填核算价'],['tax-high','核算价高于ERP'],['tax-low','核算价低于ERP'],['pending','待保存修改'],['deleted','已删除']];
+export const sourceSheetFilters=[['active','全部在用'],['different','三店有差异'],['addons','有升级项'],['unavailable','缺货 / 停产'],['missing-tax','待填核算价'],['manual-tax','人工核算价'],['tax-high','核算价高于ERP'],['tax-low','核算价低于ERP'],['pending','待保存修改'],['deleted','已删除']];
 const normalize=value=>String(value??'').normalize('NFKC').toLowerCase().trim();
 // 成本分类、来源历史分类和真实引用依次判定；缺少资料才读名称。
 export function sourceSheetCategory(row,referenceSlots=[],cost){
@@ -156,9 +156,14 @@ function localEntry(id,base,rows){
  return {id,common,stores};
 }
 
-export function buildSourceSheet({rows=[],entries=[],costs=[],configs=[],shop='intel',shops=[shop]}={}){
+// 本机沿用已保存的手改、全局标记；NAS 只认当前店铺的保护字段。
+export const localManualTax=row=>row?.manualTax===true||row?.nasManualTax===true||
+ !!(row?.globalTax&&Object.hasOwn(row.globalTax,'base')&&row.globalTax.value===row.tax);
+
+export function buildSourceSheet({rows=[],entries=[],costs=[],configs=[],shop='intel',shops=[shop],nas=false}={}){
  const scopes=shops.length>1?['shared',...shops]:shops;
  const stockIndex=Map.groupBy(costs,row=>row.goodsId);
+ const anchorConfigs=new Set(configs.filter(config=>(config.shopId||shop)===shop).map(config=>config.id));
  const sourceRefs=new Map(),goodsRefs=new Map();
  const note=(map,id,config,slot)=>{
   if(!id)return;
@@ -209,13 +214,17 @@ export function buildSourceSheet({rows=[],entries=[],costs=[],configs=[],shop='i
    for(const config of ref?.configs??[])refs.add(config);
    for(const slot of ref?.slots??[])referenceSlots.add(slot);
   }
+  const anchor=aliases.find(row=>row.shopId===shop);
+  const manualTax=base.deletedAt==null&&!isSpecialComponent(base)&&
+   (nas?cost?.nasManualTax===true:localManualTax(cost)||localManualTax(anchor??base));
   const stock=componentStock(base.goodsId,stockIndex);
   const unit=erpUnitCost({...base,...cost});
   const category=sourceSheetCategory({...base,erpName},[...referenceSlots],cost);
   result.push({id,base,aliases,entry,managed:!!actualEntry,scopes,shop,category,erpName,
    stock,unavailable:stock.status==='out'||stopTags({...cost,...base,erpName,erpStatus:base.erpStatus??cost?.erpStatus,
     discontinued:base.discontinued||cost?.discontinued,saleStopped:base.saleStopped||cost?.saleStopped}).length>0,
-   references:refs.size,erp:unit.fallback?null:unit.cents,stockIndex,cost});
+   references:refs.size,manualReferences:[...refs].filter(id=>anchorConfigs.has(id)).length,manualTax,
+   manualValue:cost?cost.tax??null:anchor?.tax??base.tax??null,erp:unit.fallback?null:unit.cents,stockIndex,cost});
  }
  return result;
 }
@@ -261,6 +270,7 @@ function matchesFilter(row,filter){
  if(filter==='different')return row.differences.length>0;
  if(filter==='addons')return [...row.addons.values()].some(items=>items.length);
  if(filter==='unavailable')return row.unavailable;
+ if(filter==='manual-tax')return row.manualTax===true;
  if(filter==='missing-tax')return row.taxCompare.status==='missing';
  if(filter==='tax-high')return row.taxCompare.status==='high';
  if(filter==='tax-low')return row.taxCompare.status==='low';

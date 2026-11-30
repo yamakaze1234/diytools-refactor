@@ -60,8 +60,8 @@ export function sourceBatch(state,changes,at=new Date().toISOString(),{deferUpgr
   if(!live&&before&&!isSpecialComponent(row))throw Error('输出源已不存在，请重新核对');
   const saved=normalizeSpecialComponent({...clone(live||row),...patch,updatedAt:at});
   if(!isSpecialComponent(row)&&(!before||!equal(before.tax,desired.tax))){
-   if(taxes.has(row.goodsId)&&taxes.get(row.goodsId)!==row.tax)throw Error('同一 ERP ID 的共用核算价不一致');
-   taxes.set(row.goodsId,row.tax);saved.taxUpdatedAt=at;
+   if(taxes.has(row.goodsId)&&taxes.get(row.goodsId).tax!==row.tax)throw Error('同一 ERP ID 的共用核算价不一致');
+   taxes.set(row.goodsId,{goodsId:row.goodsId,tax:row.tax,follow:['default_erp','default_table'].includes(change.taxMode)});saved.taxUpdatedAt=at;
   }
   if(index<0)next.sourceCatalog.push(saved);else next.sourceCatalog[index]=saved;
  }
@@ -85,7 +85,7 @@ export function sourceBatch(state,changes,at=new Date().toISOString(),{deferUpgr
    erpIds.add(config.id);
   }
  }
- const configIds=taxes.size?applyManualCosts(next,[...taxes].map(([goodsId,tax])=>({goodsId,tax})),at):[];
+ const configIds=taxes.size?applyManualCosts(next,[...taxes.values()],at):[];
  const capacityIds=new Set(),sourceMap=new Map(next.sourceCatalog.map(r=>[JSON.stringify([r.shopId||'intel',r.sourceId]),r]));
  for(const c of next.configs){if(c.deletedAt)continue;for(const p of [...(c.parts||[]),...(c.actualParts||[])]){const row=sourceMap.get(JSON.stringify([c.shopId||'intel',p.sourceId]));if(row&&row.goodsId===p.goodsId&&JSON.stringify([row.capacityOverrides,row.hardwareOverrides,row.hardwareFacts,row.erpSpec,row.erpModel])!==JSON.stringify([p.capacityOverrides,p.hardwareOverrides,p.hardwareFacts,p.erpSpec,p.erpModel])){copyCapacity(row,p);copyHardware(row,p);capacityIds.add(c.id);}}}
  // 在改动前的来源上识别旧配置是否跟随；决策窗确认之前保留相应的配置文案。

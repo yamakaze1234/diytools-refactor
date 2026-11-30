@@ -11,6 +11,9 @@ const textOf=part=>[part?.erpName,part?.erpModel,part?.erpSpec,part?.name].filte
 /** ERP 同步标记表明成本行的 name 比历史 ERP 原名快照更新。 */
 export const latestErpName=(cost,fallback='')=>cost?.nasErpOverride&&cost.name?cost.name:cost?.erpName||cost?.name||fallback;
 
+/** 总表选件与板型检查保留配件已有 ERP 规格，最后才回退到通用的成本表名称。 */
+export const partErpName=(cost,stored='',legacy='')=>cost?.nasErpOverride&&cost.name?cost.name:cost?.erpName||stored||cost?.name||legacy;
+
 /** ERP 的状态前缀和最后一组括号独立显示，原名可悬停查看和搜索。 */
 export function splitErpName(value){
  const raw=normalized(value),tags=[];

@@ -1,4 +1,4 @@
-/** 配置拖拽排序：将拖放位置转换为配置移动，并保持分组约束。 */
+/** 配置行拖拽入口已停用，保留排序模块以兼容既有调用和资源登记。 */
 import {bindSortable} from './sortable-drag.js';
 const group=c=>JSON.stringify([c.shopId||'intel',c.productId||'legacy:'+String(c.spu||c.product||c.id)]);
 /** 按目标前后位置移动配置，返回重新排序后的结果。 */

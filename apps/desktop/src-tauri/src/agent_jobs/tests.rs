@@ -184,6 +184,28 @@ fn config_fields_protocol_validates_prices_skus_and_guards() {
 }
 
 #[test]
+fn config_fields_protocol_checks_fee_rate_and_requires_its_baseline() {
+    let mut params = json!({"operationId":operation(),"request":{"shopId":"intel","action":{"type":"configFields"},
+        "targets":[{"configId":"c1","expected":{"spu":"123","shortName":"配置1","overviewFeeRate":null},"changes":{"overviewFeeRate":4}}]}});
+    for rate in [json!(0), json!(2), json!(4), json!(30), json!(2.1234)] {
+        params["request"]["targets"][0]["changes"]["overviewFeeRate"] = rate;
+        assert!(validate("changes.preview", &params).is_ok());
+    }
+    for rate in [json!(-0.1), json!(30.0001), json!(1.12345), json!("4"), Value::Null] {
+        params["request"]["targets"][0]["changes"]["overviewFeeRate"] = rate;
+        let rejected = validate("changes.preview", &params).unwrap_err();
+        assert_eq!(rejected.code, "INVALID_PARAMS");
+        assert!(rejected.message.contains("运营费率"));
+    }
+    let target = &mut params["request"]["targets"][0];
+    target["changes"] = json!({"price":99.99,"skuId":"0007","overviewFeeRate":4});
+    target["expected"] = json!({"spu":"123","shortName":"配置1","price":100,"skuId":"","overviewFeeRate":2});
+    assert!(validate("changes.preview", &params).is_ok());
+    params["request"]["targets"][0]["expected"].as_object_mut().unwrap().remove("overviewFeeRate");
+    assert_eq!(validate("changes.preview", &params).unwrap_err().code, "INVALID_PARAMS");
+}
+
+#[test]
 fn completion_ack_can_be_retried_after_persist_without_blocking_next_task() {
     let (folder, _, jobs) = fixture();
     let session = operation();

@@ -16,6 +16,10 @@ test('搭配错误、未知、手工支持列表优先，并分别检查展示�
  const b={slot:'主板',goodsId:'1',name:'Z890'},box={slot:'机箱',goodsId:'2',name:'机箱 M-ATX'};
  assert.equal(boardCaseIssue(b,box).status,'error');assert.equal(boardCaseIssue(b,{name:'机箱'}).status,'unknown');assert.equal(boardCaseIssue(b,{...box,hardwareOverrides:{caseBoards:['ATX']}}).status,'ok');
  assert.equal(configHardwareIssues({parts:[b,box],actualParts:[b,box]}).length,2);
+ // 未识别时点名缺资料的那一项，界面据此合并展示和实际的相同提示。
+ assert.deepEqual(boardCaseIssue(b,{name:'机箱'}).missing,['机箱']);
+ const unknown={slot:'机箱',goodsId:'3',name:'乔思伯 X400CG 灰'};
+ assert.deepEqual(configHardwareIssues({parts:[b,unknown],actualParts:[b,unknown]}).map(i=>[i.label,i.parts]),[['展示配件',[{slot:'机箱',goodsId:'3',name:'乔思伯 X400CG 灰'}]],['实际配件',[{slot:'机箱',goodsId:'3',name:'乔思伯 X400CG 灰'}]]]);
  assert.throws(()=>validateHardware({caseBoards:['BAD']}));
 });
 test('维护资料保存跟随同店配件，保留价格数量与手工简称，清空人工值回到自动',()=>{

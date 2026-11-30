@@ -11,6 +11,12 @@ export async function actualPicker(page,id,slot){
  const cell=configTable(page,id).locator(`.ov-actual[aria-label$=" ${slot} 实际配件"]`);
  await cell.dblclick();const picker=cell.getByRole('combobox');await picker.waitFor();return picker;
 }
+/** 批量入口移到链接菜单，使用真实可见操作。 */
+export async function clickLinkBatch(page,selector){
+ const menu=page.locator('.link-batch-menu');
+ if(!await menu.evaluate(node=>node.open))await menu.locator('summary').click();
+ await menu.locator(selector).click();
+}
 export async function openAdvanced(page,tab){
  const action=page.locator(`[data-editor-open="${tab}"]`);
  const menu=page.locator('.page-heading .action-menu');

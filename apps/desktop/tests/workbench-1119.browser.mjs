@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {join} from 'node:path';
 import {chromium} from 'playwright';
+import {clickLinkBatch} from './continuous-regression-helper.mjs';
 import {blankConfig,posterParts} from '../public/workbench/core.js';
 import {normalizeWorkspaceState} from '../public/workbench/shops.js';
 import {summaryOf} from '../public/workbench/lazy-workspace.js';
@@ -57,16 +58,16 @@ try{
  const config=id=>page.evaluate(id=>window.overviewProbe.snapshot().configs.find(c=>c.id===id),id);
  const edit=async(field,value)=>{await field.fill(value);await field.press('Enter');};
  await card('c0').locator('.ov-columns').waitFor();
- await page.waitForFunction(()=>document.querySelector('[data-continuous-config="c0"] tbody').rows.length===9);assert.equal(await card('c0').locator('tbody tr').count(),9);
+ await page.waitForFunction(()=>document.querySelector('[data-continuous-config="c0"] tbody').rows.length===13);assert.equal(await card('c0').locator('tbody tr').count(),13);
  await card('c0').getByRole('button',{name:'配置1 新增配件',exact:true}).click();
- await page.waitForFunction(()=>document.querySelector('[data-continuous-config="c0"] tbody').rows.length===10);assert.equal(await card('c0').locator('tbody tr').count(),10);
+ await page.waitForFunction(()=>document.querySelector('[data-continuous-config="c0"] tbody').rows.length===14);assert.equal(await card('c0').locator('tbody tr').count(),14);
  await card('c0').getByRole('button',{name:'－ 减少配件',exact:true}).click();
- await page.waitForFunction(()=>document.querySelector('[data-continuous-config="c0"] tbody').rows.length===9);assert.equal(await card('c0').locator('tbody tr').count(),9);
+ await page.waitForFunction(()=>document.querySelector('[data-continuous-config="c0"] tbody').rows.length===13);assert.equal(await card('c0').locator('tbody tr').count(),13);
  // 两套成本相同，ERP利润不受分期影响；目标利润按元四舍五入。
  const erpBefore=await card('c0').getByRole('textbox',{name:'配置1ERP利润',exact:true}).inputValue();
  const widths=()=>card('c0').locator('.ov-sum-values td').evaluateAll(cells=>cells.map(c=>Math.round(c.getBoundingClientRect().width)));
  const beforeWidths=await widths();
- await page.getByRole('checkbox',{name:/整链分期/}).click();
+ await page.getByRole('checkbox',{name:/整链分期/}).first().click();
  assert.equal(await card('c0').getByRole('textbox',{name:'配置1ERP利润',exact:true}).inputValue(),erpBefore);
  await edit(card('c0').getByRole('textbox',{name:'配置1核算利润',exact:true}),'100');
  assert.equal((await config('c0')).price,1459);
@@ -74,10 +75,10 @@ try{
  assert.equal((await config('c0')).price,1122);
  await card('c0').getByRole('button',{name:'配置1到手价增加100',exact:true}).click();
  assert.equal((await config('c0')).price,1222);
- await page.getByRole('checkbox',{name:'整链取 99',exact:true}).click();
+ await page.getByRole('checkbox',{name:'整链取 99',exact:true}).first().click();
  assert.equal((await config('c0')).price,1199);
  assert.equal((await config('c1')).overviewPrice99,true);
- await page.getByRole('checkbox',{name:'整链取 99',exact:true}).click();
+ await page.getByRole('checkbox',{name:'整链取 99',exact:true}).first().click();
  assert.equal((await config('c0')).overviewPrice99,false);
  assert.deepEqual(await widths(),beforeWidths);
  // 鼠标拖过数量/配件/实际型号三列，中间列也参与，并带精确来源的剪贴板。
@@ -86,7 +87,7 @@ try{
  await cell('c0',0).dispatchEvent('pointermove',{button:0,buttons:1});await cell('c0',0).dispatchEvent('pointerup',{button:0});
  assert.equal(await card('c0').locator('tbody [data-ov-selected]').count(),3);
  const clip=await cell('c0',0).evaluate(el=>{const clipboardData=new DataTransfer();el.dispatchEvent(new ClipboardEvent('copy',{clipboardData,bubbles:true,cancelable:true}));return {plain:clipboardData.getData('text/plain'),cells:clipboardData.getData('application/x-diy-workbench-cells')};});
- assert.ok(JSON.parse(clip.cells).sourceText.startsWith('s-cpu'));
+ assert.equal(JSON.parse(clip.cells).cells[0][0].sourceId,'s-cpu');
  assert.equal(await card('c0').locator('[data-cp]').count(),3);
  await cell('c1',0).evaluate((el,clip)=>{const clipboardData=new DataTransfer();clipboardData.setData('text/plain',clip.plain);clipboardData.setData('application/x-diy-workbench-cells',clip.cells);el.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));},clip);
  assert.equal((await config('c1')).actualParts[0].sourceId,'s-cpu');
@@ -99,7 +100,7 @@ try{
  await page.locator('#ui-font-choice').selectOption('system');assert.equal(await page.evaluate(()=>localStorage.getItem('diy-ui-font')),'system');
  await page.locator('[data-zone-toggle="draft"] .zone-title').click();
  assert.equal(await page.evaluate(()=>localStorage.getItem('diy-list-zone')),'draft');
- await page.locator('#batch-profit-price').click();await page.locator('#bpp-target').fill('100');
+ await clickLinkBatch(page,'#batch-profit-price');await page.locator('#bpp-target').fill('100');
  await page.locator('#bpp-rows tr').first().waitFor();
  assert.equal(await page.locator('#bpp-rows tr').count(),2);
  await page.locator('#bpp-apply').click();
@@ -109,7 +110,7 @@ try{
  // 只勾一套时，整链开关的其他配置也必须在预览中出现。
  if(!await card('c0').getByRole('checkbox',{name:'选择配置1',exact:true}).isChecked())await card('c0').getByRole('checkbox',{name:'选择配置1',exact:true}).click();await page.waitForFunction(()=>document.querySelector('[data-continuous-config="c0"] input[aria-label="选择配置1"]').checked);
  if(await card('c1').getByRole('checkbox',{name:'选择配置2',exact:true}).isChecked())await card('c1').getByRole('checkbox',{name:'选择配置2',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('[data-continuous-config="c1"] input[aria-label="选择配置2"]').checked);
- await page.locator('#batch-profit-price').click();await page.locator('input[name="bpp-scope"][value="selected"]').check();await page.locator('#bpp-target').fill('100');await page.locator('#bpp-99').selectOption('on');
+ await clickLinkBatch(page,'#batch-profit-price');await page.locator('input[name="bpp-scope"][value="selected"]').check();await page.locator('#bpp-target').fill('100');await page.locator('#bpp-99').selectOption('on');
  await page.locator('#bpp-rows tr').first().waitFor();
  assert.equal(await page.locator('#bpp-rows tr').count(),2);assert.match(await page.locator('#bpp-rows').textContent(),/整链设置/);await page.locator('#bpp-apply').click();
  assert.equal((await config('c1')).price%100,99);assert.equal((await config('c1')).overviewPrice99,true);

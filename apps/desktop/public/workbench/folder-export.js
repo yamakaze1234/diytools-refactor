@@ -3,10 +3,11 @@ const encodeExportFile=async file=>({name:file.name,base64:await new Promise((re
 })});
 
 /** 先选一次目录，再逐张交付。调用方必须在 finally 中结束会话。 */
-export async function openImageFolderSession(name){
+export const canOpenImageFolder=()=>typeof globalThis.pywebview?.api?.export_image_folder_session==='function';
+export async function openImageFolderSession(name,{direct=false}={}){
  const session=globalThis.pywebview?.api?.export_image_folder_session;
  if(!session)return null;
- const opened=await session({phase:'begin',name:name.replace(/\.zip$/i,'')});
+ const opened=await session({phase:'begin',name:name.replace(/\.zip$/i,''),...(direct?{direct:true}:{})});
  if(opened?.cancelled)return opened;
  if(!opened?.token)throw Error('未能创建图片导出会话');
  return {

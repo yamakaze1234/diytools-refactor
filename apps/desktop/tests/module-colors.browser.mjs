@@ -1,5 +1,6 @@
 /** ReUI 隔离验收：真实 React/业务页面，保存接口仅写合成样本。 */
 import assert from 'node:assert/strict';
+import {clickLinkBatch} from './continuous-regression-helper.mjs';
 import {clickWorkbenchControl,closeWorkbenchDialog,openWorkbenchEditor,setWorkbenchTheme} from './review-frontend-visible-ui.mjs';
 import fs from 'node:fs/promises';
 import {spawn} from 'node:child_process';
@@ -73,7 +74,7 @@ try{
  await page.locator('[data-product-toggle="p0"] .link-arrow').click();await page.locator('[data-id="c0"]').click();
  await page.locator('[data-continuous-config="c3"]').waitFor();
  // 默认九个基础槽位，空扩展配件不再占据总表行。
- assert.equal(await page.locator('[data-row-slot]').count(),36);
+ assert.equal(await page.locator('[data-row-slot]').count(),52);
 
  await page.getByRole('checkbox',{name:'选择配置1',exact:true}).click();await page.waitForFunction(()=>document.querySelector('[aria-label="选择配置1"]').checked===true);
  const stockOnly=process.env.COLOR_SCOPE==='inventory';
@@ -108,7 +109,7 @@ try{
  if(await page.locator('#template-section-toggle').getAttribute('aria-expanded')!=='true')await page.locator('#template-section-toggle').click();await audit(theme+'-template-sidebar','.template-library-section');if(colorOutput&&theme==='dark')await page.locator('.template-library-section').screenshot({path:colorOutput+'/module-template-dark.png'});await page.locator('#template-section-toggle').click();
  for(const tab of ['parts','display','actual','addons','perks','modules','costs']){await openWorkbenchEditor(page,tab);await audit(theme+'-'+tab,tab==='parts'?'#continuous-workbench':'#editor');}
  for(const [name,selector,ready] of [['history','#logs-open','#activity-list .list-card'],['erp','#erp-sync','.cloud-shop-card'],['templates','[data-nav="templates"]','#dialog-body'],['cost-source','[data-nav="cost-source"]','#dialog-body'],['gallery','#case-gallery-open','#dialog-body'],['global','#global-batch-open','#dialog-body'],['link-parts','#link-parts','#link-part-scope'],['upgrade','#link-upgrades','#upgrade-batch-query'],['display-name','#link-display-names','#upgrade-batch-query'],['appearance','#batch-style','#style-scope'],['ids','#ids','#ids-spu'],['sync','#workspace-sync','#dialog-body'],['prices','#price-changes-open','.price-track'],['overview','#overview','.overview-dialog'],['product','#new-product','#wps-import-mount'],['deleted','#link-recycle-shortcut','#dialog-body'],['shop','#shop-settings','#dialog-body'],['template-new','[data-template-area-action="new"]','#dialog-body']]){
- try{allowPriceFixtures=name==='prices';if(name==='template-new'&&!await page.locator('[data-template-area-action="new"]').count())await page.locator('#template-section-toggle').click();await clickWorkbenchControl(page,selector);
+ try{allowPriceFixtures=name==='prices';if(name==='template-new'&&!await page.locator('[data-template-area-action="new"]').count())await page.locator('#template-section-toggle').click();if(['link-parts','upgrade','display-name','appearance','ids'].includes(name))await clickLinkBatch(page,selector);else await clickWorkbenchControl(page,selector);
  await page.locator('#dialog[open]').waitFor({timeout:8000});await page.locator(ready).first().waitFor({timeout:8000});await audit(theme+'-'+name,'#dialog');
  if(name==='product'){await page.locator('.wps-import>summary').click();await audit(theme+'-wps-import','#dialog');}
  if(colorOutput&&name==='history'&&theme==='dark')await page.locator('#dialog').screenshot({path:colorOutput+'/module-history-dark.png'});}catch(e){audits.push({name:theme+'-'+name,error:e.message.split('\n')[0],dialog:await page.locator('#dialog-title').textContent(),body:(await page.locator('#dialog-body').textContent()).slice(0,160)});}

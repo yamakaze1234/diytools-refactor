@@ -102,7 +102,8 @@ try{
    return {sale:color('td[data-pp-col="4"]').color,pill:color('.pp-tax-pill').color,backgrounds};
   }finally{theme.toggle('dark',wasDark);}
  });
- assert.equal(dark.sale,'rgb(255, 173, 174)');assert.equal(dark.pill,'rgb(240, 214, 157)');
+ // 深色跟随价格页现有的亏损和独立核算价色值。
+ assert.equal(dark.sale,'rgb(255, 138, 143)');assert.equal(dark.pill,'rgb(242, 213, 136)');
  for(const [selector,bg] of Object.entries(dark.backgrounds))assert.ok(Number(bg.match(/\d+/)?.[0])<100,`${selector} 深色提醒背景：${bg}`);
  // 选择成本格查看 fx 明细，再从汇总跨链接一次恢复同一配件。
  await row('c0').locator('[data-pp-col="11"]').click();assert.match(await page.locator('#pp-formula-value').inputValue(),/单独价 130 vs 共用价 120/);

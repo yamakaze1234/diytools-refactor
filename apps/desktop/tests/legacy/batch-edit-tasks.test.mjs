@@ -60,3 +60,29 @@ test('缺失展示部位补上对应配件，重复部位阻止猜测替换',()=
  assert.equal(after.parts.find(p=>p.slot==='CPU').goodsId,'3');
  c.parts.push(part('1','CPU'),part('1','CPU'));assert.throws(()=>stockReplacementTasksPlan([c],costs,catalog,checkInventory([c],costs,'intel'),[stockTasks()[0]]),/重复部位/);
 });
+
+test('替换数量和多任务固定调价逐套汇总，空价跳过，负价与过期成本拦截',()=>{
+ const configs=[{...config(),price:500},{...config('empty'),price:''}];
+ const costRows=[{goodsId:'1',stockAvailable:0,erp:10.25,tax:12},
+  {goodsId:'2',stockAvailable:0,erp:15,tax:18},{goodsId:'3',stockAvailable:8,erp:25,tax:28}];
+ const report=checkInventory(configs,costRows,'intel',5,catalog);
+ assert.deepEqual(report.issues.map(({erp,tax})=>[erp,tax]),[[15,18],[10.25,12]]);
+ const [a,b]=stockTasks();
+ const opts={...a,qtyMode:'set',targetQty:'2',adjustPrice:true,adjustment:'+17.51'};
+ const second={...b,adjustPrice:true,adjustment:'-2.50'};
+ const plan=stockReplacementTasksPlan(configs,costRows,catalog,report,[opts,second]);
+ const [priced,empty]=plan.changes;
+ assert.equal(priced.after.price,515.01);
+ assert.equal(empty.after.price,'');
+ assert.equal(plan.skippedPrices,1);
+ assert.equal(priced.after.parts[0].qty,2);
+ assert.equal(priced.after.actualParts[1].qty,2);
+ assert.deepEqual(priced.comparisons[0],{slot:'CPU',oldQty:1,newQty:2,erp:39.75,tax:44});
+ assert.throws(()=>validateStockReplacement(plan,configs,costRows.map(row=>row.goodsId==='3'?{...row,tax:30}:row),catalog),/成本已变化/);
+ assert.throws(()=>stockReplacementTasksPlan(configs,costRows,catalog,report,[{...opts,adjustment:'-501'}]),/低于 0/);
+ assert.throws(()=>stockReplacementTasksPlan(configs,costRows,catalog,report,[{...opts,targetQty:'1001'}]),/1–1000/);
+ const unknown=costRows.map(row=>row.goodsId==='1'?{...row,erpUnknown:true}:row);
+ const unknownReport=checkInventory(configs,unknown,'intel',5,catalog);
+ assert.equal(unknownReport.issues.find(row=>row.goodsId==='1').erp,null);
+ assert.equal(stockReplacementTasksPlan(configs,unknown,catalog,unknownReport,[opts]).changes[0].comparisons[0].erp,null);
+});

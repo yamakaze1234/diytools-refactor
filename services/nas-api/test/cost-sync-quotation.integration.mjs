@@ -81,6 +81,103 @@ test('三店成本与 ERP 同步、手动价保护及旧报价原子失效',asyn
   await shopClients.intel.saveCatalog('shared-sources',sharedId,'create',{operation_id:randomUUID(),document:{
    id:sharedId,erpName:'合成测试商品',erpCategory:'内存',edits:{shared:{values:{name:'共用配件'},restore:[]}}}});
   for(const shop of nasShopIds)assert.equal((await shopClients[shop].workspaceCatalog()).sourceCatalog.find(row=>row.goodsId===sharedId)?.erpCategory,'内存');
+  // 仓库保留 LF，模拟 Windows 转成 CRLF 的迁移文件，再用原文件重装验证幂等。
+  const migration035=await migration('035-source-shared-global-tax.sql');
+  assert.ok(!migration035.includes('\r'),'035 文件必须使用 LF');
+  await api.db.exec(migration035.replace(/\n/g,'\r\n'));
+  await api.db.exec(migration035);
+  const sharedPrice=async tax=>{
+   const source=await shopClients.intel.catalog('shared-sources',sharedId);
+   return shopClients.intel.saveCatalog('shared-sources',sharedId,'replace',{operation_id:randomUUID(),expected_version:source.version,
+    document:{id:sharedId,edits:{shared:{values:{tax},restore:[]}}}});
+  };
+  const tablePlan=planSharedCostSync(await intel.costSyncSnapshot(),[{goods_id:sharedId,tax:10}],'tax','intel');
+  await intel.workspaceWrite('costs',{operation_id:randomUUID(),changes:tablePlan.changes});
+  await sharedPrice(23);await sharedPrice(25);
+  for(const shop of nasShopIds){
+   const {document}=await shopClients[shop].resource('costs',sharedId);
+   assert.equal(document.nasManualTax,true);
+   assert.equal(document.globalTax.base,10);assert.equal(document.globalTax.baseManual,false);assert.equal(document.globalTax.value,25);
+  }
+  await sharedPrice(10);
+  for(const shop of nasShopIds){
+   const {document}=await shopClients[shop].resource('costs',sharedId);
+   assert.equal(document.tax,10);assert.equal(document.nasManualTax,false);assert.equal(document.globalTax,undefined);
+  }
+  // 单店授权可恢复本店；三店请求由 SQL 再验权，同行和其他店版本都受保护。
+  await sharedPrice(25);
+  const resumeShared=async(shop,tax)=>{
+   const snap=await shopClients[shop].costSyncSnapshot(),stores=snap.stores;
+   return {operation_id:randomUUID(),changes:[{id:sharedId,action:'tax_resume_shared',fields:{tax},
+    expected_version:stores[shop][sharedId].version,
+    expected_versions:Object.fromEntries(nasShopIds.map(id=>[id,stores[id][sharedId]?.version??null])),
+    expected_shared_version:snap.common[sharedId]?.version??null}]};
+  };
+  const sharedTax=async()=>{
+   const common=(await intel.costSyncSnapshot()).common[sharedId];
+   return [common.tax,common.overrideShops.slice().sort()];
+  };
+  assert.deepEqual(await sharedTax(),[25,[]]);
+  const all=await resumeShared('intel',42);
+  await shopClients.intel.workspaceWrite('costs',all);
+  assert.deepEqual(await sharedTax(),[42,[]]);
+  // 同时核对原始存储：恢复后应更新共用价，并清掉所有单店价覆盖。
+  const {rows:[sharedEntry]}=await api.db.query(`
+   SELECT e.fields->'tax' AS tax, EXISTS (
+    SELECT FROM workbench_sources.aliases a
+    WHERE a.entry_id=e.id AND (a.fields ? 'tax' OR a.legacy ? 'tax')
+   ) AS "hasOverride"
+   FROM workbench_sources.entries e WHERE e.id=$1
+  `,[sharedId]);
+  assert.deepEqual(sharedEntry,{tax:42,hasOverride:false});
+  for(const shop of nasShopIds){
+   const cost=await shopClients[shop].resource('costs',sharedId);
+   assert.deepEqual([cost.document.tax,cost.document.nasManualTax,cost.document.globalTax],[42,false,undefined]);
+   assert.equal(cost.version,String(BigInt(all.changes[0].expected_versions[shop])+1n));
+   assert.equal((await shopClients[shop].resource('sources','shared-src:'+sharedId)).document.tax,42);
+  }
+
+  await sharedPrice(25);
+  await assert.rejects(intel.workspaceWrite('costs',await resumeShared('intel',70)),{code:'FORBIDDEN',status:403});
+  const outdated=await resumeShared('intel',70);
+  const oldGigabyte=await shopClients.gigabyte.resource('costs',sharedId);
+  await shopClients.gigabyte.workspaceWrite('costs',{operation_id:randomUUID(),changes:[{
+   id:sharedId,action:'erp_snapshot',expected_version:oldGigabyte.version,fields:{erp:16,stockAvailable:3}}]});
+  const preserved=await shopClients.gigabyte.resource('costs',sharedId);
+  assert.deepEqual(preserved.document.globalTax,oldGigabyte.document.globalTax);
+  const beforeConflict=await intel.costSyncSnapshot();
+  await assert.rejects(shopClients.intel.workspaceWrite('costs',outdated),{code:'VERSION_CONFLICT',status:409});
+  assert.deepEqual(await intel.costSyncSnapshot(),beforeConflict);
+  const localCost=beforeConflict.stores.intel[sharedId];
+  await intel.workspaceWrite('costs',{operation_id:randomUUID(),changes:[{
+   id:sharedId,action:'tax_resume',expected_version:localCost.version,fields:{tax:0}}]});
+  const confirmedIntel=await intel.resource('costs',sharedId);
+  assert.deepEqual([confirmedIntel.document.tax,confirmedIntel.document.nasManualTax,confirmedIntel.document.globalTax],[0,false,undefined]);
+  assert.deepEqual(await shopClients.gigabyte.resource('costs',sharedId),preserved);
+  const resumeBody=await resumeShared('gigabyte',42);
+  const restored=await shopClients.gigabyte.workspaceWrite('costs',resumeBody);
+  assert.deepEqual(await shopClients.gigabyte.workspaceWrite('costs',resumeBody),restored);
+  assert.deepEqual(await intel.resource('costs',sharedId),confirmedIntel);
+  for(const shop of ['gigabyte','jonsbo']){
+   const {document}=await shopClients[shop].resource('costs',sharedId);
+   assert.deepEqual([document.tax,document.nasManualTax,document.globalTax],[42,false,undefined]);
+   const source=await shopClients[shop].resource('sources','shared-src:'+sharedId);
+   assert.equal(source.document.tax,42);
+   const {rows:[audit]}=await api.db.query('SELECT action FROM '+shop+'_live.workspace_audit WHERE operation_id=$1',[resumeBody.operation_id]);
+   assert.equal(audit.action,'tax_resume_shared');
+  }
+  assert.deepEqual(await sharedTax(),[25,['gigabyte','intel','jonsbo']]);
+
+  // 另外两店恢复后与本店现有价持平，本店成本版本继续沿用。
+  for(const shop of ['gigabyte','jonsbo']){
+   const {version}=await shopClients[shop].resource('costs',sharedId);
+   await shopClients[shop].workspaceWrite('costs',{operation_id:randomUUID(),changes:[{
+    id:sharedId,action:'tax_edit',expected_version:version,fields:{tax:54}}]});
+  }
+  await shopClients.gigabyte.workspaceWrite('costs',await resumeShared('gigabyte',0));
+  assert.deepEqual(await sharedTax(),[0,[]]);
+  assert.deepEqual(await intel.resource('costs',sharedId),confirmedIntel);
+
   const newId='9901234';
   await shopClients.intel.saveCatalog('shared-sources',newId,'create',adoptionRequest);
   const adopted=await shopClients.intel.resource('costs',newId);

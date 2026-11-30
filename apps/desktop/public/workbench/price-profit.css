@@ -235,6 +235,8 @@ body.pp-selecting, body.pp-selecting * { user-select:none !important; cursor:cel
 .pp-tax-actions { display:flex; flex:none; gap:6px; margin-left:auto; }
 .pp-tax-banner button,.pp-tax-pill { border:1px solid #e9cb87; color:inherit; background:#fffaf0; padding:4px 7px; font-size:11px; border-radius:4px; white-space:nowrap; }
 .pp-tax-pill { color:#805616; cursor:pointer; }
+.pp-manual-tax { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:2px 4px; border-radius:3px; background:#ffe5ad; color:#6b4800; font-size:11px; }
+html.dark .pp-manual-tax { background:#443819; color:#ffdc82; }
 .pp-tax-changed { background:#fff6dc!important; color:#8b601a; }
 .pp-tax-cost { width:100%; border:0; background:transparent; color:inherit; font:inherit; cursor:pointer; display:flex; justify-content:flex-end; gap:5px; }
 .pp-tax-cost small { font-size:10px; padding:1px 3px; background:#ffe5ad; border-radius:3px; }

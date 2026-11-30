@@ -145,6 +145,7 @@ pub(crate) fn business(value: &Value, detail: bool) -> Value {
             "shortName",
             "skuId",
             "price",
+            "overviewFeeRate",
             "installment",
             "updatedAt",
             "isTemplate",

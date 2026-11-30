@@ -34,6 +34,25 @@ async fn dispatch(store: WorkbenchStore, worker: &ErpSessionState, method: &str,
                 }
             }).await.map_err(|_| "打开文件选择窗口失败")?
         }
+        ("POST", "/api/sql-sync/cost-current") => {
+            // 只读已保存的成本表设置，仅返回请求货号和文件名，不创建同步预览。
+            let input=parse_body(body)?;
+            let goods=input["goodsIds"].as_array().filter(|ids| !ids.is_empty() && ids.len()<=2000).ok_or("成本表货号范围无效")?;
+            let mut wanted=std::collections::HashSet::new();
+            for id in goods {
+                let id=id.as_str().filter(|id| !id.is_empty() && id.len()<=20 && id.bytes().all(|b| b.is_ascii_digit())).ok_or("成本表货号无效")?;
+                if !wanted.insert(id) { return Err("成本表货号重复".into()); }
+            }
+            let settings=workbench_store::cost_sync::settings(&store)?;
+            let path=settings["path"].as_str().filter(|path| !path.is_empty() && settings["mode"]=="nas").ok_or("请先选择并保存本地 NAS 成本来源")?.to_owned();
+            let result=worker.sql_request(json!({"action":"sql_cost_file","settings":settings})).await?;
+            let rows=result["rows"].as_array().ok_or("成本表读取结果不完整")?.iter()
+                .filter(|row| row["goods_id"].as_str().is_some_and(|id| wanted.contains(id))).collect::<Vec<_>>();
+            let path=std::path::Path::new(&path);
+            let modified=std::fs::metadata(path).and_then(|entry| entry.modified()).ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|elapsed| elapsed.as_millis() as u64);
+            Ok(json!({"rows":rows,"workbook":{"name":path.file_name().and_then(|name| name.to_str()),"modified":modified}}))
+        }
         ("POST", "/api/sql-sync/cost-preview") => {
             let started=std::time::Instant::now();
             let settings=workbench_store::cost_sync::settings(&store)?;

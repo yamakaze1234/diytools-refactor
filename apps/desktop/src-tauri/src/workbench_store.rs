@@ -739,6 +739,14 @@ const ORDINARY_PRESENTATION_FIELDS: &[&str] = &[
     "footer",
 ];
 // 验证批量目标与操作身份，再执行三方合并；同一请求重试返回已有回执。
+/// Agent 预览与本地批量保存共用同一个数值和精度校验。
+pub(crate) fn valid_overview_fee_rate(value: &Value) -> bool {
+    value.as_f64().is_some_and(|v| {
+        let units = v * 10000.0;
+        v.is_finite() && (0.0..=30.0).contains(&v) && (units - units.round()).abs() <= 1e-7
+    })
+}
+
 fn save_batch(store: &WorkbenchStore, input: &Value) -> Result<ApiResponse> {
     profile_start!(total_timer);
     profile_start!(input_timer);
@@ -816,7 +824,7 @@ fn save_batch(store: &WorkbenchStore, input: &Value) -> Result<ApiResponse> {
     if config_fields {
         if rebased { return Ok(failure(409, "配置字段计划版本已变化，请重新预览")); }
         if rows.len() > 64 { return Ok(failure(400, "配置字段每批最多 64 套")); }
-        allowed = ["price", "skuId"].into_iter().collect();
+        allowed = ["price", "skuId", "overviewFeeRate"].into_iter().collect();
         for row in rows {
             let base = &row["base"];
             let desired = &row["after"];
@@ -825,6 +833,11 @@ fn save_batch(store: &WorkbenchStore, input: &Value) -> Result<ApiResponse> {
             }
             if base.get("skuId") != desired.get("skuId") && !desired["skuId"].as_str().is_some_and(|v| !v.is_empty() && v.len()<=64 && v.bytes().all(|b| b.is_ascii_digit())) {
                 return Ok(failure(400, "SKU 必须是数字字符串"));
+            }
+            if base.get("overviewFeeRate") != desired.get("overviewFeeRate")
+                && !desired.get("overviewFeeRate").is_some_and(valid_overview_fee_rate)
+            {
+                return Ok(failure(400, "运营费率须为 0–30 的数值，最多四位小数"));
             }
         }
     }
@@ -1436,7 +1449,7 @@ fn export_segment_valid(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
-        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³")
         && !(stem.len() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
             && matches!(stem.as_bytes()[3], b'1'..=b'9'))
@@ -1663,7 +1676,7 @@ pub async fn workbench_export_folder(payload: Value) -> Result<Value> {
         }
     }
     let chosen = rfd::AsyncFileDialog::new()
-        .set_title("选择导出目录（将在其中新建独立文件夹）")
+        .set_title(if payload["phase"]=="begin" && payload["direct"]==true {"选择批量替换图片的导出目录"} else {"选择导出目录（将在其中新建独立文件夹）"})
         .pick_folder()
         .await;
     let Some(chosen) = chosen else {
@@ -1860,8 +1873,11 @@ mod tests {
         let old = state(&db(&s.path).unwrap()).unwrap();
         let mut desired = old["configs"][0].clone();
         desired["price"] = json!(99.99);desired["skuId"] = json!("90071992547409931234");
+        desired["overviewFeeRate"] = json!(2.1234);
         let body=json!({"operationId":"config-fields","mode":"configFields","baseRevision":old["revision"],"changes":[{"id":desired["id"],"base":old["configs"][0],"after":desired}]});
-        for (field,value) in [("price",json!(-1)),("price",json!(1.001)),("skuId",json!(123)),("spu",json!("changed")),("parts",json!([]))] {
+        for (field,value) in [("price",json!(-1)),("price",json!(1.001)),("skuId",json!(123)),("spu",json!("changed")),("parts",json!([])),
+            ("overviewFeeRate",json!(-0.1)),("overviewFeeRate",json!(30.0001)),("overviewFeeRate",json!(1.12345)),
+            ("overviewFeeRate",json!("4")),("overviewFeeRate",Value::Null)] {
             let mut bad=body.clone();bad["changes"][0]["after"][field]=value;
             if bad["changes"][0]["after"] == desired {continue;}
             assert_eq!(call(&s,"POST","/api/configs/batch",bad).0,400);
@@ -1871,6 +1887,15 @@ mod tests {
         assert_eq!(result.1["configs"][0],desired);
         assert_eq!(call(&s,"POST","/api/configs/batch",body.clone()).1,result.1);
         let mut stale=body;stale["operationId"]=json!("stale");assert_eq!(call(&s,"POST","/api/configs/batch",stale).0,409);
+        // 单改费率允许零，回执与重新读取均保留数值原样。
+        let mut zero = desired.clone();
+        zero["overviewFeeRate"] = json!(0);
+        let body = json!({"operationId":"config-fields-zero","mode":"configFields","baseRevision":result.1["revision"],
+            "changes":[{"id":desired["id"],"base":desired,"after":zero}]});
+        let saved = call(&s,"POST","/api/configs/batch",body);
+        assert_eq!(saved.0,200);
+        assert_eq!(saved.1["configs"][0],zero);
+        assert_eq!(state(&db(&s.path).unwrap()).unwrap()["configs"][0],zero);
     }
     #[test]
     fn ordinary_presentation_fields_preserve_unknown_and_replay() {

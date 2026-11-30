@@ -1,7 +1,7 @@
 import {resetConfigCost} from './config-cost.js';
 import {configHardwareIssues} from './component-hardware.js';
 /** 连续编辑只编排现有领域操作；业务保存、批量、同步仍由原工作台持有。 */
-import {projectedRows,copyRows,planPasteRows,continuousSlotsFor,appendAccessoryRow,planRemoveRow,removeLastAccessoryRow} from './continuous-parts.js';
+import {projectedRows,copyRows,planPasteRows,continuousSlotsFor,appendAccessoryRow,planRemoveRow,removeLastAccessoryRow,setAccessoryRowCount,filledAccessoryRowsBeyond} from './continuous-parts.js';
 import {totals} from './core.js';
 import {priceForTarget,snap99} from './batch-profit-price.js';
 import {pricing,productInstallment} from './pricing.js';
@@ -10,7 +10,9 @@ import {parseArrival} from './price-profit-model.js';
 import {replaceSourcePart} from './source.js';
 import {markSourceFieldManual} from './source-follow.js';
 import {componentStockView} from './component-stock-view.js';
-import {erpDescription} from './erp-part-description.js';
+import {numberedConfigurations,isUpgradePage} from './config-order.js';
+export {isUpgradePage} from './config-order.js';
+import {erpDescription,partErpName} from './erp-part-description.js';
 import {isSpecialComponent,normalizeSpecialComponent} from './special-components.js';
 import {visibleNasCosts} from './nas-cost-overlay.js';
 import {taxOverrideLines} from './tax-override-model.js';
@@ -23,6 +25,38 @@ function sameModel(a,b){
  if(a.goodsId&&b.goodsId)return String(a.goodsId)===String(b.goodsId);
  return !!a.name&&a.name===b.name;
 }
+/** 单元格剪贴板保留来源、货号、纯文字和无来源的特殊占位。 */
+export function clipboardActualPart(part){
+ if(part?.sourceId)return {sourceId:part.sourceId};
+ if(part?.goodsId)return {goodsId:String(part.goodsId)};
+ return {text:part?.name||'',...(isSpecialComponent(part)?{specialComponent:true}:{})};
+}
+
+/** 粘贴文字时与选配件共用展示跟随口径，特殊项仍按零成本占位保存。 */
+export function changeActualText(config,slot,name,specialComponent=false){
+ const index=ensure(config,slot,true),old=config.actualParts[index];
+ const d=ensure(config,slot,false),display=config.parts[d];
+ const follows=(!display.sourceId&&!display.goodsId&&!display.name)||sameModel(display,old);
+ const write=(part)=>normalizeSpecialComponent({...blank(slot,part.lineId),qty:part.qty,name,...(specialComponent?{specialComponent:true}:{})});
+ config.actualParts[index]=write(old);
+ if(follows)config.parts[d]=write(display);
+}
+
+/**
+ * 同一 GoodID 有多个输出源时选哪个：本链接配置里用得最多的那个优先（唯一最多才算）；
+ * 都没用过（或并列）时，核算价、ERP 价都一样就取第一个；价格不一样返回 error，不替人瞎选。
+ */
+export function pickDuplicateSource(matches,configs=[]){
+ const used=new Map();
+ for(const config of configs)for(const part of [...(config.parts||[]),...actualParts(config)])if(part?.sourceId)used.set(part.sourceId,(used.get(part.sourceId)||0)+1);
+ const ranked=[...matches].sort((a,b)=>(used.get(b.sourceId)||0)-(used.get(a.sourceId)||0));
+ const top=used.get(ranked[0].sourceId)||0;
+ if(top>0&&(used.get(ranked[1]?.sourceId)||0)<top)return {source:ranked[0]};
+ const price=row=>JSON.stringify([row.tax??null,row.erp??null]);
+ if(matches.every(row=>price(row)===price(matches[0])))return {source:matches[0]};
+ return {error:`有 ${matches.length} 个同 GoodID 的输出源，核算价不同（${matches.map(row=>row.tax??'未填').join(' / ')}）`};
+}
+
 export function changeActual(config,slot,source){
  const index=ensure(config,slot,true),old=config.actualParts[index];
  if(!source){
@@ -98,7 +132,11 @@ export function createContinuousWorkbench(api){
   const view=withErpCosts(config,costs);
   const rows=projectedRows(view),raw=totals(view,settings);
   const quote=pricing(view,{...settings,linkInstallment:term===null?null:undefined});
-  const value={...view,hardwareIssues:configHardwareIssues(view),rows,extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
+  // 11-30：板型检查和格子显示用同一份资料——成本表里的 ERP 原名 + 输出源上最新的维护资料；
+  // 以前读配件自己记的名称（常是成本表名称，不含 ATX 等板型字样），格子写着 ATX 却提示「缺板型资料」。
+  const hardwarePart=part=>{const live=withLiveHardware(part),cost=isSpecialComponent(part)?null:costs.get(String(part?.goodsId??''));return cost?{...live,erpName:partErpName(cost,part.erpName)}:live;};
+  const hardwareView={...view,parts:(view.parts||[]).map(hardwarePart),actualParts:(view.actualParts||[]).map(hardwarePart)};
+  const value={...view,hardwareIssues:configHardwareIssues(hardwareView),rows,extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
   projections.set(config.id,{version,value});
   return value;
  }
@@ -130,7 +168,8 @@ export function createContinuousWorkbench(api){
  restoreTaxes:id=>safe(()=>api.restoreTaxes(taxOverrideLines(find(id),sharedIndex).map(line=>({configId:id,lineKey:line.lineKey})))),
  catalog,manualTax:part=>cost(part)?.nasManualTax===true,stock:part=>componentStockView(part,cardCosts),different:part=>differentTax(part,cost(part)),globalTax:part=>cost(part)?.globalTax||null,baseTax:part=>cost(part)?.tax??part.taxOverride?.base??null,
  describePart:(part,shown,slot)=>erpDescription(withLiveHardware(part,cardSources),withLiveHardware(shown,cardSources),
-  cost(part)?.nasErpOverride?cost(part).name:part?.erpName||cost(part)?.erpName||cost(part)?.name,slot),
+  // 11-29：成本表里的 ERP 正式名优先；配件自带的 erpName 可能是选用/粘贴时写入的成本表名称，没有第二行规格。
+  partErpName(cost(part),part?.erpName),slot),
  erpSearch:lookupErp,
  adoptErp:(id,slot,item)=>safe(async()=>pickSource(id,slot,true,await api.adoptErp(id,slot,item))),
  configurationBenefits:api.configurationBenefits,
@@ -144,6 +183,21 @@ export function createContinuousWorkbench(api){
  removeRow:(id,slot)=>safe(()=>{const c=find(id);if(!c)throw Error('目标配置已变化');const after=planRemoveRow(c,slot);api.update(id,target=>Object.assign(target,after),'删除配件行',true);api.toast('配件已移除，可撤销');return true;}),
  addRow:id=>safe(()=>api.update(id,c=>appendAccessoryRow(c),'增加配件行')),
  removeLastRow:id=>safe(()=>api.update(id,c=>removeLastAccessoryRow(c),'减少配件行')),
+ // 11-29：批量设定配件数——本链接每套配置的配件行都调到 n 行；减少时最后几行连内容一起删（先确认，可撤销）。
+ setRowsAll:count=>safe(async()=>{
+  const n=Number(count);if(!Number.isInteger(n)||n<0||n>20)throw Error('配件数须为 0–20');
+  await api.loadScope?.([...ids]);
+  // 11-30：颜值升级包这类展示页（海报不显示配件清单）不跟着改配件行。
+  const targets=[...ids].map(find).filter(c=>c&&!isUpgradePage(c));
+  if(!targets.length)throw Error('本链接没有可调整配件行的配置');
+  const filled=targets.reduce((sum,c)=>sum+filledAccessoryRowsBeyond(c,n),0);
+  if(filled&&!confirm(`设为 ${n} 行后，本链接共有 ${filled} 行已填内容的配件会被删除（展示和实际一起删）。可按 Ctrl+Z 撤销。继续？`))return;
+  return api.updateMany(targets.map(c=>c.id),c=>setAccessoryRowCount(c,n),'批量设定配件数');
+ }),
+ // 11-29：批量设定配置数——多了在末尾补空白配置，少了把末尾多出的移入回收站。
+ setConfigCount:(id,count)=>safe(()=>api.appendBlanks(id,Number(count))),
+ // 11-30：按链接里全部配置的名字数（NAS 下没加载完的也算），不只数已加载的。
+ configCount:numberedConfigurations(visible).length,
  duplicate:id=>safe(()=>api.duplicate(id)),
  insertBlank:id=>safe(()=>api.insertBlank(id)),
  remove:id=>safe(()=>api.remove(id)),
@@ -174,34 +228,59 @@ export function createContinuousWorkbench(api){
  taxGlobalRestore:(id,slot)=>safe(()=>{const c=find(id),p=c?.actualParts?.find(p=>p.slot===slot);if(!p?.goodsId)throw Error('请先选择实际配件');api.applyGlobalTax(p.goodsId,null,p.name,true);}),
  upgradeScope:(id,slot,scope)=>safe(()=>{const c=find(id),p=c?.parts?.find(p=>p.slot===slot);if(!p||!(p.sourceId||p.goodsId||p.name))throw Error('请先选择展示配件');if(!String(p.upgrade??'').trim())throw Error('请先填写加购描述');api.applyUpgrade(id,slot,scope);}),
  taxGlobal:(id,slot)=>safe(()=>{const c=find(id),p=c?.actualParts?.find(p=>p.slot===slot);if(!p?.goodsId)throw Error('请先选择实际配件');api.applyGlobalTax(p.goodsId,p.tax,p.name);}),
- pasteActual:(id,start,column,text)=>safe(()=>{
-  const target=find(id);if(!target||!text)throw Error('请先复制有效的型号或数量');
+ pasteActual:(id,start,column,text,copiedCells)=>safe(()=>{
+  const target=find(id);if(!target||!text&&!copiedCells?.length)throw Error('请先复制有效的型号或数量');
   const lines=text.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n').split('\n');if(lines.at(-1)==='')lines.pop();
   const slots=continuousSlotsFor(target),sources=api.catalog(target.shopId).filter(row=>!row.deletedAt);
-  const clean=value=>value.normalize('NFKC').trim().toLowerCase();
-  const plan=lines.map((line,index)=>{
-   const slot=slots[start+index],cells=line.split('\t');
-   const startCol=cells.length===2?0:column;
+  const clean=value=>String(value??'').normalize('NFKC').trim().toLowerCase();
+  const plan=(copiedCells??lines.map(line=>line.split('\t'))).flatMap((cells,index)=>{
+   if(!Array.isArray(cells)||!cells.length)throw Error('剪贴板配件数据无效');
+   const slot=slots[start+index],startCol=cells.length===2?0:column;
    if(!slot||startCol+cells.length>2)throw Error('粘贴区域超出本套配置');
    return cells.map((value,offset)=>{
     const col=startCol+offset,typed=clean(value);
     if(col===1){const qty=typed===''?1:Number(typed);if(!/^\d*$/.test(typed)||!Number.isInteger(qty)||qty<1||qty>1000)throw Error(slot+'数量必须为 1–1000 的整数');return {slot,qty};}
+    const internal=value&&typeof value==='object';
+    // 旧剪贴板的 diy-text 前缀继续兼容；已声明纯文字时不按同名货源重新绑定。
+    const note=internal?value.text:typeof value==='string'&&value.startsWith('diy-text:')?value.slice(9):null;
+    if(typeof note==='string'){
+     const specialComponent=internal&&value.specialComponent===true,text=note.trim();
+     return text||specialComponent?{slot,text,specialComponent}:{slot,clear:true};
+    }
     if(!typed)return {slot,clear:true};
-    // 11-19：工作台内部复制会带上输出源 ID，先按 ID 精确对应（价格、GoodID 随之带过去）；外部粘贴再按 GoodID 或名称匹配。
-    const bySource=sources.filter(row=>row.sourceId&&clean(String(row.sourceId))===typed);
-    const matches=bySource.length?bySource:sources.filter(row=>clean(String(row.goodsId||''))===typed||clean(String(row.name||''))===typed);
-    if(matches.length!==1)throw Error(slot+'无法唯一匹配该型号或 GoodID');
-    return {slot,source:matches[0]};
+    const lookup=internal?clean(value.sourceId??value.goodsId):typed;
+    let matches=internal&&value.goodsId?[]:sources.filter(row=>row.sourceId&&clean(row.sourceId)===lookup);
+    if(!matches.length&&(!internal||value.goodsId))matches=sources.filter(row=>row.goodsId&&clean(row.goodsId)===lookup);
+    if(!matches.length&&!internal)matches=sources.filter(row=>clean(row.name)===lookup);
+    if(matches.length===1)return {slot,source:matches[0]};
+    if(matches.length>1&&matches[0].goodsId&&matches.every(row=>row.goodsId===matches[0].goodsId))return {slot,matches,label:lookup};
+    throw Error(slot+'「'+lookup.slice(0,30)+'」'+(matches.length?'匹配到 '+matches.length+' 个不同配件':'在输出源里找不到')+'，请在格子里直接搜索选择');
    });
-  }).flat();
-  api.update(id,c=>{
-   for(const item of plan){
-    if(item.clear||item.source)changeActual(c,item.slot,item.source);
-    else changeQuantity(c,item.slot,item.qty);
+  });
+  const commit=()=>{
+   const all=plan.some(item=>item.matches)?[...ids].map(find).filter(Boolean):[];
+   for(const item of plan)if(item.matches){
+    const picked=pickDuplicateSource(item.matches,all);
+    if(picked.error)throw Error(item.slot+'「'+item.label.slice(0,30)+'」'+picked.error+'，请在格子里直接搜索选择');
+    item.source=picked.source;
    }
-  },'粘贴实际配件',true);
-  api.toast('已粘贴 '+lines.length+' 行 · 可撤销');
+   api.update(id,c=>{
+    if(plan.some(item=>!continuousSlotsFor(c).includes(item.slot)))throw Error('粘贴区域已变化，请重新选择');
+    for(const item of plan){
+     if(Object.hasOwn(item,'text'))changeActualText(c,item.slot,item.text,item.specialComponent);
+     else if(item.clear||item.source)changeActual(c,item.slot,item.source);
+     else changeQuantity(c,item.slot,item.qty);
+    }
+   },'粘贴实际配件',true);
+   api.toast('已粘贴 '+(copiedCells?.length??lines.length)+' 行 · 可撤销');
+  };
+  if(plan.some(item=>item.matches)&&[...ids].some(id=>!find(id)))return Promise.resolve(api.loadScope?.([...ids])).then(()=>{
+   if([...ids].some(id=>!find(id)))throw Error('请等待本链接的配置加载后重试');
+   return commit();
+  });
+  return commit();
  }),
+ clipboardPart:clipboardActualPart,
  copy:(id,indexes)=>safe(()=>{clipboard=copyRows(find(id),indexes);return clipboard;}),
  paste:(id,start,payload=clipboard)=>safe(()=>{const c=find(id);if(!c)throw Error('目标配置已变化');const after=planPasteRows(c,start,payload,api.catalog(c.shopId));api.update(id,target=>Object.assign(target,after),'按位置粘贴配件',true);return true;}),
  detail:async(id,target)=>{await api.activate(id);if(api.current()?.id===id)api.tab(target);},

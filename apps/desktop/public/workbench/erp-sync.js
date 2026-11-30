@@ -34,7 +34,16 @@ export function mergeErp(state,rows,base,at){const next=clone(state);next.source
  const update=record=>{if(isSpecialComponent(record)){Object.assign(record,normalizeSpecialComponent(record));return false;}const r=map.get(record.goodsId);if(!r){record.erpMissing=true;return false;}Object.assign(record,erpCategoryFields(r));record.erpName=r.name;record.erpMissing=false;record.stockAvailable=r.stockAvailable;record.stockIncomingAvailable=r.stockIncomingAvailable??null;record.stockUpdatedAt=at;record.erpUnknown=r.erp===null;if(r.erp!==null){record.erp=r.erp;record.erpUpdatedAt=at;}return true;};
  next.costSource.forEach(update);next.costSource=next.costSource.filter(r=>!excludedComponent(r));let matched=0;next.sourceCatalog.forEach(r=>{if(update(r))matched++;});const configIds=[];for(const c of next.configs){if(c.deletedAt)continue;let changed=false;for(const p of allConfigParts(c))if(p.goodsId&&update(p))changed=true;if(changed){c.erpImportedAt=at;configIds.push(c.id);}}return{next,matched,unmatched:next.sourceCatalog.length-matched,excluded:rows.filter(excludedComponent).length,configIds};}
 /** 将已确认的手工成本逐项应用，并记录更新时间。 */
-export function applyManualCosts(state,entries,at=new Date().toISOString()){const map=new Map(state.costSource.map(r=>[r.goodsId,r]));const ids=new Set();for(const item of entries){if(ids.has(item.goodsId)||!map.has(item.goodsId)||item.tax!==null&&(!Number.isFinite(item.tax)||item.tax<0))throw Error('成本行重复、未匹配或单价无效');ids.add(item.goodsId);}for(const item of entries){Object.assign(map.get(item.goodsId),{tax:item.tax,taxUpdatedAt:at});}for(const r of state.sourceCatalog)if(ids.has(r.goodsId))Object.assign(r,{tax:map.get(r.goodsId).tax,taxUpdatedAt:at});const changed=[];for(const c of state.configs){if(c.deletedAt)continue;let hit=false;for(const p of allConfigParts(c))if(ids.has(p.goodsId)){syncConfigCost(p,map.get(p.goodsId).tax);hit=true;}if(hit){c.taxUpdatedAt=at;changed.push(c.id);}}return changed;}
+export function applyManualCosts(state,entries,at=new Date().toISOString()){const map=new Map(state.costSource.map(r=>[r.goodsId,r]));const ids=new Set();for(const item of entries){if(ids.has(item.goodsId)||!map.has(item.goodsId)||item.tax!==null&&(!Number.isFinite(item.tax)||item.tax<0))throw Error('成本行重复、未匹配或单价无效');ids.add(item.goodsId);}for(const item of entries){
+ const row=map.get(item.goodsId);
+ Object.assign(row,{tax:item.tax,taxUpdatedAt:at});
+ // 显式编辑或恢复会替换旧本机标志。成本表恢复后继续自动跟随。
+ for(const key of ['manualTax','nasManualTax','globalTax','nasProvisionalTax'])delete row[key];
+ if(!item.follow&&item.tax!==null)row.manualTax=true;
+}for(const r of state.sourceCatalog)if(ids.has(r.goodsId)){
+ Object.assign(r,{tax:map.get(r.goodsId).tax,taxUpdatedAt:at});
+ for(const key of ['manualTax','nasManualTax','globalTax','nasProvisionalTax'])delete r[key];
+}const changed=[];for(const c of state.configs){if(c.deletedAt)continue;let hit=false;for(const p of allConfigParts(c))if(ids.has(p.goodsId)){syncConfigCost(p,map.get(p.goodsId).tax);hit=true;}if(hit){c.taxUpdatedAt=at;changed.push(c.id);}}return changed;}
 
 /** 提取浏览器 ERP 数据的作用域身份，供成本源归属检查。 */
 export const browserErpScope=info=>info?.browserScope||(info?.scope?.startsWith('sql:')?null:info?.scope);

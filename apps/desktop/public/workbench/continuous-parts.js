@@ -47,6 +47,24 @@ export function removeLastAccessoryRow(config){
  else config.overviewAccessoryLimit=n-1;
  return slot;
 }
+/** 11-29：批量设定配件数——配件行（风扇之后的配件1…N）调到 n 行；多的从最后一行起删掉（展示和实际一起删，可撤销）。 */
+export const accessoryRowCount=config=>continuousSlotsFor(config).filter(slot=>accessoryNumber(slot)>0).length;
+export function filledAccessoryRowsBeyond(config,n){
+ return continuousSlotsFor(config).filter(slot=>accessoryNumber(slot)>0).slice(n)
+  .filter(slot=>[...(config.parts||[]),...actualParts(config)].some(p=>p.slot===slot&&occupied(p))).length;
+}
+export function setAccessoryRowCount(config,n){
+ if(!Number.isInteger(n)||n<0||n>20)throw Error('配件数须为 0–20');
+ for(let guard=0;guard<60;guard++){
+  const rows=continuousSlotsFor(config).filter(slot=>accessoryNumber(slot)>0);
+  if(rows.length===n)return config;
+  if(rows.length<n){appendAccessoryRow(config);continue;}
+  const slot=rows.at(-1),num=accessoryNumber(slot);
+  Object.assign(config,planRemoveRow(config,slot));
+  if(num<=5)config.overviewAccessoryLimit=Math.min(Number.isInteger(config.overviewAccessoryLimit)?config.overviewAccessoryLimit:5,num-1);
+ }
+ throw Error('配件行数调整失败，请重试');
+}
 /** 删除展示和实际的当前行；共用输出源的加购仍保留，固定栏位回到空白占位。 */
 export function planRemoveRow(config,slot){
  const row=projectedRows(config).find(row=>row.slot===slot);
@@ -83,6 +101,8 @@ export function copyRows(config,indexes){
 
 function rebound(part,slot,shopId,catalog){
  if(!occupied(part))return null;
+ // 11-29：没绑输出源的纯文字配件（如「不含显卡…」）原样带过去，跨链接整行粘贴不再报错。
+ if(!part.sourceId&&!part.goodsId)return {...clone(part),slot};
  const source=catalog.find(row=>row.sourceId===part.sourceId&&row.goodsId===part.goodsId&&row.shopId===shopId&&!row.deletedAt);
  if(!part.sourceId||!source)throw Error('复制的配件尚未绑定有效输出源或已删除，请重新选择配件');
  // sourcePart enforces the same excluded-component policy as the existing picker.

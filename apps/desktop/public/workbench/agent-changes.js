@@ -119,7 +119,7 @@ export function buildAgentPlan(state,request){
  return transportPlan({baseRevision:state.revision,shopId:request.shopId,request:copy(request),changes,sources:source?[copy(source.effective)]:[],sourceBaselines:source?[copy(source.baseline)]:[],baselines,summary:{action:action.type,targetCount:request.targets.length,configCount:groups.size,changedConfigCount:changes.length}});
 }
 
-/** 定点维护到手价和 SKU；不运行配件归一化或自动简称生成。 */
+/** 定点维护到手价、SKU 和运营费率；保留其余配置字段。 */
 function buildConfigFieldsPlan(state,request){
  object(request,['shopId','targets','action'],'请求');text(request.shopId,'shopId');
  object(request.action,['type'],'操作');
@@ -129,9 +129,9 @@ function buildConfigFieldsPlan(state,request){
  for(const target of request.targets){
   object(target,['configId','expected','changes'],'目标');text(target.configId,'configId');
   if(seen.has(target.configId))fail('目标配置重复');seen.add(target.configId);
-  object(target.expected,['spu','shortName','price','skuId'],'原值');
+  object(target.expected,['spu','shortName','price','skuId','overviewFeeRate'],'原值');
   for(const key of ['spu','shortName'])text(target.expected[key],key);
-  object(target.changes,['price','skuId'],'变更');
+  object(target.changes,['price','skuId','overviewFeeRate'],'变更');
   if(!Object.keys(target.changes).length)fail('变更不能为空');
   const matches=state.configs.filter(c=>c.id===target.configId);
   if(matches.length!==1)fail('目标配置不存在或不唯一');
@@ -142,6 +142,8 @@ function buildConfigFieldsPlan(state,request){
    const value=target.changes[key];
    if(key==='price'&&(typeof value!=='number'||!Number.isFinite(value)||value<0||!Number.isSafeInteger(Math.round(value*100))||Math.abs(value*100-Math.round(value*100))>1e-7))fail('到手价必须是非负金额，最多两位小数');
    if(key==='skuId'&&(typeof value!=='string'||!/^\d{1,64}$/.test(value)))fail('SKU 必须是 1 至 64 位数字字符串');
+   if(key==='overviewFeeRate'&&(!Number.isFinite(value)||value<0||value>30||Math.abs(value*10000-Math.round(value*10000))>1e-7))
+    fail('运营费率须为 0–30 的数值，最多四位小数');
   }
   for(const [key,value] of Object.entries(target.expected))if(!same(before[key]??null,value))fail(`配置 ${key} 原值已变化，请重新读取`);
   const after={...copy(before),...copy(target.changes)};

@@ -2,3 +2,4 @@
 *.sh text eol=lf
 *.rs text eol=lf
 *.py text eol=lf
+services/nas-api/sql/035-source-shared-global-tax.sql text eol=lf

@@ -132,7 +132,8 @@ try{
  const [zip]=await Promise.all([page.waitForEvent('download'),page.locator('#stock-retry').click()]);
  assert.match(zip.suggestedFilename(),/库存替换配置图.*\.zip$/);
  assert.equal(await zip.failure(),null);
- assert.deepEqual(await exportedPngs(zip),['2_配置1.png','3_配置2.png']);
+ // 库存替换导图沿用分层导出的两位文件编号；只导出变动项时保留原编号。
+ assert.deepEqual(await exportedPngs(zip),['02_配置1.png','03_配置2.png']);
  await page.waitForFunction(()=>document.querySelector('#stock-message').textContent.includes('导出 2/2'));
 
  assert.equal(savedCount()-stockCount,2);
@@ -150,6 +151,6 @@ try{
  assert.match(await page.locator('#stock-message').innerText(),/1 个链接、1 套配置/);
  const [allZip]=await Promise.all([page.waitForEvent('download'),page.locator('#stock-apply').click()]);
  assert.equal(await allZip.failure(),null);
- assert.deepEqual(await exportedPngs(allZip),['1_配置0.png','2_配置1.png','3_配置2.png']);
+ assert.deepEqual(await exportedPngs(allZip),['01_配置0.png','02_配置1.png','03_配置2.png']);
  assert.deepEqual(errors,[]);console.log(JSON.stringify({status:'passed',checks:['global draft switch and independent link selection','global two replacements in one save','global undo','global conflicting tasks and delete','preview invalidation','stock draft switch','stock replaces display and actual in one save','stock current link scope','candidate filters and display alias','ZIP retry without a second save','1300/760px layout','completed queue reset','no page errors']}));
 }finally{await browser.close();}

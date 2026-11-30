@@ -5,6 +5,14 @@ import {totals,productGroups} from '../../public/workbench/core.js';
 import {pricing,DEFAULT_PRICING_RULE} from '../../public/workbench/pricing.js';
 import {overviewTableTotals,PROFIT_FORMULA_VERSION} from '../../public/workbench/overview-table-model.js';
 import {priceProfitRow,flagsFor,planPriceMatrix} from '../../public/workbench/price-profit-model.js';
+
+test('非身份字段编辑不受历史重复 SKU 影响，修改 SKU 仍校验最终身份',()=>{
+ const one={id:'one',shopId:'intel',productId:'p',spu:'123',skuId:'456',price:100};
+ const two={...one,id:'two'},configs=[one,two],settingsFor=()=>({coupon:0});
+ assert.deepEqual(planPriceMatrix(configs,['one'],['price','rate'],[['120','2.1234']],settingsFor),
+  [{id:'one',fields:{price:120,overviewFeeRate:2.1234}}]);
+ assert.throws(()=>planPriceMatrix(configs,['one'],['sku'],[['456']],settingsFor),/SPU \+ SKU/);
+});
 import {buildNasProfitReport} from '../../public/workbench/nas-profit-check.js';
 import {trackedProfit} from '../../public/workbench/price-changes.js';
 import {parseStandardProduct,planStandardProduct,applyStandardProduct,exportStandardProduct} from '../../public/workbench/product-standard.js';

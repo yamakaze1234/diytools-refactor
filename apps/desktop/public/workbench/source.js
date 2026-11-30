@@ -5,6 +5,7 @@ import {copyCapacity} from './component-capacity.js';
 import {allConfigParts} from './actual-parts.js';
 import {isSpecialComponent,normalizeSpecialComponent} from './special-components.js';
 import {excludedComponent} from './component-policy.js';
+import {partErpName} from './erp-part-description.js';
 import {clone} from './core.js';
 import {selectedSourceAddons,sourceAddonsForSync} from './addon-data.js';
 import {createSourceIndex} from './component-index.js';
@@ -129,6 +130,8 @@ export function preferredSourceRows(rows,costs=[]){
   return {...r,name,...(cost.erpCategory!==undefined?{erpCategory:cost.erpCategory}:{}),
    erp:cost.erp??null,tax:cost.tax??r.tax,stockAvailable:cost.stockAvailable??null,
    stockIncomingAvailable:cost.stockIncomingAvailable??null,stockUpdatedAt:cost.stockUpdatedAt??null,stockSource:cost.stockSource??null,
-   erpMissing:cost.erpMissing??false,erpUnknown:cost.erpUnknown??(cost.erp==null),erpName:cost.name||r.erpName||r.originalName||r.name};
+   erpMissing:cost.erpMissing??false,erpUnknown:cost.erpUnknown??(cost.erp==null),
+   // 11-30：ERP 名取成本表里的 ERP 原名（人工覆盖时取覆盖名），不再取成本表名称；选用/粘贴后配件上记的 ERP 名、板型识别、库存核对都用这个。
+   erpName:partErpName(cost,r.erpName,r.originalName||r.name)};
  }).sort((a,b)=>Number(!!b.name&&!!(b.originalName||byId.get(b.goodsId)?.name)&&b.name!==(b.originalName||byId.get(b.goodsId)?.name))-Number(!!a.name&&!!(a.originalName||byId.get(a.goodsId)?.name)&&a.name!==(a.originalName||byId.get(a.goodsId)?.name)));
 }

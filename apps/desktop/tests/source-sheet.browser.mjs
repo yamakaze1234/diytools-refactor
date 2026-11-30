@@ -17,7 +17,7 @@ const api=await startSourceAcceptance({fixture:resolve(fixture),root,
  authenticate:async()=>({uid:fixtureActor,workspaceId:fixtureWorkspace})});
 // 用已安装 ERP 分类迁移的隔离库，验证两种权限的建源都能读回原始类别。
 for(const file of ['020-workbench-global-tax.sql','021-workbench-alias-addons.sql','027-quotation-identity-invalidation.sql',
- '028-cross-shop-cost-sync.sql','029-manual-tax-protection.sql','030-incoming-stock.sql','031-erp-category.sql','033-source-default-tax-and-erp-name.sql'])
+ '028-cross-shop-cost-sync.sql','029-manual-tax-protection.sql','030-incoming-stock.sql','031-erp-category.sql','033-source-default-tax-and-erp-name.sql','035-source-shared-global-tax.sql'])
  await api.db.exec(await readFile(new URL('../../../services/nas-api/sql/'+file,import.meta.url),'utf8'));
 // 三组隔离样例分别覆盖缺共用价、缺共用名称和只有基础信息独享。
 await api.db.exec(`
@@ -51,7 +51,7 @@ const excluded={goodsId:'9900932',name:'排除商品 NVMe *!',erp:414,stockAvail
 const cpuPart={goodsId:'9900937',name:'Intel 酷睿 i5-14600KF 散片（14核20线程）',erpCategory:'处理器',erp:1401.41,sku:'TEST-CPU',stockAvailable:42,stockIncomingAvailable:60};
 const single={goodsId:'9900933',name:'仅本店合成 SSD',erp:153,stockAvailable:6,erpCategory:'固态硬盘'};
 const headers={'x-workbench-deployment':fixtureDeployment,'content-type':'application/json'};
-async function settings(page,{singleShop=false,configWrites=[],saveExport}={}){
+async function settings(page,{singleShop=false,configWrites=[],saveExport,forFollow=false}={}){
  page.on('pageerror',error=>{errors.push(error.message);console.error(error.stack);});
  page.on('dialog',dialog=>dialog.accept());
  page.setDefaultTimeout(14000);
@@ -72,7 +72,11 @@ async function settings(page,{singleShop=false,configWrites=[],saveExport}={}){
    if(args.kind==='erp-status')return result({ok:true,saved:true});
    if(args.kind==='erp')return result({ok:true,rows:[...rows,formPart].filter(row=>args.goodsIds.includes(row.goodsId))});
    if(args.kind==='erp-catalog')return result({ok:true,total:rows.length,complete:true,rows});
-   if(args.kind==='tax-current')return result({ok:true,rows:[{goods_id:single.goodsId,tax:183.24},{goods_id:formPart.goodsId,tax:289.5}]});
+   if(args.kind==='tax-status')return result({ok:true,settings:{path:'C:/fixture/合成成本表.xlsx'}});
+   if(args.kind==='tax-read')return result({ok:true,rows:[{goods_id:'100001',tax:1200},{goods_id:'9900012',tax:1180}].filter(row=>args.goodsIds.includes(row.goods_id))});
+   if(args.kind==='tax-current')return result({ok:true,workbook:{name:'合成成本表.xlsx',modified:Date.UTC(2026,10,30)},rows:[
+    {goods_id:single.goodsId,tax:183.24},{goods_id:formPart.goodsId,tax:289.5},{goods_id:'100001',tax:forFollow?1200:0}
+   ].filter(row=>args.goodsIds.includes(row.goods_id))});
    return result({ok:true,rows:[]});
   }
   return 1;
@@ -101,6 +105,66 @@ const row=(node,id)=>node.locator('[data-sheet-row="'+id+'"]');
 const card=(node,shop)=>node.locator('[data-sheet-action="store-override"][data-scope="'+shop+'"]');
 const quick=(node,id)=>node.locator('[data-sheet-action="filter"][data-filter="'+id+'"]');
 const count=(node,id)=>quick(node,id).locator('small').innerText();
+// 刻意让另一个受保护货号在成本表中无价；现有验收样例在完成后才改动。
+async function seedManualPrice(shop,goods,tax,global=false){
+ await api.db.query(`INSERT INTO ${shop}_live.intel_cost_overrides(goodsid,document,version)
+   SELECT r.id,r.document||$2::jsonb,(r.version::bigint)+1 FROM workbench_sources.sync_cost_rows($1,ARRAY[$3::text]) r WHERE r.id=$3
+   ON CONFLICT(goodsid) DO UPDATE SET document=EXCLUDED.document,version=EXCLUDED.version`,
+  [shop,JSON.stringify({tax,nasManualTax:true,nasTaxOverride:true,...(global?{globalTax:{base:38,baseManual:false,value:tax}}:{})}),goods]);
+}
+async function checkManualPrice(frame,sheet,shared){
+ await sheet.locator('[data-category="全部配件"][data-sheet-action=category]').click();
+ await sheet.locator('#source-sheet-filter').fill('');
+ await quick(sheet,'manual-tax').click();
+ await sheet.getByText(/合成成本表.xlsx/).waitFor();
+ assert.equal(await row(sheet,'9900012').locator('[data-manual-pick]').isDisabled(),true);
+ assert.match(await row(sheet,'9900012').innerText(),/成本表无有效价/);
+ await sheet.locator('#source-sheet-filter').fill('100001');
+ await sheet.getByText(/合成成本表.xlsx/).waitFor();
+ const filtered=Number(await count(sheet,'manual-tax'));
+ assert.ok(filtered>=1);
+ const source=row(sheet,'100001');
+ assert.match(await source.innerText(),/¥0\.00/);
+ assert.match(await source.innerText(),/低于 -¥/);
+ await button(sheet,'manual-all').click();
+ assert.equal(await sheet.locator('[data-manual-count]').innerText(),'已选 1 项');
+ await button(sheet,'manual-restore').click();
+ const dialog=frame.locator('#dialog');
+ await dialog.getByText(shared?/三店共用视角 · 实际恢复/:/仅本店 · 英特尔/).waitFor();
+ assert.equal(await dialog.locator('.ss-manual-preview tbody tr').count(),shared?3:1);
+ await dialog.locator('#ss-manual-confirm').click();
+ await source.waitFor({state:'detached'});
+ assert.equal(Number(await count(sheet,'manual-tax')),filtered-1);
+}
+async function checkFollowPreview(shared){
+ await seedManualPrice('intel','100001',1200,true);
+ await seedManualPrice('intel','9900012',1200);
+ if(shared)await seedManualPrice('gigabyte','100001',1200,true);
+ const page=await browser.newPage({viewport:{width:1300,height:820}});
+ try{
+  const frame=await settings(page,{singleShop:!shared,forFollow:true});
+  const sheet=await openSheet(frame);
+  await quick(sheet,'manual-tax').click();
+  await row(sheet,'100001').getByText('已与成本表持平').waitFor();
+  assert.equal(await row(sheet,'100001').locator('[data-manual-pick]').isEnabled(),true);
+  await button(sheet,'back').click();
+  // 用户仅打开和读取预览时，三店成本及手动保护原样保留。
+  const before=(await api.db.query("SELECT document FROM intel_live.intel_cost_overrides WHERE goodsid='100001'")).rows[0].document;
+  await frame.locator('#erp-sync').click();
+  await frame.locator('#cost-read').click();
+  const follow=frame.locator('[data-tax-sync-group=follow]'),protectedGroup=frame.locator('[data-tax-sync-group=protected]');
+  await follow.getByText(/已与成本表持平、本次自动恢复跟随/).waitFor();
+  await protectedGroup.getByText(/仍与成本表不同、继续保留手动价/).waitFor();
+  assert.equal(await follow.locator('tbody tr').count(),shared?2:1);
+  assert.match(await protectedGroup.innerText(),/9900012/);
+  assert.deepEqual((await api.db.query("SELECT document FROM intel_live.intel_cost_overrides WHERE goodsid='100001'")).rows[0].document,before);
+  await frame.locator('#cost-apply').click();
+  const status=frame.locator('#cost-sync-message');
+  await status.getByText(/已恢复 \d+ 项跟随成本表/).waitFor().catch(async error=>{throw Error((await status.innerText())+'\n'+error.message);});
+  const {rows:[{document}]}=await api.db.query("SELECT document FROM intel_live.intel_cost_overrides WHERE goodsid='100001'");
+  assert.deepEqual([document.tax,document.nasManualTax,document.globalTax],[1200,false,undefined]);
+ }finally{await page.close();}
+}
 async function checkAddonTags(sheet,dark,scopeCount){
  const upgrades=row(sheet,'9900012').locator('.ss-upgrades');
  assert.equal(await upgrades.count(),scopeCount);
@@ -310,7 +374,7 @@ try{
  assert.equal(await sheet.locator('[onclick]').count(),0);
  await sheet.locator('[data-category="显卡"]').first().click();
  assert.equal(await sheet.locator('[data-category="显卡"]').first().getAttribute('aria-pressed'),'true');
- assert.deepEqual(await sheet.locator('[data-sheet-filters] small').allTextContents(),['1','1','0','0','1','0','0','0','0']);
+ assert.deepEqual(await sheet.locator('[data-sheet-filters] small').allTextContents(),['1','1','0','0','1','0','0','0','0','0']);
  await sheet.locator('[data-category="全部配件"]').click();
  await filter.fill('9900011');
  const target=row(sheet,'9900011');
@@ -370,7 +434,7 @@ try{
  assert.equal(await rowNode.evaluate(element=>element.isConnected),true);
  assert.equal(await button(target,'restore-all').count(),0);
  assert.doesNotMatch(await target.innerText(),/先填写共用核算价/);
- assert.deepEqual(await sheet.locator('[data-sheet-filters] small').allTextContents(),['1','0','0','0','0','1','0','1','0']);
+ assert.deepEqual(await sheet.locator('[data-sheet-filters] small').allTextContents(),['1','0','0','0','0','0','1','0','1','0']);
  await button(target,'reset-row').click();
  await button(sheet,'stores').click();
  assert.equal(await target.locator('.ss-store-cell.is-override').count(),2);
@@ -764,6 +828,22 @@ try{
  await verifyNameAndDependencies();
  verified.push('三店并排独享名称直接保存，冗余同名随共用改名，依赖刷新与配置草稿冲突保护');
 
+ for(const shop of ['intel','gigabyte','jonsbo'])await seedManualPrice(shop,'100001',47,true);
+ await seedManualPrice('intel','9900012',510);
+ const adminPage=await browser.newPage({viewport:{width:1300,height:820}});
+ try{
+  const adminFrame=await settings(adminPage);
+  await checkManualPrice(adminFrame,await openSheet(adminFrame),true);
+  for(const shop of ['intel','gigabyte','jonsbo']){
+   const {rows:[{document}]}=await api.db.query('SELECT document FROM '+shop+'_live.intel_cost_overrides WHERE goodsid=$1',['100001']);
+   assert.deepEqual([document.tax,document.nasManualTax,document.globalTax],[0,false,undefined]);
+  }
+ }finally{await adminPage.close();}
+ verified.push('三店管理员可见人工价筛选，校验缺价、零价、三店确认和回读');
+ await checkFollowPreview(true);
+ verified.push('三店成本表同步预览分组，确认前不写，确认后持平自动跟随');
+ await seedManualPrice('intel','100001',55);
+ await seedManualPrice('gigabyte','100001',81);
  // 删除的只是合成库中另两店的测试授权。以 HTTP 与实际库回读核对单店建源。
  await api.db.exec("DELETE FROM nas_business.operation_group_shops WHERE group_code='dou-intel-operations' AND shop_id<>'intel'");
  const member=await (await fetch(api.url+'/api/v1/me',{headers})).json();
@@ -803,6 +883,14 @@ try{
  const stored=await api.db.query("SELECT attrs->>'erpName' AS erp_name FROM intel_live.sources WHERE goodsid=$1",[single.goodsId]);
  assert.equal(stored.rows[0].erp_name,single.name);
  verified.push('单店权限只展本店，adopt_erp 仅建到当前店');
+ await checkManualPrice(oneFrame,oneSheet,false);
+ for(const [shop,tax,manual] of [['intel',0,false],['gigabyte',81,true]]){
+  const {rows:[{document}]}=await api.db.query('SELECT document FROM '+shop+'_live.intel_cost_overrides WHERE goodsid=$1',['100001']);
+  assert.deepEqual([document.tax,document.nasManualTax],[tax,manual]);
+ }
+ verified.push('单店账号可读三价、勾选并仅恢复本店，其他店成本保留');
+ await checkFollowPreview(false);
+ verified.push('单店成本表同步预览分组，确认后本店持平自动跟随');
 // 不挂 NAS 或 ERP，在同一个工作表入口验证只读、已删除和离线批量保存。
  const local=await browser.newPage();
  local.on('pageerror',error=>errors.push(error.message));

@@ -1,5 +1,6 @@
 /** ReUI 隔离验收：真实 React/业务页面，保存接口仅写合成样本。 */
 import assert from 'node:assert/strict';
+import {artifact,clickLinkBatch} from './continuous-regression-helper.mjs';
 import fs from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
@@ -63,7 +64,7 @@ try{
  await page.locator('[data-product-toggle="p0"] .link-arrow').click();await page.locator('[data-id="c0"]').click();
  await page.locator('[data-continuous-config="c3"]').waitFor();
  // 默认仅显示九个基础槽位；空白扩展配件由「新增配件」显式添加。
- assert.equal(await page.locator('[data-row-slot]').count(),36);
+ assert.equal(await page.locator('[data-row-slot]').count(),52);
 
 
 
@@ -73,7 +74,7 @@ try{
   await topPage.setViewportSize({width:1280,height:900});
   for(const [name,button] of [['upgrade','#link-upgrades'],['display-name','#link-display-names'],['appearance','#batch-style'],['ids','#ids'],['global','#global-batch-open']]){
    console.log('checking',theme,name);if(!await page.getByRole('checkbox',{name:'选择配置1',exact:true}).isChecked())await page.getByRole('checkbox',{name:'选择配置1',exact:true}).click();await page.waitForFunction(()=>document.querySelector('[aria-label="选择配置1"]')?.checked===true);
-   await page.locator(button).evaluate(n=>n.click());await page.locator('#dialog[open]').waitFor();
+   if(button==='#global-batch-open')await page.locator(button).evaluate(n=>n.click());else await clickLinkBatch(page,button);await page.locator('#dialog[open]').waitFor();
    if(name==='upgrade')await page.locator('#upgrade-batch-candidates [data-upgrade-part]').first().check();
    if(name==='display-name'){await page.locator('#upgrade-batch-query').fill('验收CPU');await page.locator('#upgrade-batch-candidates [data-upgrade-part]').first().click();assert.match(await page.locator('#upgrade-batch-hint').innerText(),/展示名称/);}
    if(name==='global')await page.locator('[data-global-part]').first().click();
@@ -94,5 +95,5 @@ try{
    await close();
   }
  }
- assert.deepEqual(errors,[]);await fs.writeFile(new URL('../../../../compact-tools-result.json',import.meta.url),JSON.stringify({passed:true,results,descriptionSaveAndRevert:true},null,2));console.log(JSON.stringify({passed:true,results,descriptionSaveAndRevert:true}));
+ assert.deepEqual(errors,[]);await fs.writeFile(artifact('compact-tools-result.json'),JSON.stringify({passed:true,results,descriptionSaveAndRevert:true},null,2));console.log(JSON.stringify({passed:true,results,descriptionSaveAndRevert:true}));
 }finally{await browser.close();host?.kill();}

@@ -32,7 +32,40 @@ export function insertConfigAfter(configs,sourceId,duplicate){
  const result=[...ordered];result.splice(index+1,0,{...duplicate,workspaceOrder:value});return result;
 }
 
-const CONFIG_NUMBER_PREFIX=/^配置\s*(?:[0-9]+|[一二三四五六七八九十百零〇两]+)(?=$|[\s：:·\-—_（(丨|])/;
+const CONFIG_NUMBER_PREFIX=/^配置\s*([0-9]+|[一二三四五六七八九十百零〇两]+)(?=$|[\s：:·\-—_（(丨|])/;
+
+/** 数量调整与连续编号共用前缀边界，兼容历史中文编号。 */
+export function configurationNumber(name){
+ const token=CONFIG_NUMBER_PREFIX.exec(String(name??''))?.[1];
+ if(!token)return null;
+ if(/^\d+$/.test(token))return BigInt(token);
+ const digits='零一二三四五六七八九',read=char=>char==='〇'?0:char==='两'?2:digits.indexOf(char);
+ if(!/[十百]/.test(token))return BigInt([...token].map(read).join(''));
+ let total=0n,part=0n;
+ for(const char of token){
+  if(char==='十'||char==='百'){total+=(part||1n)*(char==='十'?10n:100n);part=0n;}
+  else part=part*10n+BigInt(read(char));
+ }
+ return total+part;
+}
+const numberedActions=new Map([['create_numbered','create'],['append_numbered','create'],['archive_numbered','archive'],['restore_numbered','restore']]);
+/** 编号操作复用原配置动作的权限、正文校验与审计。 */
+export const numberedBaseAction=action=>numberedActions.get(action);
+/** 升级展示页有海报模块，但没有可见的配件清单。 */
+export const isUpgradePage=config=>Array.isArray(config?.modules)&&config.modules.length>0&&!config.modules.some(m=>m?.type==='parts'&&m.visible!==false);
+export function numberedConfigurations(configs){return configs.filter(c=>configurationNumber(c.name)!==null);}
+export function nextConfigurationNames(configs,count){
+ const max=configs.reduce((value,c)=>{const order=configurationNumber(c.name);return order!==null&&order>value?order:value;},0n);
+ return Array.from({length:count},(_,i)=>'配置'+(max+BigInt(i+1)));
+}
+
+/** 在同一排序区间中为整批配置预留可持久化、严格递增的位置。 */
+export function configInsertionOrders(before,after,count){
+ const orders=Array.from({length:count},(_,i)=>after===undefined?before+100*(i+1):before+(after-before)*(i+1)/(count+1));
+ if(orders.some((order,i)=>!Number.isFinite(order)||Math.abs(order)>Number.MAX_SAFE_INTEGER||order<=(orders[i-1]??before)||after!==undefined&&order>=after))
+  throw Error('配置排序间隔不足，请先调整配置顺序');
+ return orders;
+}
 
 /** 按新序号替换文本开头的“配置N”编号，保留其余文案；无编号前缀时原样返回。 */
 export function renumberConfigPrefix(text,ordinal){
@@ -40,6 +73,20 @@ export function renumberConfigPrefix(text,ordinal){
  if(!Number.isInteger(ordinal)||ordinal<1)return raw;
  const match=CONFIG_NUMBER_PREFIX.exec(raw);
  return match?`配置${ordinal}${raw.slice(match[0].length)}`:raw;
+}
+
+/**
+ * 复制或插入配置都按位置编号：副本插在原配置后面，整条链接按排列顺序从配置1连续编号（和删除、恢复时服务器的规则一致）。
+ * siblings 是同一链接仍在用的配置（按排列顺序，不含副本）；返回需要改名的行（含副本），每行可交给 applyConfigRenumber。
+ * 插入空白配置传 copySuffix:false。特殊名称（不以「配置N」开头）的副本加「 · 副本」，不参与编号；只改编号变了的配置，不顺手修别处的简称。
+ */
+export function planCopyNumbering(siblings,sourceId,copy,{copySuffix=true}={}){
+ const live=siblings.filter(c=>!c.deletedAt&&c.id!==copy.id),index=live.findIndex(c=>c.id===sourceId);
+ if(index<0)throw Error('原配置已删除或不存在');
+ const before=String(copy.name||'');
+ if(copySuffix&&!CONFIG_NUMBER_PREFIX.test(before))copy.name=before+' · 副本';
+ const plan=planConfigRenumber([...live.slice(0,index+1),copy,...live.slice(index+1)]);
+ return plan.filter(row=>row.id===copy.id?!row.skipped:row.before!==row.after);
 }
 
 /** 按链接现有顺序连续编号；只替换明确的配置编号，保留容量、型号及特殊名称。 */
@@ -77,6 +124,23 @@ export function applyConfigRenumber(config,row,autoShortName=null){
    if(shortNameUpdated&&styles['header.subtitle'].text===oldShortName)delete styles['header.subtitle'].text;
    else styles['header.subtitle'].text=renumberConfigPrefix(styles['header.subtitle'].text,row.ordinal);
   }
+ }
+ return config;
+}
+
+const numberingKeys=['name','shortName','shortNameAuto','posterSubtitle'];
+const subtitleKeys=['textStyles','skuTextStyles'];
+export function captureConfigNumbering(config){
+ const fields=Object.fromEntries(numberingKeys.filter(key=>Object.hasOwn(config,key)).map(key=>[key,config[key]]));
+ for(const key of subtitleKeys){const subtitle=config[key]?.['header.subtitle'];if(subtitle&&Object.hasOwn(subtitle,'text'))fields[key]=subtitle.text;}
+ return fields;
+}
+/** 精确恢复存在或缺失的编号字段，仅修改副标题文字，保留样式和相邻节点。 */
+export function restoreConfigNumbering(config,fields){
+ for(const key of numberingKeys){if(Object.hasOwn(fields,key))config[key]=fields[key];else delete config[key];}
+ for(const key of subtitleKeys){
+  if(Object.hasOwn(fields,key)){const styles=config[key]??={};(styles['header.subtitle']??={}).text=fields[key];}
+  else if(config[key]?.['header.subtitle'])delete config[key]['header.subtitle'].text;
  }
  return config;
 }

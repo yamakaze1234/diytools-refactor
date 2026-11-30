@@ -70,7 +70,15 @@ CLI 准备或入口初始化失败时，工作台仍可使用；按应用提示�
 
 旧单店来源缺少 `shopId` 时，如果 NAS 能确认它属于本店，编辑或归档会一并补齐店铺。对已经归档且缺少该字段的记录，现有 NAS 恢复接口会拒绝恢复，工作台返回 `LEGACY_SOURCE_SHOP_MISSING`。
 
-支持到手价、SKU、配件展示名称、升级描述、数量及输出源替换。先查询精确目标，再预览变更；计划有效且工作台没有未保存输入、冲突或占用操作时，才能通过专用 apply 命令保存。保存沿用工作台配件、实际 BOM、成本和草稿保护规则。
+支持到手价、SKU、运营费率、配件展示名称、升级描述、数量及输出源替换。先查询精确目标，再预览变更。计划有效且工作台没有未保存输入、冲突或占用操作时，通过专用 apply 命令保存。保存沿用工作台配件、实际 BOM、成本和草稿保护规则。
+
+`configFields` 每批可更新 1–64 套配置。可单独修改 `overviewFeeRate`，或与 `price`、`skuId` 一起提交。费率为 0–30 的数值，最多四位小数。用 `configs get` 读取原值，未显式设置过的配置填 `expected.overviewFeeRate: null`。
+
+```json
+{"shopId":"intel","action":{"type":"configFields"},"targets":[{"configId":"查询返回的配置ID","expected":{"spu":"完整SPU","shortName":"完整配置简称","price":6999,"overviewFeeRate":null},"changes":{"price":6899,"overviewFeeRate":2.1234}}]}
+```
+
+配件变更按配置 ID 和配件索引指定目标。
 
 ```json
 {"shopId":"intel","targets":[{"configId":"查询返回的配置ID","partIndex":0,"expectedGoodsId":"原ERP商品码"}],"action":{"type":"upgrade","value":"新的升级描述"}}

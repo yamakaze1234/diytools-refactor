@@ -234,6 +234,11 @@ export function replacementDiff(plan){
    rows.push(`${label} · ${slot}：${name(before,change.before)} ×${before?.qty||0} → ${name(after,change.after)} ×${after?.qty||0}`);
   }
   if(JSON.stringify(change.before.addons)!==JSON.stringify(change.after.addons))rows.push('关联加购：'+((change.before.addons||[]).map(a=>a.text).join('；')||'无')+' → '+((change.after.addons||[]).map(a=>a.text).join('；')||'无'));
+  const amount=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
+  const delta=value=>Number.isFinite(value)?(value>0?'+':'')+amount.format(value)+' 元':'未知';
+  for(const detail of change.comparisons??[])rows.push(detail.slot+' · ERP 价差 '+delta(detail.erp)+' / 核算价差 '+delta(detail.tax));
+  if(change.priceSkipped)rows.push('到手价为空，跳过调价');
+  else if(change.before.price!==change.after.price)rows.push('到手价：'+amount.format(change.before.price)+' → '+amount.format(change.after.price)+' 元');
   return `${change.product} / ${change.name}\n${rows.join('\n')}`;
  }).join('\n\n');
 }

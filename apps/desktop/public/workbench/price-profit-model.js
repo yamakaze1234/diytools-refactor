@@ -59,7 +59,10 @@ export function planIdEdit(configs,field,ids,values,{allowBlank=false}={}){
 /** 矩阵粘贴先构造最终身份，整批验证后才返回一次提交计划（允许同批交换编号）。 */
 export function planPriceMatrix(configs,ids,keys,matrix,settingsFor){
  if(!matrix.length||matrix.length>ids.length)throw Error('粘贴内容超过当前单元格后可见行数。');
- const live=configs.filter(c=>!c.deletedAt),copies=new Map(live.map(c=>[c.id,{...c}])),links=new Map();
+ const targets=new Set(ids.slice(0,matrix.length)),originals=new Map(),copies=new Map(),links=new Map();
+ for(const config of configs)if(!config.deletedAt&&targets.has(config.id)){
+  originals.set(config.id,config);copies.set(config.id,{...config});
+ }
  matrix.forEach((cells,index)=>{
   if(cells.length>keys.length)throw Error('粘贴列数超过当前表格。');
   const c=copies.get(ids[index]);if(!c)throw Error('当前行已改变，请重新选择。');
@@ -77,7 +80,13 @@ export function planPriceMatrix(configs,ids,keys,matrix,settingsFor){
    else if(key==='price'){c.price=parseArrival(String(value).replace(/[,，]/g,''));if(c.price!=null&&c.overviewPrice99)c.price=snap99(c.price);}
   });
  });
- for(const c of copies.values())if(links.has(linkKey(c)))c.spu=links.get(linkKey(c));
+ // SPU 一次修改同链接的所有配置，包含折叠或当前筛选未显示的行。
+ if(links.size)for(const c of configs){
+  if(c.deletedAt)continue;
+  const key=linkKey(c);if(!links.has(key))continue;
+  let next=copies.get(c.id);if(!next)copies.set(c.id,next={...c});
+  next.spu=links.get(key);
+ }
  // 成本及费率都已应用后，再按既有总表函数反推目标利润。
  matrix.forEach((cells,index)=>cells.forEach((value,col)=>{
   const key=keys[col];if(!['taxTarget','erpTarget'].includes(key))return;
@@ -87,15 +96,20 @@ export function planPriceMatrix(configs,ids,keys,matrix,settingsFor){
   if(price==null)throw Error('成本或分期不完整，无法反推到手价');
   c.price=parseArrival(price);
  }));
- const identities=new Map();
- for(const c of copies.values()){
-  if(!c.spu||!c.skuId)continue;
-  const identity=JSON.stringify([c.shopId,c.spu,c.skuId]);
-  if(identities.has(identity))throw Error('同一店铺已有配置使用此 SPU + SKU。');
-  identities.set(identity,c.id);
+ if(keys.includes('spu')||keys.includes('sku')){
+  const identities=new Set();
+  for(const saved of configs){
+   if(saved.deletedAt)continue;
+   const c=copies.get(saved.id)??saved;
+   if(!c.spu||!c.skuId)continue;
+   const identity=JSON.stringify([c.shopId,c.spu,c.skuId]);
+   if(identities.has(identity))throw Error('同一店铺已有配置使用此 SPU + SKU。');
+   identities.add(identity);
+  }
  }
  const attrs=['spu','skuId','shortName','shortNameAuto','price','overviewFeeRate'];
- return live.flatMap(c=>{const next=copies.get(c.id),fields=Object.fromEntries(attrs.filter(k=>next[k]!==c[k]).map(k=>[k,next[k]]));return Object.keys(fields).length?[{id:c.id,fields}]:[];});
+ const affected=links.size?configs.filter(c=>!c.deletedAt&&copies.has(c.id)):[...originals.values()];
+ return affected.flatMap(c=>{const next=copies.get(c.id),fields=Object.fromEntries(attrs.filter(k=>next[k]!==c[k]).map(k=>[k,next[k]]));return Object.keys(fields).length?[{id:c.id,fields}]:[];});
 }
 
 export function priceProfitRow(config,settings){
