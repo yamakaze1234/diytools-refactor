@@ -916,16 +916,27 @@ html.dark :is(.pack-sheet,.pack-reuse-fields){
 .pack-scope p,.pack-sheet .pack-origin,.pack-sheet .pack-rule-note{margin-top:5px}
 .pack-profit{background:var(--pack-paper)}
 #pack-profit-value{font:750 19px/1.25 'Cascadia Mono',Consolas,monospace;white-space:nowrap}
-.pack-rule{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(108px,135px) 72px auto;align-items:start;gap:6px;padding:7px;border:1px solid var(--pack-line);margin:4px 0;background:var(--pack-soft)}
+.pack-rule{--pack-rule-title-height:16px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(108px,135px) 72px auto;align-items:start;gap:6px;padding:7px;border:1px solid var(--pack-line);margin:4px 0;background:var(--pack-soft)}
 .pack-rule-add{grid-template-columns:minmax(0,1fr) 72px auto}
-.pack-rule [data-pack-remove]{margin-top:20px;padding:0 8px;font-size:16px}
+/* 标题、减配标签与删除按钮共用标题行高度。 */
+.pack-rule-title{display:flex;align-items:center;gap:4px;line-height:var(--pack-rule-title-height)}
+.pack-rule-title .pack-operation{line-height:12px}
+.pack-rule [data-pack-remove]{margin-top:calc(var(--pack-rule-title-height) + 4px);padding:0 8px;font-size:16px}
 .pack-rule output{min-height:31px;border:1px solid var(--pack-line);background:var(--pack-paper);padding:5px 7px}
 .pack-rule-summary{grid-column:1/-1;font-size:11px;overflow-wrap:anywhere}
-.pack-rule .product-search{position:relative;min-width:0}
+.pack-rule .product-search{position:relative;min-width:0;margin:0}
+.pack-rule .product-search>label.field{margin-bottom:4px}
+.pack-picker-controls{display:flex;gap:4px}
+.pack-picker-controls input{flex:1;min-width:0}
 .pack-rule .product-search :is(.product-picked,[data-product-count]){display:none!important}
 .pack-rule .product-results:empty{display:none}
-.pack-rule .product-results{position:absolute;z-index:6;inset:100% 0 auto;width:100%;max-height:230px;overflow:auto;background:var(--pack-sheet);border:1px solid var(--pack-line);box-shadow:0 4px 9px #17191722}
+.pack-rule .product-results{position:absolute;z-index:6;inset:100% 0 auto;width:100%;max-height:230px;overflow:auto;margin:0;background:var(--pack-sheet);border:1px solid var(--pack-line);box-shadow:0 4px 9px #17191722}
 .pack-rule .product-results button{display:block;width:100%;text-align:left;overflow-wrap:anywhere}
+.pack-original-chips{display:flex;flex-wrap:wrap;gap:4px;margin:5px 0 0}
+.pack-original-chip{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 4px;background:var(--pack-chip);border:1px solid var(--pack-line);overflow-wrap:anywhere}
+.pack-sheet .pack-original-chip button{min-height:20px;padding:0 4px;line-height:1;flex:none}
+.pack-sheet .pack-clear-target{flex:none;min-height:31px;padding:1px 5px;font-size:11px}
+.pack-rule label:has(output){min-width:0}
 .pack-trial{width:125px;flex:none}
 #pack-manifest-name{font-weight:700;margin-top:3px}
 .pack-sheet .pack-manifest-table{border:1px solid var(--pack-line);table-layout:fixed;background:var(--pack-sheet);font-size:12px;min-width:370px}
@@ -939,6 +950,7 @@ html.dark :is(.pack-sheet,.pack-reuse-fields){
 .pack-tags,.pack-deltas,.pack-totals dd{font-variant-numeric:tabular-nums;font-family:'Cascadia Mono',Consolas,monospace}
 .pack-operation{display:inline-block;font-size:10px;font-weight:700;padding:1px 4px;background:var(--pack-chip);border:1px solid var(--pack-line)}
 .pack-operation[data-kind=add]{background:#faf9d7;color:#171917}
+.pack-operation[data-kind=remove]{background:var(--ef-warning-surface,#fff5d6);color:var(--ef-warning-ink,#805700);border-color:currentColor}
 .pack-deltas small{display:flex;justify-content:space-between;gap:4px}
 .pack-totals{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:var(--pack-paper);border:1px solid var(--pack-line);border-top:0}
 .pack-totals div{padding:7px 8px;border-right:1px solid var(--pack-line)}
@@ -959,6 +971,10 @@ html.dark :is(.pack-sheet,.pack-reuse-fields){
 .pack-reuse-match{background:var(--pack-paper);padding:8px;border:1px solid var(--pack-line)}
 .pack-reuse-match :is(strong,small){display:block}
 @layer workbench-interaction {
+ /* 减配边框沿用主题警示色，输入框聚焦时仍保留虚线。 */
+ .pack-rule [data-pack-source]:has(.pack-operation[data-kind=remove]) input:placeholder-shown{
+  border:1px dashed var(--ef-warning-ink,#805700)!important;
+ }
  /* 页内交互用原型的白底按钮、黑色选中和黄色保存，避免继承通用按钮配色。 */
  html[data-workbench-design] :is(#link-addon-editor,.pack-reuse-fields) button{
   background:var(--pack-sheet)!important;color:var(--pack-ink)!important;border:1px solid var(--pack-line)!important;
@@ -973,8 +989,9 @@ html.dark :is(.pack-sheet,.pack-reuse-fields){
  html[data-workbench-design] #link-addon-editor :is(h2,h3){font-weight:700!important}
 }
 @container (max-width:680px){
- .pack-rule{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}
- .pack-rule>[data-pack-source]{grid-column:2/-1}
+ /* 缩窄数量规则列，为同行的换后型号搜索和清空按钮留宽度。 */
+ .pack-rule:not(.pack-rule-add){grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) 108px 72px auto}
+ .pack-rule-add{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}
  .pack-rule-add>[data-pack-source]{grid-column:1/-1}
  .pack-plan-bar{grid-template-columns:minmax(0,1fr)}
 }

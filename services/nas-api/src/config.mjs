@@ -1,9 +1,11 @@
 // 服务端配置不接受请求覆盖；正式与试验使用不同库、运行身份和监听端口。
 import {readFileSync} from 'node:fs';
 import {BlockList,isIPv4} from 'node:net';
+import {isAbsolute,resolve} from 'node:path';
 import {liveScopes} from './shop-scope.mjs';
 export class Fault extends Error {constructor(code,status=400,details){super(code);this.code=code;this.status=status;this.details=details;}}
 export const requireValue=(value,code='INVALID_REQUEST',status=400)=>{if(!value)throw new Fault(code,status);};
+export const defaultCustomPriceWho=Object.freeze(['何江','罗燚城','莫廷舟','莫言','高洋']);
 export function settings(env=process.env){
  const authMode=env.NAS_AUTH_MODE||'cloud';
  requireValue(['cloud','migration','local'].includes(authMode),'INVALID_AUTH_MODE');
@@ -76,13 +78,36 @@ export function settings(env=process.env){
  }
  const lanCaseGallery=env.NAS_ENABLE_LAN_CASE_GALLERY==='true';
  requireValue(!lanCaseGallery||production&&!!tls&&additionalShops.length===2&&env.NAS_IMAGE_ROOT,'LAN_GALLERY_REQUIRES_THREE_STORE_TLS');
+ const lanSalesSnapshot=env.NAS_ENABLE_LAN_SALES_SNAPSHOT==='true';
+ const internalHostTax=env.NAS_ENABLE_INTERNAL_HOST_TAX==='true';
+ requireValue(!(lanSalesSnapshot||internalHostTax)||production&&!!tls&&additionalShops.length===2,
+  'SALES_ENDPOINTS_REQUIRE_THREE_STORE_TLS');
+ // 正式环境只从专用凭据文件读取。内联值只供本地测试。
+ const hostTaxToken=internalHostTax?(env.NAS_INTERNAL_HOST_TAX_TOKEN_FILE?
+  readFileSync(env.NAS_INTERNAL_HOST_TAX_TOKEN_FILE,'utf8').trim():
+  env.NODE_ENV==='test'?env.NAS_INTERNAL_HOST_TAX_TOKEN:null):null;
+ requireValue(!internalHostTax||typeof hostTaxToken==='string'&&/^[A-Za-z0-9._~+/=-]{32,512}$/.test(hostTaxToken),
+  'INVALID_INTERNAL_HOST_TAX_TOKEN');
+ let customPriceSync=null;
+ if(env.NAS_ENABLE_CUSTOM_PRICE_SYNC==='true'){
+  requireValue(production&&!!tls&&additionalShops.length===2,'CUSTOM_PRICE_SYNC_REQUIRES_THREE_STORE_TLS');
+  const filePath=env.NAS_CUSTOM_PRICE_FILE?.trim(),statePath=env.NAS_CUSTOM_PRICE_STATE_FILE?.trim();
+  requireValue(filePath&&statePath&&isAbsolute(filePath)&&isAbsolute(statePath)&&resolve(filePath)!==resolve(statePath),
+   'INVALID_CUSTOM_PRICE_SYNC_PATHS');
+  const rawInterval=env.NAS_CUSTOM_PRICE_SYNC_INTERVAL_MS??'60000',intervalMs=Number(rawInterval);
+  requireValue(/^\d+$/.test(rawInterval)&&Number.isSafeInteger(intervalMs)&&intervalMs>=5000&&intervalMs<=2147483647,
+   'INVALID_CUSTOM_PRICE_SYNC_INTERVAL');
+  const names=[...new Set((env.NAS_CUSTOM_PRICE_DEFAULT_WHO??'').split(/[,，]/).map(name=>name.trim()).filter(Boolean))];
+  // 原生大象将空名单解释为适用全员，空配置必须回到默认五人。
+  customPriceSync={filePath,statePath,intervalMs,defaultWho:names.length?names:[...defaultCustomPriceWho]};
+ }
  const sharedGallery=env.NAS_ENABLE_SHARED_CASE_GALLERY==='true';
  requireValue(!sharedGallery||production&&additionalShops.length===2&&catalogWritable&&env.NAS_IMAGE_ROOT&&env.NAS_IMAGE_WRITE_ROOT,
   'SHARED_GALLERY_REQUIRES_THREE_STORE_WRITES');
  const sharedSources=env.NAS_ENABLE_SHARED_SOURCES==='true';
  requireValue(!sharedSources||production&&additionalShops.length===2&&workspaceWritable,'SHARED_SOURCES_REQUIRE_THREE_STORE_WRITES');
  requireValue(authMode==='cloud'||production&&writable&&tls&&additionalShops.length===2,'LOCAL_AUTH_REQUIRES_THREE_STORE_TLS');
- return {authMode,authOrigin:auth?.origin??null,workspace:env.WORKSPACE_ID,sessionCacheMs:30000,port,dataset,writable,clientOrigins,profile,deploymentId,batch,additionalShops,lanCaseGallery,sharedGallery,sharedSources,
+ return {authMode,authOrigin:auth?.origin??null,workspace:env.WORKSPACE_ID,sessionCacheMs:30000,port,dataset,writable,clientOrigins,profile,deploymentId,batch,additionalShops,lanCaseGallery,lanSalesSnapshot,hostTaxToken,customPriceSync,sharedGallery,sharedSources,
   imagesRoot:env.NAS_IMAGE_ROOT||null,imagesWriteRoot:catalogWritable?env.NAS_IMAGE_WRITE_ROOT||null:null,catalogWritable,workspaceWritable,retention,
   host:env.LISTEN_HOST||'0.0.0.0',tls,pg};
 }

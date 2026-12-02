@@ -1,6 +1,6 @@
 import {skuImageMode} from './sku-image-mode.js';
-import {displayedAddon} from './hardware-upgrade.js';
-import {posterExtraRows} from './config-extras.js';
+import {entryContent,hasText,posterAddonEntries} from './poster-addon-entries.js';
+export {posterAddonEntries} from './poster-addon-entries.js';
 /** 配置图与 SKU 图共用 Canvas 渲染器：将配件、模块、文字及素材合成为最终画布。 */
 import {modelCanvasWidth,posterColumns} from './poster-width.js';
 import {ensurePosterFonts,withPosterFonts} from './poster-fonts.js';
@@ -15,30 +15,7 @@ import {normalizePosterDesign,paddedSquare} from './poster-design.js';
 import {getImage} from './image-cache.js';
 export {getImage} from './image-cache.js';
 const bound=(value,min,max)=>Math.max(min,Math.min(max,value));
-const hasText=value=>!!String(value??'').trim();
 const partTitle=p=>String(p.name||'').trimEnd()+(Number(p.qty)>1?` ×${p.qty}`:'');
-const entryContent=entry=>typeof entry==='string'?hasText(entry):hasText(entry?.text)||hasText(entry?.note);
-const comparableCopy=value=>String(value??'').normalize('NFKC').replace(/\s+/g,'');
-/** 配置图使用方案 ID 定位链接文案。旧文案继续使用自己的行号与样式。 */
-export function posterAddonEntries(config,moduleId){
- // 保留独立行的原始索引，配件来源加购仍由对应配件行负责展示。
- const legacy=posterExtraRows(config,'addons').map(({index,...row})=>({index,entry:displayedAddon(row,config)}))
-  .filter(({entry})=>entryContent(entry));
- const packs=new Map();
- for(const {id,mode,text} of config.posterAddonPacks||[]){
-  const index='pack:'+id,entry=displayedAddon({text},config),copy=comparableCopy(entry.text);
-  if(!copy||config.textStyles?.[`${moduleId}.${index}.text`]?.hidden)continue;
-  const current=packs.get(copy);
-  if(!current||current.mode==='text'&&mode==='parts')packs.set(copy,{index,entry,mode});
- }
- if(!packs.size)return legacy;
- // 新旧内容相同只画一次，旧行及其排版仍原样保留在当前配置中。
- return [...legacy.filter(({index,entry})=>{
-  const style=config.textStyles?.[`${moduleId}.${index}.text`],note=config.textStyles?.[`${moduleId}.${index}.note`];
-  const copy=(style?.hidden?'':style?.text??entry.text??'')+(entry.note&&!note?.hidden?(note?.text??entry.note):'');
-  return !packs.has(comparableCopy(copy));
- }),...packs.values()];
-}
 /** 根据模块类型提取待绘制条目，统一处理模块内容来源。 */
 function moduleEntries(c,m){
  if(m.type==='addons')return posterAddonEntries(c,m.id);

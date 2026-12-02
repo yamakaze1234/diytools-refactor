@@ -2,8 +2,25 @@
 import {actualParts,ensureActualParts} from './actual-parts.js';
 import {clone,slots,productGroups} from './core.js';
 import {replaceSourcePart} from './source.js';
-import {findPartUsage,replacementPlan,validateReplacement} from './global-batch.js';
+import {applyReplacement,batchDraftHint,findPartUsage,replacementPlan,validateReplacement} from './global-batch.js';
 import {mountProductSearch} from './product-search.js';
+import {validateBatchSources} from './batch-save.js';
+
+/** 批量应用以预览时的本机草稿为基线，有在途回执时整批保留。 */
+export function applyNasPartDraft(plan,{workspace,busy,configs,catalog,checkpoint,remember,changed}){
+ if(busy||!workspace.canWrite())throw Error('请确认写入权限并等待当前操作完成。');
+ validateBatchSources(plan,catalog);
+ const targets=validateReplacement(plan,configs);
+ const blocked=targets.find(config=>workspace.pending(config.id));
+ if(blocked)throw Error(`「${blocked.name}」有未确认的保存，请先查询保存结果。`);
+ const ids=targets.map(config=>config.id);
+ if(!ids.length)return ids;
+ checkpoint(ids);
+ applyReplacement(plan,targets);
+ remember(ids);
+ changed(ids);
+ return ids;
+}
 
 export function additionPlan(configs,productId,row,slot,qty){
  if(!row||row.deletedAt)throw Error('请选择有效的新配件');
@@ -86,8 +103,7 @@ export function linkPartsOverview(plan){
  }));
 }
 
-// Capture only after apply() confirms persistence. A changed link exports all
-// its saved configurations, including unchanged siblings, from this snapshot.
+// 变更成功应用后才取快照，保留同链接的完整配置顺序。
 /** 从已应用的计划中提取真正有变化的配置，作为图片导出范围。 */
 export function linkPartsExportScope(plan,configs){
  const changed=plan.changes.filter(change=>JSON.stringify(change.before)!==JSON.stringify(change.after));
@@ -100,8 +116,7 @@ export function linkPartsExportScope(plan,configs){
  return {productIds:groups.map(group=>group.id),changedConfigIds:[...changedIds],exportConfigIds:snapshots.map(c=>c.id),snapshots};
 }
 
-// A session owns the saved batch independently of the editable dialog. Retries
-// render copies of that batch and never apply replacements a second time.
+// 一个导图会话保留一份应用结果，重试时只重新绘图。
 /** 管理批量修改后的导出会话，关联保存结果和需要导出的配置。 */
 export function createLinkPartsExportSession(api){
  let closed=false,saving=false,exportController=null,savedScope=null;
@@ -124,7 +139,7 @@ export function createLinkPartsExportSession(api){
   async export(kind,status,range='changed',skuMode='padded'){
    if(closed)throw cancelled();
    if(saving||exportController)throw Error('请等待当前操作完成');
-   if(!savedScope)throw Error('请先保存有变动的配置');
+   if(!savedScope)throw Error(api.draftFirst?'请先应用修改到本机草稿':'请先保存有变动的配置');
    if(!['long','square','both'].includes(kind))throw Error('请选择配置清单图、SKU 图或两者');
    if(typeof api.exportImages!=='function')throw Error('图片导出暂不可用，请重新打开工作台');
    if(!['changed','all'].includes(range))throw Error('请选择有效的导出范围');
@@ -150,18 +165,23 @@ export function openLinkParts(api){
  const {product,openDialog,esc,getConfigs,getCatalog,getCosts=()=>[],apply,toast}=api;
  const price=value=>value===null||value===undefined||String(value).trim()===''||!Number.isFinite(Number(value))?'未知':'¥'+Number(value).toLocaleString('zh-CN',{maximumFractionDigits:2});
  openDialog('链接内配件批量修改',`<p class="hint">${esc(product.name)} · 可添加多条任务，按列表顺序执行。查找替换时，未选择新配件即删除原配件；统一预览后保存。</p><label class="field">修改范围<select id="link-part-scope"><option value="link">当前链接全部配置</option><option value="selected">按左侧勾选配置修改（本店，可跨链接）</option></select></label><div class="actions" role="group" aria-label="修改内容"><label><input id="link-part-display" type="checkbox" checked> 展示配件</label><label><input id="link-part-actual" type="checkbox" checked> 实际配置</label></div><p id="link-part-scope-summary" class="hint"></p><div id="link-part-rules"></div><div class="actions"><button id="link-part-add-replace">＋ 查找替换</button><button id="link-part-add-new">＋ 新增配件</button></div><div class="link-part-preview-bar actions"><button id="link-part-preview">预览全部修改</button><button id="link-part-apply" class="primary" disabled>应用到本链接</button><label><input id="link-part-show-all" type="checkbox"> 显示全部配件</label></div><p id="link-part-status" role="status" aria-live="polite"></p><div id="link-part-diff"><p class="hint">设置任务后，点击“预览全部修改”查看各配置的修改前后总览。</p></div><section id="link-part-export-panel" class="hidden"><h3>导出本次修改的链接图片</h3><p id="link-part-export-summary" class="hint"></p><div class="actions"><label class="field">导出范围<select id="link-part-export-scope"><option value="changed" selected>仅本次有变动的配置</option><option value="all">有变动链接内全部配置</option></select></label><label class="field">SKU 图样式<select id="link-part-sku-mode"><option value="saved" selected>按配置样式（默认详情图补白）</option><option value="dedicated">缩略图（专用 SKU 排版）</option><option value="padded">详情图补白至 1:1</option></select></label><label class="field">图片类型<select id="link-part-export-kind"><option value="long">配置清单图</option><option value="square">SKU 图</option><option value="both" selected>配置清单图和 SKU 图</option></select></label><button id="link-part-export">导出已保存配置图片</button><button id="link-part-export-cancel" class="hidden">取消导出</button></div><p class="hint">按所选范围导出已保存配置，默认仅导出本次有变动的配置。后续编辑不影响本次导出；图片保留链接内序号。可重新选择范围和类型再次导出。</p></section>`);
- api.render?.({product});
+ api.render?.({product,draftFirst:api.draftFirst,draftHint:batchDraftHint});
  const root=document.querySelector('#link-part-status'),dialog=root.closest('dialog'),$=s=>dialog.querySelector(s);
  let plan=null,busy=false,phase='',serial=0;const rules=[];
  const controller=new AbortController(),session=createLinkPartsExportSession({...api,apply:async approved=>{const result=await apply(approved);if(!active())session.close();return result;}});
  const active=()=>dialog.open&&!controller.signal.aborted&&root.isConnected&&$('#link-part-status')===root;
+ if(api.draftFirst&&!api.render){
+  dialog.querySelector('#link-part-scope').closest('label').insertAdjacentHTML('beforebegin',`<p class="hint">${batchDraftHint}</p>`);
+  $('#link-part-export').textContent='按当前草稿导出图片';
+  $('#link-part-export-panel > p:last-child').textContent='按本次应用后的草稿快照导出，图片保留链接内序号。';
+ }
  const status=message=>{if(active())root.textContent=message;else session.close();};
  dialog.classList.add('link-parts-dialog');
  dialog.addEventListener('cancel',e=>{if(phase==='saving')e.preventDefault();},{signal:controller.signal});
  dialog.addEventListener('close',()=>{if($('#link-part-status')===root)dialog.classList.remove('link-parts-dialog');session.close();controller.abort();},{once:true,signal:controller.signal});
  const scope=()=>({parts:$('#link-part-display').checked,actualParts:$('#link-part-actual').checked});
  const configs=()=>{const selected=$('#link-part-scope').value==='selected'?new Set(api.getSelectedIds?.()||[]):null;return getConfigs().filter(c=>!c.deletedAt&&(selected?selected.has(c.id):c.productId===product.id));};
- const scopeSummary=()=>{const rows=configs();$('#link-part-scope-summary').textContent=rows.length?`范围内 ${rows.length} 套配置 · ${new Set(rows.map(c=>c.productId)).size} 个链接`:'尚未勾选配置，请先在左侧勾选';$('#link-part-apply').textContent=$('#link-part-scope').value==='selected'?'应用到勾选配置':'应用到本链接';};
+ const scopeSummary=()=>{const rows=configs();$('#link-part-scope-summary').textContent=rows.length?`范围内 ${rows.length} 套配置 · ${new Set(rows.map(c=>c.productId)).size} 个链接`:'尚未勾选配置，请先在左侧勾选';$('#link-part-apply').textContent=api.draftFirst?'应用到本机草稿':$('#link-part-scope').value==='selected'?'应用到勾选配置':'应用到本链接';};
  const invalidate=()=>{api.release?.($('#link-part-diff'));plan=null;$('#link-part-apply').disabled=true;$('#link-part-diff').innerHTML='<p class="hint">任务已变化，请重新预览全部修改。</p>';$('#link-part-status').textContent='';};
  const renumber=()=>rules.forEach((rule,i)=>{rule.root.querySelector('[data-rule-title]').textContent=`任务 ${i+1}`;});
  const addRule=(mode='replace')=>{
@@ -220,12 +240,13 @@ export function openLinkParts(api){
   if(value){lockedControls=[...dialog.querySelectorAll('input,select,button')].map(el=>({el,disabled:el.disabled}));lockedControls.forEach(({el})=>el.disabled=true);}
   else{lockedControls.forEach(({el,disabled})=>{if(active()&&el.isConnected)el.disabled=disabled;});lockedControls=[];}
  };
+ const appliedLabel=api.draftFirst?'已应用到本机草稿':'已保存';
  const showSavedScope=()=>{
   const saved=session.scope();if(!saved||!active())return;
   $('#link-part-export-panel').classList.remove('hidden');
   const changedOnly=$('#link-part-export-scope').value==='changed',count=changedOnly?saved.changedConfigIds.length:saved.exportConfigIds.length;
   const images=count*($('#link-part-export-kind').value==='both'?2:1);
-  $('#link-part-export-summary').textContent=`已保存 ${saved.changedConfigIds.length} 套修改；将导出${changedOnly?'本次有变动的配置':'有变动链接内全部配置'}：${count} 套，共 ${images} 张图片。`;
+  $('#link-part-export-summary').textContent=`${appliedLabel} · ${saved.changedConfigIds.length} 套有修改。将导出${changedOnly?'本次有变动的配置':'有变动链接内全部配置'}，共 ${count} 套 ${images} 张图片。`;
   $('#link-part-export-panel').scrollIntoView({block:'nearest'});
  };
  $('#link-part-export-scope').onchange=showSavedScope;
@@ -233,7 +254,7 @@ export function openLinkParts(api){
  $('#link-part-apply').onclick=async()=>{
   if(!plan||busy||!active())return;const approved=plan;lock(true);phase='saving';
   try{
-   status(`正在应用并保存 ${approved.changes.length} 套配置，请稍候…`);
+   status(`正在${api.draftFirst?'暂存':'应用并保存'} ${approved.changes.length} 套配置…`);
    await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
    if(!active())return;
    if(JSON.stringify(configs().map(c=>c.id).sort())!==JSON.stringify(approved.scopeIds))throw Error('勾选范围已变化，请重新预览');
@@ -241,8 +262,8 @@ export function openLinkParts(api){
    for(const replacement of approved.replacements){const row=getCatalog().find(r=>r.sourceId===replacement.sourceId);if(JSON.stringify(row)!==JSON.stringify(replacement))throw Error('配件资料已变化，请重新预览');}
    await session.save(approved);plan=null;
    if(!active())return;
-   toast('所选范围内配件已统一修改并保存');if(api.exportImages)showSavedScope();status(`已保存 ${approved.changes.length} 套配置。${api.exportImages?'请选择导出范围和图片类型。也可':''}继续调整任务并重新预览。`);
-  }catch(error){if(active()){invalidate();const message=api.errorText?.(error)||error.message;if(error.saved){$('#link-part-export-panel').classList.add('hidden');status('修改已保存，导出范围未准备完成：'+message);}else status(message);}}
+   toast(appliedLabel);if(api.exportImages)showSavedScope();status(`${appliedLabel} · ${approved.changes.length} 套配置。${api.exportImages?'请选择导出范围和图片类型。也可':''}继续调整任务并重新预览。`);
+  }catch(error){if(active()){invalidate();const message=api.errorText?.(error)||error.message;if(error.saved){$('#link-part-export-panel').classList.add('hidden');status(appliedLabel+'，导出范围未准备完成：'+message);}else status(message);}}
   finally{phase='';lock(false);if(active()&&!plan)$('#link-part-apply').disabled=true;}
  };
  $('#link-part-export').onclick=async()=>{
@@ -251,7 +272,7 @@ export function openLinkParts(api){
   $('#link-part-export-cancel').classList.remove('hidden');$('#link-part-export-cancel').disabled=false;
   dialog.querySelector('form[method="dialog"] button.close')?.removeAttribute('disabled');
   try{await session.export(kind,status,range,$('#link-part-sku-mode').value);}
-  catch(error){if(active())status(error.name==='AbortError'?'修改已保存，已取消图片导出。可重新导出。':'修改已保存，导出未完成：'+error.message);}
+  catch(error){if(active())status(appliedLabel+(error.name==='AbortError'?'，已取消图片导出。可重新导出。':'，导出未完成：'+error.message));}
   finally{phase='';lock(false);if(active()){$('#link-part-export-cancel').classList.add('hidden');if(!plan)$('#link-part-apply').disabled=true;}}
  };
  $('#link-part-export-cancel').onclick=()=>{session.cancel();if(active())$('#link-part-export-cancel').disabled=true;};

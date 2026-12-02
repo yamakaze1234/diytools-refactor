@@ -61,7 +61,7 @@ export function mountProductSearch(root,{getRows,getCosts,idKey='goodsId',select
  const compositionEnd=()=>search(false);
  input.addEventListener('compositionend',compositionEnd);
  // 行内选件的输入框显示最新已选型号；其它入口继续保留原有回显。
- const restoreText=()=>preserveSelection?'':inlineSelection?selectedRow()?.name||'':initialText;
+ const restoreText=()=>inlineSelection?selectedRow()?.name||'':preserveSelection?'':initialText;
  const focusOut=e=>{
   if(root.contains(e.relatedTarget))return;
   const restore=()=>{input.value=restoreText();searching=false;paint();};

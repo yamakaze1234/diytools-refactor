@@ -1,6 +1,6 @@
 import {normalizePricingRule,normalizeProfitAlerts} from './pricing.js';
 /** 店铺注册与工作区标准化：统一店铺身份、配色、设置及旧数据兼容，支持分片处理大状态。 */
-import {normalizePosterView} from './poster-view.js';
+import {normalizePosterView} from './sku-image-mode.js';
 import {ensureActualParts} from './actual-parts.js';
 import {shopServiceColor,shopServiceTextColor} from './poster-theme.js';
 export {shopServiceColor,shopServiceTextColor} from './poster-theme.js';

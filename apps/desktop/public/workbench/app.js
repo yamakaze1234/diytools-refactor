@@ -88,7 +88,7 @@ import './font-choice.js';
 import {bindScrollPreview,syncScrollHighlight} from './scroll-spy.js';
 import {openBatchProfitPrice} from './batch-profit-price.js';
 import {createNasOverviewActions} from './nas-overview-actions.js';
-import {applyStructuredUpgrade,upgradeAddonSummary} from './upgrade-addon-sync.js';
+import {applyCurrentLinkUpgrade,applyStructuredUpgrade} from './upgrade-addon-sync.js';
 import {detachAddonFollow} from './addon-data.js';
 import {applyPosterView} from './poster-view.js';
 import {configCapacityMessage} from './config-capacity.js';
@@ -111,7 +111,7 @@ const displayBaseline=new Map();
 function rememberDisplayParts(ids=null){if(ids===null)invalidateSaveScope(state,'whole display baseline normalization');const targets=ids===null?null:new Set(ids);if(!targets)displayBaseline.clear();for(const c of state.configs){if(targets&&!targets.has(c.id))continue;ensureActualParts(c);displayBaseline.set(c.id,clone(c.parts));}}
 // 按指定配置同步展示和实际配件，避免普通编辑扫描全部配置。
 function syncDisplayEdits(ids=null){syncDisplayParts(state.configs,displayBaseline,ids);}
-import {openLinkParts} from './link-parts.js';
+import {applyNasPartDraft,openLinkParts} from './link-parts.js';
 import {validateBatchSources,ordinarySaveChanges} from './batch-save.js';
 import {inventoryLinks} from './inventory-export.js';
 import {openInventoryCheck} from './inventory-check-ui.js';
@@ -873,11 +873,21 @@ async function applyBatchChanges(plan,message,agentOptions=null,{partHistory=nul
  return ids;
 }
 
-async function applyPartBatch(plan,message){
+async function applyPartDraftBatch(plan,message){
  if(!nasMain)return applyBatchChanges(plan,message);
- const partHistory={direction:'apply',records:captureBatchRevert(plan,[],{onlyChanged:true})};
- const outcome=await applyBatchChanges(plan,message,null,{partHistory});
- return outcome.historyEntry;
+ const shop=activeShopId,links=new Set(plan.changes.map(row=>row.before.productId));
+ const related=available().filter(c=>links.has(c.productId)).map(c=>c.id);
+ await loadNasScope(related);
+ if(shop!==activeShopId)throw Error('已切换店铺，请重新预览。');
+ const ids=applyNasPartDraft(plan,{workspace:nasWorkspace,busy:nasBusy,configs:available(),catalog:currentCatalog(),
+  checkpoint:checkpointConfig,remember:rememberDisplayParts,
+  changed:ids=>changed(message,ids,false,new Map(plan.changes.map(c=>[c.id,c.before])),!plan.changes.some(c=>visiblePosterInput(c.before)!==visiblePosterInput(c.after)))});
+ renderAll(ids);
+ if(nasDraftFailure)toast(nasErrorText(nasDraftFailure));
+ // 图片与重试使用应用后的草稿副本，包含链接内未更换的配置以保留编号。
+ const configs=state.configs.filter(c=>c.shopId===shop&&links.has(c.productId)&&!c.deletedAt);
+ if(!webLite)return {configs:clone(configs.map(c=>withAddonPackText(c,false)))};
+ return {configs:clone(configs)};
 }
 
 // 已确认批次和续接批次共用同一份还原资料；读回已推进的版本不做旧回退。
@@ -2488,30 +2498,30 @@ function openSourcesFull(options={}){return openSourceMaintenance({...options,sh
  },
  getSheetConfigs:()=>ordinaryConfigs(liveConfigs(listConfigs())),openDialog,render:(container,model)=>reactWorkbench.dialog(container,'source-editor',model),renderDetail:(container,model)=>reactWorkbench.dialog(container,'source-editor-detail',model),release:container=>reactWorkbench.release(container),updateLinkCosts:async anchorId=>{await save();checkpoint();const result=updateLinkConfigCosts(ordinaryAvailable(),activeShopId,anchorId,state.costSource||[]);if(result.ids.length){changed(`链接恢复共用核算价：${result.count} 项`,result.ids);renderAll();await save();}return result;},lookupProduct:goodsId=>request('/api/sql-sync/product',{method:'POST',body:JSON.stringify({goodsId})}),flush:save,applyBatch:async changes=>{await save();const result=sourceBatch(state,changes,undefined,{deferText:true});checkpoint();state=result.next;catalog=sourceCatalog(state.sourceCatalog);changed(`批量维护输出源与加购：${result.count} 条`,result.configIds);renderAll();await save();return result;},download:downloadBlob,applySync:async plan=>{applySourceSync(plan,clone(ordinaryAvailable()),currentCatalog());checkpoint();const ids=applySourceSync(plan,ordinaryAvailable(),currentCatalog());for(const id of ids)displayBaseline.set(id,clone(state.configs.find(c=>c.id===id).parts));changed(`${sourceActionTitle(plan.action)}：${ids.length} 套配置`,ids);renderAll();await save();},validateImage:async c=>{const live=available().find(r=>r.id===c.id);if(!live||JSON.stringify({...c,layout:live.layout})!==JSON.stringify(live))throw Error('配置已变化，请重新预览后导出');},getCosts:()=>state.costSource,getRows:currentCatalog,getAllRows:()=>selectableComponents(state.sourceCatalog,state.costSource),shopId:()=>activeShopId,setDeleted:async(id,deleted)=>{checkpoint();if(!state.sourceCatalog.some(r=>r.sourceId===id)){const preset=currentCatalog().find(r=>r.sourceId===id);if(preset&&isSpecialComponent(preset))state.sourceCatalog.push(clone(preset));}setSourceDeleted(state.sourceCatalog,id,deleted);catalog=sourceCatalog(state.sourceCatalog);changed(deleted?'删除本店输出源':'恢复本店输出源',[]);await save();},saveSkuMode,getConfigs:ordinaryAvailable,currentProductId:()=>current()?.productId,selectedIds:()=>[...selected]});}
 // 对选定范围批量维护升级描述并预览差异。
-function openUpgradeDescriptionsFull(local=false,field='upgrade'){const scope=local?available:ordinaryAvailable;openUpgradeDescriptionBatch({webLite,errorText:error=>nasErrorText(error,listConfigs()),loadExportConfigs:nasMain?loadNasBatchExportConfigs:null,projectExportConfig:config=>withAddonPackText(config,false),render:model=>reactWorkbench.dialog($('#dialog-body'),'batch-description',model),openDialog,esc,save,saveSkuMode,download:downloadBlob,field,openDisplayNames:()=>openUpgradeDescriptions(local,'displayName'),getConfigs:scope,...(local?{productId:currentProduct()?.id,getSelectedIds:()=>chosen().map(c=>c.id)}:{}),apply:async plan=>applyBatchChanges(plan,`${plan.undo?'还原批量':'批量修改'}${field==='displayName'?'配件展示名称':'加购描述'}：${plan.changes.length} 套配置`)});}
+function openUpgradeDescriptionsFull(local=false,field='upgrade'){const scope=local?available:ordinaryAvailable;openUpgradeDescriptionBatch({webLite,draftFirst:nasMain,errorText:error=>nasErrorText(error,listConfigs()),projectExportConfig:nasMain?null:config=>withAddonPackText(config,false),render:model=>reactWorkbench.dialog($('#dialog-body'),'batch-description',model),openDialog,esc,save,saveSkuMode,download:downloadBlob,field,openDisplayNames:()=>openUpgradeDescriptions(local,'displayName'),getConfigs:scope,...(local?{productId:currentProduct()?.id,getSelectedIds:()=>chosen().map(c=>c.id)}:{}),apply:plan=>applyPartDraftBatch(plan,`${plan.undo?'还原批量':'批量修改'}${field==='displayName'?'配件展示名称':'加购描述'}：${plan.changes.length} 套配置`)});}
 // 预览并应用链接内配件更换，支持导出本次发生变化的配置图片。
 function openLinkPartsDialogFull(){
  const openedShop=activeShopId;
- openLinkParts({render:model=>reactWorkbench.dialog($('#dialog-body'),'link-parts',model),renderRule:(container,model)=>reactWorkbench.dialog(container,'link-parts-rule',model),renderOverview:(container,model)=>reactWorkbench.dialog(container,'link-parts-overview',model),release:container=>reactWorkbench.release(container),product:currentProduct(),openDialog,esc,toast,getConfigs:available,getSelectedIds:()=>chosen().map(c=>c.id),getCatalog:currentCatalog,getCosts:()=>state.costSource,loadScope:nasMain?loadNasScope:null,errorText:error=>nasErrorText(error,listConfigs()),
+ openLinkParts({draftFirst:nasMain,render:model=>reactWorkbench.dialog($('#dialog-body'),'link-parts',model),renderRule:(container,model)=>reactWorkbench.dialog(container,'link-parts-rule',model),renderOverview:(container,model)=>reactWorkbench.dialog(container,'link-parts-overview',model),release:container=>reactWorkbench.release(container),product:currentProduct(),openDialog,esc,toast,getConfigs:available,getSelectedIds:()=>chosen().map(c=>c.id),getCatalog:currentCatalog,getCosts:()=>state.costSource,loadScope:nasMain?loadNasScope:null,errorText:error=>nasErrorText(error,listConfigs()),
   apply:async plan=>{
-   await applyPartBatch(plan,`${plan.scopeType==='selected'?'勾选配置':'链接内'}批量修改配件：${plan.changes.length} 套配置`);
+   const result=await applyPartDraftBatch(plan,`${plan.scopeType==='selected'?'勾选配置':'链接内'}批量修改配件：${plan.changes.length} 套配置`);
+   if(nasMain)return result;
    try{
-    if(nasMain){const links=new Set(plan.changes.map(row=>row.before.productId));await loadNasScope(available().filter(c=>links.has(c.productId)).map(c=>c.id));return {configs:state.configs.filter(c=>c.shopId===openedShop)};}
     const prepared=await prepareWorkspaceState(acceptedState,baseCatalog);const configs=prepared.state.configs.filter(c=>c.shopId===openedShop);for(const c of configs){c.modules=posterModules(c);c.upgradeWeight??=400;}return {configs};}
    catch(error){error.saved=true;throw error;}
   },
   exportImages:webLite?null:async(scope,kind,status,{signal,skuMode})=>{
    exportJobs++;clearTimeout(imageTimer);
-   try{return await exportBatchImages({getSkuModes:()=>new Map(ordinaryAvailable().map(c=>[c.id,skuImageMode(c)])),saveSkuMode,download:downloadBlob,projectExportConfig:c=>withAddonPackText(c,false),renderImage:(c,width)=>imageRenderGate.run(({beforeDraw})=>drawPoster(c,width,{beforeDraw}))},scope.productIds,status,{imageKind:kind,skuMode,signal,snapshots:scope.snapshots,configIds:scope.exportConfigIds,deduplicateNames:true});}
+   try{return await exportBatchImages({draftFirst:nasMain,getSkuModes:()=>new Map(ordinaryAvailable().map(c=>[c.id,skuImageMode(c)])),saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:c=>withAddonPackText(c,false),renderImage:(c,width)=>imageRenderGate.run(({beforeDraw})=>drawPoster(c,width,{beforeDraw}))},scope.productIds,status,{imageKind:kind,skuMode,signal,snapshots:scope.snapshots,configIds:scope.exportConfigIds,deduplicateNames:true});}
    finally{exportJobs--;scheduleImageSave();}
   }
  });
 }
 // 跨链接批量更换配件，共用预览、事务应用和冲突保护。
 function openGlobalPartsFull(){
- openGlobalBatch({webLite,openUpgrades:()=>openUpgradeDescriptions(),openDialog,esc,toast,getConfigs:ordinaryAvailable,getCatalog:currentCatalog,save,saveSkuMode,download:downloadBlob,loadExportConfigs:nasMain?loadNasBatchExportConfigs:null,projectExportConfig:config=>withAddonPackText(config,false),
-  apply:plan=>applyPartBatch(plan,`${plan.undo?'还原跨链接批量配件':'跨链接批量更换配件'}：${plan.changes.length} 套配置`),
-  undoSaved:nasMain?entry=>replayNasPartBatch(entry,'还原跨链接批量配件'):null,errorText:error=>nasErrorText(error,listConfigs())});
+ openGlobalBatch({webLite,draftFirst:nasMain,openUpgrades:()=>openUpgradeDescriptions(),openDialog,esc,toast,getConfigs:ordinaryAvailable,getCatalog:currentCatalog,save,saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:config=>withAddonPackText(config,false),
+  apply:plan=>applyPartDraftBatch(plan,`${plan.undo?'还原跨链接批量配件':'跨链接批量更换配件'}：${plan.changes.length} 套配置`),
+  errorText:error=>nasErrorText(error,listConfigs())});
 }
 // 维护三店共用核算价，确认后重算相关数据并保存。
 // 11-19：总表里改过的「含税单价」→ 应用到全局（三店共用核算价）。
@@ -2660,33 +2670,57 @@ const nasCatalogRows=new Map();
 let nasOverviewActions;
 const overviewNas=()=>nasOverviewActions??=createNasOverviewActions({
  workspace:nasWorkspace,openDialog,closeDialog,esc,toast,
- currentDocument:id=>nasWorkspace.documentFor(state.configs.find(c=>c.id===id)),
+ currentDocument:id=>clone(state.configs.find(c=>c.id===id)),
  saveCurrent:async()=>{const c=current();if(c&&nasWorkspace.drafts().some(row=>row.id===c.id)){const receipt=await nasWorkspace.submit(c);nasSavedVersions.set(c.id,receipt.version);nasStageFailures.delete(c.id);nasDraftFailure=nasStageFailures.values().next().value||null;acceptedState.configs=acceptedState.configs.map(row=>row.id===c.id?nasWorkspace.documentFor(c):row);await readNasIndex();if(receipt.dependenciesRefreshed)await refreshNasSavedDependencies([c.id]);syncNasControls();}},
  saveCosts:changes=>startNasPlan('costs',changes,{title:'总表三店全局核算价'}),
  refresh:async()=>{await acceptNasPlan({kind:'costs',batches:[]});await loadNasCatalog('sources');renderAll();},
  lock:()=>{const root=$('.workspace'),previous=root.inert;root.inert=true;nasBusy=true;return()=>{nasBusy=false;root.inert=previous;syncNasControls();};},
- linkUpgrade:async(src,part,definition,origin)=>{
-  const product=productGroups(available()).find(group=>group.id===src.productId);await loadNasScope(product.configs.map(c=>c.id));
-  const sourceIds=[...new Set([origin.id,...catalogRows('sources').filter(row=>row.document.goodsId===origin.goodsId).map(row=>row.id)])];
+ linkUpgrade:async(src,part,intent,origin)=>{
+  const sourceBased=intent.kind==='source';
+  const product=productGroups(available()).find(group=>group.id===src.productId);
+  if(!product)throw Error('链接已变化，请重新预览');
+  await loadNasScope(product.configs.map(c=>c.id));
+  const sourceIds=sourceBased?[...new Set([origin.id,...catalogRows('sources').filter(row=>row.document.goodsId===origin.goodsId).map(row=>row.id)])]:[];
   const sourceVersions=Object.fromEntries(await Promise.all(sourceIds.map(async id=>[id,(await origin.client.resource('sources',id)).version])));
-  if(sourceVersions[origin.id]!==origin.version)throw Error('输出源已变化，请重新预览');
-  const targets=product.configs.map(summary=>state.configs.find(c=>c.id===summary.id)).map(c=>({id:c.id,name:c.name,before:clone(c),
-   after:applyStructuredUpgrade(c,part,definition,{scope:'link',sources:currentCatalog()})})).filter(row=>!sameNasDocument(row.before,row.after));
-  if(!targets.length)return toast('本链接的加购文案、商品、数量和价格已经一致');
-  openDialog('加购应用到本链接',`<div class="gtax"><p class="addon-sync-summary">${esc(upgradeAddonSummary(definition))}</p><p>同步 ${targets.length} 套配置的加购商品、数量、替换数量、价格和选配项。</p><ul>${targets.slice(0,8).map(row=>`<li>${esc(row.name)}</li>`).join('')}</ul><p class="hint">以输出源维护的数据为准；应用后点击顶部保存配置。本次只更新本链接，其它链接保留。</p><button id="gup-link-apply" class="primary">同步到本链接</button></div>`);
+  if(sourceBased&&sourceVersions[origin.id]!==origin.version)throw Error('输出源已变化，请重新预览');
+  const checkCurrent=()=>{
+   const config=state.configs.find(c=>c.id===src.id),row=config?.parts.find(row=>row.slot===part.slot);
+   // 手改来源及其快照必须与预览一致，等待其他配置加载期间的编辑不能被带入。
+   if(!config||!sameNasDocument(row,part)||!sourceBased&&!sameNasDocument(config.addons,src.addons))
+    throw Error('当前行或加购快照已变化，请重新预览');
+  };
+  checkCurrent();
+  const targets=product.configs.filter(summary=>sourceBased||summary.id!==src.id).flatMap(summary=>{
+   const c=state.configs.find(row=>row.id===summary.id);
+   if(!c||c.deletedAt||c.productId!==src.productId)throw Error('链接配置已变化，请重新预览');
+   const after=sourceBased?applyStructuredUpgrade(c,part,intent.definition,{scope:'link',sources:currentCatalog()}):applyCurrentLinkUpgrade(c,part,intent);
+   return sameNasDocument(c,after)?[]:[{id:c.id,name:c.name,before:clone(c),after}];
+  });
+  if(!targets.length)return toast('本链接没有需要同步的配置');
+  const label=sourceBased?'输出源维护（完整加购）':`当前配置（${src.name}）· 不改动输出源`;
+  const detail=sourceBased?'加购商品、数量、替换数量、价格和选配项':intent.snapshots.length?'加购文案与独立加购快照':'加购文案';
+  openDialog('加购应用到本链接',`<div class="gtax"><p>来源：${esc(label)}</p><p class="addon-sync-summary">${esc(intent.summary)}</p><p>同步 ${targets.length} 套配置的${detail}。</p><ul>${targets.map(row=>`<li>${esc(row.name)}</li>`).join('')}</ul><p class="hint">应用到本机草稿后，点击顶部「保存到服务端」。</p><button id="gup-link-apply" class="primary">同步到本链接</button></div>`);
   $('#gup-link-apply').onclick=async event=>{
    const button=event.currentTarget;button.disabled=true;
    try{
     for(const [id,version] of Object.entries(sourceVersions))if((await origin.client.resource('sources',id)).version!==version)throw Error('输出源已被修改，请重新预览加购同步');
-    const live=targets.map(row=>state.configs.find(c=>c.id===row.id));
-    if(live.some((c,i)=>!c||!sameNasDocument(c,targets[i].before)))throw Error('配置已变化，请重新预览');
     const ids=targets.map(row=>row.id);
-    await nasWorkspace.acceptSourceVersions(ids,sourceVersions);
+    const checkedTargets=()=>{
+     checkCurrent();
+     if(activeShopId!==src.shopId||nasBusy||!nasWorkspace.canWrite()||ids.some(id=>nasWorkspace.pending(id)))
+      throw Error('请确认写入权限并等待保存结果确认');
+     const live=targets.map(row=>state.configs.find(c=>c.id===row.id));
+     if(live.some((c,i)=>!c||!sameNasDocument(c,targets[i].before)))throw Error('配置已变化，请重新预览');
+     return live;
+    };
+    checkedTargets();
+    if(sourceBased)await nasWorkspace.acceptSourceVersions(ids,sourceVersions);
+    const live=checkedTargets();
     checkpointConfig(ids);
     live.forEach((c,i)=>{c.parts=targets[i].after.parts;c.addons=targets[i].after.addons;});
     // 补齐明确来源绑定也不应触发展示清单覆盖独立的实际 BOM。
     rememberDisplayParts(ids);
-    changed('完整加购应用到本链接',ids);closeDialog();renderAll();toast('已同步加购商品、数量和价格，点击保存配置后生效');
+    changed('加购应用到本链接',ids);closeDialog();renderAll();toast(nasDraftFailure?nasErrorText(nasDraftFailure):'已同步'+detail+'到本机草稿');
    }catch(error){toast(nasErrorText(error));}finally{button.disabled=false;}
   };
  }
@@ -4543,6 +4577,14 @@ function bind(){
  $$('[data-tab]').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));$('#search').oninput=()=>{renderList();};$('#link-category-filter').onchange=()=>{renderList();$('#config-list').scrollTop=0;};document.querySelector('.list-actions-menu').addEventListener('click',e=>{if(e.target.closest('button'))document.querySelector('.list-actions-menu').open=false;});document.addEventListener('pointerdown',e=>{const menu=document.querySelector('.list-actions-menu');if(!menu.contains(e.target))menu.open=false;});document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelector('.list-actions-menu').open=false;});{const box=$('#link-expand-on-open');if(box){box.checked=expandOnOpen();box.onchange=()=>{localStorage.setItem('diy-link-expand-on-open',box.checked?'1':'0');toast(box.checked?'点开链接时会同时展开配置':'点开链接时不再展开配置');};}}$('#collapse-all-links').onclick=()=>{productGroups(available()).forEach(g=>collapsedProducts.add(g.id));listPinnedProduct=null;renderList();$('#config-list').scrollTop=0;};$('#select-all').onchange=()=>{listedConfigs().forEach(c=>$('#select-all').checked?selected.add(c.id):selected.delete(c.id));renderList();};
  $('#save').onclick=nasMain?saveAllNasConfigurations:async()=>{try{await save();toast('本地配置已保存');}catch(e){toast(e.message);}};
  syncHistoryButtons();$('#undo').onclick=()=>stepHistory(history,redoHistory,'撤销编辑');$('#redo').onclick=()=>stepHistory(redoHistory,history,'重做编辑');
+ // 批量弹窗内复用工作区撤销键，输入控件仍保留自己的文本撤销。
+ if(nasMain)$('#dialog').addEventListener('keydown',event=>{
+  if(event.defaultPrevented||event.isComposing||event.altKey||!(event.ctrlKey||event.metaKey)||event.key.toLowerCase()!=='z')return;
+  if(!event.currentTarget.matches('.link-parts-dialog,.global-batch-dialog')||event.target.closest('input,textarea,select,[contenteditable]'))return;
+  event.preventDefault();
+  if(!event.repeat&&!nasBusy&&!event.currentTarget.querySelector('form[method="dialog"] button.close:disabled'))
+   (event.shiftKey?$('#redo'):$('#undo')).click();
+ });
  $('#duplicate').onclick=()=>duplicateConfig(active,{select:true});
  $('#delete-current').onclick=()=>removeConfigurations([active]);$('#delete-selected').onclick=()=>removeConfigurations([...selected]);$('#link-recycle-shortcut').onclick=openDeletedConfigs;$('#empty-create').onclick=()=>openProduct();
  $('#new-product').onclick=()=>selectedZone==='templates'?openProduct(false,null,'主机模板'):openProduct();$('#copy-shop').onclick=openCopyToShop;
@@ -4682,7 +4724,7 @@ async function openPartSource(id,slot){
  if(matches.length!==1)throw Error(matches.length?'这个配件对应多个输出源，请在输出源维护中核对。':'当前配件没有可维护的输出源，请先选择输出源配件。');
  return openSources({focusSourceId:matches[0].sourceId,quickEdit:true});
 }
-const openUpgradeDescriptions=nasMain?nasScopeAction(openUpgradeDescriptionsFull,local=>local?currentProduct()?.configs||[]:ordinaryAvailable()):fullAction(openUpgradeDescriptionsFull);
+const openUpgradeDescriptions=nasMain?nasScopeAction(openUpgradeDescriptionsFull,local=>local?[...(currentProduct()?.configs??[]),...chosen()]:ordinaryAvailable()):fullAction(openUpgradeDescriptionsFull);
 const openLinkPartsDialog=nasMain?nasScopeAction(openLinkPartsDialogFull,()=>currentProduct()?.configs||[]):fullAction(openLinkPartsDialogFull);
 const openGlobalParts=nasMain?nasScopeAction(openGlobalPartsFull):fullAction(openGlobalPartsFull);
 const openCosts=nasMain?openNasCosts:fullAction(openCostsFull);

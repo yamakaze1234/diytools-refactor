@@ -1,7 +1,8 @@
 // 完整加购同步覆盖真实计价字段、来源身份、默认选择与后续跟随，全部使用合成商品。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {upgradeAddonDefinition,applyStructuredUpgrade,structuredUpgradeSourceDocument} from '../../public/workbench/upgrade-addon-sync.js';
+import {upgradeAddonDefinition,applyStructuredUpgrade,applyCurrentLinkUpgrade,linkUpgradeIntent,structuredUpgradeSourceDocument} from '../../public/workbench/upgrade-addon-sync.js';
+import {projectNasEdits} from '../../public/workbench/nas-main-workspace.js';
 import {effectiveNasAddons,addonCheck,addonQuickPrices,detachAddonFollow,addonBatchPlan,addonKey} from '../../public/workbench/addon-data.js';
 import {withCurrentSharedSource} from '../../public/workbench/shared-source-fields.js';
 import {replaceSourcePart} from '../../public/workbench/source.js';
@@ -9,6 +10,51 @@ const row={sourceId:'s',sharedSourceId:'1',goodsId:'1',name:'原内存',addonTex
 const config=()=>({id:'c',shopId:'intel',productId:'p',name:'配置1',price:1999,parts:[{lineId:'p',slot:'内存',sourceId:'s',goodsId:'1',name:row.name,qty:1,upgrade:row.addonText}],
  actualParts:[{lineId:'a',slot:'内存',sourceId:'s',goodsId:'1',name:row.name,qty:1,tax:100,erp:100}],
  addons:[{sourceId:'s',text:row.addonText,goodsId:'9',qty:1,priceCents:9900,items:[{goodsId:'9',qty:1}]},{text:'独立加购',goodsId:'8',priceCents:800,items:[{goodsId:'8',qty:1}]}]});
+
+test('手改、与来源不同及来源空均优先当前；同文且未手改沿用完整来源',()=>{
+ const seed=config(),part=seed.parts[0];
+ assert.equal(linkUpgradeIntent(seed,part,row).kind,'source');
+ part.sourceFollow={sourceId:'s',upgrade:{mode:'manual',value:part.upgrade}};
+ assert.equal(linkUpgradeIntent(seed,part,row).kind,'current');
+ delete part.sourceFollow;
+ assert.equal(linkUpgradeIntent(seed,part,{...row,addonText:'另一段',addonPriceCents:null}).kind,'current');
+ assert.equal(linkUpgradeIntent(seed,part,{...row,addonText:''}).kind,'current');
+});
+
+test('当前配置快照按来源和文案匹配；仅文案时解绑目标整组并保留原 BOM',()=>{
+ const seed=config(),part=seed.parts[0],target=config();
+ target.parts[0].overviewAddonHidden=true;
+ target.parts.push({...part,slot:'配件2',sourceId:'other'});
+ target.addons[0].followAll=true;target.addons[0].followPolicy='follow';target.addons[0].goodsId='2';
+ const empty={...row,addonText:''},snap=linkUpgradeIntent(seed,part,empty);
+ assert.equal(snap.snapshots.length,1);
+ const replaced=applyCurrentLinkUpgrade(target,part,snap);
+ assert.equal(replaced.addons[0].goodsId,'9');assert.equal(replaced.addons[0].followPolicy,'snapshot');
+ assert.equal(replaced.parts[0].overviewAddonHidden,undefined);
+ assert.equal(replaced.parts[0].sourceFollow.upgrade.mode,'manual');
+ assert.deepEqual(replaced.parts[1],target.parts[1]);
+ assert.deepEqual(replaced.actualParts,target.actualParts);
+ assert.deepEqual(applyCurrentLinkUpgrade(replaced,part,snap),replaced);
+ part.upgrade='纯手改文案';
+ const manual=linkUpgradeIntent(seed,part,empty),edited=applyCurrentLinkUpgrade(target,part,manual);
+ assert.deepEqual(manual.snapshots,[]);assert.equal(manual.summary,'纯手改文案');
+ assert.equal(edited.parts[0].upgrade,part.upgrade);assert.equal(edited.addons[0].goodsId,'2');
+ assert.equal(edited.addons[0].followAll,undefined);assert.equal(edited.addons[0].followPolicy,'snapshot');
+ assert.deepEqual(edited.addons[1],target.addons[1]);
+ assert.equal(seed.addons[0].followAll,undefined);
+});
+
+test('空输出源藏在保存原文里的整组标记也会退出跟随',()=>{
+ const seed=config();seed.parts[0].upgrade='手改';seed.addons=[];
+ const raw=applyStructuredUpgrade(config(),seed.parts[0],upgradeAddonDefinition(row),{sources:[row],follow:true});
+ const visible=structuredClone(raw),empty={...row,addonText:''};
+ withCurrentSharedSource(visible,new Map([['s',empty]]));
+ const edited=applyCurrentLinkUpgrade(visible,seed.parts[0],linkUpgradeIntent(seed,seed.parts[0],empty));
+ const saved=projectNasEdits(raw,visible,edited);
+ assert.equal(saved.parts[0].upgrade,'手改');
+ assert.ok(!saved.addons.some(addon=>addon.sourceId==='s'&&addon.followAll));
+ assert.equal(effectiveNasAddons(saved.addons,new Map([['s',row]]),saved.parts).length,1);
+});
 test('本链接即使文案相同仍替换真实商品、数量、金额；其它加购、BOM和到手价保留',()=>{
  const before=config(),definition=upgradeAddonDefinition(row),after=applyStructuredUpgrade(before,before.parts[0],definition,{sources:[row]});
  assert.equal(after.addons[0].text,'独立加购');const synced=after.addons.find(a=>a.sourceId==='s');

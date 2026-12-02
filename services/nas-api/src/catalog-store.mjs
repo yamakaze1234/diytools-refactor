@@ -77,10 +77,10 @@ function assetPaths(document,result=new Set()){
 }
 
 export class CatalogStore {
- constructor(pool,{shopId='intel',tx,writable,workspaceWritable=false,writeImage=null,applyTemplate=null,sharedGallery=false,sharedSources=false}){
+ constructor(pool,{shopId='intel',tx,writable,workspaceWritable=false,writeImage=null,applyTemplate=null,sharedGallery=false,sharedSources=false,onCostCommitted=null}){
   this.pool=pool;this.tx=tx;this.writable=writable;this.workspaceWritable=workspaceWritable;this.writeImage=writeImage;this.applyTemplate=applyTemplate;
   this.shopId=shopId;
-  this.sharedGallery=sharedGallery;this.sharedSources=sharedSources;
+  this.sharedGallery=sharedGallery;this.sharedSources=sharedSources;this.onCostCommitted=onCostCommitted;
  }
  async grants(db,member){
   if(!this.writable||this.shopId!=='intel')return new Set();
@@ -213,7 +213,8 @@ export class CatalogStore {
    else if(sharedEdit)validateSharedSourceEdit(id,body.document,create);
   }
   const hash=sha(canonical({shop,kind,id,action,body:{...body,operation_id:op},asset:writeImage?{digest:image.digest,mime:image.mime}:null}));
-  return this.tx(sharedEdit?'shared':true,async db=>{
+  let changedCost=false;
+  const reply=await this.tx(sharedEdit?'shared':true,async db=>{
    await this.bind(db,member);
    await shopLock(db,shop,814517,JSON.stringify([member.workspaceId,member.uid,op]));
    const actor=[member.workspaceId,member.uid,op];
@@ -232,6 +233,7 @@ export class CatalogStore {
    }else if(sharedEdit){
     previous=body.expected_version??null;
     version=await writeSharedSource(db,member,shop,id,previous,body.document);
+    changedCost=Object.values(body.document.edits??{}).some(edit=>own(edit.values??{},'tax')||edit.restore?.includes('tax'));
     document={id,...(body.document.alias_edits||body.document.addon_sync?{source_versions:await sharedSourceVersions(db,member,shop,id)}:{})};
    }else if(writeImage){
     requireValue(this.writeImage,'IMAGE_UPLOAD_DISABLED',405);
@@ -307,6 +309,9 @@ export class CatalogStore {
     [...actor,apply?'copy':action,previous,version,requestId]);
    return result;
   });
+  // 输出来源维护中的共用价与单店价，也在成功提交后触发同一个同步器。
+  if(changedCost)this.onCostCommitted?.();
+  return reply;
  }
  async receipt(member,shop,id){
   requireValue(this.writable,'WRITES_DISABLED',405);

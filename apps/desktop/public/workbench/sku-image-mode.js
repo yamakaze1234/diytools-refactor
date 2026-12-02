@@ -16,3 +16,9 @@ export function applySkuImageMode(configs,ids,mode){
  for(const c of targets){if(c.skuExportMode===mode&&c.skuMode===mode)continue;c.skuExportMode=mode;c.skuMode=mode;changed.push(c.id);}
  return changed;
 }
+
+/** 将界面版式值转换为受支持的配置格式。 */
+export function normalizePosterView(value){
+ if(!value||!['long','square'].includes(value.layout))return null;
+ return {layout:value.layout,skuMode:value.skuMode==='padded'?'padded':'dedicated'};
+}

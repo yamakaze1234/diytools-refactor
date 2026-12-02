@@ -468,6 +468,26 @@ test('店铺默认固定附加保存回读、同货号合并及非法输入整�
  }finally{roleTx=()=>false;store.workspaceWritable=false;store.catalog.workspaceWritable=false;}
 });
 
+test('加购包设置可保存和回读多原型号减配，拒绝交叉原型号或单边缺少目标',async()=>{
+ store.workspaceWritable=true;store.catalog.workspaceWritable=true;roleTx=()=>true;
+ try{
+  const {rows:[old]}=await db.query("SELECT version::text FROM intel_live.intel_settings_overrides WHERE shop_id='intel'");
+  const link=document.productId,rule={kind:'replace',slot:'配件1',originalGoodsId:'248',originalGoodsIds:['248','246'],
+   sourceId:'',targetGoodsId:'',qtyMode:'match',qty:0};
+  const pack={id:'link-removal',productId:link,name:'内部测试方案',mode:'parts',priceCents:0,copyMode:'preset',preset:'parts',
+   customCopy:'',presetEdits:{},rules:[rule]};
+  const send=async pack=>request('workspace/settings',{method:'POST',body:{operation_id:randomUUID(),
+   changes:[{id:'intel',action:'replace',expected_version:old?.version??null,fields:{addonPackChange:{id:pack.id,productId:link,pack}}}]}});
+  for(const rules of [[{...rule,targetGoodsId:'240'}],[{...rule,sourceId:'source-one'}],
+   [{...rule,originalGoodsIds:['248','248']}],[rule,{...rule,originalGoodsId:'246',originalGoodsIds:['246']}]]){
+   const rejected=await send({...pack,rules});assert.equal(rejected.status,400,JSON.stringify(rejected.body));
+  }
+  const receipt=await send(pack);assert.equal(receipt.status,200,JSON.stringify(receipt.body));
+  const catalog=await request('workspace-catalog');
+  assert.deepEqual(catalog.body.data.shopSettings.intel.addonPacks.find(row=>row.id===pack.id),pack);
+ }finally{roleTx=()=>false;store.workspaceWritable=false;store.catalog.workspaceWritable=false;}
+});
+
 test('回收站 HTTP 分页、彻底删除、引用数量、事务回滚及删除后回执重放',async()=>{
  await db.exec(await readFile(new URL('../sql/032-recycle-retention.sql',import.meta.url),'utf8'));
  store.workspaceWritable=true;store.catalog.workspaceWritable=true;store.catalog.writable=true;roleTx=()=>true;

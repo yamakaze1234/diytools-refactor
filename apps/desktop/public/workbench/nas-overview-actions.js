@@ -2,7 +2,7 @@
 import {nasPlanStorage,buildNasOperationPlan} from './nas-operation-plan.js';
 import {nasDependencies} from './nas-draft-controller.js';
 import {receiptNotFound,originalVersionRejected,migrationNotInstalled} from './nas-api-client.js';
-import {upgradeAddonDefinition,upgradeAddonDescription,upgradeAddonSummary,structuredUpgradeSourceDocument,applyStructuredUpgrade} from './upgrade-addon-sync.js';
+import {upgradeAddonDefinition,upgradeAddonSummary,upgradeMatchesSource,linkUpgradeIntent,structuredUpgradeSourceDocument,applyStructuredUpgrade} from './upgrade-addon-sync.js';
 const shops=['intel','gigabyte','jonsbo'];
 const names={intel:'英特尔',gigabyte:'技嘉',jonsbo:'乔思伯'};
 const clone=value=>structuredClone(value);
@@ -194,18 +194,27 @@ export function createNasOverviewActions(api){
    const access=await api.workspace.agentAccess(src.shopId);access.assertWritable();
    let sourceId=part.sourceId;
    if(!sourceId){const catalog=await access.client.workspaceCatalog(),matches=catalog.sourceCatalog.filter(row=>!row.deletedAt&&(part.goodsId?row.goodsId===part.goodsId:row.name===part.name));
-    if(matches.length!==1)throw Error('无法唯一匹配加购输出源，请先选择来源配件');sourceId=matches[0].sourceId;}
-   const origin=await access.client.resource('sources',sourceId);
-   await api.linkUpgrade(src,part,upgradeAddonDefinition(origin.document),{id:sourceId,goodsId:origin.document.goodsId,version:origin.version,client:access.client});return;
+    if(matches.length===1)sourceId=matches[0].sourceId;}
+   const origin=sourceId?await access.client.resource('sources',sourceId):null;
+   const intent=linkUpgradeIntent(src,part,origin?.document);
+   const dependency=origin?{id:sourceId,goodsId:origin.document.goodsId,version:origin.version,client:access.client}:null;
+   await api.linkUpgrade(src,part,intent,dependency);return;
   }
   if(!part.goodsId)throw Error('全局加购需要准确 GoodID，请先绑定配件');
-  const snapshots=await Promise.all(shops.map(shop=>readShop(shop,part.goodsId)));
-  const access=snapshots.find(s=>s.shop===src.shopId).access;
+  const access=await api.workspace.agentAccess(src.shopId);access.assertWritable();
   const source=await access.client.catalog('shared-sources',part.goodsId);
   const common=source.document.common,stores=source.document.stores;
   const origin=stores[src.shopId]?.find(alias=>alias.sourceId===part.sourceId);
   if(!origin)throw Error('当前配件未关联三店共用输出源，请先选择来源配件');
-  const definition=upgradeAddonDefinition({sourceId:origin.sourceId,...effectiveAddon(common,origin)}),text=upgradeAddonDescription(definition);
+  const sourceRow={sourceId:origin.sourceId,...effectiveAddon(common,origin)};
+  // 全局以共用来源中的本店别名为起点；文案不同先停止，不生成任何写入计划。
+  if(!upgradeMatchesSource(part,sourceRow)){
+   api.openDialog('全局加购同步前请先保存输出源',`<p class="hint">全局同步以输出源为准，当前行有未写入输出源的手改文案，请先点行旁「修改输出源」保存后再同步全局；仅改本链接请点「本链接」。</p><div class="actions"><button id="gup-cancel" class="primary">返回</button></div>`);
+   document.querySelector('#gup-cancel').onclick=api.closeDialog;
+   return;
+  }
+  const definition=upgradeAddonDefinition(sourceRow);
+  const snapshots=await Promise.all(shops.map(shop=>readShop(shop,part.goodsId)));
   const missing=[],operations=[],documents=[];
   for(const s of snapshots){
    const aliases=stores[s.shop]||[];if(!aliases.length)missing.push(names[s.shop]);
@@ -231,6 +240,9 @@ export function createNasOverviewActions(api){
    if(busy||preparing)return;preparing=true;const button=event?.currentTarget;if(button)button.disabled=true;
    try{
     if(await pending())throw Error('已有三店加购计划，请先处理原计划');
+    const live=api.currentDocument(id)?.parts.find(row=>row.slot===slot);
+    if(!live||live.sourceId!==part.sourceId||live.goodsId!==part.goodsId||!upgradeMatchesSource(live,sourceRow))
+     throw Error('当前配件或加购文案已变化，请重新预览');
     await api.saveCurrent();
     // 当前套的保存会增加版本，计划接续这份已确认回执，其他套仍保留预览时版本。
     const current=await access.client.detail(id);

@@ -5,7 +5,8 @@ import {Badge} from '../components/reui/badge';
 
 export function LinkPartsPanel({model}:{model:Row}) {
  return <div className="link-parts-layout" data-reui-link-parts="">
-  <p className="text-sm text-muted-foreground"><strong>{model.product.name}</strong> · 可添加多条任务，按列表顺序执行。查找替换时，未选择新配件即删除原配件；统一预览后保存。</p>
+  <p className="text-sm text-muted-foreground"><strong>{model.product.name}</strong> · 可添加多条任务，按列表顺序执行。查找替换时，未选择新配件即删除原配件。</p>
+  {model.draftFirst&&<p className="text-sm text-muted-foreground">{model.draftHint}</p>}
   <section className="link-parts-scope" aria-label="修改范围">
    <label className="field">修改范围<Select id="link-part-scope" value="link"><option value="link">当前链接全部配置</option><option value="selected">按左侧勾选配置修改（本店，可跨链接）</option></Select></label>
    <div className="flex flex-wrap gap-4" role="group" aria-label="修改内容"><label className="flex items-center gap-2"><Input id="link-part-display" type="checkbox" checked/>展示配件</label><label className="flex items-center gap-2"><Input id="link-part-actual" type="checkbox" checked/>实际配件</label></div>
@@ -20,8 +21,8 @@ export function LinkPartsPanel({model}:{model:Row}) {
    <Frame spacing="sm"><FrameHeader><FrameTitle>导出本次修改的链接图片</FrameTitle></FrameHeader><FramePanel><div className="flex flex-col gap-3">
     <p id="link-part-export-summary" className="text-sm text-muted-foreground"/>
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2"><label className="field">导出范围<Select id="link-part-export-scope" value="changed"><option value="changed">仅本次有变动的配置</option><option value="all">有变动链接内全部配置</option></Select></label><label className="field">SKU 图样式<Select id="link-part-sku-mode" value="padded"><option value="dedicated">缩略图（专用 SKU 排版）</option><option value="padded">详情图补白至 1:1</option></Select></label><label className="field">图片类型<Select id="link-part-export-kind" value="both"><option value="long">配置清单图</option><option value="square">SKU 图</option><option value="both">配置清单图和 SKU 图</option></Select></label></div>
-    <div className="flex flex-wrap gap-2"><Button type="button" id="link-part-export">导出已保存配置图片</Button><Button type="button" id="link-part-export-cancel" className="hidden">取消导出</Button></div>
-    <p className="text-sm text-muted-foreground">按所选范围导出已保存配置，默认仅导出本次有变动的配置。后续编辑不影响本次导出；图片保留链接内序号。可重新选择范围和类型再次导出。</p>
+    <div className="flex flex-wrap gap-2"><Button type="button" id="link-part-export">{model.draftFirst?'按当前草稿导出图片':'导出已保存配置图片'}</Button><Button type="button" id="link-part-export-cancel" className="hidden">取消导出</Button></div>
+    <p className="text-sm text-muted-foreground">{model.draftFirst?'按本次应用后的草稿快照导出，图片保留链接内序号。':'按所选范围导出已保存配置，图片保留链接内序号。'}默认仅导出本次有变动的配置，可重新选择范围和类型。</p>
    </div></FramePanel></Frame>
   </section>
  </div>;

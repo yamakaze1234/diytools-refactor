@@ -1,4 +1,4 @@
-import {addonPackCopy,addonPackLine,addonPackValidationIssue,addonPartSlot,addonPartsCopy,assessAddonPack} from './link-addon-packs.js';
+import {addonOriginalIds,addonOriginalLimit,addonPackCopy,addonPackLine,addonPackValidationIssue,addonPartSlot,addonPartsCopy,assessAddonPack,isAddonRemoval} from './link-addon-packs.js';
 import {sameNasDocument} from './nas-main-workspace.js';
 import {moneyCents} from './pricing.js';
 import {destroyProductSearch,mountProductSearch} from './product-search.js';
@@ -20,14 +20,16 @@ const tone=value=>{
 const options=(rows,value,esc)=>rows.map(([id,label])=>`<option value="${esc(id)}" ${id===value?'selected':''}>${esc(label)}</option>`).join('');
 const packProfitText=(amount,value)=>amount==null?'待定价':price(value,true);
 const profit=(amount,value)=>`<strong data-profit-tone="${tone(value)}">${packProfitText(amount,value)}</strong>`;
-const signed=value=>price(value,true);
+const signed=value=>value==null?'待核算':(value<0?'−':value>0?'+':'')+'¥'+yuanFormat.format(Math.abs(value)/100);
 const currentConfigCopy='';
+const removalBadge='<span class="pack-operation" data-kind="remove">减配</span>';
+const removalDetail='—（减配移除原配件）· 仅内部核算与销售可见，客户默认不可见';
 function partDetails(result,esc,amount){
  const part=row=>`<div class="pack-part"><strong>${esc(row.part.name)}</strong><small class="pack-tags">商品 ID ${esc(row.part.goodsId)}　数量 ×${row.qty}</small><small>核算 ${price(row.tax)}/件 · 小计 ${price(row.taxSubtotal)}</small><small>ERP ${price(row.erp)}/件 · 小计 ${price(row.erpSubtotal)}</small></div>`;
  const table=`<div class="addon-pack-table"><table class="pack-manifest-table" aria-label="加购配件逐项明细"><thead><tr><th>操作</th><th>原实际配件</th><th>加购配件</th><th>单项成本差</th></tr></thead><tbody>${result.lines.map(line=>`<tr>
-  <td><span class="pack-operation" data-kind="${line.rule.kind}">${line.originalQty?'替换':'新增'}</span><small>${esc(line.rule.slot||line.target.slot||'配件')}</small>${line.same?'<small>已相同</small>':''}</td>
+  <td>${line.target?`<span class="pack-operation" data-kind="${line.rule.kind}">${line.originalQty?'替换':'新增'}</span>`:removalBadge}<small>${esc(line.rule.slot||line.target?.slot||'配件')}</small>${line.same?'<small>已相同</small>':''}</td>
   <td>${line.oldCosts.map(part).join('')||'—'}${line.oldCosts.length?`<small>实际原件 ${esc(line.oldCosts.map(row=>row.part.slot+' ×'+row.qty).join('、'))}</small>`:''}</td>
-  <td>${part(line.newCost)}</td><td class="pack-deltas"><small>核算 <strong>${signed(line.tax)}</strong></small><small>ERP <strong>${signed(line.erp)}</strong></small></td>
+  <td>${line.newCost?part(line.newCost):removalDetail}</td><td class="pack-deltas"><small>核算 <strong>${signed(line.tax)}</strong></small><small>ERP <strong>${signed(line.erp)}</strong></small></td>
  </tr>`).join('')}</tbody></table></div>`;
  if(amount===undefined||result.issue)return table;
  return table+`<dl class="pack-totals">${[['核算成本差',signed(result.tax)],['ERP 成本差',signed(result.erp)],['客户补差',amount===null?'待定价':signed(amount)]].map(([label,value])=>`<div><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>`;
@@ -108,7 +110,7 @@ export function mountAddonPackEditor(root,api){
     <div class="pack-subhead"><h3>内容类型</h3><div class="pack-actions pack-mode" role="group" aria-label="内容类型">
      <button id="pack-parts-mode" type="button" aria-pressed="${structured}">加购包方案</button><button id="pack-text-mode" type="button" aria-pressed="${!structured}">仅文案</button></div></div>
     ${structured?`<div class="pack-subhead"><h3>加购配件</h3><div class="pack-actions"><button id="pack-add" type="button">＋ 新增配件</button><button id="pack-replace" type="button">＋ 添加替换项</button></div></div>
-    <div id="pack-rules"></div><p class="hint pack-rule-note">按原型号商品 ID 汇总所有实际原件。换后总数可跟随原总数，也可单独指定。</p>`:''}
+    <div id="pack-rules"></div><p class="hint pack-rule-note">同组可追加多个原型号，按每套配置实际命中的原配件核算。换后型号留空时移除该组命中的所有原配件。</p>`:''}
    </section>
    ${structured?`<section class="pack-section pack-manifest" aria-label="加购包清单明细">
     <div class="pack-head"><div><h3>加购包清单明细 <small class="hint" id="pack-manifest-status"></small></h3><p id="pack-manifest-name"></p></div>
@@ -212,7 +214,7 @@ export function mountAddonPackEditor(root,api){
  function change(refreshText){write();draw(refreshText);}
  function draw(refreshText){
   const result=assess(trial),structured=draft.mode==='parts';
-  const matches=structured?configs.map(config=>config===trial?result:assess(config)).filter(value=>!value.issue):[];
+  const matches=structured?configs.map(config=>({config,...(config===trial?result:assess(config))})).filter(row=>!row.issue):[];
   if(refreshText)$('pack-copy').value=draft.copyMode==='custom'?draft.customCopy:(draft.presetEdits[preset()]??addonPackCopy(candidate(),result));
   if($('pack-copy-reset'))$('pack-copy-reset').hidden=draft.presetEdits[preset()]===undefined;
   if($('pack-copy-fill'))$('pack-copy-fill').disabled=!addonPartsCopy(result);
@@ -235,39 +237,85 @@ export function mountAddonPackEditor(root,api){
   if(result.lines.length&&result.issue)$('pack-details').insertAdjacentHTML('beforeend',`<p class="hint pack-rule-note">${esc(result.issue)}</p>`);
   for(const [index,line] of draft.rules.entries()){
    const summary=$('pack-rules').children[index].querySelector('.pack-rule-summary'),row=result.lines[index];
-   if(row)summary.innerHTML=`<strong>${esc(trial.name)}试算</strong>　${esc(addonPackLine(row,true))}`;
+   if(row)summary.innerHTML=`<strong>${esc(trial.name)}试算</strong>　${row.target?'':removalBadge+' '}${esc(addonPackLine(row,true))}`;
+   else if(line.originalGoodsId&&isAddonRemoval(line))summary.innerHTML=removalBadge+' '+esc(result.issue);
    else summary.textContent=(line.kind==='replace'&&!line.originalGoodsId?'请选择原型号':!line.targetGoodsId?'请选择加购配件':result.issue);
    const qty=$('pack-rules').children[index].querySelector('output');
-   if(qty)qty.textContent=row?'×'+row.qty:'—';
+   if(qty)qty.textContent=isAddonRemoval(line)?'0（移除）':row?'×'+row.qty:'—';
   }
-  const profits=matches.map(row=>row.profit).filter(value=>value!==null),lo=profits.length?Math.min(...profits):null,hi=profits.length?Math.max(...profits):null;
-  $('pack-profit-value').innerHTML=profit(draft.priceCents,lo)+(integerYuan(hi)!==integerYuan(lo)?' <small>至</small> '+profit(draft.priceCents,hi):'');
-  $('pack-profit-note').textContent='客户补差 − 核算成本差'+(profits.length<matches.length&&draft.priceCents!==null?' · 部分待核算':'');
+  // 用分值确定最低利润对应的配置，以页面取整后的金额判断是否显示区间。
+  const profits=matches.filter(row=>row.profit!==null).sort((a,b)=>a.profit-b.profit);
+  const lowest=profits[0],lo=lowest?.profit??null,hi=profits.at(-1)?.profit??null;
+  const range=integerYuan(hi)!==integerYuan(lo);
+  $('pack-profit-value').innerHTML=profit(draft.priceCents,lo)+(range?' <small>至</small> '+profit(draft.priceCents,hi):'');
+  let note='客户补差 − 核算成本差';
+  if(range){
+   const trialProfit=result.issue?'未命中':packProfitText(draft.priceCents,result.profit);
+   note+=` · 当前试算 ${trial.name}：${trialProfit} · 最低 ${lowest.config.name}：${packProfitText(draft.priceCents,lo)}（共命中 ${matches.length} 套，因各套原配件成本或数量不同）`;
+  }
+  if(profits.length<matches.length&&draft.priceCents!==null)note+=' · 部分待核算';
+  $('pack-profit-note').textContent=note;
  }
  function mountRule(rule,index){
-  const row=document.createElement('div'),replacing=rule.kind==='replace';
+  const row=document.createElement('div'),replacing=rule.kind==='replace',removing=isAddonRemoval(rule);
   row.className='pack-rule'+(replacing?'':' pack-rule-add');
-  row.innerHTML=`${replacing?'<div data-pack-original-picker></div>':''}<div data-pack-source></div>
-   ${replacing?`<label class="field">数量规则<select data-pack-qty-mode>${options([['match','跟随原总数'],['fixed','固定总数量']],rule.qtyMode,esc)}</select></label>`:''}
-   <label class="field">${replacing?'换后总数':'数量'}${rule.qtyMode==='match'?'<output></output>':`<input data-pack-qty type="number" min="1" max="1000" value="${rule.qty||''}">`}</label>
+  row.innerHTML=`${replacing?'<div data-pack-original-picker><div></div></div>':''}<div data-pack-source></div>
+   ${replacing?`<label class="field"><span class="pack-rule-title">数量规则</span><select data-pack-qty-mode ${removing?'disabled':''}>${removing?'<option>减配移除</option>':options([['match','跟随原总数'],['fixed','固定总数量']],rule.qtyMode,esc)}</select></label>`:''}
+   <label class="field"><span class="pack-rule-title">${replacing?'换后总数':'数量'}</span>${removing||rule.qtyMode==='match'?'<output></output>':`<input data-pack-qty type="number" min="1" max="1000" value="${esc(rule.qty||'')}">`}</label>
    <button data-pack-remove type="button" aria-label="移除此项">×</button><p class="pack-rule-summary"></p>`;
   $('pack-rules').append(row);
   const find=selector=>row.querySelector(selector);
+  const rerender=selector=>{write();render();$('pack-rules').children[index].querySelector(selector)?.focus();};
   if(replacing){
-   picker(find('[data-pack-original-picker]'),{rows:originals,idKey:'goodsId',value:rule.originalGoodsId,label:'原型号 · 全部替换',
-    choose:part=>{rule.originalGoodsId=part?.goodsId||'';rule.slot=part?addonPartSlot(part):'';change(true);}});
-   find('[data-pack-qty-mode]').onchange=event=>{rule.qtyMode=event.currentTarget.value;write();render();$('pack-rules').children[index].querySelector('[data-pack-qty-mode]').focus();};
+   const holder=find('[data-pack-original-picker]'),selected=addonOriginalIds(rule);
+   const used=new Set(draft.rules.filter(other=>other.kind==='replace'&&other!==rule).flatMap(addonOriginalIds));
+   const available=originals.filter(part=>!used.has(part.goodsId)&&!selected.includes(part.goodsId));
+   const updateOriginals=ids=>{
+    rule.originalGoodsId=ids[0]??'';
+    if(ids.length>1)rule.originalGoodsIds=ids;else delete rule.originalGoodsIds;
+    const first=originals.find(part=>part.goodsId===ids[0]);
+    rule.slot=first?addonPartSlot(first):ids.length?rule.slot:'';
+    rerender('[data-pack-original-picker] input');
+   };
+   picker(holder.firstElementChild,{rows:available,idKey:'goodsId',value:'',label:'原型号 · 全部替换',inputId:'pack-original-'+index,
+    placeholder:selected.length>=addonOriginalLimit?'已选满 20 个原型号':'搜索追加原型号',
+    choose:part=>{if(part&&selected.length<addonOriginalLimit&&!selected.includes(part.goodsId))updateOriginals([...selected,part.goodsId]);}});
+   holder.querySelector('input').disabled=selected.length>=addonOriginalLimit;
+   if(selected.length){
+    // 标签与搜索控件同列，候选列表仍以搜索控件底部定位。
+    holder.insertAdjacentHTML('beforeend',`<div class="pack-original-chips">${selected.map(id=>{
+     const name=originals.find(part=>part.goodsId===id)?.name??'未在当前链接找到';
+     return `<span class="pack-original-chip"><span>${esc(name)} <small>${esc(id)}</small></span><button type="button" data-pack-original-remove="${esc(id)}" aria-label="移除原型号 ${esc(name)} ${esc(id)}">×</button></span>`;
+    }).join('')}</div>`);
+    for(const button of holder.querySelectorAll('[data-pack-original-remove]'))button.onclick=()=>updateOriginals(selected.filter(id=>id!==button.dataset.packOriginalRemove));
+   }
+   find('[data-pack-qty-mode]').onchange=event=>{rule.qtyMode=event.currentTarget.value;rerender('[data-pack-qty-mode]');};
   }
   const qty=find('[data-pack-qty]');
   if(qty)qty.oninput=()=>{rule.qty=qty.value?Number(qty.value):null;change(true);};
   find('[data-pack-remove]').onclick=()=>{draft.rules.splice(index,1);write();render();};
-  picker(find('[data-pack-source]'),{rows:sourceRows,idKey:'sourceId',value:rule.sourceId,label:replacing?'换后型号':'加购配件',
-   choose:part=>{rule.sourceId=part?.sourceId||'';rule.targetGoodsId=part?.goodsId||'';if(!replacing)rule.slot=part?addonPartSlot(part):'';change(true);}});
+  const source=find('[data-pack-source]');
+  const search=picker(source,{rows:sourceRows,idKey:'sourceId',value:rule.sourceId,label:replacing?'换后型号':'加购配件',inputId:'pack-target-'+index,replacing,removing,
+   placeholder:replacing?'留空 = 减配该配件（客户文案不展示）':'输入商品名称或 ID',
+   choose:part=>{
+    rule.sourceId=part?.sourceId||'';rule.targetGoodsId=part?.goodsId||'';
+    if(replacing)rerender('[data-pack-source] input');
+    else{rule.slot=part?addonPartSlot(part):'';change(true);}
+   }});
+  if(replacing){
+   source.querySelector('.pack-clear-target')?.addEventListener('click',()=>search.clear());
+   // 输入其他关键词只是搜索，手动清空已选型号才切换为减配。
+   source.querySelector('input').addEventListener('input',event=>{
+    if(!event.isComposing&&!event.currentTarget.value&&rule.sourceId)search.clear();
+   });
+  }
  }
- function picker(holder,{rows,idKey,value,label,choose}){
-  holder.innerHTML=`<label class="field">${label}<input type="search" data-product-query autocomplete="off" placeholder="输入商品名称或 ID" value="${esc(rows.find(part=>part[idKey]===value)?.name)}"></label>`;
+ function picker(holder,{rows,idKey,value,label,inputId,placeholder='输入商品名称或 ID',replacing=false,removing=false,choose}){
+  holder.innerHTML=`<label class="field" for="${inputId}"><span class="pack-rule-title">${label}${removing?removalBadge:''}</span></label>
+   <div class="pack-picker-controls"><input id="${inputId}" type="search" data-product-query autocomplete="off" placeholder="${esc(placeholder)}" value="${esc(rows.find(part=>part[idKey]===value)?.name)}">
+    ${replacing&&!removing?'<button type="button" class="pack-clear-target">清空减配</button>':''}</div>`;
   const input=holder.querySelector('input');
-  mountProductSearch(holder,{getRows:()=>rows,idKey,selected:value,label,inputElement:input,inlineSelection:true,deferred:true,stableRows:true,
+  return mountProductSearch(holder,{getRows:()=>rows,idKey,selected:value,label,inputElement:input,inlineSelection:true,deferred:true,stableRows:true,preserveSelection:replacing,
    describe:part=>[part.goodsId,part.erpName,part.erpModel,part.erpSpec].filter(Boolean).join(' · '),onChange:choose});
  }
  async function commit(){
@@ -358,7 +406,7 @@ export function openAddonPackMaintenance({openDialog,esc,configs,packs,inputs,ed
     ${pack.mode==='parts'?` · 最低利润 <strong data-profit-tone="${tone(min)}">${esc(packProfitText(pack.priceCents,min))}</strong>`:''}</summary>
     ${link?`<button data-pack-edit="${esc(pack.id)}" type="button">编辑此方案</button>`:''}
     ${pack.unsaved?`<button data-pack-discard="${esc(pack.id)}" type="button">放弃草稿</button>`:''}
-    ${matches.map(({c,result})=>pack.mode==='parts'?`<details class="addon-pack-match"><summary>${esc(c.name)} · 核算差 ${price(result.tax)} · ERP 差 ${price(result.erp)} · 客户补差 ${price(pack.priceCents)} · 利润 ${profit(pack.priceCents,result.profit)}</summary>${partDetails(result,esc)}</details>`:`<div class="addon-pack-match">${esc(c.name)}</div>`).join('')}</details>`];
+    ${matches.map(({c,result})=>pack.mode==='parts'?`<details class="addon-pack-match"><summary>${esc(c.name)} · 核算差 ${signed(result.tax)} · ERP 差 ${signed(result.erp)} · 客户补差 ${price(pack.priceCents)} · 利润 ${profit(pack.priceCents,result.profit)}</summary>${partDetails(result,esc)}</details>`:`<div class="addon-pack-match">${esc(c.name)}</div>`).join('')}</details>`];
   });
   holder.innerHTML=results.join('')||'<p class="hint">没有匹配的加购包。</p>';
   for(const button of holder.querySelectorAll('[data-pack-edit]'))button.onclick=()=>edit(current.find(pack=>pack.id===button.dataset.packEdit));

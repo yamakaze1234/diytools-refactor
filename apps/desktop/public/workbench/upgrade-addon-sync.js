@@ -10,6 +10,46 @@ export function upgradeAddonDefinition(row){
 }
 export const upgradeAddonDescription=definition=>selectedSourceAddons(definition).map(a=>a.text.trim()).filter(Boolean).join('');
 export const upgradeAddonSummary=definition=>sourceAddonOptions(definition).map(addonSummary).join('\n');
+const upgradeText=value=>String(value??'').trim();
+export const upgradeMatchesSource=(part,source)=>upgradeText(part.upgrade)===upgradeAddonDescription(source??{});
+
+/** 先比对文案，再校验真正会使用的来源计价；独立快照须与当前展示文案匹配。 */
+export function linkUpgradeIntent(config,part,source){
+ const text=String(part.upgrade??''),normalized=upgradeText(text);
+ if(part.sourceFollow?.upgrade?.mode!=='manual'&&normalized&&upgradeMatchesSource(part,source)){
+  const definition=upgradeAddonDefinition(source);
+  return {kind:'source',definition,summary:upgradeAddonSummary(definition)};
+ }
+ const candidates=(config.addons??[]).filter(addon=>part.sourceId&&addon.sourceId===part.sourceId&&addon.followPolicy!=='follow'&&addon.followAll!==true);
+ const matching=candidates.filter(addon=>normalized&&upgradeText(addon.text)===normalized);
+ const snapshots=normalized&&candidates.map(addon=>upgradeText(addon.text)).join('')===normalized?candidates:matching;
+ return {kind:'current',text,snapshots:copy(snapshots),summary:snapshots.length?snapshots.map(addonSummary).join('\n'):text||'（空文案）'};
+}
+
+/** 手改文案只扩散到同来源行；退出整组跟随后保留目标原有的独立加购。 */
+export function applyCurrentLinkUpgrade(document,reference,intent){
+ const doc=copy(document),field=reference.sourceId?'sourceId':reference.goodsId?'goodsId':'name';
+ const matched=doc.parts.filter(part=>String(part[field]??'')===String(reference[field]??''));
+ const owners=new Set(matched.map(part=>part.sourceId).filter(Boolean));
+ for(const part of matched){
+  part.upgrade=intent.text;delete part.overviewAddonHidden;
+  if(part.sourceFollow?.sourceId!==part.sourceId||!part.sourceFollow)part.sourceFollow={sourceId:part.sourceId??''};
+  part.sourceFollow.upgrade={mode:'manual',value:intent.text};
+ }
+ if(!owners.size)return doc;
+ const snapshot=addon=>{const row={...copy(addon),followPolicy:'snapshot'};delete row.followAll;return row;};
+ if(intent.snapshots.length){
+  const addons=doc.addons??[];
+  // 就地替换各来源组，避免相同快照仅因数组位置改变而进入预览。
+  const replaced=new Set();
+  const replace=id=>{replaced.add(id);return intent.snapshots.map(addon=>({...snapshot(addon),sourceId:id}));};
+  doc.addons=addons.flatMap(addon=>!owners.has(addon.sourceId)?[addon]:replaced.has(addon.sourceId)?[]:replace(addon.sourceId));
+  for(const id of owners)if(!replaced.has(id))doc.addons.push(...replace(id));
+ }else if(doc.addons){
+  doc.addons=doc.addons.map(addon=>owners.has(addon.sourceId)&&addon.followAll===true?snapshot(addon):addon);
+ }
+ return doc;
+}
 export function structuredUpgradeSourceDocument(source,definition){
  return {id:source.document.id,addon_sync:true,edits:{shared:{values:{addon:copy(definition)},restore:[]},
   ...Object.fromEntries(shops.map(shop=>[shop,{values:{},restore:['addon']}]))}};

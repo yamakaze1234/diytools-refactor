@@ -61,6 +61,12 @@ export function projectNasEdits(raw,visible,edited){
   // 来源暂时无方案时，可见数组不含跟随组；编辑独立文案也要保留原文中的组身份。
   if(Array.isArray(raw?.addons)&&Array.isArray(next.addons)&&Array.isArray(edited.parts)){
    const following=new Set(edited.parts.filter(part=>part.sourceFollow?.upgrade?.mode==='follow'&&part.sourceFollow.upgrade.structured===true).map(part=>part.sourceId));
+   const visibleGroups=new Set((visible.addons??[]).filter(addon=>addon.followAll===true).map(addon=>addon.sourceId));
+   const previous=new Map((visible.parts??[]).map(part=>[part.lineId??part.slot,part.sourceFollow?.upgrade]));
+   const manualGroups=new Set(edited.parts.filter(part=>part.sourceFollow?.upgrade?.mode==='manual'&&
+    !equal(previous.get(part.lineId??part.slot),part.sourceFollow.upgrade)).map(part=>part.sourceId));
+   // 空来源的整组标记可能仅存在于原文；切换到手改时也要移除这个不可见标记。
+   next.addons=next.addons.filter(addon=>addon.followAll!==true||following.has(addon.sourceId)||visibleGroups.has(addon.sourceId)||!manualGroups.has(addon.sourceId));
    for(const addon of raw.addons)if(addon.followPolicy==='follow'&&addon.followAll===true&&following.has(addon.sourceId)&&
     !next.addons.some(row=>row.sourceId===addon.sourceId&&row.followPolicy==='follow'&&row.followAll===true)){
     next.addons.push({sourceId:addon.sourceId,text:'',items:[],followPolicy:'follow',followAll:true});

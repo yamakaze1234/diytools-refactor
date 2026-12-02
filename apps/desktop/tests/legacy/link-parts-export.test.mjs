@@ -8,6 +8,19 @@ const batch=configs=>({productIds:['a','b'],changes:[{id:configs[0].id,before:st
 const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
 const renderer=async c=>({overflow:false,canvas:{toBlob:callback=>callback(new Blob([JSON.stringify(c)]))}});
 
+test('按应用后的草稿快照导图，无需提交配置或持久化 SKU 导图选项',async()=>{
+ const configs=[config('1'),config('2')],plan=batch(configs),renders=[];
+ const forbid=()=>assert.fail('草稿导图不应读取或保存服务端工作区');
+ const session=createLinkPartsExportSession({draftFirst:true,apply:async p=>{applyReplacement(p,configs);return {configs};},
+  exportImages:(scope,kind,status,{skuMode})=>exportBatchImages({draftFirst:true,getConfigs:forbid,loadExportConfigs:forbid,save:forbid,saveSkuMode:forbid,getSkuModes:forbid,
+   renderImage:async c=>{renders.push(c);return renderer(c);},saveFolder:async files=>({saved:files.length}),download:forbid},
+  scope.productIds,status,{snapshots:scope.snapshots,configIds:scope.exportConfigIds,imageKind:kind,skuMode})});
+ await session.save(plan);configs[0].parts[0].name='后续草稿编辑';
+ await session.export('square',()=>{},'changed','padded');
+ assert.equal(renders.length,1);assert.equal(renders[0].parts[0].name,'新CPU');
+ assert.equal(configs[0].skuExportMode,'dedicated');
+});
+
 test('导出范围只取有实际变化的链接，包含全部未删除兄弟配置并隔离店铺',()=>{
  const configs=[config('1'),config('2'),config('3','b'),{...config('4'),deletedAt:'now'},config('5','a','jonsbo')],plan=batch(configs);
  applyReplacement(plan,configs);

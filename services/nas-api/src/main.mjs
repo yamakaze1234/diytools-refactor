@@ -11,6 +11,9 @@ import {createImageHandler,createImageWriter,combineImageHandlers} from './image
 import {serve} from './http.mjs';
 import {scopedDatabase} from './shop-scope.mjs';
 import {createLanCaseGallery} from './lan-case-gallery.mjs';
+import {createLanSalesSnapshot} from './lan-sales-snapshot.mjs';
+import {createInternalHostTax,createManualTaxReader} from './internal-host-tax.mjs';
+import {createCustomPriceSync} from './custom-price-sync.mjs';
 import {startRetention} from './retention.mjs';
 const pools=[];
 const servers=[];
@@ -44,8 +47,8 @@ try {
  const groupAccess=config.additionalShops.length>0;
  const profiles=[{...config,shopId:'intel'},...config.additionalShops];
  if(groupAccess)await checkImageRoots(profiles);
- const shopStores=new Map(),imageHandlers=[],galleryDatabases=new Map();
- let store,localAuth;
+ const shopStores=new Map(),imageHandlers=[],shopDatabases=new Map();
+ let store,localAuth,customPriceSync;
  for(const profile of profiles){
   const pool=connect(profile.pg);
   const db=live?scopedDatabase(pool,profile.shopId,{groupAccess}):pool;
@@ -79,26 +82,32 @@ try {
    }
    shopStores.set(profile.shopId,new LiveStore(db,{shopId:profile.shopId,writable:config.writable,catalogWritable:config.catalogWritable,
     workspaceWritable:config.workspaceWritable,sharedGallery:config.sharedGallery,sharedSources:config.sharedSources,
+    onCostCommitted:config.customPriceSync?()=>customPriceSync?.trigger():undefined,
     writeImage:config.catalogWritable?createImageWriter(profile.imagesWriteRoot,profile.imagesRoot):null}));
    if(profile.imagesRoot||profile.imagesWriteRoot)imageHandlers.push(createImageHandler(db,profile.imagesRoot,profile.imagesWriteRoot));
-   if(config.lanCaseGallery)galleryDatabases.set(profile.shopId,db);
+   shopDatabases.set(profile.shopId,db);
   }else store=new Store(db);
  }
+ const readManual=config.customPriceSync||config.hostTaxToken?createManualTaxReader(shopDatabases):null;
+ if(config.customPriceSync)customPriceSync=createCustomPriceSync({...config.customPriceSync,databases:shopDatabases,readManual});
  const cloudAuth=config.authMode==='local'?null:createAuth(config);
  const authenticate=(header,options)=>!cloudAuth||localAuth&&typeof header==='string'&&header.startsWith('Bearer nasa_')
   ?localAuth.authenticate(header):cloudAuth(header,options);
  const handlers={authenticate,localAuth,authMode:config.authMode,store,shopStores:live?shopStores:null,clientOrigins:config.clientOrigins,deploymentId:config.deploymentId,
-  serveImage:combineImageHandlers(imageHandlers),lanGallery:config.lanCaseGallery?createLanCaseGallery(galleryDatabases):null};
+  serveImage:combineImageHandlers(imageHandlers),lanGallery:config.lanCaseGallery?createLanCaseGallery(shopDatabases):null,
+  lanSalesSnapshot:config.lanSalesSnapshot?createLanSalesSnapshot(shopDatabases):null,
+  internalHostTax:config.hostTaxToken?createInternalHostTax(shopDatabases,config.hostTaxToken,{readManual}):null};
  servers.push(serve(handlers,null,{healthOnly:!!config.tls}));
  if(config.tls)servers.push(serve(handlers,config.tls));
  await Promise.all(servers.map((server,i)=>listen(server,i===0?config.port:config.tls.port,i===0?config.host:config.tls.host)));
  console.log(config.tls?'NAS business API ready · LAN TLS enabled':'NAS business API ready');
+ customPriceSync?.start();
  const stopRetention=live&&config.retention?startRetention(shopStores,config.retention):null;
  let stopping=false;
  const stop=async()=>{
   if(stopping)return;
   stopping=true;
-  await Promise.all([stopRetention?.(),...servers.map(server=>new Promise(resolve=>server.close(resolve)))]);
+  await Promise.all([customPriceSync?.stop(),stopRetention?.(),...servers.map(server=>new Promise(resolve=>server.close(resolve)))]);
   await Promise.all(pools.map(pool=>pool.end()));process.exit(0);
  };
  process.on('SIGTERM',stop);process.on('SIGINT',stop);

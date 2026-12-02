@@ -123,7 +123,7 @@ const omit=(obj,keys)=>Object.fromEntries(Object.entries(obj).filter(([k])=>!key
 const sourceIds=parts=>[...new Set(parts.map(p=>p.sourceId).filter(Boolean))].sort();
 const costIds=parts=>[...new Set(parts.map(p=>p.goodsId).filter(Boolean))].sort();
 /** 每家店维护各自的覆盖；已明确为未知的成本为 null，不从母档回填。 */
-const effectiveCosts=async(db,shop,ids,override)=>{
+export const effectiveCosts=async(db,shop,ids,override)=>{
  const base=`SELECT goodsid,version,attrs||jsonb_build_object('goodsId',goodsid,'erp',erp,'tax',tax) AS document
   FROM intel_live.costs WHERE (owner_shop=$1 OR owner_shop='shared' OR shared) AND ($2::text[] IS NULL OR goodsid=ANY($2::text[]))`;
  const query=override?`SELECT coalesce(a.goodsid,b.goodsid) AS goodsid,coalesce(b.version,a.version)::text AS version,
@@ -199,13 +199,17 @@ const setParts=async(db,id,document)=>{
 };
 
 export class LiveStore extends Store{
- constructor(pool,{shopId='intel',writable=false,catalogWritable=false,workspaceWritable=false,writeImage=null,sharedGallery=false,sharedSources=false}={}){
+ constructor(pool,{shopId='intel',writable=false,catalogWritable=false,workspaceWritable=false,writeImage=null,sharedGallery=false,sharedSources=false,onCostCommitted=null}={}){
   if(!Object.hasOwn(liveScopes,shopId))throw Error('unsupported live store');
   super(pool);this.writable=writable;
   this.workspaceWritable=workspaceWritable;this.shopId=shopId;this.dataSource=liveScopes[shopId].dataSchema;
-  this.sharedGallery=sharedGallery;this.sharedSources=sharedSources;
+  this.sharedGallery=sharedGallery;this.sharedSources=sharedSources;this.onCostCommitted=onCostCommitted;
   this.catalog=new CatalogStore(pool,{shopId,tx:(mode,task)=>this.tx(mode,task),writable:catalogWritable,workspaceWritable,writeImage,sharedGallery,sharedSources,
-   applyTemplate:(db,document,body)=>this.applyTemplate(db,document,body)});
+   applyTemplate:(db,document,body)=>this.applyTemplate(db,document,body),onCostCommitted:()=>this.notifyCostCommitted()});
+ }
+ notifyCostCommitted(){
+  if(this.onCostCommitted)
+   void Promise.resolve().then(()=>this.onCostCommitted()).catch(()=>console.error('成本提交后的自定义价格触发失败'));
  }
  async applyTemplate(db,template,body){
   requireValue(this.writable,'WRITES_DISABLED',405);
@@ -563,7 +567,8 @@ export class LiveStore extends Store{
   failure(shop===this.shopId&&plain(body)&&operationId(body.operation_id),'operation_id');
   const op=body.operation_id.toLowerCase(),actor=[member.workspaceId,member.uid,op];
   const hash=sha(canonical({shop,kind,...body,operation_id:op}));
-  return this.tx(shared?'shared':true,async db=>{
+  let changedCosts=false;
+  const reply=await this.tx(shared?'shared':true,async db=>{
    await this.catalog.bind(db,member);
    await shopLock(db,shop,814517,JSON.stringify(actor));
    const prior=await this.workspaceReceiptRow(db,actor);
@@ -575,6 +580,7 @@ export class LiveStore extends Store{
     if((await db.query('SELECT 1 FROM intel_live.'+table+' WHERE workspace_id=$1 AND actor_uid=$2 AND operation_id=$3',actor)).rows.length)
      throw new Fault('OPERATION_REUSED',409);
    const changes=await apply(db,op),result={shop_id:shop,operation_id:op,kind,changes:changes.map(row=>row.result)};
+   changedCosts=kind==='costs'&&changes.some(row=>!row.result.skipped);
    await db.query('INSERT INTO intel_live.workspace_receipts(workspace_id,actor_uid,operation_id,shop_id,kind,request_sha256,result) VALUES($1,$2,$3,$4,$5,$6,$7)',
     [...actor,shop,kind,hash,JSON.stringify(result)]);
    for(const [index,row] of changes.entries())
@@ -585,6 +591,9 @@ export class LiveStore extends Store{
    for(const [index,row] of reordered.entries())await db.query('INSERT INTO intel_live.workspace_audit(workspace_id,actor_uid,operation_id,position,resource_id,action,previous_version,next_version,request_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[...actor,changes.length+index+1,row.configuration_id,'replace',row.previous_version,row.version,requestId]);
    return result;
   });
+  // 必须在 COMMIT 完成后通知，回放回执和回滚不启动同步。
+  if(changedCosts)this.notifyCostCommitted();
+  return reply;
  }
  async workspaceBatch(member,shop,body,requestId){
   failure(plain(body)&&Object.keys(body).every(k=>['operation_id','changes','group'].includes(k))&&Array.isArray(body.changes)&&
@@ -864,6 +873,7 @@ export class LiveStore extends Store{
     if(own(f,'posterView'))failure(plain(f.posterView)&&Object.keys(f.posterView).length===2&&['long','square'].includes(f.posterView.layout)&&['padded','dedicated'].includes(f.posterView.skuMode),'changes.posterView');
     if(own(f,'addonPackChange')){
      const change=f.addonPackChange;
+     // 与桌面共用规则校验，保存多原型号及空目标减配，不改变原规则结构。
      failure(Object.keys(f).length===1&&plain(change)&&identity(change.id)&&identity(change.productId)&&Object.keys(change).length===3&&
       (change.pack===null||validAddonPack(change.pack)&&change.pack.id===change.id&&change.pack.productId===change.productId),'changes.addonPackChange');
     }

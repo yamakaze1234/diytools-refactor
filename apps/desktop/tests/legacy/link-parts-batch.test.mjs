@@ -1,12 +1,48 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {linkPartsBatchPlan,linkPartsOverview} from '../../public/workbench/link-parts.js';
-import {applyReplacement} from '../../public/workbench/global-batch.js';
+import {applyNasPartDraft,linkPartsBatchPlan,linkPartsOverview} from '../../public/workbench/link-parts.js';
+import {applyReplacement,replacementTasksPlan,upgradeDescriptionTasksPlan} from '../../public/workbench/global-batch.js';
 const row=id=>({sourceId:'source-'+id,goodsId:id,name:'配件'+id,shopId:'intel'});
 const part=(id,slot)=>({...row(id),slot,qty:2});
 const config=id=>({id,shopId:'intel',productId:'p',product:'链接',name:id,parts:[part('1','CPU'),part('2','内存')],actualParts:[part('1','CPU'),part('2','内存')],addons:[],modules:[{text:'保留版式'}]});
 const replace=(from,to)=>({mode:'replace',partKey:'id:'+from,row:row(to),qty:null});
 const add=(id,slot)=>({mode:'add',row:row(id),slot,qty:3});
+
+test('NAS 批量替换和文案、展示名可接续同一草稿，每批只记一步撤销',()=>{
+ const configs=[config('c1'),{...config('c2'),productId:'other'}],events=[];
+ configs[0].shortName='先前已编辑的草稿';configs[0].price=5432;
+ const apply=plan=>applyNasPartDraft(plan,{workspace:{canWrite:()=>true,pending:()=>false},configs,catalog:[row('10'),row('11')],
+  checkpoint:ids=>events.push(['undo',ids,structuredClone(configs)]),
+  remember:ids=>events.push(['display',ids,configs[0].parts[0].goodsId]),
+  changed:ids=>events.push(['stage',ids,configs[0].actualParts[0].goodsId])});
+ assert.deepEqual(apply(linkPartsBatchPlan([configs[0]],{rules:[replace('1','10')]})),['c1']);
+ const across=replacementTasksPlan(configs,[{partKey:'id:10',productIds:['p'],replacement:row('11'),qty:null}]);
+ assert.deepEqual(apply(across),['c1']);
+ for(const [field,value] of [['upgrade','草稿升级文案'],['displayName','草稿展示名']]){
+  const plan=upgradeDescriptionTasksPlan(configs,[{partKeys:['id:11'],productIds:['p'],description:value}],field);
+  assert.deepEqual(apply(plan),['c1']);assert.equal(configs[0].parts[0][field],value);
+ }
+ assert.equal(configs[0].price,5432);assert.equal(configs[0].shortName,'先前已编辑的草稿');
+ assert.equal(configs[1].parts[0].goodsId,'1');
+ assert.deepEqual(events.map(([event])=>event),Array.from({length:4},()=>['undo','display','stage']).flat());
+ assert.equal(events[0][2][0].parts[0].goodsId,'1');
+ assert.equal(events[0][2][0].shortName,'先前已编辑的草稿');
+});
+
+test('NAS 批量应用整批防护写权限、繁忙、目标待回执及过期预览',()=>{
+ const configs=[config('c1'),config('c2')],before=structuredClone(configs);
+ const plan=linkPartsBatchPlan(configs,{rules:[replace('1','10')]});
+ const fail=()=>assert.fail('预检失败时不能写入或创建撤销点');
+ const api={workspace:{canWrite:()=>true,pending:()=>false},configs,catalog:[row('10')],checkpoint:fail,remember:fail,changed:fail};
+ assert.throws(()=>applyNasPartDraft(plan,{...api,busy:true}),/当前操作/);
+ assert.throws(()=>applyNasPartDraft(plan,{...api,workspace:{canWrite:()=>false}}),/写入权限/);
+ assert.throws(()=>applyNasPartDraft(plan,{...api,workspace:{...api.workspace,pending:id=>id==='c2'}}),/c2.*未确认/);
+ assert.throws(()=>applyNasPartDraft(plan,{...api,catalog:[]}),/配件资料已变化/);
+ assert.deepEqual(configs,before);
+ configs[1].price=299;
+ assert.throws(()=>applyNasPartDraft(plan,api),/配置已变化/);
+ assert.equal(configs[0].parts[0].goodsId,'1');
+});
 
 test('未选择新配件按删除处理，预览包含删除行且不误报后续槽位',()=>{
  const configs=[config('a')],before=structuredClone(configs);

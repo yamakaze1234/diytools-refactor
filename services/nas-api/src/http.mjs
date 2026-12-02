@@ -7,6 +7,7 @@ import {Fault,requireValue} from './config.mjs';
 import {authorize} from './store.mjs';
 import {operationId} from './live-store.mjs';
 import {readImageUpload} from './images.mjs';
+import {sendSalesBytes} from './lan-sales-snapshot.mjs';
 
 const identifier=raw=>{
  let value;try{value=decodeURIComponent(raw);}catch{throw new Fault('INVALID_REQUEST',400);}
@@ -42,7 +43,7 @@ function capabilities(store,operations,dataSource){
   ...(store?.sharedSources?{shared_sources:operations}:{}),
   workspace_writes:operations&&store?.workspaceWritable===true,image_upload:operations&&!!store?.catalog?.writeImage};
 }
-export function createHandler({authenticate,store:defaultStore,shopStores=null,serveImage,clientOrigins=[],deploymentId=null,lanGallery=null,localAuth=null,authMode='cloud'}){
+export function createHandler({authenticate,store:defaultStore,shopStores=null,serveImage,clientOrigins=[],deploymentId=null,lanGallery=null,lanSalesSnapshot=null,internalHostTax=null,localAuth=null,authMode='cloud'}){
  const live=!!shopStores||typeof defaultStore?.lookupReceipt==='function';
  return async(req,res)=>{
   const requestId=randomUUID(),cors={};
@@ -56,6 +57,24 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    const url=new URL(req.url,'http://localhost'),method=req.method;
    if(url.pathname==='/healthz'&&method==='GET')return send(200,{ok:true,checks:{process:true},...(deploymentId?{deployment_id:deploymentId}:{}),
     ...(localAuth?{auth_mode:authMode}:{})});
+   if(url.pathname.startsWith('/sales-snapshot/v1/')){
+    requireValue(lanSalesSnapshot&&req.socket.encrypted,'NOT_FOUND',404);
+    const manifest=url.pathname==='/sales-snapshot/v1/manifest';
+    requireValue(manifest||url.pathname==='/sales-snapshot/v1/snapshot','NOT_FOUND',404);
+    requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
+    const revisions=url.searchParams.getAll('revision');
+    requireValue(!url.search||!manifest&&revisions.length===1&&url.searchParams.size===1&&
+     /^sha256:[a-f0-9]{64}$/.test(revisions[0]));
+    const pack=manifest?await lanSalesSnapshot.latest():await lanSalesSnapshot.version(revisions[0]);
+    return sendSalesBytes(req,res,pack,'x-snapshot-revision',{manifest});
+   }
+   if(url.pathname.startsWith('/internal-costs/v1/')){
+    requireValue(internalHostTax&&req.socket.encrypted&&url.pathname==='/internal-costs/v1/host-tax','NOT_FOUND',404);
+    requireValue(internalHostTax.authorized(req.headers.authorization),'UNAUTHENTICATED',401);
+    requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
+    requireValue(!url.search);
+    return sendSalesBytes(req,res,await internalHostTax.latest(),'x-cost-revision');
+   }
    if(url.pathname.startsWith('/case-gallery/v1/')){
     // 无账号入口在 TLS 的真实来源检查之后执行，只开放图库列表与在用原图。
     requireValue(lanGallery&&serveImage,'NOT_FOUND',404);
@@ -259,7 +278,8 @@ export function lanAllowed(network,prefix){
  };
 }
 export function serve(deps,tls=null,{healthOnly=false}={}){
- const handler=createHandler({...deps,lanGallery:tls?deps.lanGallery:null});
+ const handler=createHandler({...deps,lanGallery:tls?deps.lanGallery:null,
+  lanSalesSnapshot:tls?deps.lanSalesSnapshot:null,internalHostTax:tls?deps.internalHostTax:null});
  const server=tls?(()=>{const inside=lanAllowed(tls.network,tls.prefix);
   return createTlsServer({cert:tls.cert,key:tls.key,minVersion:'TLSv1.2'},(req,res)=>{
    if(!inside(req.socket.remoteAddress)){

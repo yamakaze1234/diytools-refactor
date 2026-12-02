@@ -141,7 +141,7 @@ test('完整三店控制器先保存当前输入并接续其回执版本，其�
  } ]));
  const actions=createNasOverviewActions({storage:{get:async()=>clone(saved),put:async(_key,value)=>{saved=clone(value);}},
   workspace:{sharedPreviewScope:()=> 'scope',agentAccess:async shop=>({client:clients[shop],assertWritable(){},assertDrafts:async()=>{}})},
-  currentDocument:()=>({...documentFor('intel'),parts:documentFor('intel').parts.map(p=>({...p,upgrade:'当前统一文案'}))}),
+  currentDocument:()=>({...documentFor('intel'),parts:documentFor('intel').parts.map(p=>({...p,upgrade:'完整来源文案'}))}),
   saveCurrent:async()=>{currentSaved=true;},esc:String,lock:()=>()=>{},openDialog(){},closeDialog(){},toast:message=>assert.doesNotMatch(message,/失败|未核实|无法/),
   refresh:async()=>{refreshed++;}});
  try{
@@ -156,4 +156,29 @@ test('完整三店控制器先保存当前输入并接续其回执版本，其�
    assert.equal(change.document.addons[0].priceCents,19900);assert.equal(change.document.addons[0].followAll,true);
   }
  }finally{globalThis.document=previous;}
+});
+
+test('本链接选择实际文案；全局遇到不同文案时提示保存来源并停止三店计划',async()=>{
+ const old=globalThis.document,button={};globalThis.document={querySelector:id=>{assert.equal(id,'#gup-cancel');return button;}};
+ const current=doc();current.parts[0].upgrade='配置 7 的手改文案';
+ const dialogs=[],intents=[];let reads=0;
+ const client={
+  resource:async()=>({version:'7',document:{sourceId:'s',goodsId:'1',addonText:''}}),
+  catalog:async()=>({document:{id:'1',common:{addon:{}},stores:{intel:[{sourceId:'s',fields:{}}]}}}),
+  sourceUsage:async()=>{reads++;throw Error('不应读取三店影响范围');},
+ };
+ const actions=createNasOverviewActions({
+  storage:{get:async()=>null,put:async()=>assert.fail('不应写入同步计划')},
+  workspace:{sharedPreviewScope:()=> 'isolated',agentAccess:async()=>({client,assertWritable(){}})},
+  currentDocument:()=>current,linkUpgrade:async(...args)=>intents.push(args),
+  openDialog:(...args)=>dialogs.push(args),closeDialog(){},saveCurrent:async()=>assert.fail('不应提交草稿')
+ });
+ try{
+  await actions.upgrade('c','CPU','link');
+  assert.equal(intents.length,1);assert.equal(intents[0][2].kind,'current');
+  assert.equal(intents[0][2].summary,'配置 7 的手改文案');
+  await actions.upgrade('c','CPU','all');
+  assert.equal(reads,0);assert.equal(dialogs.length,1);
+  assert.match(dialogs[0][1],/全局同步以输出源为准.*修改输出源.*本链接/);assert.equal(typeof button.onclick,'function');
+ }finally{globalThis.document=old;}
 });

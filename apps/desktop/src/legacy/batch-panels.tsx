@@ -7,6 +7,7 @@ export function BatchDescription({model}:{model:Row}){
  return <div className="batch-description-layout compact-tool-layout">
   <div className="batch-description-toolbar">{model.hasScope&&<label className="field">修改范围<Select id="upgrade-batch-scope" value="link"><option value="link">当前链接全部配置</option><option value="selected">勾选配置（本店，可跨链接）</option></Select></label>}<div id="upgrade-batch-shortcuts"/></div>
   <p id="upgrade-batch-hint" className="hint">按配件或加购描述查找，只修改范围内符合搜索条件的逐项升级说明。手动添加的“加购与选配”、实际配置和输出源均保留。</p>
+  {model.draftHint&&<p className="hint">{model.draftHint}</p>}
   {model.multiTask&&<section id="upgrade-batch-tasks" aria-label="批量修改任务"/>}
   <div className="batch-description-filters">
   <label className="field">查找原配件<Input id="upgrade-batch-query" placeholder="输入配件名称或 ERP ID"/></label>
@@ -18,7 +19,7 @@ export function BatchDescription({model}:{model:Row}){
   <div id="upgrade-batch-work" className="hidden">
    <details open><summary>选择影响的链接</summary><label className="global-all"><Input id="upgrade-batch-all" type="checkbox" checked/>全选关联链接</label><div id="upgrade-batch-links" className="global-list"/></details>
    <label className="field">新的配件加购描述<Textarea id="upgrade-batch-text" rows={3} placeholder="留空可清除所选配件的说明"/></label>
-   <div className="batch-description-export"><label className="global-export"><Input id="upgrade-batch-export" type="checkbox"/>保存后导出配置清单图和 SKU 图</label>
+   <div className="batch-description-export"><label className="global-export"><Input id="upgrade-batch-export" type="checkbox"/>{model.draftHint?'应用后按本次草稿导出图片':'保存后导出配置清单图和 SKU 图'}</label>
    <label className="field">导出范围<Select id="upgrade-batch-export-scope" value="all"><option value="all">所选链接全部配置</option><option value="changed">仅本次有变动的配置</option></Select></label><label className="field">SKU 图样式<Select id="upgrade-batch-sku-mode" value="padded"><option value="dedicated">缩略图（专用 SKU 排版）</option><option value="padded">详情图补白至 1:1</option></Select></label>
    </div><p className="hint">保留各套主题；桌面版保存到文件夹，网页版下载 ZIP。</p>
    <details id="upgrade-batch-diff-details"><summary>查看修改明细</summary><pre id="upgrade-batch-diff"/></details>

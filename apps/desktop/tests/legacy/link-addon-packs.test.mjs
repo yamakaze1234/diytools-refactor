@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {addonPackInputs,addonPackRows,addonPackValidationIssue,assessAddonPack,validAddonPack} from '../../public/workbench/link-addon-packs.js';
+import {addonPackInputs,addonPackRows,addonPackValidationIssue,addonPartsCopy,assessAddonPack,validAddonPack} from '../../public/workbench/link-addon-packs.js';
 import {createAddonPackDrafts,describeAddonDrafts,mergeAddonPackDrafts} from '../../public/workbench/link-addon-drafts.js';
 import {createCacheCleanupBridge} from '../../public/workbench/cache-cleanup.js';
 import {removePosterExtra} from '../../public/workbench/config-extras.js';
@@ -13,6 +13,58 @@ const pack={id:'plan',productId:'link',name:'风扇升级',mode:'parts',priceCen
  rules:[{kind:'replace',slot:'风扇',originalGoodsId:'62999',sourceId:'new',targetGoodsId:'375667',qtyMode:'fixed',qty:1}]};
 const inputs=addonPackInputs([{sourceId:'new',goodsId:'375667',name:'连体风扇',tax:80,erp:77}],
  [{goodsId:'62999',tax:20,erp:18}]);
+
+const alternate={slot:'配件2',goodsId:'63000',name:'另一原型号',qty:2,tax:3.25,erp:2.51};
+const grouped={...pack.rules[0],originalGoodsIds:['62999','63000'],qtyMode:'match'};
+const removal={...grouped,sourceId:'',targetGoodsId:'',qty:0};
+
+test('多原型号匹配任一或同时命中，按 actualParts 的行汇总实际数量、成本和相同项',()=>{
+ const combined={...config,actualParts:[alternate,...config.actualParts]};
+ const model={...pack,rules:[grouped]};
+ assert(validAddonPack(model));
+ const result=assessAddonPack(combined,model,inputs);
+ assert.deepEqual(result.lines[0].originals.map(part=>part.goodsId),['63000','62999','62999']);
+ assert.equal(result.lines[0].originalQty,5);assert.equal(result.lines[0].qty,5);
+ assert.equal(result.tax,33850);assert.equal(result.erp,32598);
+ const other=assessAddonPack({...config,actualParts:[alternate]},model,inputs);
+ assert.equal(other.lines[0].qty,2);assert.equal(other.tax,15350);assert.equal(other.erp,14898);
+ const same={...pack,rules:[{...grouped,sourceId:'alt',targetGoodsId:'63000'}]};
+ const otherInputs=addonPackInputs([{...alternate,sourceId:'alt'}],[]);
+ assert.equal(assessAddonPack({...config,actualParts:[alternate]},same,otherInputs).issue,'已是升级配件');
+ assert.equal(assessAddonPack(combined,same,otherInputs).lines[0].same,false);
+});
+
+test('合法减配移除全部命中数量，冲减两套成本；客户配件预设隐藏减配',()=>{
+ const model={...pack,rules:[removal]},combined={...config,actualParts:[alternate,...config.actualParts]};
+ assert(validAddonPack(model));
+ const result=assessAddonPack(combined,model,inputs),line=result.lines[0];
+ assert.equal(line.target,null);assert.equal(line.newCost,null);assert.equal(line.qty,0);
+ assert.equal(line.originalQty,5);assert.equal(line.same,false);
+ assert.deepEqual([result.tax,result.erp,result.profit],[-6150,-5902,16050]);
+ assert.equal(addonPartsCopy(result),'');assert.equal(addonPackRows(combined,[model],inputs)[0].text,'');
+ assert.match(addonPackRows(combined,[{...model,preset:'name'}],inputs)[0].text,/风扇升级$/);
+ assert.equal(addonPackRows(combined,[{...model,copyMode:'custom',customCopy:'指定展示'}],inputs)[0].text,'指定展示');
+ const mixed={...model,rules:[removal,{kind:'add',sourceId:'new',targetGoodsId:'375667',qtyMode:'fixed',qty:1}]};
+ assert.match(addonPackRows(combined,[mixed],inputs)[0].text,/新增.*连体风扇/);
+ assert.doesNotMatch(addonPackRows(combined,[mixed],inputs)[0].text,/减配|另一原型号|反叶风扇/);
+ const unknown=assessAddonPack({...config,actualParts:[{...alternate,erp:null}]},model,inputs);
+ assert.deepEqual([unknown.tax,unknown.erp,unknown.profit],[-650,null,10550]);
+ assert.match(assessAddonPack({...config,actualParts:[]},model,inputs).issue,/未匹配/);
+});
+
+test('校验原型号去重、首项、20 个上限、不同规则交叉及单边缺少目标',()=>{
+ const invalid=[
+  {...grouped,originalGoodsIds:['62999','62999']},{...grouped,originalGoodsIds:['63000','62999']},
+  {...grouped,originalGoodsIds:['62999','0']},{...grouped,originalGoodsIds:null},
+  {...grouped,originalGoodsIds:['62999',...Array.from({length:20},(_,i)=>String(i+200))]},
+  {...removal,sourceId:'new'},{...removal,targetGoodsId:'375667'}
+ ];
+ for(const rule of invalid)assert(!validAddonPack({...pack,rules:[rule]}),JSON.stringify(rule));
+ assert(validAddonPack({...pack,rules:[{...grouped,originalGoodsIds:['62999',...Array.from({length:19},(_,i)=>String(i+200))]}]}));
+ const overlap={...pack,rules:[removal,{...pack.rules[0],originalGoodsId:'63000'}]};
+ assert.match(addonPackValidationIssue(overlap),/只能替换一次/);
+ assert.match(assessAddonPack({...config,actualParts:[...config.actualParts,alternate]},overlap,inputs).issue,/只能替换一次/);
+});
 
 test('草稿覆盖已保存方案，孤儿可从缓存检查中放弃，写盘或移除失败保留明细',async()=>{
  const items=new Map();let failWrite=false,failDelete=false,located='';
