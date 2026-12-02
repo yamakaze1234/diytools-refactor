@@ -63,13 +63,24 @@ try{
   else if(path==='/api/derived/status')value={images:[],running:false};
   await route.fulfill({json:value});
  });
- let rejectNextPreview=false;
+ let rejectNextPreview=false,rejectNextPoll=false,legacyClear=false,inFlight=0,maxInFlight=0;
+ const matchingActions=[];
  await page.route('**/api/erp-matching',async route=>{
   const input=route.request().postDataJSON();
-  if(rejectNextPreview&&input.action==='match_preview'){
-   rejectNextPreview=false;return route.fulfill({json:{ok:false,error:{message:'模拟预览请求失败'}}});
-  }
-  await route.fulfill({json:await native(input)});
+  matchingActions.push(input.action);
+  inFlight++;maxInFlight=Math.max(maxInFlight,inFlight);
+  try{
+   // 延迟会话请求，保证打开时并发发送的状态查询一定能被观测到。
+   if(input.action==='status')await new Promise(resolve=>setTimeout(resolve,60));
+   if(rejectNextPoll&&input.action==='match_status'){
+    rejectNextPoll=false;return await route.fulfill({json:{ok:false,error:{message:'模拟轮询瞬态失败'}}});
+   }
+   if(legacyClear&&input.action==='match_clear')return await route.fulfill({json:{ok:false,error:{code:'UNKNOWN_ACTION',message:'不支持的操作：match_clear'}}});
+   if(rejectNextPreview&&input.action==='match_preview'){
+    rejectNextPreview=false;return await route.fulfill({json:{ok:false,error:{message:'模拟预览请求失败'}}});
+   }
+   await route.fulfill({json:await native(input)});
+  }finally{inFlight--;}
  });
  const open=async()=>{await page.goto(base+'/workbench/p2-fixture');await page.waitForFunction(()=>window.workbenchReady);await page.getByRole('button',{name:'价格',exact:true}).click();await page.locator('#price-profit-title').waitFor();};
  await page.addInitScript(()=>{
@@ -153,7 +164,13 @@ try{
  assert.match(await page.locator('#erp-match-session').innerText(),/offline-mock/);
  assert.match(await page.locator('#erp-match-summary').innerText(),/已勾选 2 套/);
  assert.equal(await page.locator('#erp-match-login').evaluate(el=>el.open),false);
- assert.equal(await page.locator('#erp-match-mode').count(),0);
+ assert.equal(await page.locator('#erp-match-summary').innerText(),'当前表格已勾选 2 套配置');
+ assert.equal(await page.locator('#erp-match-execute').isHidden(),true);
+ assert.equal(await page.locator('#erp-match-cancel').isHidden(),true);
+ await page.getByText('暂无进行中的匹配任务',{exact:true}).waitFor();
+ rejectNextPoll=true;
+ await page.locator('#erp-match-message').getByText('模拟轮询瞬态失败').waitFor();
+ await page.waitForFunction(()=>!document.querySelector('#erp-match-message').textContent.includes('模拟轮询瞬态失败'));
  await page.locator('#erp-match-close').click();await toolbar.click();
  await page.locator('#erp-match-preview.primary').click();
  await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').hidden&&!document.querySelector('#erp-match-execute').disabled);
@@ -214,19 +231,15 @@ try{
  page.once('dialog',dialog=>dialog.dismiss());const closed=await page.evaluate(()=>workbenchBeforeQuit().then(()=>'',error=>error.message));assert.match(closed,/取消关闭/);
  await page.waitForFunction(()=>document.querySelector('.erp-match-floating').textContent.includes('已完成'));
  await deliverCloseNotice();
- assert.equal(await dismiss.isVisible(),true);assert.equal(await dismissal(),null);
+ assert.equal(await floating.locator('button').count(),0);
+ assert.match(await toolbar.innerText(),/ERP 勾选匹配 \(2\)/);
  assert.equal(find(await snapshot(),'c0').price,4500);
- let job=(await native({action:'match_status'})).result.job;assert.equal(job.finished,2);assert.ok(job.items.every(item=>item.state==='verified'));
- assert.equal(job.id,executeId);
- // 从回执打开弹窗时，表格可以已经取消勾选，仍保留任务套数和 BOM。
- await checks('c0').uncheck();await checks('c1').uncheck();await page.locator('[data-erp-task]').click();
- await page.locator('#erp-match-session[data-connected="true"]').waitFor();
- assert.equal(await page.locator('#erp-match-summary').innerText(),'当前表格已勾选 0 套 · 本次任务 2 套');
- // 从浮条恢复已完成任务时保留其原范围，预览可重开，已执行回执不可再次确认。
- assert.equal(await page.locator('#erp-match-preview').isEnabled(),true);
- assert.equal(await page.locator('#erp-match-execute').isDisabled(),true);
- await page.locator('.erp-bom summary').first().click();assert.match(await page.locator('.erp-bom[open]').innerText(),/#9001\s*×5/);
- await page.locator('#erp-match-close').click();await page.locator('.erp-match-floating').waitFor({state:'hidden'});
+ assert.equal((await native({action:'match_status'})).result.job,null);
+ assert.deepEqual((await fs.readdir(queueRoot)).filter(name=>name.startsWith('job-')),[]);
+ await floating.waitFor({state:'hidden',timeout:6000});
+ await toolbar.click();await page.getByText('暂无进行中的匹配任务',{exact:true}).waitFor();
+ assert.equal(await page.locator('#erp-match-summary').innerText(),'当前表格已勾选 2 套配置');
+ await page.locator('#erp-match-close').click();await checks('c1').uncheck();
  assert.equal((await control({})).result.writes.length,12);
  await page.locator('#pp-save').click();await page.waitForFunction(()=>document.querySelectorAll('[data-pp-dirty]').length===0);
  // 已有关联套餐时读取差异，以全批计数二次确认；取消确认不执行写入。
@@ -253,20 +266,18 @@ try{
  await page.waitForFunction(()=>!document.querySelector('#erp-match-retry').hidden);
  await page.locator('#erp-match-retry').click();await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').hidden&&!document.querySelector('#erp-match-execute').disabled);
  page.once('dialog',dialog=>dialog.accept());await page.locator('#erp-match-execute').click();
- await page.locator('#erp-match-background').waitFor();await delayCloseNotice();await page.locator('#erp-match-close').click();
- await page.waitForFunction(()=>document.querySelector('.erp-match-floating').textContent.includes('已完成'));
- await deliverCloseNotice();assert.equal(await floating.isVisible(),true,'关闭运行中弹窗应保留随后到达的完成回执');
- await dismiss.click();await floating.waitFor({state:'hidden'});
+ const notice=page.locator('#erp-match-notice');
+ await notice.getByText(/本次 ERP 匹配已全部完成/).waitFor();
+ assert.equal(await notice.locator('button').count(),0);
+ assert.deepEqual(await notice.locator('.erp-notice-bar').evaluate(el=>{
+  const style=getComputedStyle(el);return [style.height,style.animationDuration];
+ }),['2px','4s']);
+ assert.equal(await page.locator('#erp-match-cancel').isHidden(),true);
+ await page.getByText('暂无进行中的匹配任务',{exact:true}).waitFor();
+ await notice.waitFor({state:'hidden',timeout:6000});
  assert.equal((await control({})).result.writes.length,18);
- // 重建页面后等待旧回执真正到达，避免仅断言浮条初始化时的隐藏状态。
- const legacyDismissal={id:(await dismissal()).id,phase:'partial',finished:0};
- await page.evaluate(value=>localStorage.setItem('diy-erp-matching-dismissed-v1',JSON.stringify(value)),legacyDismissal);
- await page.reload();await page.waitForFunction(()=>window.workbenchReady);
- await page.waitForFunction(()=>document.querySelector('.erp-match-floating strong')?.textContent.includes('已完成'));
- assert.equal(await page.locator('.erp-match-floating').evaluate(el=>el.hidden),true);
- assert.equal((await dismissal()).id,legacyDismissal.id);
- await page.getByRole('button',{name:'价格',exact:true}).click();await page.locator('#price-profit-title').waitFor();
- // 写入超时后只提供远端只读核验，反复点击不能降级成可重新写入状态。
+ await page.locator('#erp-match-close').click();await open();
+ // 重建页面时 worker 已清空；写入失败仍能由用户决定是否发起只读核验。
  await checks('c2').uncheck();await checks('c3').check();await control({failWrite:'save_bom'});
  await page.locator('#pp-erp-match').click();await page.locator('#erp-match-preview').click();
  await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').hidden&&!document.querySelector('#erp-match-execute').disabled);
@@ -290,7 +301,38 @@ try{
   }
  }
  assert.equal((await control({})).result.writes.length,count);assert.equal(await page.locator('#erp-match-preview').isDisabled(),true);assert.equal(await page.locator('#erp-match-retry').isVisible(),false);
- const receipts=await fs.readdir(queueRoot);for(const file of receipts.filter(file=>file.endsWith('.json')))assert.ok(!(await fs.readFile(join(queueRoot,file),'utf8')).includes('fixture-only'));
+ // 重新勾选后无需先核验就可开始新预览。
+ await page.locator('#erp-match-close').click();await checks('c0').check();await checks('c1').check();await toolbar.click();
+ await page.locator('#erp-match-preview').click();await page.locator('#erp-match-execute').waitFor();
+ // 老组件拒绝清理时，在页面重建和状态轮询后仍保持空态。
+ legacyClear=true;await page.locator('#erp-match-cancel').click();
+ await notice.getByText(/已取消/).waitFor();assert.equal(await notice.locator('button').count(),0);
+ assert.ok((await native({action:'match_status'})).result.job);
+ await open();await checks('c0').check();await checks('c1').check();await toolbar.click();
+ await page.getByText('暂无进行中的匹配任务',{exact:true}).waitFor();
+ assert.equal(await page.locator('#erp-match-cancel').isHidden(),true);
+ legacyClear=false;
+ // 两套更新均需实际写 BOM；停止后当前套核验成功，并且第二套不会开始。
+ await control({adjustMatchedBom:'8000'});await control({adjustMatchedBom:'8001'});await control({failWrite:null});
+ await page.locator('#erp-match-preview').click();await page.getByRole('button',{name:/确认执行本次快照 \(2\)/}).waitFor();
+ const before=(await control({holdWrite:'save_bom'})).result.writes.length;
+ page.once('dialog',dialog=>dialog.accept());await page.locator('#erp-match-execute').click();
+ const cancel=page.locator('#erp-match-cancel'),confirmBar=page.locator('#erp-match-cancel-confirm');
+ await cancel.click();await confirmBar.getByRole('button',{name:'继续执行'}).click();await confirmBar.waitFor({state:'hidden'});
+ await cancel.click();
+ const stopped=page.waitForResponse(response=>response.url().endsWith('/api/erp-matching')&&response.request().postDataJSON()?.action==='match_stop');
+ await confirmBar.getByRole('button',{name:'确认取消'}).click();await stopped;
+ await page.getByRole('button',{name:'正在完成当前套…',disabled:true}).waitFor();
+ await control({releaseWrite:true});
+ await notice.getByText(/已取消.*1 套/).waitFor();
+ assert.equal(await page.locator('#erp-match-execute').isHidden(),true);
+ assert.equal((await native({action:'match_status'})).result.job,null);
+ const writes=(await control({})).result.writes.slice(before);
+ assert.equal(writes.filter(([op])=>op==='save_bom').length,1);
+ assert.deepEqual((await fs.readdir(queueRoot)).filter(name=>name.startsWith('job-')),[]);
+ await notice.waitFor({state:'hidden',timeout:6000});
+ assert.equal(maxInFlight,1,'打开面板、轮询、登录及主动操作共用同一请求队列');
+ assert.ok(matchingActions.includes('match_clear'));
  if(process.env.P2_SCREENSHOT)await page.screenshot({path:process.env.P2_SCREENSHOT,fullPage:true});
- assert.deepEqual(errors,[]);assert.equal(stderr,'');console.log(JSON.stringify({ok:true,settingsTabs:true,extrasMergedSaved:true,noAutomaticSkuReads:true,backgroundEditing:true,closeConfirmation:true,costLock:true,readRetry:true,unknownWriteProtected:true,queueRoot}));
+ assert.deepEqual(errors,[]);assert.equal(stderr,'');console.log(JSON.stringify({ok:true,settingsTabs:true,extrasMergedSaved:true,noAutomaticSkuReads:true,backgroundEditing:true,closeConfirmation:true,costLock:true,readRetry:true,unknownWriteReviewed:true,serialRequests:true,inlineCancel:true,autoCleared:true,legacyClearFallback:true,queueRoot}));
 }finally{await browser.close();worker.stdin.end();worker.kill();}

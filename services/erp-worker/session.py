@@ -246,7 +246,7 @@ class Session:
         try:
             root = os.environ.get('DIYTOOLS_ERP_OPERATIONS')
             if not root:
-                if action == 'match_status':
+                if action in {'match_status', 'match_clear'}:
                     return {'job':None}
                 raise WorkerError('PACKAGE_UNAVAILABLE', '本机匹配运行目录尚未配置。')
             if not self._matching:
@@ -257,6 +257,11 @@ class Session:
             if action == 'match_detail':
                 if not service.job or payload.get('jobId')!=service.job['id']:raise WorkerError('INVALID_REQUEST','回执编号无效。')
                 return service.status(detail=payload.get('configId'))
+            # 多窗口共享同一 worker，迟到的旧任务请求不能停止或清除刚开始的新快照。
+            if action in {'match_clear', 'match_stop'} and 'jobId' in payload and service.job and payload['jobId'] != service.job['id']:
+                raise WorkerError('INVALID_REQUEST', '匹配任务已变化，请刷新后重试。')
+            if action == 'match_clear':
+                return service.clear()
             if action == 'match_stop':
                 return service.cancel()
             if self._erp is None:
@@ -422,7 +427,7 @@ class Session:
                 self.disconnect()
             raise WorkerError("INVALID_DOMAIN", "ERP 地址与本机配置不一致")
         action = request.get("action")
-        if action in {'match_status','match_detail','match_preview','match_execute','match_recover','match_stop','match_search'}:
+        if action in {'match_status','match_detail','match_preview','match_execute','match_recover','match_stop','match_clear','match_search'}:
             payload = request.get('payload', {})
             if not isinstance(payload,dict):raise WorkerError('INVALID_REQUEST', '匹配请求无效。')
             return self.matching(action,payload)

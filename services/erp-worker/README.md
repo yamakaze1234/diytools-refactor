@@ -38,7 +38,7 @@ pwsh -File tools/build-erp-worker.ps1
 
 写操作仅有 `get_code`、`create_package`、`save_bom`、`set_bom_type`、`link_sku`、`repair_link`，每步只发一次；适配器必须禁用 HTTP 自动重试和跨来源重定向。回执为 `{confirmed:true}`，获取编码附带 `code`，创建附带 `goodsId`。创建固定使用编码分类 315、套餐分类 406；单件数量 1 也必须创建套餐。复用只关联，更新只保存原套餐 BOM，均须回读关联与 BOM 验收。
 
-`match_preview/status/detail/execute/recover/stop/search` 为固定 JSONL 动作；预览完成后有效 30 分钟。状态按 50 项分页，完整 BOM 可按配置读取，避免大批量超过协议大小。队列冻结已保存配置和默认附加，`pendingStep` 先 fsync 到宿主指定的 `data/runtime/erp-matching` 再写 ERP；结果未知立即停止本批，仅允许只读核验。反复核验失败保持 `needs_review`，不会重新发出写请求。进程重启也不会自动续写。
+`match_preview/status/detail/execute/recover/stop/clear/search` 为固定 JSONL 动作；预览完成后有效 30 分钟。状态按 50 项分页，完整 BOM 可按配置读取，避免大批量超过协议大小。队列冻结已保存配置和默认附加，`pendingStep` 先 fsync 到宿主指定的 `data/runtime/erp-matching` 再写 ERP；结果未知时停止本批写入，用户可只读核验、清空任务或重新预览。取消执行会等当前套写入与回读结束。完成或取消后删除任务回执，`match_clear` 清空内存状态。Worker 启动时清理上次遗留的回执，进入空态。
 
 同一 `operation.lock` 由操作系统持有，库存/成本读取与匹配互斥；纯 Excel 读取器也使用此锁。密码和 Cookie 不写入队列。退出只关闭本进程 HTTP 客户端，不调用远端 logout。测试使用内存网关：`uv run --locked --with httpx python -m unittest discover -p 'test*.py'`，不登录或写入真实 ERP。
 

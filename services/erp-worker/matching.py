@@ -101,19 +101,29 @@ class MatchingService:
         self.mutex, self.thread, self.stop = threading.RLock(), None, threading.Event()
         self.job = None
         self.root.mkdir(parents=True, exist_ok=True)
-        # 进程崩溃后绝不重放任何写入；只恢复回执并提供远端只读核验。
-        for path in sorted(self.root.glob('job-*.json'), key=lambda p:p.stat().st_mtime, reverse=True):
-            try:
-                require(path.stat().st_size <= 32*1024*1024 and not path.is_symlink(), '回执文件无效。')
-                job = json.loads(path.read_text(encoding='utf-8'))
-                require(job.get('format') == 1 and re.fullmatch(r'[a-f0-9]{32}', job.get('id','')), '回执格式无效。')
-                if job.get('phase') in ACTIVE or any(row.get('pendingStep') for row in job['items']):
-                    job['phase'] = 'needs_review'
-                    job['message'] = '上次操作未确认完成，仅可只读核验，不自动续写。'
-                self.job = job
-                break
-            except Exception:
-                raise MatchError('RECEIPT_INVALID', '本机匹配回执无法读取，请保留文件并人工核对。') from None
+        # 本机只保留当前任务。持有跨进程锁后再清理，避免删除另一工作进程的写入回执。
+        self._clear_idle_receipts()
+
+    def _clear_receipts(self):
+        for pattern in ('job-*.json', 'job-*.tmp'):
+            for path in self.root.glob(pattern):
+                if path.is_file() or path.is_symlink():
+                    path.unlink(missing_ok=True)
+
+    def _clear_idle_receipts(self):
+        try:
+            with OperationLock(self.root):
+                self._clear_receipts()
+        except OperationBusy as error:
+            raise MatchError('ERP_OPERATION_BUSY', str(error)) from None
+
+    def clear(self):
+        with self.mutex:
+            if self.active():
+                return self.cancel()
+            self._clear_idle_receipts()
+            self.job = None
+            return {'job': None}
 
     def _save(self):
         # pendingStep 和完整冻结快照必须先 fsync，再发送唯一一次写请求。
@@ -253,39 +263,58 @@ class MatchingService:
         return {**decide(item['expected'], linked, candidates, self.job['mode']=='rematch'),
                 'platformName':str(remote.get('name') or ''), 'nameChanged':str(remote.get('name') or '')!=item['name']}
 
-    def _launch(self, phase, function):
+    def _launch(self, phase, function, new_job=None):
         require(not self.active(), '同一时间只能运行一批 ERP 任务。', 'ERP_OPERATION_BUSY')
         gate = OperationLock(self.root)
         try:
             gate.__enter__()
         except OperationBusy as error:
             raise MatchError('ERP_OPERATION_BUSY', str(error)) from None
-        self.stop.clear()
-        self.job['phase'] = phase
-        self.job['message']=''
-        try:self._save()
+        try:
+            if new_job is not None:
+                self._clear_receipts()
+                self.job = new_job
+            self.stop.clear()
+            self.job['phase'] = phase
+            self.job['message'] = ''
+            self._save()
         except Exception:
             gate.__exit__(None,None,None)
-            self.job['phase']='failed'
+            if self.job:
+                self.job['phase']='failed'
             raise MatchError('RECEIPT_INVALID','本机回执未能持久化，尚未发送 ERP 写入。') from None
         def run():
+            message = ''
             try:
-                function()
+                final_phase = function()
             except Exception as error:
-                with self.mutex:
-                    unknown = any(unresolved(row) for row in self.job['items'])
-                    self.job['phase'] = 'needs_review' if unknown else 'failed'
-                    self.job['message'] = '写入结果未确认，已停止本批剩余写入；只能只读核验。' if unknown else (error.message if isinstance(error, MatchError) else '本机匹配任务未完成，请重新预览。')
-                    self._save()
-            finally:
-                gate.__exit__(None,None,None)
+                unknown = any(unresolved(row) for row in self.job['items'])
+                final_phase = 'needs_review' if unknown else 'failed'
+                message = '写入结果未确认，已停止本批剩余写入，可只读核验。' if unknown else (error.message if isinstance(error, MatchError) else '本机匹配任务未完成，请重新预览。')
+            # 发布终态、回执清理和解锁对轮询原子可见，收到终态便可立即清空或重新预览。
+            with self.mutex:
+                try:
+                    if self.stop.is_set() and phase == 'previewing':
+                        # 取消与读取报错同时返回时，预览未写入 ERP，可以直接结束并丢弃快照。
+                        final_phase, message = 'stopped', ''
+                    self.job['phase'] = final_phase
+                    self.job['message'] = message
+                    if final_phase in {'done', 'stopped'}:
+                        self._clear_receipts()
+                    else:
+                        self._save()
+                except OSError:
+                    self.job['phase'] = 'needs_review' if any(unresolved(row) for row in self.job['items']) else 'failed'
+                    self.job['message'] = '本机回执处理失败，请检查本机目录后重试。'
+                finally:
+                    gate.__exit__(None,None,None)
         self.thread = threading.Thread(target=run, name='erp-matching', daemon=True)
         self.thread.start()
         return self.status()
 
     def preview(self, payload):
         with self.mutex:
-            require(not self.active() and not (self.job and self.job['phase']=='needs_review'), '请先完成当前任务或只读核验未知回执。', 'ERP_OPERATION_BUSY')
+            require(not self.active(), '请先完成当前任务。', 'ERP_OPERATION_BUSY')
             snapshots = payload.get('items')
             require(isinstance(snapshots,list) and 1<=len(snapshots)<=500, '请选择 1–500 套已保存配置。')
             require(payload.get('mode','rematch') in {'normal','rematch'}, '匹配模式无效。')
@@ -302,8 +331,8 @@ class MatchingService:
                 items.append({'configId':str(snap.get('configId','')), 'name':str(snap.get('name','')), 'shopId':shop,'spu':spu,'sku':sku,
                               'snapshot':copy.deepcopy(snap), 'packageName':shop+'-'+sku+'-AUTO', 'expected':expected,'state':'pending','pendingStep':None,'steps':[]})
             require(sum(len(row['expected']) for row in items)<=10000, '本批配件明细超过允许范围。')
-            self.job = {'format':1,'id':uuid.uuid4().hex,'owner':self.owner,'mode':payload.get('mode','rematch'),'phase':'idle','createdAt':self.clock(),'expiresAt':self.clock()+1800,'items':items,'message':''}
-            return self._launch('previewing', self._preview_batch)
+            new_job = {'format':1,'id':uuid.uuid4().hex,'owner':self.owner,'mode':payload.get('mode','rematch'),'phase':'idle','createdAt':self.clock(),'expiresAt':self.clock()+1800,'items':items,'message':''}
+            return self._launch('previewing', self._preview_batch, new_job)
 
     def _component_name(self, gid):
         info = self._read('product_info', goodsId=gid)
@@ -367,12 +396,10 @@ class MatchingService:
         # 预览中间态只用于实时进度；整批结束时一次性冻结快照并持久化。
         with self.mutex:
             if self.stop.is_set():
-                self.job['phase'] = 'stopped'
-            else:
-                self.job['expiresAt'] = self.clock() + 1800
-                self.job['previewDigest'] = digest({'items':items, 'mode':self.job['mode'], 'expiresAt':self.job['expiresAt']})
-                self.job['phase'] = 'preview'
-            self._save()
+                return 'stopped'
+            self.job['expiresAt'] = self.clock() + 1800
+            self.job['previewDigest'] = digest({'items':items, 'mode':self.job['mode'], 'expiresAt':self.job['expiresAt']})
+            return 'preview'
 
     def _write(self,item,operation,**payload):
         require(operation in WRITES,'不支持的 ERP 写操作。')
@@ -410,7 +437,7 @@ class MatchingService:
             def execute():
                 for item in self.job['items']:
                     if self.stop.is_set():
-                        self.job['phase']='stopped';self._save();return
+                        return 'stopped'
                     # 写前再读：预览后平台关联、套餐身份或原 BOM 漂移时不发送写入。
                     current=self._inspect(item)
                     require(all(current.get(key)==item.get(key) for key in ['action','goodsId','originalBom']), '预览后 ERP 状态已变化，已停止本批，请重新预览。','PREVIEW_STALE')
@@ -432,7 +459,7 @@ class MatchingService:
                     require(self._verified(item),'平台 SKU 关联或套餐 BOM 回读不一致，请只读核验。','VERIFY_FAILED')
                     with self.mutex:
                         item['state']='verified';self._save()
-                self.job['phase']='done';self._save()
+                return 'done'
             return self._launch('running',execute)
 
     def recover(self,payload):
@@ -441,12 +468,13 @@ class MatchingService:
             require(self.job['owner']==self.owner,'请使用原 ERP 账号核验回执。')
             def recover():
                 for item in self.job['items']:
+                    if self.stop.is_set():
+                        return 'stopped'
                     if self._verified(item):
                         item['pendingStep']=None;item['state']='verified'
                     elif unresolved(item):
                         item['state']='needs_review'
                     else:item['state']='not_run'
                     self._save()
-                self.job['phase']='needs_review' if any(row['state']=='needs_review' for row in self.job['items']) else 'done' if all(row['state']=='verified' for row in self.job['items']) else 'partial'
-                self._save()
+                return 'needs_review' if any(row['state']=='needs_review' for row in self.job['items']) else 'done' if all(row['state']=='verified' for row in self.job['items']) else 'partial'
             return self._launch('recovering',recover)

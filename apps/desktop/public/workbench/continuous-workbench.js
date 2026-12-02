@@ -9,6 +9,7 @@ import {actualParts} from './actual-parts.js';
 import {parseArrival} from './price-profit-model.js';
 import {replaceSourcePart} from './source.js';
 import {markSourceFieldManual} from './source-follow.js';
+import {productSearchDocument,rankProductMatches} from './product-search.js';
 import {componentStockView} from './component-stock-view.js';
 import {numberedConfigurations,isUpgradePage} from './config-order.js';
 export {isUpgradePage} from './config-order.js';
@@ -114,8 +115,8 @@ export function createContinuousWorkbench(api){
    actual?'更换实际配件':'更换展示配件',actual);
   return true;
  }
- const lookupErp=api.erpSearch?async query=>(await api.erpSearch(query)).map(row=>({
-  ...row,sourceId:'erp-only:'+row.goodsId,erpOnly:true,stock:componentStockView(row,[row]),
+ const lookupErp=api.erpSearch?async query=>(await api.erpSearch(query,null,Infinity)).map(row=>({
+  ...row,...productSearchDocument(row,row),sourceId:'erp-only:'+row.goodsId,erpOnly:true,stock:componentStockView(row,[row]),
  })):null;
  let catalogVersion,costRevision=0,catalogRows=[],stockCosts=new Map(),sharedCosts=new Map(),sourcesById=new Map();const projections=new Map();
  // 只复制展示和实际配件，保护原配置及其草稿基线。
@@ -150,7 +151,7 @@ export function createContinuousWorkbench(api){
    costs.get(row.goodsId).push(row);
   }
   catalogRows=api.catalog(shop).map(part=>({...part,value:part.sourceId,label:part.name,
-   searchText:[part.name,part.goodsId,part.erpName,costs.get(part.goodsId)?.[0]?.name].filter(Boolean).join(' ').normalize('NFKC').toLowerCase(),
+   ...productSearchDocument(part,costs.get(part.goodsId)?.[0]),
    stock:componentStockView(part,costs)}));
   // 行价与利润缓存使用目录版本号，避免旧卡片长时间保留整份成本索引。
   stockCosts=costs;
@@ -166,7 +167,7 @@ export function createContinuousWorkbench(api){
  };
  const model=(cardId=null)=>{const editing=cardId?find(cardId):api.current(),visible=cardId?(api.cardAvailable?.()??api.available()).filter(c=>c.productId===editing?.productId&&c.shopId===editing?.shopId):configs(),details=visible.map(c=>find(c.id)).filter(Boolean),term=details.length===visible.length?productInstallment(details):undefined,settings=api.settings(editing?.shopId),ids=new Set(visible.map(c=>c.id));const catalog=pickerCatalog(editing?.shopId),cardCosts=stockCosts,cardSources=sourcesById,sharedIndex=sharedCosts;const cost=part=>isSpecialComponent(part)?null:cardCosts.get(String(part?.goodsId??''))?.[0];return {portalContainer:host.ownerDocument.body,cardId,active:editing?.id,productId:editing?.productId,loading,error:lastError,retry:()=>render(),configs:visible.map(c=>({...project(c,settings,term,sharedIndex),taxOverrides:find(c.id)?taxOverrideLines(find(c.id),sharedIndex):[]})),
  restoreTaxes:id=>safe(()=>api.restoreTaxes(taxOverrideLines(find(id),sharedIndex).map(line=>({configId:id,lineKey:line.lineKey})))),
- catalog,manualTax:part=>cost(part)?.nasManualTax===true,stock:part=>componentStockView(part,cardCosts),different:part=>differentTax(part,cost(part)),globalTax:part=>cost(part)?.globalTax||null,baseTax:part=>cost(part)?.tax??part.taxOverride?.base??null,
+ catalog,rankProductMatches,manualTax:part=>cost(part)?.nasManualTax===true,stock:part=>componentStockView(part,cardCosts),different:part=>differentTax(part,cost(part)),globalTax:part=>cost(part)?.globalTax||null,baseTax:part=>cost(part)?.tax??part.taxOverride?.base??null,
  describePart:(part,shown,slot)=>erpDescription(withLiveHardware(part,cardSources),withLiveHardware(shown,cardSources),
   // 11-29：成本表里的 ERP 正式名优先；配件自带的 erpName 可能是选用/粘贴时写入的成本表名称，没有第二行规格。
   partErpName(cost(part),part?.erpName),slot),

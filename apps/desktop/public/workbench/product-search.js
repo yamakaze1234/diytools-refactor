@@ -1,11 +1,56 @@
 /** 商品搜索复用控件：提供名称/ERP ID 搜索、候选展示和选择回调，并支持延迟加载。 */
+import {categoryFromErp} from './component-category.js';
+import {inventoryCategory,componentStock} from './inventory-check-data.js';
+import {isSpecialComponent} from './special-components.js';
 import {componentStockHtml} from './component-stock-view.js';
 // 重挂载必须取消旧扫描和监听，避免重复候选与迟到结果。
 const searchMounts=new WeakMap();
 export function destroyProductSearch(root){searchMounts.get(root)?.destroy();}
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const normalize=value=>String(value??'').normalize('NFKC').trim().toLowerCase();
+
+/** 名称、货号与品类随目录缓存，按键时只计算与本次查询有关的分值。 */
+export function productSearchDocument(row,cost,description=''){
+ const names=[...new Set([row.name,row.erpName,cost?.name,cost?.erpName].map(normalize).filter(Boolean))];
+ const primarySearchText=names.join(' ');
+ return {names,primarySearchText,category:inventoryCategory(row,cost),goodsKey:normalize(row.goodsId),
+  searchText:[primarySearchText,normalize(row.goodsId),normalize(row.description),normalize(description)].join(' ')};
+}
+
+function productQuery(text,slot){
+ const query=normalize(text);
+ return {query,tokens:query.split(/\s+/).filter(Boolean),category:categoryFromErp(slot)};
+}
+
+// 先比较精确货号、部位与主名称命中，再比较现存或待入数量。
+function scoreMatch(row,doc,{query,tokens,category},stock){
+ const {value,incoming}=stock??{};
+ const tier=value>0?3:incoming>0?2:value!=null?1:0;
+ let position=Infinity;
+ for(const name of doc.names)for(const token of tokens){
+  const index=name.indexOf(token);
+  if(index>=0&&index<position)position=index;
+ }
+ return {row,id:!!query&&doc.goodsKey===query,slot:!!category&&category===doc.category,
+  primary:tokens.every(token=>doc.primarySearchText.includes(token)),tier,quantity:(tier===2?incoming:value)??0,
+  exact:!!query&&doc.names.includes(query),prefix:!!query&&doc.names.some(name=>name.startsWith(query)),
+  position,source:!row.erpOnly,length:query?(doc.names[0]?.length??Infinity):0};
+}
+function sortedRows(matches,limit){
+ // 原生稳定排序在所有分值相同时保留输入顺序。
+ return matches.sort((a,b)=>b.id-a.id||b.slot-a.slot||b.primary-a.primary||b.tier-a.tier||
+  b.quantity-a.quantity||b.exact-a.exact||b.prefix-a.prefix||a.position-b.position||
+  b.source-a.source||a.length-b.length).slice(0,limit).map(match=>match.row);
+}
+export function rankProductMatches(rows,text,slot,limit=50){
+ const terms=productQuery(text,slot),matches=[];
+ for(const row of rows){
+  if(!row.deletedAt&&terms.tokens.every(token=>row.searchText.includes(token)))matches.push(scoreMatch(row,row,terms,row.stock));
+ }
+ return sortedRows(matches,limit);
+}
 /** 绑定搜索框和候选列表；商品与成本由读取回调提供，选中结果交给 onChange。 */
-export function mountProductSearch(root,{getRows,getCosts,idKey='goodsId',selected='',label='选择商品',placeholder='输入商品名称或 ERP ID',inputId,inputElement,describe=r=>r.goodsId?'ERP ID '+r.goodsId:'',onChange=()=>{},showEmpty=false,emptySelection='尚未选择商品',deferred=false,stableRows=false,compact=false,inlineSelection=false,preserveSelection=false,renderCompactSelection}){
+export function mountProductSearch(root,{getRows,getCosts,showStock=!!getCosts,slot,idKey='goodsId',selected='',label='选择商品',placeholder='输入商品名称或 ERP ID',inputId,inputElement,describe=r=>r.goodsId?'ERP ID '+r.goodsId:'',onChange=()=>{},showEmpty=false,emptySelection='尚未选择商品',deferred=false,stableRows=false,compact=false,inlineSelection=false,preserveSelection=false,renderCompactSelection}){
  destroyProductSearch(root);
  let value=String(selected||''),searching=compact?!selected:!inputElement,revision=0,timer,frame,pendingKey='',cachedRows,documents=new WeakMap();
  const initialText=inputElement?.value||'';
@@ -15,12 +60,12 @@ export function mountProductSearch(root,{getRows,getCosts,idKey='goodsId',select
  const selectedRow=()=>getRows().find(r=>String(r[idKey])===value);
  function cancel(){revision++;clearTimeout(timer);cancelAnimationFrame(frame);pendingKey='';results.removeAttribute('aria-busy');}
  function costIndex(){const raw=getCosts?.();if(raw instanceof Map)return raw;const map=new Map();if(Array.isArray(raw))for(const row of raw){if(!map.has(row.goodsId))map.set(row.goodsId,[]);map.get(row.goodsId).push(row);}return map;}
- function documentFor(row){let doc=stableRows&&documents.get(row);if(!doc){const description=describe(row);doc={description,text:[row.name,row.goodsId,description].join(' ').toLowerCase()};if(stableRows)documents.set(row,doc);}return doc;}
- function renderMatches(matches,costs){
+ function documentFor(row,cost){let doc=stableRows&&documents.get(row);if(!doc||doc.cost!==cost){const description=describe(row);doc={...productSearchDocument(row,cost,description),description,cost};if(stableRows)documents.set(row,doc);}return doc;}
+ function renderMatches(matches,total,costs){
   if(preserveSelection)input.setAttribute('aria-expanded',String(matches.length>0));
-  results.innerHTML=matches.slice(0,50).map(r=>`<button type="button" class="product-result ${String(r[idKey])===value?'selected':''}" data-product-id="${esc(r[idKey])}" aria-pressed="${String(r[idKey])===value}"><strong>${esc(r.name)}</strong><small>${esc(documentFor(r).description)}</small>${getCosts?componentStockHtml(r,costs):''}</button>`).join('');
+  results.innerHTML=matches.map(r=>`<button type="button" class="product-result ${String(r[idKey])===value?'selected':''}" data-product-id="${esc(r[idKey])}" aria-pressed="${String(r[idKey])===value}"><strong>${esc(r.name)}</strong><small>${esc(documentFor(r,costs.get(r.goodsId)?.[0]).description)}</small>${showStock?componentStockHtml(r,costs):''}</button>`).join('');
   if(inputElement&&!matches.length)results.innerHTML='<p class="hint">没有匹配配件，请更换名称或 ERP ID。</p>';
-  count.textContent=matches.length?`找到 ${matches.length} 项${matches.length>50?'，当前显示前 50 项，请补充关键词缩小范围':''}`:'没有匹配商品，请更换名称或 ID。';
+  count.textContent=matches.length?`找到 ${total} 项${total>50?'，当前显示前 50 项，请补充关键词缩小范围':''}`:'没有匹配商品，请更换名称或 ID。';
   results.removeAttribute('aria-busy');const key=pendingKey;pendingKey='';if(key==='Enter'&&matches.length===1)results.querySelector('button')?.click();else if(key==='ArrowDown')results.querySelector('button')?.focus();
  }
  function paint(){
@@ -34,20 +79,23 @@ export function mountProductSearch(root,{getRows,getCosts,idKey='goodsId',select
   root.classList.toggle('product-search-selected',compact&&!!row&&!searching);
   // The editor hides this selection summary; do not format it on every keystroke.
   if(inputElement&&!value)picked.textContent=emptySelection;
-  else {picked.innerHTML=compact&&row&&renderCompactSelection?renderCompactSelection(row,getCosts()):`<span>${value?row?`${compact?'':'已选：'}${esc(row.name)} · ${esc(describe(row))}`:`原关联 ${esc(value)}（未找到）`:esc(emptySelection)}</span>${row&&getCosts?componentStockHtml(row,costIndex()):''}${value?compact?'<button type="button" data-product-reselect>重选</button>':'<button type="button" data-product-clear>清除选择</button>':''}`;
+  else {picked.innerHTML=compact&&row&&renderCompactSelection?renderCompactSelection(row,getCosts?.()):`<span>${value?row?`${compact?'':'已选：'}${esc(row.name)} · ${esc(describe(row))}`:`原关联 ${esc(value)}（未找到）`:esc(emptySelection)}</span>${row&&showStock?componentStockHtml(row,costIndex()):''}${value?compact?'<button type="button" data-product-reselect>重选</button>':'<button type="button" data-product-clear>清除选择</button>':''}`;
    picked.querySelector('[data-product-reselect]')?.addEventListener('click',()=>{searching=true;input.value='';paint();input.focus();});
    picked.querySelector('[data-product-clear]')?.addEventListener('click',()=>{value='';input.value='';paint();onChange(null);input.focus();});}
   if(inputElement&&!searching){results.innerHTML='';return;}
   if(compact&&row&&!searching){results.innerHTML='';count.textContent='';return;}
-  const query=input.value.trim().toLowerCase(),tokens=query.split(/\s+/).filter(Boolean);
+  const terms=productQuery(input.value,slot),{query,tokens}=terms;
   if(!query&&!showEmpty){results.innerHTML='';count.textContent='输入后直接显示匹配商品，点击一项选中。';return;}
-  const exact=[],other=[];let offset=0;
+  const matches=[],costs=costIndex();let offset=0;
   function scan(){
    if(ticket!==revision||(deferred&&!root.isConnected))return;
    const start=performance.now();
-   while(offset<allRows.length){const r=allRows[offset++];if(!r.deletedAt){const text=documentFor(r).text;if(tokens.every(t=>text.includes(t)))(String(r.goodsId)===query?exact:other).push(r);}
+   while(offset<allRows.length){const r=allRows[offset++];if(!r.deletedAt){const doc=documentFor(r,costs.get(r.goodsId)?.[0]);if(tokens.every(t=>doc.searchText.includes(t))){
+     const stock=getCosts&&!isSpecialComponent(r)?componentStock(r.goodsId,costs):null;
+     matches.push(scoreMatch(r,doc,terms,stock));
+    }}
     if(deferred&&offset%100===0&&performance.now()-start>=4){timer=setTimeout(scan,0);return;}}
-   renderMatches(exact.concat(other),costIndex());
+   renderMatches(sortedRows(matches,50),matches.length,costs);
   }
   if(deferred){results.setAttribute('aria-busy','true');count.textContent='正在搜索…';frame=requestAnimationFrame(()=>{timer=setTimeout(scan,0);});}else scan();
  }

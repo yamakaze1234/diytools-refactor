@@ -86,7 +86,9 @@ const PartPicker=memo(function PartPicker({part,slot,c,model,initial,close}:{par
  const pending=useRef(false);
  const hasPart=Boolean(part&&(part.name||part.goodsId||part.sourceId));
  useLayoutEffect(()=>{if(!open)setQuery(part?.name||'');},[part?.name,open]);
- const existing=useMemo(()=>{if(!open)return [];const tokens=query.normalize('NFKC').trim().toLowerCase().split(/\s+/).filter(Boolean),found:Row[]=[];for(const p of model.catalog){if(!p.deletedAt&&tokens.every(t=>p.searchText.includes(t)))found.push(p);if(found.length===50)break;}return found;},[model.catalog,query,open]);
+ // 先比较完整目录，再限制可见行数，避免漏掉目录后部的高库存配件。
+ const rank=model.rankProductMatches;
+ const existing=useMemo<Row[]>(()=>open?rank(model.catalog,query,slot):[],[rank,model.catalog,query,slot,open]);
  const erpSearch=model.erpSearch;
  useEffect(()=>{
   if(!open||query.trim().length<2||existing.length===50||!erpSearch)return;
@@ -98,9 +100,10 @@ const PartPicker=memo(function PartPicker({part,slot,c,model,initial,close}:{par
   return()=>{current=false;clearTimeout(timer);};
  },[erpSearch,open,query,existing.length]);
  const matches=useMemo(()=>{
+  if(!open||erp?.query!==query||!erp.rows.length||existing.length===50)return existing;
   const goods=new Set(model.catalog.map((row:Row)=>row.goodsId));
-  return [...existing,...(erp?.query===query?erp.rows.filter(row=>!goods.has(row.goodsId)).slice(0,50-existing.length):[])];
- },[existing,erp,query,model.catalog]);
+  return rank([...existing,...erp.rows.filter(row=>!goods.has(row.goodsId))],query,slot);
+ },[existing,erp,query,slot,open,rank,model.catalog]);
  useLayoutEffect(()=>{setQuery(initial);setOpen(true);},[initial]);
  return <Autocomplete items={matches} filteredItems={matches} value={query} open={open} onOpenChange={(next,details)=>{
   // 清空后继续保留搜索框，方便直接输入新型号。

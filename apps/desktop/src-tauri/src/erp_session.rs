@@ -208,7 +208,7 @@ impl ErpSessionState {
             "status",
             "connect",
             "query_goods",
-            "match_status", "match_detail", "match_preview", "match_execute", "match_recover", "match_stop", "match_search",
+            "match_status", "match_detail", "match_preview", "match_execute", "match_recover", "match_stop", "match_clear", "match_search",
             "disconnect",
             "sql_cost_file",
             "nas_quotation_file",
@@ -298,6 +298,8 @@ fn unpack_response(response: Value, id: &str) -> Result<Value,String> {
         }
         // The worker's error code is trusted; never forward arbitrary exception/message text.
         Err(match response["error"]["code"].as_str().unwrap_or("") {
+            // 旧组件不认识清理动作时，页面按任务编号在本机忽略旧回执。
+            "UNKNOWN_ACTION" => "不支持此 ERP 操作",
             "AUTH_FAILED" => "ERP 登录失败，请核对账号密码或 Cookie。",
             "NOT_CONNECTED" => "请先连接 ERP。",
             "ERP_NOT_CONFIGURED" => "本机尚未配置 ERP 服务，请先完成本机接入配置。",
@@ -347,7 +349,7 @@ pub async fn erp_session_request(
     state: tauri::State<'_, ErpSessionState>,
     input: SessionInput,
 ) -> Result<Value, String> {
-    if !["status","connect","query_goods","disconnect","match_status","match_detail","match_preview","match_execute","match_recover","match_stop","match_search"].contains(&input.action.as_str()) {
+    if !["status","connect","query_goods","disconnect","match_status","match_detail","match_preview","match_execute","match_recover","match_stop","match_clear","match_search"].contains(&input.action.as_str()) {
         return Err("SQL 操作请通过 ERP 同步入口使用。".into());
     }
     state.request(input).await

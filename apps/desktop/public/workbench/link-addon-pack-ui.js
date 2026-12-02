@@ -315,7 +315,7 @@ export function mountAddonPackEditor(root,api){
    <div class="pack-picker-controls"><input id="${inputId}" type="search" data-product-query autocomplete="off" placeholder="${esc(placeholder)}" value="${esc(rows.find(part=>part[idKey]===value)?.name)}">
     ${replacing&&!removing?'<button type="button" class="pack-clear-target">清空减配</button>':''}</div>`;
   const input=holder.querySelector('input');
-  return mountProductSearch(holder,{getRows:()=>rows,idKey,selected:value,label,inputElement:input,inlineSelection:true,deferred:true,stableRows:true,preserveSelection:replacing,
+  return mountProductSearch(holder,{getRows:()=>rows,getCosts:api.getCosts,showStock:false,idKey,selected:value,label,inputElement:input,inlineSelection:true,deferred:true,stableRows:true,preserveSelection:replacing,
    describe:part=>[part.goodsId,part.erpName,part.erpModel,part.erpSpec].filter(Boolean).join(' · '),onChange:choose});
  }
  async function commit(){

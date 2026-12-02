@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import threading
 from types import SimpleNamespace
 
 root=Path(__file__).resolve().parents[4]
@@ -46,6 +47,13 @@ class FixtureSession(Session):
     def handle(self,request):
         if request.get('action')=='fixture_control':
             options=request.get('payload',{})
+            # 浏览器发出取消后再放行当前写入，使停止边界可以重复验证。
+            if options.get('holdWrite'):
+                gateway.at_step.clear()
+                gateway.pause=(options['holdWrite'],threading.Event())
+            if options.get('releaseWrite') and gateway.pause:
+                gateway.pause[1].set()
+                gateway.pause=None
             if 'failReads' in options:gateway.fail_reads=options['failReads']
             if 'failWrite' in options:gateway.fail=options['failWrite']
             # 调整已匹配的合成套餐，用于界面重复预览及二次确认验收。

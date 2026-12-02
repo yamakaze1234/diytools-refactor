@@ -19,19 +19,26 @@ const panelHtml=`<section id="erp-match-panel">
  <div class="erp-account"><span id="erp-match-session" role="status">正在读取本机 ERP 状态…</span><button type="button" id="erp-match-switch">连接账号</button><button id="erp-match-disconnect" type="button" hidden>断开</button></div>
  <span id="erp-match-summary"></span><button type="button" id="erp-match-preview">只读预览</button><button type="button" id="erp-match-background" hidden>转到后台运行</button></div>
  <details id="erp-match-login"><summary>连接本机 ERP</summary><form id="erp-match-login-form" autocomplete="off"><label>ERP 账号<input id="erp-match-user" autocomplete="off"></label><label>ERP 密码<input id="erp-match-password" type="password" autocomplete="new-password"></label><button id="erp-match-connect" class="primary">连接 ERP</button></form></details></header>
+ <div id="erp-match-notice" role="status" hidden></div>
+ <div id="erp-match-cancel-confirm" hidden><div><strong>确认取消剩余匹配任务？</strong><span>当前进行中的这套会先完成写入与回读核验，其余套不再写入；结束后自动清空匹配界面。</span></div>
+ <div><button type="button" id="erp-match-continue">继续执行</button><button type="button" class="erp-btn-danger" id="erp-match-confirm-stop">确认取消</button></div></div>
  <div class="erp-summary"><div id="erp-filters" role="group" aria-label="筛选匹配动作"></div><span id="erp-match-progress"></span></div>
  <div id="erp-match-results" class="erp-match-scroll"><table><colgroup><col style="width:25%"><col style="width:145px"><col></colgroup><thead><tr><th>配置 / SPU / SKU</th><th>动作 / 回执</th><th>差异与目标 BOM</th></tr></thead><tbody></tbody></table></div>
  <div id="erp-match-pager" hidden><button type="button" data-erp-page="prev">上一页</button><span></span><button type="button" data-erp-page="next">下一页</button></div>
  <footer class="erp-footer"><div><span id="erp-match-message" role="status"></span><span id="erp-match-hint"></span></div><div class="erp-footer-actions">
- <button id="erp-match-recover" hidden>只读核验远端结果</button><button id="erp-match-retry" hidden>重新预览未完成项</button><button id="erp-match-close">关闭</button><button class="primary" id="erp-match-execute" disabled>确认执行本次快照 (0)</button></div></footer></section>`;
+ <button id="erp-match-recover" hidden>只读核验远端结果</button><button id="erp-match-retry" hidden>重新预览未完成项</button><button type="button" id="erp-match-cancel" class="erp-btn-danger" hidden>取消任务</button><button id="erp-match-close">关闭</button><button class="primary" id="erp-match-execute" disabled>确认执行本次快照 (0)</button></div></footer></section>`;
 
 export function createErpMatchingUi(api){
  let job=null,selected=0,panel=null,timer=null,disposed=false,offset=0,filter='all',revision=0;
  let previewStamp=null,previewIds=[],previewJobId=null,dismissed=null,connected=false,available=true,submitting=false,lastRows=null;
- let panelError='',background=null,autoResume=null,autoSubmitting=false;
+ let pollError='',panelError='',background=null,autoResume=null,autoSubmitting=false;
 
+ let confirmCancel=false,cancelling=null,clearing=null,noticeElement=null,noticeTimer=null;
+ const clearedKey='diy-erp-matching-cleared-v1';
+ let clearedId=null;
  const dismissalKey='diy-erp-matching-dismissed-v1';
  const storage=()=>api.storage===undefined?globalThis.localStorage:api.storage;
+ try{clearedId=storage()?.getItem(clearedKey);}catch{}
  try{dismissed=JSON.parse(storage()?.getItem(dismissalKey)??'null');}catch{}
  // 沿用旧存储键，只按任务编号判断；旧记录中的阶段和进度不会让浮条重新出现。
  function rememberDismissal(value){
@@ -51,32 +58,109 @@ export function createErpMatchingUi(api){
   return api.request({action,payload});
  };
  const partName=id=>api.partName?.(String(id));
+ // 提示只播放一次，普通轮询和表格勾选变化都不能重新开始四秒计时。
+ function hideNotice(){
+  clearTimeout(noticeTimer);
+  if(!noticeElement)return;
+  noticeElement.hidden=true;
+  noticeElement.classList.remove('is-closing','is-done-toast');
+  noticeElement.replaceChildren();
+  noticeElement=null;
+ }
+ function showNotice(task,reason){
+  hideNotice();
+  const modal=panel?.closest('dialog[open]');
+  if(!modal&&reason)return;
+  const element=modal?panel.querySelector('#erp-match-notice'):floating;
+  const counts=actionCounts(task);
+  const summary=`新建 ${counts.create??0} 套 · 更新 ${counts.update??0} 套 · 已一致 ${counts.already??0} 套`+(counts.reuse?` · 复用 ${counts.reuse} 套`:'');
+  const total=task.total??task.items.length;
+  const remaining=task.unfinishedIds?.length??Math.max(0,total-(task.finished??0));
+  let message=modal?`✓ 本次 ERP 匹配已全部完成（${summary}），界面已自动清空`:`✓ ERP 匹配已完成 ${total}/${total}`;
+  if(reason){
+   message=reason==='running'?`已取消剩余 ${remaining} 套（已核验完成 ${total-remaining} 套），匹配界面与记录已清空。`:
+    ['preview','previewing'].includes(reason)?'已取消本次预览快照，匹配界面已清空。':'已取消本次匹配任务，匹配界面与记录已清空。';
+  }
+  element.dataset.kind=reason?'cancelled':'done';
+  element.classList.toggle('is-done-toast',!modal);
+  element.innerHTML=`<strong>${esc(message)}</strong>${modal?'':`<span>${esc(summary)}</span>`}<small>自动收起</small><div class="erp-notice-bar"></div>`;
+  noticeElement=element;element.hidden=false;
+  noticeTimer=setTimeout(()=>{
+   element.classList.add('is-closing');
+   noticeTimer=setTimeout(hideNotice,350);
+  },4000);
+ }
+ // 只有旧组件拒绝清理动作时才记住编号。磁盘故障等真实清理错误继续提示并允许重试。
+ async function clearTask(task,reason){
+  if(clearing)return clearing;
+  clearing=(async()=>{
+   try{
+    const result=await request('match_clear',{jobId:task.id});
+    if(result.job?.active){job=result.job;return;}
+   }catch(error){
+    if(!/不支持|未知操作|UNKNOWN_ACTION|unsupported|unknown action|SQL 操作请通过/i.test(error?.message??String(error)))throw error;
+    clearedId=task.id;
+    try{storage()?.setItem(clearedKey,clearedId);}catch{}
+   }
+   job=null;previewStamp=null;previewJobId=null;previewIds=[];details.clear();
+   background=null;autoResume=null;confirmCancel=false;cancelling=null;
+   filter='all';offset=0;lastRows=null;panelError='';pollError='';
+   rememberDismissal(null);
+   if(!disposed){update();showNotice(task,reason);}
+  })();
+  try{await clearing;}finally{clearing=null;if(!disposed)update();}
+ }
+ async function acceptJob(next){
+  // Worker 重启或另一窗口替换任务时，旧的取消意图不可作用于新任务。
+  if(cancelling&&next?.id!==cancelling.id)cancelling=null;
+  job=next?.id===clearedId?null:next;
+  const reason=job&&cancelling?.id===job.id?cancelling.phase:null;
+  // 当前套回读失败时保留待核验状态，避免将未知写入显示成已成功收尾。
+  const interruptedWrite=reason==='running'&&!busy()&&!['stopped','done'].includes(job.phase);
+  if(interruptedWrite)cancelling=null;
+  if(job&&!busy()&&(job.phase==='done'||(reason&&!interruptedWrite))){
+   await clearTask(job,reason);
+  }else{
+   if(job?.phase!=='running')confirmCancel=false;
+   update();
+  }
+ }
+ // 在途只读调用可能尚未返回；先移除已取消的预览，后台继续等待读取线程退出。
+ function visibleJob(){return cancelling?.phase==='previewing'?null:job;}
  function update(){
+  const task=visibleJob();
   // 已有任务的核验按任务编号进行，取消表格勾选后仍可从工具栏进入。
   const reviewOnly=selected===0&&canRecover();
-  api.onLabel?.(busy()?`ERP 匹配中 (${job.finished}/${job.total})`:reviewOnly?'查看 ERP 匹配任务':`ERP 勾选匹配 (${selected})`,!busy()&&selected===0&&!reviewOnly);
+  api.onLabel?.(task?.active?`ERP 匹配中 (${job.finished}/${job.total})`:reviewOnly?'查看 ERP 匹配任务':`ERP 勾选匹配 (${selected})`,!task?.active&&selected===0&&!reviewOnly);
   if(job&&dismissed&&job.id!==dismissed.id)rememberDismissal(null);
-  floating.hidden=!job||Boolean(dismissed&&dismissed.id===job.id);
-  const source=background&&(background.id===job?.id||!background.id)?background:null;
-  floating.innerHTML=job?`<strong>${esc(phases[job.phase]??job.phase)} ${esc(job.finished??0)}/${esc(job.total??job.items.length)}</strong>${source?'<small>'+esc(source.label)+(source.message?' · '+esc(source.message):'')+'</small>':''}<button data-erp-task type="button">查看任务</button><button data-erp-dismiss aria-label="关闭匹配提示" type="button">×</button>`:'';
+  if(noticeElement===floating&&job)hideNotice();
+  if(noticeElement!==floating){
+   floating.hidden=!task||Boolean(dismissed&&dismissed.id===job.id);
+   const source=background&&(background.id===job?.id||!background.id)?background:null;
+   floating.innerHTML=task?`<strong>${esc(phases[job.phase]??job.phase)} ${esc(job.finished??0)}/${esc(job.total??job.items.length)}</strong>${source?'<small>'+esc(source.label)+(source.message?' · '+esc(source.message):'')+'</small>':''}<button data-erp-task type="button">查看任务</button><button data-erp-dismiss aria-label="关闭匹配提示" type="button">×</button>`:'';
+  }
   if(panel?.isConnected)renderJob();
  }
  floating.onclick=event=>{
   if(event.target.closest('[data-erp-dismiss]')){dismiss();update();}
   if(event.target.closest('[data-erp-task]'))void open(false);
  };
+ function schedulePoll(){
+  clearTimeout(timer);
+  if(!disposed&&!submitting&&(busy()||autoResume||cancelling||job?.phase==='done'||panel?.isConnected))
+   timer=setTimeout(refresh,busy()?600:2500);
+ }
  async function refresh(){
   if(disposed)return;
   clearTimeout(timer);
   const token=++revision;
   try{
    const result=await request('match_status',{offset,limit:pageSize,filter});
-   if(token===revision&&!disposed){job=result.job;update();await advanceBackground();}
+   if(token===revision&&!disposed){pollError='';await acceptJob(result.job);if(token===revision&&!disposed)await advanceBackground();}
   }catch(error){if(token===revision){
-   if(autoResume){autoResume=null;if(background)background.message=api.errorText(error);update();}
-   if(panel?.isConnected){panelError=api.errorText(error);renderJob();}
+   pollError=api.errorText(error);update();
   }}
-  finally{if(token===revision&&!disposed&&(busy()||autoResume||panel?.isConnected))timer=setTimeout(refresh,busy()?600:2500);}
+  finally{if(token===revision)schedulePoll();}
  }
  // 后台意图只在内存中使用一次。回执身份、完整冲突统计和已保存冻结快照都匹配才进入写入。
  async function advanceBackground(){
@@ -96,17 +180,17 @@ export function createErpMatchingUi(api){
    if(disposed||background?.id!==task.id||!session.connected||job?.id!==task.id||job.phase!=='preview'||
     job.previewDigest!==task.previewDigest||matchingStamp(snapshot)!==intent.stamp||!safeBackgroundPreview(job))
     throw Error('配置快照或 ERP 连接已变化，请查看任务并重新预览。');
-   job=(await request('match_execute',{jobId:task.id,previewDigest:task.previewDigest,confirmRematch:true})).job;
    background.message='';
+   await acceptJob((await request('match_execute',{jobId:task.id,previewDigest:task.previewDigest,confirmRematch:true})).job);
   }catch(error){if(background?.id===task.id)background.message=api.errorText(error);}
   finally{submitting=false;autoSubmitting=false;update();}
  }
  async function startBackgroundRematch({configIds,shopId,sourceLabel}){
-  if(submitting||autoResume||busy())throw Error('已有 ERP 匹配任务，请处理完成后再开始。');
+  if(submitting||clearing||cancelling||autoResume||busy())throw Error('已有 ERP 匹配任务，请处理完成后再开始。');
   submitting=true;autoSubmitting=true;
   try{
    clearTimeout(timer);++revision;
-   job=(await request('match_status')).job;update();
+   await acceptJob((await request('match_status')).job);
    if(busy()||job?.phase==='needs_review')throw Error('已有 ERP 匹配任务待完成或核验。');
    const ids=api.validTargets?.(configIds,shopId)??[];
    if(!ids.length)throw Error('记录中的配置已移除、仍为草稿或不属于当前店铺。');
@@ -121,43 +205,60 @@ export function createErpMatchingUi(api){
    previewIds=items.map(item=>item.configId);previewJobId=job.id;previewStamp=stamp;
    background.id=job.id;autoResume={id:job.id,ids:previewIds,stamp,shopId};
    update();
-  }finally{submitting=false;autoSubmitting=false;update();if(job?.active||autoResume)void refresh();}
+  }finally{submitting=false;autoSubmitting=false;update();schedulePoll();}
  }
- function renderJob(){
+ function renderJob(job=visibleJob()){
   // dialog.close() 先隐藏窗口，close 事件稍后送达。期间保留用户关闭时实际看到的回执编号。
   if(!panel?.closest('dialog[open]'))return;
   const $=selector=>panel.querySelector(selector),counts=actionCounts(job),total=job?.total??job?.items.length??0;
   const actionable=(counts.create??0)+(counts.update??0)+(counts.reuse??0),active=busy()||submitting;
   const blocked=job?.hasConflicts||counts.conflict>0,needsPreview=job?.phase==='preview'&&!previewStamp;
   const source=background&&(background.id===job?.id||!background.id)?' · 来源：'+background.label:'';
-  $('#erp-match-summary').textContent=(job?`当前表格已勾选 ${selected} 套 · 本次任务 ${total} 套`:`已勾选 ${previewIds.length||selected} 套配置`)+source;
-  $('#erp-match-preview').disabled=(previewIds.length||selected)===0||!connected||!available||active||job?.phase==='needs_review';
+  $('#erp-match-summary').textContent=(job?`当前表格已勾选 ${selected} 套 · 本次任务 ${total} 套`:`当前表格已勾选 ${selected} 套配置`)+(job?source:'');
+  $('#erp-match-preview').disabled=(background&&job?.phase!=='needs_review'&&previewIds.length?previewIds.length:selected)===0||!connected||!available||active||Boolean(cancelling||clearing);
   $('#erp-match-preview').classList.toggle('primary',!$('#erp-match-preview').disabled);
   $('#erp-match-connect').classList.toggle('primary',!connected);
-  $('#erp-match-background').hidden=!busy();
+  $('#erp-match-preview').hidden=Boolean(job?.active);
+  $('#erp-match-execute').hidden=job?.phase!=='preview';
+  $('#erp-match-cancel').hidden=!job;
+  $('#erp-match-cancel').disabled=submitting||Boolean(cancelling||clearing);
+  $('#erp-match-cancel').textContent=cancelling?.phase==='running'?'正在完成当前套…':cancelling?'正在取消…':'取消任务';
+  $('#erp-match-cancel-confirm').hidden=!confirmCancel||job?.phase!=='running'||Boolean(cancelling);
+  $('.erp-summary').hidden=!job;
+  $('#erp-match-background').hidden=!job?.active;
   $('#erp-match-execute').textContent=`确认执行本次快照 (${actionable})`;
   $('#erp-match-execute').disabled=!connected||!available||active||job?.phase!=='preview'||!previewStamp||previewJobId!==job?.id||blocked||actionable===0;
-  $('#erp-match-recover').hidden=!canRecover();
+  $('#erp-match-recover').hidden=job?.phase!=='needs_review';
   $('#erp-match-retry').hidden=!['failed','partial','stopped'].includes(job?.phase);
   $('#erp-match-recover').disabled=$('#erp-match-retry').disabled=active||!connected||!available;
   const closeButton=$('#erp-match-close');
   closeButton.dataset.receiptId=terminalReceipt()?job.id:'';
-  closeButton.textContent=closeButton.dataset.receiptId?'关闭回执':'关闭';
+  closeButton.textContent='关闭';
   $('#erp-match-hint').textContent=job?.phase==='preview'?(counts.update?updatePrompt(counts.update):blocked?'请核对异常阻断项后重新预览。':''):'';
-  $('#erp-match-message').textContent=panelError||background?.message||(needsPreview?'请重新只读预览当前配置。':job?.message||phases[job?.phase]||'');
+  // 业务错误显示原文；正常状态提示明确下一步可执行的操作。
+  const ready=connected?`就绪：点击「只读预览」核对当前已勾选的 ${selected} 套配置。`:'请先在上方连接本机 ERP 账号。';
+  const instructions={
+   previewing:'正在只读预览（尚未向 ERP 写入任何数据），可随时直接取消。',
+   preview:needsPreview?'请重新只读预览当前配置。':connected?'请核对预览差异，确认后执行，或点「取消任务」放弃本次快照。':'请先在上方连接 ERP，再执行或重新预览。',
+   running:cancelling?'已收到取消请求，正在完成当前套的写入与回读核验，其余套不再执行。':'正在逐套写入 ERP 并回读核验，可转后台运行或点「取消任务」终止剩余项。',
+  };
+  $('#erp-match-message').textContent=panelError||pollError||background?.message||job?.message||instructions[job?.phase]||phases[job?.phase]||ready;
   const filters=['all','create','update','already','conflict',...(counts.reuse||filter==='reuse'?['reuse']:[])];
-  const chips=job?filters.map(key=>`<button type="button" data-erp-filter="${key}" aria-pressed="${key===filter}">${actions[key]??'全部'} <b>${key==='all'?total:counts[key]??0}</b></button>`).join(''):'';
+  const chips=job?.phase==='previewing'?'<span>正在从 ERP 读取平台商品与套餐 BOM…</span>':job?filters.map(key=>`<button type="button" data-erp-filter="${key}" aria-pressed="${key===filter}">${actions[key]??'全部'} <b>${key==='all'?total:counts[key]??0}</b></button>`).join(''):'';
   const filterBox=$('#erp-filters');if(filterBox.innerHTML!==chips)filterBox.innerHTML=chips;
   const progress=$('#erp-match-progress');
   if(job?.active){
    progress.innerHTML=`<span>${esc(phases[job.phase])} ${esc(job.finished)} / ${esc(total)}</span><progress aria-label="匹配读取进度" value="${esc(job.finished)}" max="${esc(total||1)}"></progress>`;
-  }else progress.textContent=job?.phase==='preview'?'冻结快照 · 预览有效期 30 分钟':'';
+  }else{
+   const progressLabels={preview:'冻结快照 · 预览有效期 30 分钟',needs_review:'可只读核验，也可直接取消清空或重新预览',partial:'部分完成 · 可重新预览未完成项或取消清空'};
+   progress.textContent=progressLabels[job?.phase]??'';
+  }
   const visible=job?.items??[];
   const markup=visible.map(row=>{
    const full=details.get(job.id+':'+row.configId);
    const item=full?{...row,expected:full.expected,diff:full.diff,componentNames:full.componentNames}:row;
    return renderMatchRow(item,id=>item.componentNames?.[id]||partName(id),Boolean(full));
-  }).join('')||`<tr><td colspan="3" class="erp-empty">${job?'此筛选下暂无配置':'勾选已保存的配置后，点击只读预览。'}</td></tr>`;
+  }).join('')||`<tr><td colspan="3" class="erp-empty">${job?'此筛选下暂无配置':'<div class="erp-empty-title">暂无进行中的匹配任务</div><div class="erp-empty-sub">勾选已保存的配置后，点击右上角「只读预览」开始核对。</div><div class="erp-empty-sub">任务完成或取消后自动清空，不保留历史记录。</div>'}</td></tr>`;
   // 状态轮询保留已展开的配件列表与内部滚动位置。
   if(markup!==lastRows){
    const body=$('#erp-match-results tbody'),opened=new Set([...body.querySelectorAll('details[open]')].map(el=>el.dataset.bomId));
@@ -173,9 +274,12 @@ export function createErpMatchingUi(api){
   autoResume=null;await refresh();if(!busy()&&!autoSubmitting)return true;
   if(autoSubmitting&&!busy())throw Error('ERP 正在确认原任务，请稍后再切换或退出。');
   if(!confirm(message))return false;
-  job=(await request('match_stop')).job;update();
+  clearTimeout(timer);++revision;
+  cancelling={id:job.id,phase:job.phase};
+  try{await acceptJob((await request('match_stop',{jobId:job.id})).job);}
+  catch(error){cancelling=null;schedulePoll();throw error;}
   for(let i=0;i<250&&busy();i++){await new Promise(resolve=>setTimeout(resolve,600));await refresh();}
-  if(busy())throw Error('当前 ERP 配置尚未结束，请稍后再切换或退出账号。');
+  if(busy()||cancelling)throw Error('当前 ERP 配置尚未结束，请稍后再切换或退出账号。');
   return true;
  }
  async function sessionChange(action,credentials={}){
@@ -185,22 +289,23 @@ export function createErpMatchingUi(api){
   return result;
  }
  async function preview(){
+  hideNotice();
   autoResume=null;offset=0;filter='all';details.clear();previewStamp=null;previewJobId=null;renderJob();
   const items=await api.snapshots(previewIds.length?previewIds:undefined);
   job=(await request('match_preview',{items,mode:'rematch'})).job;
   previewIds=items.map(item=>item.configId);previewStamp=matchingStamp(items);previewJobId=job.id;
   if(background){background.id=job.id;background.message='';}
-  update();void refresh();
+  update();
  }
  async function open(fresh=true){
-  if(fresh&&!busy()&&job?.phase!=='needs_review'){
+  if(fresh&&!busy()){
    // 浮条已收起时，工具栏可以继续本窗口的原预览。换勾选后须重新预览，执行前仍逐项核对冻结快照。
    const picked=new Set(api.selectedIds());
    const resume=job?.phase==='preview'&&dismissed?.id===job.id&&previewJobId===job.id&&previewStamp&&
     picked.size===previewIds.length&&previewIds.every(id=>picked.has(id));
    if(!resume){previewIds=[];previewStamp=null;background=null;autoResume=null;}
   }
-  offset=0;filter='all';lastRows=null;panelError='';
+  hideNotice();confirmCancel=false;offset=0;filter='all';lastRows=null;panelError='';pollError='';
   api.openDialog('ERP 勾选匹配',panelHtml);
   const own=panel=document.querySelector('#erp-match-panel'),$=selector=>own.querySelector(selector);
   connected=false;available=true;
@@ -220,27 +325,44 @@ export function createErpMatchingUi(api){
   bindRuntimeBanner(own,refreshSession,ready=>{if(panel===own){available=ready;renderJob();}});
   function safe(fn,lock=false){
    return async event=>{
-    event?.preventDefault();if(lock&&submitting)return;
-    panelError='';
-    if(lock){submitting=true;renderJob();}
+    event?.preventDefault();if(submitting||clearing)return;
+    panelError='';pollError='';
+    if(lock){clearTimeout(timer);++revision;submitting=true;renderJob();}
     try{await fn(event);}
     catch(error){if(panel===own)panelError=api.errorText(error);}
-    finally{if(lock)submitting=false;if(panel===own)renderJob();}
+    finally{if(lock){submitting=false;schedulePoll();}if(panel===own)renderJob();}
    };
   }
   $('#erp-match-switch').onclick=()=>{const form=$('#erp-match-login');form.open=!form.open;if(form.open)$('#erp-match-user').focus();};
   $('#erp-match-login-form').onsubmit=safe(async()=>{const password=$('#erp-match-password');try{const session=await sessionChange('connect',{username:$('#erp-match-user').value.trim(),password:password.value});if(session)showSession(session);}finally{password.value='';}},true);
   $('#erp-match-disconnect').onclick=safe(async()=>{const session=await sessionChange('disconnect');if(session)showSession(session);},true);
-  $('#erp-match-preview').onclick=safe(preview,true);
+  async function cancelTask(){
+   const task=job;
+   if(!task||cancelling)return;
+   confirmCancel=false;autoResume=null;cancelling={id:task.id,phase:task.phase};renderJob();
+   try{
+    if(task.active)await acceptJob((await request('match_stop',{jobId:task.id})).job);
+    else await clearTask(task,task.phase);
+   }catch(error){cancelling=null;throw error;}
+  }
+  $('#erp-match-cancel').onclick=safe(async()=>{
+   if(job?.phase==='running'){confirmCancel=true;renderJob();return;}
+   await cancelTask();
+  },true);
+  $('#erp-match-continue').onclick=()=>{confirmCancel=false;renderJob();};
+  $('#erp-match-confirm-stop').onclick=safe(cancelTask,true);
+  $('#erp-match-preview').onclick=safe(async()=>{
+   if(!background||job?.phase==='needs_review'){previewIds=[];background=null;}
+   await preview();
+  },true);
   $('#erp-match-execute').onclick=safe(async()=>{
    const stamp=previewStamp,task=job;
    if(!stamp||matchingStamp(await api.snapshots(previewIds))!==stamp||stamp!==previewStamp||task?.id!==previewJobId||task.id!==job?.id||task.phase!=='preview'||!own.isConnected)throw Error('配置、草稿或店铺附加已变化，请重新预览。');
    const count=actionCounts(task).update??0;
    if(!confirm(count?updatePrompt(count):'确认按本次冻结快照执行 ERP 套餐匹配？'))return;
-   job=(await request('match_execute',{jobId:task.id,previewDigest:task.previewDigest,confirmRematch:true})).job;
-   update();void refresh();
+   await acceptJob((await request('match_execute',{jobId:task.id,previewDigest:task.previewDigest,confirmRematch:true})).job);
   },true);
-  $('#erp-match-recover').onclick=safe(async()=>{job=(await request('match_recover',{jobId:job.id})).job;update();void refresh();},true);
+  $('#erp-match-recover').onclick=safe(async()=>{await acceptJob((await request('match_recover',{jobId:job.id})).job);},true);
   $('#erp-match-retry').onclick=safe(async()=>{previewIds=job.unfinishedIds??job.items.filter(item=>item.state!=='verified').map(item=>item.configId);if(!previewIds.length)throw Error('本批已全部完成。');await preview();},true);
   $('#erp-filters').onclick=safe(async event=>{const button=event.target.closest('[data-erp-filter]');if(button){filter=button.dataset.erpFilter;offset=0;await refresh();}});
   $('#erp-match-pager').onclick=safe(async event=>{const button=event.target.closest('[data-erp-page]');if(button){offset=Math.max(0,offset+(button.dataset.erpPage==='next'?pageSize:-pageSize));await refresh();}});
@@ -259,12 +381,12 @@ export function createErpMatchingUi(api){
    dialog.removeEventListener('close',onClose);
    if(panel!==own)return;
    if(!backgrounded&&job&&$('#erp-match-close').dataset.receiptId===job.id)dismiss();
-   panel=null;update();
+   if(noticeElement!==floating)hideNotice();confirmCancel=false;panel=null;update();
   });
-  renderJob();await Promise.all([refreshSession(),refresh()]);
+  clearTimeout(timer);++revision;renderJob();await refreshSession();if(panel===own&&!submitting)await refresh();
  }
  void refresh();
  return {open,startBackgroundRematch,stopForLeave,changeSession:sessionChange,selected(count){selected=count;update();},active:busy,
-  async confirmClose(){autoResume=null;await refresh();return !submitting&&!busy()||confirm('后台 ERP 匹配尚未结束，关闭将中断任务。未确认步骤会保留回执且不会自动续写。确认关闭？');},
-  dispose(){disposed=true;clearTimeout(timer);floating.remove();}};
+  async confirmClose(){autoResume=null;await refresh();return !submitting&&!busy()||confirm('后台 ERP 匹配尚未结束，关闭将中断任务。重启后需重新预览核对。确认关闭？');},
+  dispose(){disposed=true;clearTimeout(timer);hideNotice();floating.remove();}};
 }

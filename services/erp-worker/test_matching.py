@@ -1,11 +1,14 @@
 """套餐队列离线验收：仅使用内存 ERP，写前直接检查磁盘 pendingStep。"""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
+from session import Session, WorkerError
 from matching import MatchingService, MatchError, build_bom, decide
 from operation_lock import OperationLock, OperationBusy
 
@@ -115,6 +118,9 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(gateway.writes[1][1]['name'],'76-100-AUTO')
         self.assertTrue(all(call[2]==(120 if call[0]=='refresh_product' else 20) for call in gateway.calls))
         self.assertTrue(all(call[2]==20 for call in gateway.writes))
+        self.assertEqual(list(service.root.glob('job-*')), [])
+        service.clear()
+        self.assertIsNone(service.status()['job'])
 
     def test_reuse_already_and_rematch_do_not_rebind_or_resave(self):
         for mode in ['reuse','already','update','conflict']:
@@ -135,9 +141,7 @@ class MatchingTests(unittest.TestCase):
         result=self.execute(service,job,True)
         self.assertEqual(result['phase'],'needs_review');self.assertEqual(len(gateway.writes),1)
         self.assertEqual(result['items'][0]['pendingStep']['operation'],'save_bom')
-        reopened=MatchingService(gateway,service.root,'test-owner')
-        self.assertEqual(reopened.status()['job']['phase'],'needs_review')
-        reopened.recover({'jobId':job['id']});result=self.wait(reopened,'partial')
+        service.recover({'jobId':job['id']});result=self.wait(service,'partial')
         self.assertEqual(result['items'][0]['state'],'verified');self.assertEqual(result['items'][1]['state'],'not_run')
         self.assertEqual(len(gateway.writes),1)
 
@@ -171,7 +175,12 @@ class MatchingTests(unittest.TestCase):
         service.execute({'jobId':job['id'],'previewDigest':job['previewDigest']})
         self.assertTrue(gateway.at_step.wait(2));self.assertTrue(service.status()['job']['active'])
         self.assertEqual(service.status()['job']['items'][0]['expected'],{'1':1})
-        service.cancel();release.set();result=self.wait(service,'stopped')
+        self.assertTrue(service.cancel()['job']['active'])
+        self.assertTrue(service.clear()['job']['active'])
+        release.set();result=self.wait(service,'stopped')
+        self.assertEqual(result['unfinishedIds'], ['c101'])
+        self.assertIsNone(gateway.platform[1]['goodsId'])
+        self.assertEqual(list(service.root.glob('job-*')), [])
         self.assertEqual(result['items'][0]['state'],'verified');self.assertEqual(len(gateway.writes),6)
 
     def test_repeated_recovery_never_unprotects_confirmed_but_unverified_write(self):
@@ -188,10 +197,75 @@ class MatchingTests(unittest.TestCase):
         for _ in range(3):
             service.recover({'jobId':job['id']});result=self.wait(service,'needs_review')
             self.assertEqual(result['items'][0]['state'],'needs_review')
-            with self.assertRaises(MatchError):service.preview({'items':[snapshot()]})
         gateway.read=lambda *args,**kwargs:(_ for _ in ()).throw(ConnectionError())
         service.recover({'jobId':job['id']});self.wait(service,'needs_review')
         self.assertEqual(len(gateway.writes),count)
+
+    def test_cancel_preview_stops_reads_and_removes_receipts(self):
+        service, gateway = self.fixture()
+        entered, release = threading.Event(), threading.Event()
+        original = gateway.read
+
+        # 暂停在刷新阶段，确认发出取消后不会开始后续配件和 SKU 查询。
+        def read(operation, payload, timeout):
+            entered.set()
+            release.wait(3)
+            return original(operation, payload, timeout)
+
+        gateway.read = read
+        service.preview({'items': [snapshot()]})
+        self.assertTrue(entered.wait(2))
+        self.assertTrue(service.cancel()['job']['active'])
+        release.set()
+        self.wait(service, 'stopped')
+        self.assertEqual([row[0] for row in gateway.calls], ['refresh_product'])
+        self.assertEqual(list(service.root.glob('job-*')), [])
+
+    def test_restart_clears_only_matching_receipts(self):
+        service, gateway = self.fixture()
+        self.preview(service)
+        (service.root / 'job-interrupted.json.tmp').write_bytes(b'partial')
+        (service.root / 'job-corrupt.json').write_bytes(b'invalid')
+        (service.root / 'other.json').write_bytes(b'keep')
+        reopened = MatchingService(gateway, service.root, 'test-owner')
+        self.assertIsNone(reopened.status()['job'])
+        self.assertEqual(list(service.root.glob('job-*')), [])
+        self.assertEqual((service.root / 'other.json').read_bytes(), b'keep')
+
+    def test_unknown_write_can_clear_replace_or_verify(self):
+        for action in ('clear', 'preview', 'recover'):
+            with self.subTest(action=action):
+                service, gateway = self.fixture()
+                gateway.fail = 'repair_link'
+                old = self.preview(service)
+                self.assertEqual(self.execute(service, old)['phase'], 'needs_review')
+                self.assertTrue(list(service.root.glob('job-*.json')))
+                if action == 'clear':
+                    self.assertIsNone(service.clear()['job'])
+                elif action == 'preview':
+                    new = self.preview(service)
+                    self.assertNotEqual(new['id'], old['id'])
+                    self.assertEqual(new['items'][0]['action'], 'already')
+                    self.assertEqual([p.name for p in service.root.glob('job-*')], ['job-' + new['id'] + '.json'])
+                    continue
+                else:
+                    service.recover({'jobId': old['id']})
+                    self.wait(service, 'done')
+                self.assertEqual(list(service.root.glob('job-*')), [])
+
+    def test_session_clear_without_erp_login(self):
+        service, _ = self.fixture()
+        self.preview(service)
+        session = Session(config={})
+        session._matching = service
+        with patch.dict(os.environ, {'DIYTOOLS_ERP_OPERATIONS': str(service.root)}):
+            for action in ('match_clear', 'match_stop'):
+                with self.assertRaises(WorkerError):
+                    session.handle({'id':'stale', 'action':action, 'payload':{'jobId':'previous'}})
+            self.assertIsNotNone(service.job)
+            self.assertFalse(service.stop.is_set())
+            self.assertEqual(session.handle({'id':'clear', 'action':'match_clear'}), {'job':None})
+            self.assertEqual(list(service.root.glob('job-*')), [])
 
     def test_large_preview_is_paged_and_does_not_return_internal_snapshot(self):
         service,gateway=self.fixture(tuple(str(100+i) for i in range(300)))

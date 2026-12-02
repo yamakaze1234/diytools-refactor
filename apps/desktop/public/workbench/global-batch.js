@@ -291,7 +291,7 @@ export function openGlobalBatch(api){
  $('#global-query').oninput=listParts;$('#global-slot').onchange=listParts;$('#global-back').onclick=listParts;
  $('#global-addons').onclick=()=>{dialog.classList.remove('global-batch-dialog');api.openUpgrades();};
  $('#global-all').onchange=event=>{dialog.querySelectorAll('[data-global-link]').forEach(el=>el.checked=event.target.checked);updateSummary();};
- const mountPicker=(selected='')=>mountProductSearch($('#global-product-search'),{getRows:getCatalog,idKey:'sourceId',selected,label:'查找新配件',inputId:'global-new-query',describe:row=>'ERP ID '+row.goodsId+' · 核算 '+(row.tax??'待补'),onChange:invalidate});
+ const mountPicker=(selected='')=>mountProductSearch($('#global-product-search'),{getRows:getCatalog,getCosts:api.getCosts,showStock:false,idKey:'sourceId',selected,label:'查找新配件',inputId:'global-new-query',describe:row=>'ERP ID '+row.goodsId+' · 核算 '+(row.tax??'待补'),onChange:invalidate});
  let replacementPicker=mountPicker();
  const tasks=mountBatchTasks({root:$('#global-tasks'),prefix:'global',esc,invalidate,isBusy:()=>busy,
   blank:()=>({partKey:'',productIds:[],replacement:null,qty:null,occurrences:null,query:'',slot:'',name:''}),

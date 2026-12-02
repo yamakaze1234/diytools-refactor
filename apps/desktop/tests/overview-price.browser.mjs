@@ -27,8 +27,11 @@ const configs=Array.from({length:2},(_,index)=>{
  return c;
 });
 let state=normalizeWorkspaceState({revision:1,updatedAt:new Date().toISOString(),configs,templates:[],sourceCatalog:[],costSource:[],caseGallery:[],shopSettings:{intel:{coupon:0}},logs:[]},[]);
-state.sourceCatalog=[...sources,...quantitySources];
-state.costSource=[...sources,...quantitySources];
+// 第 60 条显卡库存最高，在真实下拉框中验证排序发生在截断之前。
+const gpuSources=Array.from({length:60},(_,index)=>({shopId:'intel',sourceId:'gpu-'+index,goodsId:String(9000+index),
+ slot:'显卡',name:'RTX 5060 样例 '+index,stockAvailable:index===59?969:7,erp:200,tax:220}));
+state.sourceCatalog=[...sources,...quantitySources,...gpuSources];
+state.costSource=[...sources,...quantitySources,...gpuSources];
 const html=(await fs.readFile(new URL('../public/workbench/index.html',import.meta.url),'utf8')).replace('<script type="module" src="./bootstrap.js"></script>',"<script type=module>import R from '/@react-refresh';R.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>t=>t;window.__vite_plugin_react_preamble_installed__=true;const {createWorkbenchReactRenderer}=await import('/src/legacy/react-workbench.tsx');window.createWorkbenchReactRenderer=createWorkbenchReactRenderer;await import('/workbench/app.js');document.body.classList.remove('login-required');</script>");
 const app=await fs.readFile(new URL('../public/workbench/app.js',import.meta.url),'utf8');
 const errors=[],browser=await chromium.launch({channel:'msedge',headless:true});
@@ -58,6 +61,10 @@ try{
  const tax=(id,slot)=>card(id).getByRole('textbox',{name:new RegExp(slot+'含税单价$')});
  const edit=async(field,value)=>{await field.fill(value);await field.press('Enter');};
  await waitCount(0);
+ const gpuCell=card('c0').locator('.ov-actual[aria-label$=" 显卡 实际配件"]');
+ await gpuCell.dblclick();const gpuPicker=gpuCell.getByRole('combobox');await gpuPicker.fill('5060');
+ const options=page.getByRole('option');await options.first().filter({hasText:'GoodID 9059'}).waitFor();
+ assert.equal(await options.count(),50);await gpuPicker.press('Escape');
  for(const id of ['c0','c1'])assert.equal(await card(id).locator('.ov-config-badge:visible').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(243, 241, 52)');
  assert.equal(await page.locator('.product-actions > .link-batch-menu').evaluate(el=>el.open),false);
  await card('c0').locator('.ov-columns').waitFor();

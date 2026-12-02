@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.62">
+  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.64">
   <img src="docs/assets/badges/platform.svg" height="26" alt="Windows x64">
   <img src="docs/assets/badges/backend.svg" height="26" alt="NAS · PostgreSQL">
   <img src="docs/assets/badges/updater.svg" height="26" alt="Ed25519 签名更新">
@@ -20,14 +20,16 @@
   <a href="#文档中心">文档中心</a>
 </p>
 
+0.2.64 支持取消 ERP 勾选匹配任务。执行中取消会在当前套完成后停止，完成或取消后自动清空界面与回执。配置总表选件和全局商品搜索优先显示相关候选，同等相关性下按可销库存量降序排列。
+
 ## 立即下载
 
 | 发行入口 | 适用场景 | 通道与校验 |
 | --- | --- | --- |
-| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.62/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.62.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
+| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.64/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.64.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
 | [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
 | [网页轻量版 · NAS](https://192.168.50.10:19444/) | Windows / macOS 浏览器使用配置总表、价格利润、输出源和主机模板 | 公司内网直连，外网经公司代理访问 · [网页版说明](apps/web-lite/README.md) |
-| [Gitea Releases](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases) · [GitHub Releases](https://github.com/yamakaze1234/diytools-refactor/releases) | 查看版本和附件 | [0.2.62 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.62) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases) |
+| [Gitea Releases](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases) · [GitHub Releases](https://github.com/yamakaze1234/diytools-refactor/releases) | 查看版本和附件 | [0.2.64 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.64) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases) |
 
 <details>
 <summary>首次连接 4 步</summary>

@@ -395,7 +395,7 @@ try{
  await page.locator('#pp-save').click();await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='无待保存');
  await reloadFixture();await page.getByRole('button',{name:'价格',exact:true}).click();
  await taxBanner.waitFor({state:'visible'});assert.match(await taxBanner.innerText(),/2 套配置/);await page.locator('#pp-expand-links').click();
- // 已落盘草稿在退出检查可为干净，但缓存检查必须识别，批量弹窗必须返回中文。
+ // 已落盘草稿在退出检查可为干净，但缓存检查必须识别，批量修改可叠加到当前草稿。
  await cell(target).fill(String(originalPrice+30));await cell(target).press('Enter');
  const cacheStatus=await page.evaluate(()=>workbenchCacheStatus());assert.equal(cacheStatus.count,1);
  await returnToConfig();await openLink('a');await openRow(target);
@@ -404,8 +404,8 @@ try{
  await linkBatch.locator('#link-display-names').click();
  await page.locator('#upgrade-batch-query').fill('9900791');await page.locator('[data-upgrade-part]').first().check();
  await page.locator('#upgrade-batch-text').fill('P1 中文错误回归');await page.locator('#upgrade-batch-preview').click();await page.locator('#upgrade-batch-apply').click();
- await page.waitForFunction(()=>document.querySelector('#upgrade-batch-status').textContent.includes('未保存的本地草稿'));
- assert.doesNotMatch(await page.locator('#upgrade-batch-status').innerText(),/UNSAVED_DRAFT/);await dialog.press('Escape');
+ await page.waitForFunction(()=>document.querySelector('#upgrade-batch-status').textContent.includes('已应用到本机草稿'));
+ assert.equal((await page.evaluate(()=>workbenchCacheStatus())).count,4);await dialog.press('Escape');
  // 清理前明确放弃后重新载入，不能残留旧控制器；登录和隔离连接资料仍保留。
  await page.evaluate(()=>workbenchPrepareCacheCleanup('discard'));
  const beforeCacheReload=await page.evaluate(()=>performance.timeOrigin);
@@ -416,6 +416,7 @@ try{
  let localJob=null,stopCalls=0,logoutCalls=0;
  await page.route('**/api/erp-matching',async route=>{
   const input=route.request().postDataJSON();
+  if(input.action==='match_clear')localJob=null;
   if(input.action==='match_stop'){stopCalls++;localJob={...localJob,active:false,phase:'stopped',items:localJob.items.map(item=>({...item,state:'not_run'}))};}
   await route.fulfill({json:{ok:true,result:input.action==='status'?{connected:true,user:'离线验收'}:input.action==='match_search'?{rows:[{goodsId:'9900791',name:'本店固定附加'}],total:1}:{job:localJob}}});
  });
@@ -449,7 +450,7 @@ try{
  assert.equal(confirms,2);assert.equal(stopCalls,0);assert.equal(logoutCalls,0);
  page.on('dialog',acceptExit);function acceptExit(event){void event.accept();}
  const logoutReply=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/native-nas-identity/logout');await page.locator('#operator-open').click();await logoutReply;page.off('dialog',acceptExit);
- assert.equal(stopCalls,1);assert.equal(logoutCalls,1);
+ assert.equal(stopCalls,1);assert.equal(logoutCalls,1);assert.equal(localJob,null);
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({通过:true,价格配置:original.length,加载分批:details.slice(start).length,合成资料目录:root}));
 }catch(error){

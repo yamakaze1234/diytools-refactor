@@ -82,7 +82,7 @@ export function erpDescription(part,shown,original,slot){
 /** 按当前店铺建立 ERP 搜索索引，输出源已有货号和星号商品从新品候选排除。 */
 export function erpCatalogIndex(rows){
  return rows.filter(row=>!excludedComponent({erpName:row.name})).map(row=>({
-  ...row,erpName:row.name,searchText:searchable(row.name+' '+row.goodsId),
+  ...row,erpName:row.name,searchText:searchable([row.name,row.goodsId,row.description].filter(Boolean).join(' ')),
  }));
 }
 export function searchErpParts(index,query,existing,limit=20){

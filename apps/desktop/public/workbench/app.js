@@ -264,9 +264,9 @@ const currentSettings=()=>settingsFor(state,activeShopId);
 const currentPricingSettings=()=>({...currentSettings(),linkInstallment:currentProduct()?.installment});
 const currentCatalog=()=>sourcesFor(state,activeShopId);
 let erpCandidateFlight=null,erpCandidateCache=null;
-async function findErpCandidates(query,existing=null){
+async function findErpCandidates(query,existing=null,limit=20){
  // 工作表离线时沿用相同搜索口径，只从本机已经缓存的 ERP 配件读出候选。
- if(!nasMain)return existing?searchErpParts(erpCatalogIndex(state.costSource.map(row=>({...row,name:latestErpName(row)}))),query,existing):[];
+ if(!nasMain)return existing?searchErpParts(erpCatalogIndex(state.costSource.map(row=>({...row,name:latestErpName(row)}))),query,existing,limit):[];
  if(!nasWorkspace.canManage()||!nasWorkspace.canPlan()||!nasWorkspace.hasSharedSources())return [];
  if(!erpCandidateCache||Date.now()>=erpCandidateCache.until){
   erpCandidateFlight??=nasWorkspace.readErp('erp-catalog').then(snapshot=>{
@@ -275,7 +275,7 @@ async function findErpCandidates(query,existing=null){
   }).finally(()=>{erpCandidateFlight=null;});
   await erpCandidateFlight;
  }
- return searchErpParts(erpCandidateCache.rows,query,existing??new Set(currentCatalog().map(row=>row.goodsId)));
+ return searchErpParts(erpCandidateCache.rows,query,existing??new Set(currentCatalog().map(row=>row.goodsId)),limit);
 }
 /** 单个成本编辑器和输出源筛选使用同一份货号、价格及工作簿校验。 */
 async function readCurrentWorkbookTaxes(ids){
@@ -1629,7 +1629,7 @@ function renderEditor(){
   if(!isActual)mountPartSort(el,(from,to)=>{checkpointConfig([c.id]);parts.splice(to,0,parts.splice(from,1)[0]);changed('调整展示配件顺序');renderEditor();});
   $$('[data-paste-part]').forEach(b=>b.onclick=()=>{try{const index=Number(b.dataset.pastePart),after=clone(partConfig());pastePartPayload(after,index,copiedPart,currentCatalog());checkpointConfig([c.id]);if(isActual)c.actualParts=after.parts;else Object.assign(c,after);changed('粘贴替换配件及关联加购');renderAll();}catch(e){toast(e.message);}});
   $$('[data-part-search]').forEach(root=>mountProductSearch(root,{
-   deferred:true,stableRows:true,getRows:()=>editorCatalog,getCosts:()=>state.costSource,idKey:'sourceId',inputElement:root.querySelector('[data-part-name]'),
+   deferred:true,stableRows:true,slot:parts[Number(root.dataset.partSearch)]?.slot,getRows:()=>editorCatalog,getCosts:()=>state.costSource,idKey:'sourceId',inputElement:root.querySelector('[data-part-name]'),
    label:'搜索配件',placeholder:'输入名称或 ERP ID，点击下方结果替换',emptySelection:'',
    describe:x=>`${isSpecialComponent(x)?'特殊配件 · 成本 ¥0':'ERP ID '+(x.goodsId||'未绑定')} · ERP ¥${money(x.erp)} · 含税 ¥${money(x.tax)}${x.erpName?' · ERP 原名：'+x.erpName:''}${x.originalName?' · 原名：'+x.originalName:''}`,
    onChange:x=>{if(!x)return;checkpointConfig([c.id]);replaceSourcePart(partConfig(),Number(root.dataset.partSearch),x);changed('更换配件');renderEditor();refreshCurrentListPart();}
@@ -2519,7 +2519,7 @@ function openLinkPartsDialogFull(){
 }
 // 跨链接批量更换配件，共用预览、事务应用和冲突保护。
 function openGlobalPartsFull(){
- openGlobalBatch({webLite,draftFirst:nasMain,openUpgrades:()=>openUpgradeDescriptions(),openDialog,esc,toast,getConfigs:ordinaryAvailable,getCatalog:currentCatalog,save,saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:config=>withAddonPackText(config,false),
+ openGlobalBatch({webLite,draftFirst:nasMain,openUpgrades:()=>openUpgradeDescriptions(),openDialog,esc,toast,getConfigs:ordinaryAvailable,getCatalog:currentCatalog,getCosts:()=>state.costSource,save,saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:config=>withAddonPackText(config,false),
   apply:plan=>applyPartDraftBatch(plan,`${plan.undo?'还原跨链接批量配件':'跨链接批量更换配件'}：${plan.changes.length} 套配置`),
   errorText:error=>nasErrorText(error,listConfigs())});
 }
@@ -3179,7 +3179,7 @@ async function renderAddonPage(config){
    onEdit:(index,field,value)=>{editPosterExtra(target,'addons',index,field,value);changed('编辑配置图加购文案',[id]);},
    onRemove:index=>{removePosterAddonCopy(target,index);changed('移除配置图加购文案',[id]);},
    onSave:saveConfigCopy};
-  unmountAddonPage=mountAddonPackEditor(host,{openDialog,closeDialog,product,configs,esc,inputs:currentAddonInputs(),drafts:currentAddonDrafts(),currentId:active,activate,
+  unmountAddonPage=mountAddonPackEditor(host,{openDialog,closeDialog,product,configs,esc,inputs:currentAddonInputs(),getCosts:()=>state.costSource,drafts:currentAddonDrafts(),currentId:active,activate,
    configCopy,
    initialId:selectedAddonPacks.get(product.id),selected:id=>selectedAddonPacks.set(product.id,id),
    saved:()=>savedAddonPacks(shop),productName:id=>ordinaryAvailable().find(config=>config.productId===id)?.product||'已归档链接',

@@ -55,7 +55,8 @@ try{
    }else if(action==='match_execute'){
     matchingJob={...matchingJob,phase:'done',finished:matchingJob.total};
     value={job:matchingJob};
-   }else value={job:matchingJob};
+   }else if(action==='match_clear'){matchingJob=null;value={job:null};}
+   else value={job:matchingJob};
   }
   else if(path==='/api/workspace/index'){const {configs,...metadata}=state;value={revision:state.revision,updatedAt:state.updatedAt,metadata,summaries:configs.map(summaryOf)};}
   else if(path==='/api/configs/load')value={revision:state.revision,configs:state.configs.filter(c=>payload.ids.includes(c.id))};
@@ -299,6 +300,11 @@ try{
  }
  await rematch.click();
  await page.locator('.erp-match-floating').getByText(/已完成/).waitFor();
+ const toast=page.locator('.erp-match-floating.is-done-toast');
+ assert.equal(await toast.locator('button').count(),0);
+ assert.ok(matchingCalls.some(call=>call.action==='match_clear'));
+ assert.equal(matchingJob,null);
+ await toast.waitFor({state:'hidden',timeout:6000});
  const submit=matchingCalls.filter(row=>row.action==='match_execute');
  assert.equal(submit.length,1);assert.equal(submit[0].payload.previewDigest,'sealed');
  assert.deepEqual(matchingCalls.find(row=>row.action==='match_preview').payload.items.map(row=>row.configId),['c0','c1']);

@@ -15,7 +15,15 @@ export function matchingSnapshot(config,settings,{version=null,costs=[]}={}){
 }
 export const matchingStamp=items=>JSON.stringify(items);
 
-export async function erpMatchingRequest(input){
+let requestTail=Promise.resolve();
+export function erpMatchingRequest(input){
+ // 页面内共享同一原生 worker；排队覆盖完整请求周期，并将失败仅交给本次调用者。
+ const result=requestTail.then(()=>sendErpRequest(input));
+ requestTail=result.catch(()=>{});
+ return result;
+}
+
+async function sendErpRequest(input){
  if(window.workbenchErpRequest){try{return await window.workbenchErpRequest(input);}catch(error){throw error instanceof Error?error:Error(typeof error==='string'?error:'本机 ERP 请求未完成。');}}
  // 浏览器验收使用同一协议的 mock 路由；正式客户端由上方原生桥接固定 worker。
  const response=await fetch('/api/erp-matching',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input)});

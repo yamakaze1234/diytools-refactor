@@ -5,8 +5,8 @@
 #dialog:has(#erp-match-panel) #dialog-title {display:flex;align-items:baseline;flex-wrap:wrap;gap:10px;font-size:17px;}
 #dialog:has(#erp-match-panel) #dialog-title small {font-size:12px;font-weight:400;}
 #dialog #dialog-body:has(#erp-match-panel) {display:flex;min-height:0;padding:0;overflow:hidden;scrollbar-gutter:auto;}
-#erp-match-panel,.erp-runtime-banner {--erp-soft:var(--ef-paper,#f5f5f1);--erp-panel:var(--ef-panel,#fff);--erp-line:var(--ef-rule,#dcdcd6);--erp-ink:var(--ef-ink,#181817);--erp-muted:var(--ef-ink-2,#5d5d57);--erp-ok:#145b3a;--erp-ok-bg:#e7f6ed;--erp-warn:#754900;--erp-warn-bg:#fff3cf;--erp-error:#992a32;--erp-error-bg:#fdecec;--erp-info:#20558c;--erp-info-bg:#edf4fc;}
-:is(.dark,[data-workbench-theme=dark]) :is(#erp-match-panel,.erp-runtime-banner) {--erp-ok:#9ee4be;--erp-ok-bg:#19392c;--erp-warn:#f6d392;--erp-warn-bg:#333018;--erp-error:#ffb3ba;--erp-error-bg:#442629;--erp-info:#ededed;--erp-info-bg:#2a2a2a;}
+#erp-match-panel,.erp-runtime-banner,.erp-match-floating {--erp-soft:var(--ef-paper,#f5f5f1);--erp-panel:var(--ef-panel,#fff);--erp-line:var(--ef-rule,#dcdcd6);--erp-ink:var(--ef-ink,#181817);--erp-muted:var(--ef-ink-2,#5d5d57);--erp-ok:#145b3a;--erp-ok-bg:#e7f6ed;--erp-warn:#754900;--erp-warn-bg:#fff3cf;--erp-error:#992a32;--erp-error-bg:#fdecec;--erp-info:#20558c;--erp-info-bg:#edf4fc;}
+:is(.dark,[data-workbench-theme=dark]) :is(#erp-match-panel,.erp-runtime-banner,.erp-match-floating) {--erp-ok:#9ee4be;--erp-ok-bg:#19392c;--erp-warn:#f6d392;--erp-warn-bg:#333018;--erp-error:#ffb3ba;--erp-error-bg:#442629;--erp-info:#ededed;--erp-info-bg:#2a2a2a;}
 #erp-match-panel {display:flex;flex-direction:column;min-height:0;min-width:0;width:100%;color:var(--erp-ink);font-size:12px;}
 #erp-match-panel button,.erp-runtime-banner button {width:auto;white-space:nowrap;min-height:28px;}
 .erp-controls,.erp-footer {flex:none;padding:10px 18px;background:var(--erp-soft);}
@@ -61,7 +61,46 @@
 .erp-footer > div:first-child {flex:1;min-width:min(180px,100%);}
 #erp-match-message,#erp-match-hint {display:block;}
 #erp-match-hint {color:var(--erp-warn);}
+
+/* 提示条独立于滚动表格，背景色和前景色沿用本机浅深主题。 */
+#erp-match-panel .erp-empty:has(.erp-empty-title) {padding:48px 16px;}
+.erp-empty-title {display:block;margin-bottom:4px;color:var(--erp-ink);font-size:14px;font-weight:600;}
+.erp-empty-sub {display:block;margin-top:4px;color:var(--erp-muted);opacity:.8;}
+#erp-match-panel .erp-btn-danger {
+ color:var(--erp-error);background:var(--erp-error-bg);
+ border:1px solid color-mix(in srgb,var(--erp-error) 55%,var(--erp-line));
+}
+#erp-match-panel .erp-btn-danger:hover:not(:disabled) {opacity:.88;}
+#erp-match-panel .erp-btn-danger:disabled {opacity:.45;cursor:not-allowed;}
+#erp-match-cancel-confirm:not([hidden]),#erp-match-notice:not([hidden]) {
+ display:flex;align-items:center;justify-content:space-between;flex:none;gap:8px;
+ padding:8px 16px;border-bottom:1px solid var(--erp-line);
+}
+#erp-match-cancel-confirm:not([hidden]) {flex-wrap:wrap;padding-block:10px;background:var(--erp-error-bg);color:var(--erp-error);}
+#erp-match-cancel-confirm > :first-child {flex:1 1 340px;}
+#erp-match-cancel-confirm > div:last-child {display:flex;align-items:center;gap:8px;}
+#erp-match-notice {position:relative;background:var(--erp-soft);color:var(--erp-muted);}
+#erp-match-notice[data-kind=done],html body .erp-match-floating.is-done-toast {background:var(--erp-ok-bg);color:var(--erp-ok);}
+#erp-match-notice small {color:inherit;white-space:nowrap;opacity:.7;}
+html body .erp-match-floating.is-done-toast {gap:12px;border-color:var(--erp-ok);border-radius:4px;max-width:calc(100vw - 44px);}
+#erp-match-notice,.erp-match-floating.is-done-toast {
+ box-sizing:border-box;max-height:120px;overflow:hidden;
+ transition:opacity .35s ease,max-height .35s ease,padding-block .35s ease,border-width .35s ease;
+}
+#erp-match-notice.is-closing:not([hidden]),.erp-match-floating.is-done-toast.is-closing {
+ opacity:0;max-height:0;padding-block:0;border-block-width:0;pointer-events:none;
+}
+.erp-notice-bar {
+ position:absolute;inset:auto 0 0;height:2px;background:currentColor;opacity:.4;
+ transform-origin:left center;animation:erp-notice-shrink 4s linear forwards;
+}
+@keyframes erp-notice-shrink {from {transform:scaleX(1);} to {transform:scaleX(0);}}
 @layer endfield-theme {
+ /* 主题为通用按钮指定了重要样式；危险操作在同一层单独保留描边与告警色。 */
+ html[data-workbench-design] #erp-match-panel button.erp-btn-danger {
+  color:var(--erp-error)!important;background:var(--erp-error-bg)!important;
+  border:1px solid color-mix(in srgb,var(--erp-error) 55%,var(--erp-line))!important;clip-path:none!important;
+ }
  html[data-workbench-design] #erp-match-panel thead th {background:#292927!important;color:#f6f6f2!important;}
  html[data-workbench-design] #erp-match-panel .erp-account button {border:none!important;min-height:22px;height:auto;padding:0 2px!important;background:transparent!important;color:inherit!important;text-decoration:underline;clip-path:none!important;}
  html[data-workbench-design] #erp-filters button {min-height:24px;height:auto;border-radius:99px!important;background:var(--erp-soft)!important;border:1px solid var(--erp-line)!important;color:var(--erp-ink)!important;clip-path:none!important;}
