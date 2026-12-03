@@ -105,11 +105,13 @@ test('预加载后另一窗口产生的草稿和旧版价格草稿都阻止来�
  assert.deepEqual([...await reader.acceptObservedDependencies(observed)],[]);
  assert.equal(reader.stage(view).dependencies.costs['212618'],'1');
  await assert.rejects(reader.configurationChanges(replacement,{sourceSync:true}),{code:'UNSAVED_DRAFT'});
+ await assert.rejects(reader.checkLinkDrafts(['c']),{code:'UNSAVED_DRAFT'});
  assert.deepEqual(writer.stage(other),saved);
  other.name='已保存';writer.stage(other);
  const prices=[{id:'c',expected_version:'1',fields:{price:160}}];writer.priceDraft(prices);
  assert.deepEqual([...await reader.acceptObservedDependencies(observed)],[]);
  await assert.rejects(reader.configurationChanges(replacement,{sourceSync:true}),{code:'UNSAVED_DRAFT'});
+ await assert.rejects(reader.checkLinkDrafts(['c']),{code:'UNSAVED_DRAFT'});
  assert.deepEqual(writer.priceDraft(),prices);
  writer.priceDraft([]);
  assert.deepEqual([...await reader.acceptObservedDependencies(observed)],['c']);
@@ -128,6 +130,7 @@ test('刷新等待时产生的草稿及已发送但尚未回执的保存保留�
  try{
   const pending=workspace.stage(view);
   assert.equal(pending.pending.body.dependencies.costs['212618'],'1');
+  await assert.rejects(workspace.checkLinkDrafts(['c']),{code:'SAVE_STATUS_UNKNOWN'});
   assert.deepEqual([...await workspace.acceptObservedDependencies(observed)],[]);
   assert.deepEqual(workspace.stage(view),pending);
   await assert.rejects(workspace.configurationChanges([{id:'c',action:'replace',document:view}],{sourceSync:true}),{code:'UNSAVED_DRAFT'});

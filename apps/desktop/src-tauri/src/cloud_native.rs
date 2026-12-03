@@ -271,7 +271,7 @@ fn nas_route(base: &reqwest::Url, method: &str, route: &str) -> Option<(reqwest:
     let valid = matches!((method, parts.as_slice()),
         ("GET", ["me"]) |
         ("GET", ["operations", "workspace-index" | "workspace-catalog" | "workspace-source-refs" | "workspace-export-snapshot"]) |
-        ("POST", ["operations", "workspace", "configurations" | "import-preview" | "costs" | "settings" | "quotations" | "source-usage"]) |
+        ("POST", ["operations", "workspace", "configurations" | "link-zone" | "import-preview" | "costs" | "settings" | "quotations" | "source-usage"]) |
         ("GET", ["operations", "workspace", "activity"]) |
         ("POST", ["operations", "workspace", "activity", "purge"]) |
         ("GET", ["operations", "workspace", "costs", "sync-preview"]) |
@@ -309,6 +309,9 @@ fn nas_native_routes_only_allow_configured_https_business_methods() {
     assert_eq!(route.1.origin(), base.origin());
     assert!(nas_route(&base, "GET", "/api/v1/operations/workspace/costs/sync-preview?shop_id=intel").is_some());
     assert!(nas_route(&base, "POST", "/api/v1/operations/workspace/costs/sync-preview").is_none());
+    // 只有整链写入口允许通过原生桥。
+    assert!(nas_route(&base, "POST", "/api/v1/operations/workspace/link-zone?shop_id=intel").is_some());
+    assert!(nas_route(&base, "GET", "/api/v1/operations/workspace/link-zone").is_none());
     assert!(nas_route(&base, "POST", "/api/v1/operations/workspace/activity/purge?shop_id=jonsbo").is_some());
     assert!(nas_route(&base, "GET", "/api/v1/operations/workspace/activity/purge").is_none());
     assert!(nas_route(&base, "PUT", "/api/v1/sales/configurations/id").is_none());

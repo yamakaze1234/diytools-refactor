@@ -4,6 +4,8 @@ import {Fault,requireValue} from './config.mjs';
 import {Store,authorize} from './store.mjs';
 import {CatalogStore} from './catalog-store.mjs';
 import {listSharedSources} from './shared-sources.mjs';
+import {applyLinkZone,assertSkuAvailable,currentProductDraft,guardFrozenConfigurationIds,guardFrozenArchives,legacyLinkZone,lockProduct} from './link-zone.mjs';
+import {readSalesReview,salesFreezeInstalled} from './lan-sales-snapshot.mjs';
 import {liveScopes,shopLock} from './shop-scope.mjs';
 import {lockGalleryAsset,sharedGalleryRows} from './shared-gallery.mjs';
 import {runNasProfit} from './profit-store.mjs';
@@ -247,10 +249,13 @@ export class LiveStore extends Store{
     installment:[...terms][0],pricingRule:target.fields.pricingRule??null,name:'配置'+(targets.length-countOffset+i+1),
     workspaceOrder:max+i+1,updatedAt:null};
    for(const k of ['sampleNote','emptyLinkDraft','deletedAt','deletionSessionId','isTemplate','templateId','productTheme'])delete document[k];
+   // 模板的原分区不属于目标商品，新增成员须继承目标链接区域。
+   if(target.fields.productDraft===true)document.productDraft=true;else delete document.productDraft;
    if(['light','dark'].includes(target.design.productTheme))document.productTheme=target.design.productTheme;
    validateDocument(document,{id:ids[i],shop});
    return document;
   });
+  await guardFrozenConfigurationIds(db,shop,product,ids);
   if(body.name_format)applyNameFormatPlan(nameFormatPlan(documents,{format:body.name_format,replaceManual:body.replace_manual_names??false,shopId:shop}),documents);
   const allParts=documents.flatMap(withAddonCosts),addons=documents.flatMap(c=>c.addons);
   const deps=await dependencies(db,shop,allParts,{lock:true,addons,overrides:this.workspaceWritable});
@@ -276,7 +281,7 @@ export class LiveStore extends Store{
    // 同一店的配置和目录写入共用一个短事务门，各店锁号独立。
    if(write==='shared'){
     for(const scope of Object.values(liveScopes))await connection.query('SELECT pg_advisory_xact_lock(814518,$1::integer)',[scope.writeLock]);
-   }else if(write===true&&this.workspaceWritable)await connection.query('SELECT pg_advisory_xact_lock(814518,$1::integer)',[liveScopes[this.shopId].writeLock]);
+   }else if(write===true)await connection.query('SELECT pg_advisory_xact_lock(814518,$1::integer)',[liveScopes[this.shopId].writeLock]);
    const result=await use(connection);
    await connection.query('COMMIT');return result;
   }catch(error){
@@ -450,6 +455,8 @@ export class LiveStore extends Store{
     FROM intel_live.sources WHERE (owner_shop=$1 OR owner_shop='shared' OR shared) AND attrs->>'deletedAt' IS NULL ORDER BY source_id`,[shop])).rows.map(r=>r.document);
    const costs=await effectiveCosts(db,shop,null,this.workspaceWritable),costSource=costs.map(row=>row.document);
    const [shopOverride]=this.workspaceWritable?(await db.query('SELECT settings,version::text FROM intel_live.intel_settings_overrides WHERE shop_id=$1',[shop])).rows:[];
+   // 摘要与展示的目录在同一只读事务中取得，组长移回时据此核对来源与组合包。
+   const review=this.workspaceWritable&&await salesFreezeInstalled(db)?await readSalesReview(db,shop):{};
    // 原主编辑器选图仍保存登记的 /uploads 引用，实际内容由摘要路由单独读取。
    const galleryRows=this.sharedGallery?await sharedGalleryRows(db,shop):(await db.query(`SELECT g.attrs||jsonb_build_object('id',g.gallery_id,'brand',g.brand,'model',g.model,
     'color',g.color,'edition',g.edition,'url',g.legacy_uri) AS document FROM intel_live.gallery g
@@ -457,13 +464,16 @@ export class LiveStore extends Store{
     AND g.attrs->>'deletedAt' IS NULL ORDER BY g.gallery_id`,[shop])).rows;
    const caseGallery=galleryRows.map(row=>row.document);
    return {dataVersion:3,shops:[entry.profile],shopSettings:{[shop]:shopOverride?.settings??entry.settings},sourceCatalog,costSource,caseGallery,templates:[],logs:[],
-    ...(this.workspaceWritable?{costVersions:Object.fromEntries(costs.map(row=>[row.goodsid,row.version])),settingsVersion:shopOverride?.version??null,addonPacksSupported:true}:{})};
+    ...(this.workspaceWritable?{costVersions:Object.fromEntries(costs.map(row=>[row.goodsid,row.version])),settingsVersion:shopOverride?.version??null,...review,addonPacksSupported:true}:{})};
   });
  }
  async configurationChange(db,shop,id,action,body,op,member){
-   // 先锁定单配置，即使新建记录尚不存在也能校验同一标识的并发请求。
+   // 所有业务写入已取得店铺锁，先锁链接再锁成员，归档和成员新增不能与切区交错。
+   const {rows:[existing]}=await db.query('SELECT product_id FROM intel_live.configurations WHERE shop_id=$1 AND configuration_id=$2',[shop,id]);
+   const product=existing?.product_id??body.document?.productId;
+   if(product)await lockProduct(db,shop,product);
    await shopLock(db,shop,814518,id);
-   const {rows:[old]}=await db.query('SELECT version::text,archived_at,spu,sku FROM intel_live.configurations WHERE shop_id=$1 AND configuration_id=$2 FOR UPDATE',[shop,id]);
+   const {rows:[old]}=await db.query("SELECT version::text,archived_at,spu,sku,fields->'productDraft' AS draft FROM intel_live.configurations WHERE shop_id=$1 AND configuration_id=$2 FOR UPDATE",[shop,id]);
    if(action==='create'){
     if(old)throw new Fault('CONFIGURATION_EXISTS',409);
    }else{
@@ -473,11 +483,16 @@ export class LiveStore extends Store{
    }
    let next;
    if(action==='create'||action==='replace'){
-    const document=body.document;
-    if(document.skuId&&(!old||old.sku!==document.skuId||old.spu!==document.spu)){
-     const duplicate=await db.query('SELECT 1 FROM intel_live.configurations WHERE shop_id=$1 AND spu=$2 AND sku=$3 AND configuration_id<>$4 AND archived_at IS NULL LIMIT 1',[shop,document.spu,document.skuId,id]);
-     if(duplicate.rows.length)throw new Fault('SKU_ALREADY_USED',409);
+    const document={...body.document};
+    if(old&&(document.productId!==product||(document.productDraft===true)!==(old.draft===true)))
+     throw new Fault('LINK_ZONE_REQUIRED',409,{configuration_id:id});
+    if(!old){
+     await guardFrozenConfigurationIds(db,shop,product,[id]);
+     const draft=await currentProductDraft(db,shop,product);
+     if(draft!==undefined&&draft!==(document.productDraft===true))document.productDraft=draft;
     }
+    if(!old||old.sku!==document.skuId||old.spu!==document.spu)
+     await assertSkuAvailable(db,shop,product,id,document.spu,document.skuId);
     if(old&&(old.spu!==document.spu||old.sku!==document.skuId)){
      // 旧库继续执行原报价保护。先探测函数，避免在事务中用不存在的函数触发回滚。
      const {rows:[feature]}=await db.query("SELECT to_regprocedure('workbench_sources.invalidate_quotation_identity(text,text,text,text,bigint,text,text)') IS NOT NULL AS installed");
@@ -514,7 +529,15 @@ export class LiveStore extends Store{
     await validateAssets(db,shop,body.design,this.sharedGallery);
     next=(await db.query('UPDATE intel_live.configurations SET design=$3,version=version+1 WHERE configuration_id=$1 AND shop_id=$2 RETURNING version::text',[id,shop,JSON.stringify(body.design)])).rows[0].version;
    }else{
-    next=(await db.query('UPDATE intel_live.configurations SET archived_at=CASE WHEN $3::boolean THEN now() ELSE NULL END,version=version+1 WHERE configuration_id=$1 AND shop_id=$2 RETURNING version::text',[id,shop,action==='archive'])).rows[0].version;
+    let restoredDraft=null;
+    if(action==='restore'){
+     // 已删整链从回收站恢复时先回草稿；同一链接的后续恢复继承第一套的分区。
+     restoredDraft=await currentProductDraft(db,shop,product)??true;
+     await assertSkuAvailable(db,shop,product,id,old.spu,old.sku);
+    }
+    next=(await db.query(`UPDATE intel_live.configurations SET archived_at=CASE WHEN $3::boolean THEN now() ELSE NULL END,
+     fields=CASE WHEN $4::boolean IS NULL THEN fields ELSE fields||jsonb_build_object('productDraft',$4::boolean) END,
+     version=version+1 WHERE configuration_id=$1 AND shop_id=$2 RETURNING version::text`,[id,shop,action==='archive',restoredDraft])).rows[0].version;
     if(action==='archive')await db.query('SELECT intel_live.withdraw_publication($1)',[id]);
    }
    const result={configuration_id:id,shop_id:shop,operation_id:op,version:next,archived:action==='archive',...(action==='purge'?{purged:true}:{})};
@@ -545,6 +568,7 @@ export class LiveStore extends Store{
     if(await this.workspaceReceiptRow(db,[member.workspaceId,member.uid,op]))throw new Fault('OPERATION_REUSED',409);
    }
    const {result,previousVersion}=await this.configurationChange(db,shop,id,action,item,op,member);
+   if(action==='archive')await guardFrozenArchives(db,shop,[id]);
    await db.query('INSERT INTO intel_live.save_receipts(workspace_id,actor_uid,operation_id,shop_id,configuration_id,request_sha256,result) VALUES($1,$2,$3,$4,$5,$6,$7)',[member.workspaceId,member.uid,op,shop,id,hash,JSON.stringify(result)]);
    await db.query('INSERT INTO intel_live.audit_events(workspace_id,actor_uid,operation_id,shop_id,configuration_id,action,previous_version,next_version,request_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[member.workspaceId,member.uid,op,shop,id,action,previousVersion,result.version,requestId]);
    return result;
@@ -595,6 +619,17 @@ export class LiveStore extends Store{
   if(changedCosts)this.notifyCostCommitted();
   return reply;
  }
+ async linkZone(member,shop,body,requestId){
+  failure(plain(body)&&Object.keys(body).every(k=>['operation_id','product_id','action','members','settingsVersion','sourceDigest'].includes(k))&&
+   identity(body.product_id)&&['freeze','thaw','delete'].includes(body.action),'link-zone');
+  const {members}=body;
+  failure(Array.isArray(members)&&members.length>0&&members.length<=5000&&members.every(m=>
+   plain(m)&&Object.keys(m).every(k=>['id','expected_version','workspaceOrder'].includes(k))&&identity(m.id)&&version(m.expected_version)&&
+   (!own(m,'workspaceOrder')||(body.action!=='delete'&&Number.isFinite(m.workspaceOrder)&&Math.abs(m.workspaceOrder)<=Number.MAX_SAFE_INTEGER)))&&
+   new Set(members.map(m=>m.id)).size===members.length,'members');
+  failure((body.settingsVersion===null||version(body.settingsVersion))&&typeof body.sourceDigest==='string'&&/^[0-9a-f]{32}$/.test(body.sourceDigest),'salesReview');
+  return this.workspaceOperation(member,shop,'configurations',body,requestId,(db,op)=>applyLinkZone(db,shop,body,op));
+ }
  async workspaceBatch(member,shop,body,requestId){
   failure(plain(body)&&Object.keys(body).every(k=>['operation_id','changes','group'].includes(k))&&Array.isArray(body.changes)&&
    body.changes.length>0&&body.changes.length<=100,'changes');
@@ -615,12 +650,17 @@ export class LiveStore extends Store{
   if(numbered.length)failure(group&&numbered.every(item=>item.action!=='create'||item.doc.document.productId===group.product_id),'group');
   return this.workspaceOperation(member,shop,'configurations',body,requestId,async(db,op)=>{
    if(group){
-    const {rows}=await db.query(`SELECT configuration_id,spu,name,workspace_order AS "workspaceOrder",design->'modules' AS modules,COALESCE(fields->'installment','0'::jsonb) AS installment
+    await lockProduct(db,shop,group.product_id);
+    const {rows}=await db.query(`SELECT configuration_id,spu,name,fields->'productDraft' AS draft,workspace_order AS "workspaceOrder",design->'modules' AS modules,COALESCE(fields->'installment','0'::jsonb) AS installment
      FROM intel_live.configurations WHERE shop_id=$1 AND product_id=$2 AND archived_at IS NULL ORDER BY configuration_id`+(numbered.length?' FOR UPDATE':''),[shop,group.product_id]);
     if(JSON.stringify(rows.map(r=>r.configuration_id).sort())!==JSON.stringify([...group.configuration_ids].sort()))
      throw new Fault('PRODUCT_MEMBERS_CHANGED',409);
     if(items.some(row=>row.action==='create'&&row.doc.document.skuId&&rows.some(target=>target.spu&&target.spu!==row.doc.document.spu)))
      throw new Fault('PRODUCT_MEMBERS_CHANGED',409);
+    const zones=new Map(rows.map(row=>[row.configuration_id,row.draft===true]));
+    if(items.some(item=>item.action==='replace'&&zones.has(item.id)&&zones.get(item.id)!==(item.doc.document.productDraft===true))){
+     return legacyLinkZone(db,shop,group,items,op);
+    }
     const appends=numbered.filter(item=>item.append);
     if(appends.length){
      // 事务内用锁住的最新副本重算最大号、插入位置与整链分期，拒绝同成员并发修改后的旧计划。
@@ -663,6 +703,7 @@ export class LiveStore extends Store{
     const names=new Map(rows.map(row=>[row.configuration_id,row.name]));
     for(const item of introduced){const n=configurationNumber(names.get(item.id));if(n!==null&&counts.get(n)>1)throw new Fault('VERSION_CONFLICT',409,{configuration_id:item.id});}
    }
+   await guardFrozenArchives(db,shop,archival.filter(item=>item.action==='archive').map(item=>item.id));
    const reordered=[];
    for(const productId of [...products].sort()){
     for(const row of await renumberProduct(db,shop,productId)){

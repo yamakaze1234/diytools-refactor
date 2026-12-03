@@ -196,7 +196,7 @@ test('白名单放行现有桌面读写、回执、店铺和分页参数', async
     ['GET', ops + '/configurations/%E9%85%8D%E7%BD%AE'], ['GET', ops + '/catalog/receipts/task'],
     ['GET', ops + '/sources/one'], ['GET', ops + '/costs/100001'], ['GET', ops + '/save-receipts/op'],
     ['GET', ops + '/workspace/costs/sync-preview'], ['GET', ops + '/workspace/activity?page=0&page_size=30'],
-    ['GET', ops + '/workspace/receipts/op'], ['POST', ops + '/workspace/configurations'],
+    ['GET', ops + '/workspace/receipts/op'], ['POST', ops + '/workspace/configurations'], ['POST', ops + '/workspace/link-zone'],
     ['POST', ops + '/workspace/settings'], ['POST', ops + '/workspace/costs'],
     ['POST', ops + '/workspace/source-usage'], ['POST', ops + '/workspace/profit/status'],
     ['POST', ops + '/workspace/price-history/detail'], ['POST', ops + '/configurations'],

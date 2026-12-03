@@ -384,6 +384,16 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  async function sourceSyncDraftIds(){
   return new Set([...await lookup.draftsFresh(),...priceDraft()].map(row=>row.id));
  }
+ // 整链切换涵盖未打开的配置、跨窗口落盘草稿以及价格页的独立草稿。
+ async function checkLinkDrafts(ids){
+  ready();
+  const drafts=await sourceSyncDraftIds();
+  for(const id of ids){
+   const ctrl=controllers.get(id),row=ctrl?.read();
+   if(ctrl?.isWorking()||row?.pending)throw new NasApiError('SAVE_STATUS_UNKNOWN',409,{configuration_id:id});
+   if(drafts.has(id)||row&&!equal(row.document,row.base))throw new NasApiError('UNSAVED_DRAFT',409,{configuration_id:id});
+  }
+ }
  async function acceptObservedDependencies(versions,stageFailures){
   ready();
   // 一次校验本店的目录快照，再按每套配置实际引用的货号和来源接续版本。
@@ -529,8 +539,8 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   acceptObservedDependencies,
   agentAccess,agentIndexes,agentActor:()=>closed||!member?null:[member.workspace_id,member.uid],
   shop:()=>shopId,shops:()=>[...availableShops],serverVersion,serverDataTime,isCommitting:()=>client.isCommitting?.()===true,serverDisplayScope:()=>JSON.stringify([endpoint,identity]),
-  editorAddons,configurationVersion:id=>controllers.get(id)?.read()?.version,
-  configurationChanges,archived,canMergePriceDraft,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),
+  editorAddons,configurationVersion:id=>controllers.get(id)?.baseVersion(),
+  configurationChanges,checkLinkDrafts,archived,canMergePriceDraft,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),
   async readErp(kind,goodsIds=[],connection,targetShop=shopId,requireSyncSnapshot=false){
    return call(async()=>{
     // Agent 可针对另一家已授权店铺建源，原生桥按实际目标店与当前账号再验权。
@@ -578,6 +588,10 @@ export const nasErrorText=(error,configs=[])=>{
   const names=configs.filter(c=>ids.has(c.id)).map(c=>c.name||c.shortName).filter(Boolean);
   return '存在未保存的本地草稿，请先保存到服务端后再执行批量修改。'+(names.length?'涉及配置：'+[...new Set(names)].slice(0,8).join('、')+(names.length>8?' 等':'')+'。':'');
  }
+ if(error?.code==='SALES_PROJECTION_INVALID'){
+  const id=error.details?.configuration_id,config=configs.find(row=>row.id===id);
+  return '销售配置校验未通过，请复核'+(id?'「'+(config?.name||id)+'」':'整条链接')+'后重试。';
+ }
  const field=error?.details?.field;
  if(error?.code==='VALIDATION_FAILED'&&typeof field==='string'&&/^[A-Za-z][A-Za-z0-9._/]{0,119}$/.test(field))
   return '配置内容未通过校验（'+field+'）。';
@@ -616,6 +630,11 @@ export const nasErrorText=(error,configs=[])=>{
  UNSAVED_DRAFT:'操作范围含未保存的配置草稿。请先保存或放弃这些草稿。',
  CONFIG_DETAIL_REQUIRED:'配置详情尚未载入，请重新打开操作并预览。',
  ARCHIVE_SAVE_PENDING:'所选配置有未确认的保存请求，请先查询保存结果，再移入回收站。',
+ SALES_PROJECTION_EMPTY:'移回后将没有可供销售的配置。请核对 SPU 和有效配置；如需整条下架，请使用“删除链接”。',
+ NAS_SALES_FREEZE_NOT_INSTALLED:'服务器尚未完成销售冻结快照迁移，请更新 NAS 后重试。',
+ LINK_ZONE_UNAVAILABLE:'当前 NAS 尚未支持销售冻结快照，请更新服务并刷新工作台后再移动链接。',
+ LINK_ZONE_REQUIRED:'链接区域需要通过整条链接的移动菜单修改，请刷新后重新操作。',
+ LINK_DELETE_REQUIRED:'这条链接仍保留销售快照。要撤下整条链接，请使用链接菜单中的“删除链接”。',
  PRODUCT_MEMBERS_CHANGED:'商品链接的配置范围已变化，请刷新后重新核对。',
  WORKSPACE_PLAN_PENDING:'先处理上一项 NAS 批量操作，再建立新计划。',
  PLAN_ITEM_TOO_LARGE:'存在单项数据超过 1 MiB 的安全提交上限，请缩小该项后重试。',

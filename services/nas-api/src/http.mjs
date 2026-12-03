@@ -160,7 +160,7 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
     requireValue([...url.searchParams.keys()].every(key=>key==='shop_id'));
     return send(200,{ok:true,data:await store.workspaceSourceReferences(shop)});
    }
-   const workspaceRoute=live&&!sales&&/^\/api\/v1\/operations\/workspace\/(configurations|receipts|import-preview|costs|settings|quotations|activity|profit|source-usage|price-history)(?:\/([^/]+))?$/.exec(url.pathname);
+   const workspaceRoute=live&&!sales&&/^\/api\/v1\/operations\/workspace\/(configurations|link-zone|receipts|import-preview|costs|settings|quotations|activity|profit|source-usage|price-history)(?:\/([^/]+))?$/.exec(url.pathname);
    if(workspaceRoute){
     const [,kind,id]=workspaceRoute;
     requireValue(activityPage||[...url.searchParams.keys()].every(key=>key==='shop_id'));
@@ -203,6 +203,7 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
     if(kind==='quotations'&&method==='GET'&&id)
      return send(200,{ok:true,data:await store.workspaceQuotations(shop,identifier(id))});
     requireValue(method==='POST'&&!id,'METHOD_NOT_ALLOWED',405);
+    if(kind==='link-zone')return send(200,{ok:true,data:await store.linkZone(member,shop,await jsonBody(req),requestId)});
     if(kind==='source-usage')return send(200,{ok:true,data:await store.workspaceSourceUsage(shop,await jsonBody(req))});
     if(kind==='import-preview')return send(200,{ok:true,data:await store.workspaceImportPreview(await jsonBody(req))});
     if(kind!=='configurations')return send(200,{ok:true,data:await store.workspaceMaintain(member,shop,kind,await jsonBody(req),requestId)});

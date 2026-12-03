@@ -11,7 +11,7 @@ import {createNasMainWorkspace,nasMainMode,nasErrorText,nasTimeStamp,projectNasE
 import {createNasUpdateHint,watchNasUpdates} from './nas-update-hint.js';
 import {applyNasRenumber} from './nas-renumber-receipt.js';
 import {nasConfigConflictHtml} from './nas-conflict-view.js';
-import {buildNasOperationPlan,acknowledgeNasPriceDraft} from './nas-operation-plan.js';
+import {buildNasOperationPlan,buildNasLinkPlan,acknowledgeNasPriceDraft} from './nas-operation-plan.js';
 import {prepareLegacyNasImport} from './nas-legacy-import.js';
 import {createSharedSourcePreview} from './nas-shared-source-preview.js';
 import {withCurrentSharedSource} from './shared-source-fields.js';
@@ -1448,22 +1448,24 @@ function renderList(){closeLinkCardMenu();const listMenu=document.querySelector(
   onManage:action=>{if(hostTemplateView?.draft)void manageHostTemplate(hostTemplateView,action);},esc
  });
  paintZones();
+ // 将这一屏实际看到的来源、组合包和配置版本绑定到菜单及拖拽，提交时不取最新版本。
+ const review=nasMain?captureLinkReview(allGroups):null;
  bindLinkCardMenus($('#config-list'),{
   groups:()=>productGroups(available()),esc,
   onEdit:group=>openProduct(true,group),
   onDraft:async(group,flag)=>{
    const shopId=activeShopId,ids=group.configs.map(c=>c.id),label=flag?'移到草稿区':'移回链接区';fullActionBusy++;
    try{
-    if(nasMain)return await updateNasProduct(group,{productDraft:flag},label);
+    if(nasMain)return await submitLinkZone(group,flag?'freeze':'thaw',review,label);
     for(const id of ids)await loadDetail(id);
     const rows=state.configs.filter(c=>ids.includes(c.id)&&!c.deletedAt&&c.shopId===shopId&&c.productId===group.id);
     if(activeShopId!==shopId||rows.length!==ids.length)throw Error('链接范围已变化，请重试');
     checkpointConfig(ids);rows.forEach(c=>{if(flag)c.productDraft=true;else delete c.productDraft;});
     changed(label,ids,false,null,true);renderList();toast(group.name+' 已'+label);
-   }catch(error){toast(error.message);}finally{fullActionBusy--;}
+   }catch(error){toast(nasMain?nasErrorText(error,listConfigs()):error.message);}finally{fullActionBusy--;}
   },
   onDuplicate:group=>duplicateLinkToDraft(group),
-  onDelete:async group=>{try{if(nasMain)return archiveNasConfigs(group.configs.map(c=>c.id),group);await save();await removeConfigurations(available().filter(c=>c.productId===group.id).map(c=>c.id));await save();}catch(error){toast(error.message);}},
+  onDelete:async group=>{try{if(nasMain)return archiveNasConfigs(group.configs.map(c=>c.id),group,{linkReview:review});await save();await removeConfigurations(available().filter(c=>c.productId===group.id).map(c=>c.id));await save();}catch(error){toast(error.message);}},
   onColor:async(group,color)=>{
    const shopId=activeShopId,ids=group.configs.map(c=>c.id);fullActionBusy++;
    try{
@@ -1504,7 +1506,7 @@ function renderList(){closeLinkCardMenu();const listMenu=document.querySelector(
   const first=productGroups(available()).find(g=>g.id===id)?.configs[0];
   if(first&&current()?.productId!==id)Promise.resolve(activate(first.id)).finally(()=>{list.scrollTop=keep;});else{renderList();list.scrollTop=keep;}
  });
- bindLinkDrag($('#config-list'),(fromId,target)=>moveLinkTo(fromId,target));
+ bindLinkDrag($('#config-list'),(fromId,target)=>moveLinkTo(fromId,target,review));
  // 只有链接能拖动排序；链接里的配置不能拖（配置顺序和编号只随复制、插入、删除按位置变化）。
  $$('.config-item[data-id]').forEach(el=>{el.querySelector('input').onclick=e=>{e.stopPropagation();el.querySelector('input').checked?selected.add(el.dataset.id):selected.delete(el.dataset.id);renderList();};const locate=async()=>{await activate(el.dataset.id);if(current()?.id===el.dataset.id)continuousWorkbench?.locate(el.dataset.id);};el.onclick=locate;el.onkeydown=e=>{if(e.target===el&&e.key==='Enter')locate();};});
  syncScrollHighlight(current());
@@ -2777,6 +2779,10 @@ async function readNasIndex(){
  const index=await lazyWorkspace.refresh();
  state.revision=index.revision;state.updatedAt=index.updatedAt;
  if(nasWorkspace.canPlan()){
+  // 新协议的复核摘要与本次展示的来源、组合包取自同一份目录响应。
+  if(Object.hasOwn(index.metadata,'sourceDigest')){
+   state.sourceCatalog=index.metadata.sourceCatalog;catalog=sourceCatalog(state.sourceCatalog);nasCatalogRows.delete('sources');
+  }
   state.costSource=index.metadata.costSource;
   state.shopSettings={...state.shopSettings,[activeShopId]:index.metadata.shopSettings[activeShopId]};
  }
@@ -2932,25 +2938,42 @@ async function acceptNasPlan(plan,{selectId=null}={}){
  }
  if(removed.length)requestAnimationFrame(()=>{$('#config-list').scrollTop=listScroll;const sheet=$('.ov-sheet-scroll');if(sheet){sheet.scrollTop=sheetScroll;sheet.scrollLeft=sheetLeft;}if(selectId)continuousWorkbench?.locate(selectId);});
 }
-async function runNasQueue(action,{selectId=null}={}){
+async function runNasQueue(action,{selectId=null,prepare=null}={}){
  if(nasBusy)throw Error('请等待正在进行的 NAS 操作。');
  nasBusy=true;const workspace=$('.workspace'),wasInert=workspace.inert;workspace.inert=true;syncNasControls();
- const queue=nasWorkspace.queue();
+ const queue=nasWorkspace.queue();let attempted=null;
  try{
-  const plan=action==='receipt'?await queue.receipt():action==='retry'?await queue.retry():await queue.submit(plan=>{
+  // 整链操作在禁止编辑后核对未提交草稿，并在首次请求前写入本地回执队列。
+  if(prepare)attempted=await prepare(queue);else attempted=await queue.read();
+  if(!attempted)throw Object.assign(Error(),{code:'NO_CHANGES'});
+  const plan=action==='receipt'?await queue.receipt(attempted.id):action==='retry'?await queue.retry(attempted.id):await queue.submit(plan=>{
    $('#save-status').textContent=`批量已确认 ${nasApplied(plan).length} / ${plan.total} 项`;
-  });
+  },attempted.id);
   await acceptNasPlan(plan,{selectId});
   if(plan.batches.every(batch=>batch.status==='done')){
-   await queue.clear();
+   await queue.clear(plan.id);
    plan.historyEntry=await registerNasPartUndo(plan);
+   if(plan.route==='link-zone'&&plan.batches[0].body.action==='delete'){
+    // 即时成功和超时后查回执使用同一撤销记录；整链找回由服务端放回草稿区。
+    const items=nasApplied(plan).map(row=>({id:row.configuration_id,version:row.version}));
+    history.push({historyScope:'nas-archive',linkDeletion:true,id:items[0].id,action:'restore',version:items[0].version,items});
+    redoHistory=[];syncHistoryButtons();
+   }
   }
   toast(`NAS 已确认 ${nasApplied(plan).length} / ${plan.total} 项`);
   return plan;
  }catch(error){
   const plan=await queue.read().catch(()=>null),applied=nasApplied(plan).length;
-  if(applied)await acceptNasPlan(plan).catch(()=>{});
-  if(applied)toast(`已确认 ${applied} / ${plan.total} 项；`+nasErrorText(error));
+  if(attempted?.route==='link-zone'&&attempted.id===plan?.id&&plan.batches.every(batch=>batch.status==='rejected')){
+   // 明确回滚允许用户刷新复核后重做；未知结果继续保留原操作号。
+   await queue.clear(attempted.id);
+   if(['DEPENDENCY_CONFLICT','VERSION_CONFLICT','PRODUCT_MEMBERS_CHANGED'].includes(error.code))
+    throw Error('链接配置、加购包或配件来源已变化，请刷新工作台并复核后再操作。');
+  }
+  if(applied&&attempted?.id===plan.id){
+   await acceptNasPlan(plan).catch(()=>{});
+   toast(`已确认 ${applied} / ${plan.total} 项；`+nasErrorText(error));
+  }
   throw error;
  }finally{nasBusy=false;workspace.inert=wasInert;syncNasControls();await refreshNasPlanButton();}
 }
@@ -3409,6 +3432,32 @@ async function createNasConfigs(configs,title,group=null,afterId=null,extra=[],n
  const changes=configs.map((config,i)=>({id:config.id,action,document:nasNewDocument(config,orders[i])}));
  return commitNasConfigs([...changes,...extra],{title,group,selectId:configs[0].id});
 }
+function captureLinkReview(groups){
+ const index=lazyWorkspace.index(),meta=index.metadata;
+ if(!Object.hasOwn(meta,'sourceDigest'))return null;
+ const summaries=new Map(index.summaries.map(row=>[row.id,row.nasVersion]));
+ const links=new Map(groups.map(group=>[group.id,new Map(group.configs.map(config=>
+  [config.id,nasWorkspace.configurationVersion(config.id)??summaries.get(config.id)]))]));
+ return {shop:activeShopId,links,sourceDigest:meta.sourceDigest,settingsVersion:meta.settingsVersion};
+}
+async function submitLinkZone(product,action,review,title,orders=null){
+ if(!review)throw Object.assign(Error(),{code:'LINK_ZONE_UNAVAILABLE'});
+ if(!nasWorkspace.canPlan())throw Error('当前 NAS 服务没有开放链接维护。');
+ const versions=review.links.get(product.id),ids=product.configs.map(row=>row.id);
+ if(review.shop!==activeShopId||versions?.size!==ids.length||ids.some(id=>!versions.has(id)))
+  throw Object.assign(Error(),{code:'PRODUCT_MEMBERS_CHANGED'});
+ const members=ids.map((id,i)=>({id,expected_version:versions.get(id),...(orders?{workspaceOrder:orders[i]}:{})}));
+ const plan=buildNasLinkPlan(product.id,action,members,review,title);
+ return runNasQueue('submit',{prepare:async queue=>{
+  if(await queue.read())throw Object.assign(Error(),{code:'WORKSPACE_PLAN_PENDING'});
+  await flushConfigDrafts();
+  await nasWorkspace.checkLinkDrafts(ids);
+  for(const id of ids)if(nasStageFailures.has(id))throw nasStageFailures.get(id);
+  if([...currentAddonDrafts().values()].some(row=>row.pack.productId===product.id))
+   throw Error('该链接有未保存的加购包草稿，请先保存或放弃后再操作。');
+  return queue.add(plan);
+ }});
+}
 async function updateNasProduct(product,fields,title){
  const ids=product.configs.map(c=>c.id);
  await loadNasScope(ids);
@@ -3435,7 +3484,7 @@ function appendBlankConfigs(id,target){
   const names=extra.map(c=>c.name+(String(c.skuId||'').trim()?'（有 SKU ID）':'')),listed=names.slice(0,12).join('、')+(names.length>12?` 等 ${names.length} 套`:'');
   const withSku=extra.filter(c=>String(c.skuId||'').trim()).length;
   const confirmText=`把本链接调成 ${target} 套配置：末尾 ${extra.length} 套移入回收站——\n${listed}\n\n`+
-   (nasMain?'这几套未保存的改动会丢弃，已发布给销售的会撤下。回收站保留 7 天，可按 Ctrl+Z 找回，但原已发布的找回后需重新发布。':'本机回收站保留 7 天，可按 Ctrl+Z 撤销。')+
+   (nasMain?(src.productDraft&&lazyWorkspace.index().metadata.sourceDigest?'这些配置移入回收站，已冻结的销售报价保留到链接移回，可按 Ctrl+Z 恢复草稿。':'这几套未保存的改动会丢弃，已发布给销售的会撤下。回收站保留 7 天，可按 Ctrl+Z 找回，但原已发布的找回后需重新发布。'):'本机回收站保留 7 天，可按 Ctrl+Z 撤销。')+
    (withSku?`\n其中 ${withSku} 套填了 SKU ID，可能已上架，请确认。`:'')+'\n\n继续？';
   if(nasMain)return archiveNasConfigs(extra.map(c=>c.id),product,{confirmText});
   return fullAction(removeConfigurationsFull)(extra.map(c=>c.id),{confirmText}).catch(()=>{});
@@ -3554,7 +3603,7 @@ async function duplicateLinkToDraft(group){
  })();}catch{}
 }
 // 拖动链接卡片：同区上下移动，或拖进另一区（草稿区 / 链接区）。
-async function moveLinkTo(fromId,{toId,after,zone}){
+async function moveLinkTo(fromId,{toId,after,zone},review){
  const draft=zone==='draft',list=$('#config-list'),keep=list.scrollTop;
  const groups=productGroups(ordinaryConfigs(available())),source=groups.find(g=>g.id===fromId);
  if(!source)return;
@@ -3566,7 +3615,8 @@ async function moveLinkTo(fromId,{toId,after,zone}){
   try{
    const values=linkOrderValues(groups,fromId,toId,after);
    if(!values&&!zoneChanged)return;
-   const fields=source.configs.map((c,i)=>({id:c.id,fields:{...(values?{workspaceOrder:values[i]}:{}),...(zoneChanged?{productDraft:draft}:{})}}));
+   if(zoneChanged)return await submitLinkZone(source,draft?'freeze':'thaw',review,label,values);
+   const fields=source.configs.map((c,i)=>({id:c.id,fields:{workspaceOrder:values[i]}}));
    await replaceNasFields(fields,label,nasGroup(source));
   }catch(error){toast(nasErrorText(error));}
   return;
@@ -3622,14 +3672,18 @@ async function duplicateNasConfig(id=current()?.id){
   await createNasNumbered(product,c.id,copy,{label:'复制配置',verb:'已复制为',copySuffix:true});
  }catch(error){toast(nasErrorText(error));}
 }
-async function archiveNasConfigs(ids,product=null,{selectAfterRemoval=false,confirmText=''}={}){
+async function archiveNasConfigs(ids,product=null,{selectAfterRemoval=false,confirmText='',linkReview=null}={}){
  const wanted=[...new Set(ids)].filter(id=>available().some(c=>c.id===id));
+ if(linkReview&&product)confirmText=`删除整条链接并撤下其销售配置？共 ${wanted.length} 套。回收站保留 7 天，整链恢复后进入草稿区。`;
+ if(!linkReview&&!confirmText&&lazyWorkspace?.index()?.metadata?.sourceDigest&&wanted.every(id=>available().some(c=>c.id===id&&c.productDraft)))
+  confirmText=`将 ${wanted.length} 套草稿配置移入 NAS 回收站？若链接已冻结销售快照，当前销售仍可使用旧配置，移回链接区后才生效。`;
  if(!wanted.length||!confirm(confirmText||`将 ${wanted.length} 套配置移入 NAS 回收站？所选配置的未保存改动将丢弃，已发布配置会撤下。回收站保留 7 天，恢复后不会自动发布给销售。`))return;
  try{
-  await loadNasScope(wanted);
+  if(!linkReview)await loadNasScope(wanted);
   // 行内删除根据明确点击的配置预先确定邻项，不依赖异步焦点是否已切换完成。
   const selectId=selectAfterRemoval?configAfterRemoval(available(),wanted[0],wanted):null;
-  const result=await commitNasConfigs(wanted.map(id=>({id,action:'archive'})),{title:'配置移入回收站',group:product?nasGroup(product):null,selectId});
+  const result=linkReview?await submitLinkZone(product,'delete',linkReview,'删除整条链接'):await commitNasConfigs(wanted.map(id=>({id,action:'archive'})),{title:'配置移入回收站',group:product?nasGroup(product):null,selectId});
+  if(linkReview){if(result)toast('整条链接已撤下，可按 Ctrl+Z 恢复到草稿区。');return;}
   // 11-29：多套一起移入回收站也记一条撤销，一次 Ctrl+Z 全部恢复。
   const items=result?wanted.map(id=>{const saved=nasApplied(result).find(row=>row.configuration_id===id);return saved?{id,version:saved.version}:null;}).filter(Boolean):[];
   // 恢复不会自动重新发布给销售：提示里说清楚，不让人以为 Ctrl+Z 能把上架状态一起找回。
@@ -4170,7 +4224,11 @@ async function runNasDraftSaves(rows,{retry=false,automatic=false,fromPricePage=
   nasBusy=false;workspace.inert=wasInert;syncNasControls();
  }
  if(!automatic)toast(nasSaveSummary);
- if(!fromPricePage&&results?.some(row=>row.status==='saved'))refreshPriceSaveMarkers();
+ if(results?.some(row=>row.status==='saved')){
+  // 同一窗口保存草稿后刷新链接卡片的已审版本，组长可直接移回刚保存的配置。
+  renderList();
+  if(!fromPricePage)refreshPriceSaveMarkers();
+ }
  if(results?.some(row=>row.status==='saved'||row.error?.code==='VERSION_CONFLICT'))void refreshNasDataTime();
  if(!automatic&&results?.some(row=>!['saved','unchanged'].includes(row.status)))showNasSaveResults(results);
  return results||[];
@@ -4576,6 +4634,13 @@ function bind(){
  $$('[data-editor-open]').forEach(button=>button.onclick=()=>{if(!current())return;button.closest('details').open=false;switchTab(button.dataset.editorOpen);});
  $$('[data-tab]').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));$('#search').oninput=()=>{renderList();};$('#link-category-filter').onchange=()=>{renderList();$('#config-list').scrollTop=0;};document.querySelector('.list-actions-menu').addEventListener('click',e=>{if(e.target.closest('button'))document.querySelector('.list-actions-menu').open=false;});document.addEventListener('pointerdown',e=>{const menu=document.querySelector('.list-actions-menu');if(!menu.contains(e.target))menu.open=false;});document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelector('.list-actions-menu').open=false;});{const box=$('#link-expand-on-open');if(box){box.checked=expandOnOpen();box.onchange=()=>{localStorage.setItem('diy-link-expand-on-open',box.checked?'1':'0');toast(box.checked?'点开链接时会同时展开配置':'点开链接时不再展开配置');};}}$('#collapse-all-links').onclick=()=>{productGroups(available()).forEach(g=>collapsedProducts.add(g.id));listPinnedProduct=null;renderList();$('#config-list').scrollTop=0;};$('#select-all').onchange=()=>{listedConfigs().forEach(c=>$('#select-all').checked?selected.add(c.id):selected.delete(c.id));renderList();};
  $('#save').onclick=nasMain?saveAllNasConfigurations:async()=>{try{await save();toast('本地配置已保存');}catch(e){toast(e.message);}};
+ // 删除当前整链后编辑区可能已隐藏，仍允许通过原快捷键恢复本次整链归档。
+ document.addEventListener('keydown',event=>{
+  if(!nasMain||nasBusy||event.defaultPrevented||event.isComposing||event.altKey||!(event.ctrlKey||event.metaKey)||
+   event.key.toLowerCase()!=='z'||event.shiftKey||!history.at(-1)?.linkDeletion||document.querySelector('dialog[open]')||
+   event.target.closest?.('input,textarea,select,[contenteditable="true"]'))return;
+  event.preventDefault();if(!event.repeat)$('#undo').click();
+ });
  syncHistoryButtons();$('#undo').onclick=()=>stepHistory(history,redoHistory,'撤销编辑');$('#redo').onclick=()=>stepHistory(redoHistory,history,'重做编辑');
  // 批量弹窗内复用工作区撤销键，输入控件仍保留自己的文本撤销。
  if(nasMain)$('#dialog').addEventListener('keydown',event=>{

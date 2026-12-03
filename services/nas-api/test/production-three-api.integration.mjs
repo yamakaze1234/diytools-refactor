@@ -31,6 +31,7 @@ test('正式三店 HTTP：固定身份、同名配置与回执、目录、报价
   const sharedGallerySql=await readFile(new URL('../sql/016-shared-case-gallery.sql',import.meta.url),'utf8');
   await db.exec(sharedGallerySql);
   await db.exec(sharedGallerySql);
+  await db.exec(await readFile(new URL('../sql/036-sales-link-freeze.sql',import.meta.url),'utf8'));
   let pending=Promise.resolve();
   // PGlite 是同一个本地连接，串行借用即可在每次查询和事务中按真实权限角色执行。
   const underRole=(shop,work)=>{

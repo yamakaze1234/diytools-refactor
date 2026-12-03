@@ -2,7 +2,7 @@
 import {NasApiError,receiptNotFound,receiptLookupError,originalVersionRejected,migrationNotInstalled} from './nas-api-client.js';
 import {applyNasRenumber} from './nas-renumber-receipt.js';
 const known=new Set(['INVALID_REQUEST','INVALID_CONTENT_TYPE','PAYLOAD_TOO_LARGE','VALIDATION_FAILED','PRODUCT_MEMBERS_CHANGED',
- 'DEPENDENCY_CONFLICT','INVALID_DEPENDENCY','VERSION_CONFLICT','QUOTATION_REVIEW_REQUIRED','CONFIGURATION_EXISTS',
+ 'LINK_ZONE_REQUIRED','LINK_DELETE_REQUIRED','SALES_PROJECTION_INVALID','SALES_PROJECTION_EMPTY','DEPENDENCY_CONFLICT','INVALID_DEPENDENCY','VERSION_CONFLICT','QUOTATION_REVIEW_REQUIRED','CONFIGURATION_EXISTS',
  'NOT_FOUND','INVALID_CONFIGURATION_STATE','OPERATION_REUSED','WRITES_DISABLED','FORBIDDEN','UNAUTHENTICATED','SKU_ALREADY_USED',
  'QUOTATION_NOT_AVAILABLE','QUOTATION_IDENTITY_MISMATCH','ERP_WORKER_OUTDATED']);
 const size=value=>new TextEncoder().encode(JSON.stringify(value)).length;
@@ -37,6 +37,16 @@ export function buildNasOperationPlan(kind,changes,{group=null,title='',uuid=()=
  if(group&&batches.length!==1)throw new NasApiError('GROUP_PLAN_TOO_LARGE');
  return {id,kind,title,batches,total:changes.length};
 }
+/** 整链切换只记录已复核版本和位置，用原操作号恢复，成员不按百条拆批。 */
+export function buildNasLinkPlan(productId,action,members,{sourceDigest,settingsVersion},title,uuid=()=>crypto.randomUUID()){
+ if(!members.length||new Set(members.map(row=>row.id)).size!==members.length||
+    members.some(row=>!row.id||typeof row.expected_version!=='string'||!/^[1-9]\d{0,18}$/.test(row.expected_version)))throw new NasApiError('PRODUCT_MEMBERS_CHANGED');
+ if(!/^[a-f0-9]{32}$/.test(sourceDigest)||settingsVersion!==null&&!/^[1-9]\d*$/.test(settingsVersion??''))
+  throw new NasApiError('LINK_ZONE_UNAVAILABLE');
+ const body={operation_id:uuid(),product_id:productId,action,members,settingsVersion,sourceDigest};
+ if(size(body)>maxBody)throw new NasApiError('GROUP_PLAN_TOO_LARGE');
+ return {id:uuid(),kind:'configurations',route:'link-zone',title,total:members.length,batches:[{status:'ready',body}]};
+}
 /** IndexedDB 保存大型批次正文，不让全店操作挤占配置草稿的本机存储。 */
 export function nasPlanStorage(driver=globalThis.indexedDB){
  let connected;
@@ -69,12 +79,13 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   finally{busy=false;}
  };
  const verify=(plan,batch,value)=>{
+  const zone=plan.route==='link-zone',members=zone?batch.body.members:batch.body.changes;
   if(value?.shop_id!==shopId||value?.kind!==plan.kind||value?.operation_id!==batch.body.operation_id||
-   !Array.isArray(value.changes)||value.changes.length!==batch.body.changes.length||
+   !Array.isArray(value.changes)||value.changes.length!==members.length||
    !value.changes.every((row,i)=>{
-    const expected=batch.body.changes[i];
+    const expected=members[i];
     return (row.configuration_id??row.id)===expected.id&&typeof row.version==='string'&&/^[1-9]\d{0,18}$/.test(row.version)&&
-     (plan.kind!=='configurations'||(expected.action==='purge'?row.purged===true:row.archived===['archive','archive_numbered'].includes(expected.action)&&!row.purged));
+     (plan.kind!=='configurations'||(expected.action==='purge'?row.purged===true:row.archived===(zone?batch.body.action==='delete':['archive','archive_numbered'].includes(expected.action))&&!row.purged));
    }))throw new NasApiError('SAVE_STATUS_UNKNOWN');
   return value;
  };
@@ -82,7 +93,7 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   batch.result=verify(plan,batch,receipt);
   batch.status='done';
   // 编号会推进同链接剩余配置的版本，只接续尚未送出的批次；未知/被拒绝正文仍保持原样。
-  if(plan.kind==='configurations')for(const row of batch.result.changes.flatMap(change=>change.reordered??[])){
+  if(plan.kind==='configurations'&&!plan.route)for(const row of batch.result.changes.flatMap(change=>change.reordered??[])){
    for(const later of plan.batches.filter(next=>next.status==='ready'))for(const change of later.body.changes){
     if(change.id!==row.configuration_id||change.expected_version!==row.previous_version)continue;
     applyNasRenumber(change.document,row);
@@ -95,8 +106,14 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   if(await read())throw new NasApiError('WORKSPACE_PLAN_PENDING');
   await persist(plan);return plan;
  });}
- function submit(onProgress=()=>{}){return run(async()=>{
-  const plan=await read();if(!plan)throw new NasApiError('NO_CHANGES');
+ // 各次访问分别持锁；先前看到的计划若在另一窗口被替换，停止操作。
+ async function readExpected(expectedId){
+  const plan=await read();
+  if(expectedId&&plan?.id!==expectedId)throw new NasApiError('WORKSPACE_PLAN_PENDING');
+  return plan;
+ }
+ function submit(onProgress=()=>{},expectedId=null){return run(async()=>{
+  const plan=await readExpected(expectedId);if(!plan)throw new NasApiError('NO_CHANGES');
   if(plan.batches.some(batch=>batch.status==='unknown'))throw new NasApiError('SAVE_STATUS_UNKNOWN');
   for(const batch of plan.batches){
    if(batch.status==='done')continue;
@@ -104,7 +121,7 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
    // 写入未知检查点完成后才能发请求。关闭窗口也不能丢掉原操作号。
    batch.status='unknown';await persist(plan);
    let receipt;
-   try{receipt=await client.workspaceWrite(plan.kind,batch.body);}
+   try{receipt=await client.workspaceWrite(plan.route??plan.kind,batch.body);}
    catch(error){
     if(known.has(error?.code)&&error.status>=400&&error.status<500||migrationNotInstalled(error)){
      batch.status='rejected';batch.error={code:error.code,details:error.details};await persist(plan);
@@ -115,22 +132,23 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   }
   return plan;
  });}
- function receipt(){return run(async()=>{
-  const plan=await read(),batch=plan?.batches.find(row=>row.status==='unknown');
+ function receipt(expectedId=null){return run(async()=>{
+  const plan=await readExpected(expectedId),batch=plan?.batches.find(row=>row.status==='unknown');
   if(!batch)throw new NasApiError('NO_CHANGES');
   await finish(plan,batch,await client.workspaceReceipt(batch.body.operation_id).catch(error=>{throw receiptLookupError(error);}));return plan;
  });}
- function retry(){return run(async()=>{
-  const plan=await read(),batch=plan?.batches.find(row=>row.status==='unknown');
+ // 原提交结果未知时，鉴权、断网或通用 404 无法证明之前的写入已回滚。
+ function retry(expectedId=null){return run(async()=>{
+  const plan=await readExpected(expectedId),batch=plan?.batches.find(row=>row.status==='unknown');
   if(!batch)throw new NasApiError('NO_CHANGES');
   let result;
   try{result=await client.workspaceReceipt(batch.body.operation_id);}
   catch(error){
    if(!receiptNotFound(error))throw error;
    // 保留原批号和正文；确认后其余批次仍留待用户继续。
-   try{result=await client.workspaceWrite(plan.kind,batch.body);}
+   try{result=await client.workspaceWrite(plan.route??plan.kind,batch.body);}
    catch(rejected){
-    if(originalVersionRejected(rejected)){
+    if(originalVersionRejected(rejected)||plan.route==='link-zone'&&(['PRODUCT_MEMBERS_CHANGED','DEPENDENCY_CONFLICT','SKU_ALREADY_USED','SALES_PROJECTION_EMPTY','SALES_PROJECTION_INVALID'].includes(rejected.code)&&rejected.status===409||migrationNotInstalled(rejected))){
      batch.status='rejected';batch.error={code:rejected.code,details:rejected.details};await persist(plan);
     }
     throw rejected;
@@ -138,8 +156,11 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   }
   await finish(plan,batch,result);return plan;
  });}
- function clear(){return run(async()=>{
-  const plan=await read();if(plan?.batches.some(row=>row.status==='unknown'))throw new NasApiError('SAVE_STATUS_UNKNOWN');
+ function clear(expectedId=null){return run(async()=>{
+  const plan=await read();
+  // 另一窗口已结束原计划并建立新计划时，不清理新操作。
+  if(expectedId&&plan?.id!==expectedId)return;
+  if(plan?.batches.some(row=>row.status==='unknown'))throw new NasApiError('SAVE_STATUS_UNKNOWN');
   await persist(null);
  });}
  return {read,add,submit,receipt,retry,clear};

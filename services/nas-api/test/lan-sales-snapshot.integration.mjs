@@ -64,7 +64,10 @@ export async function salesFixtures(){
  ])await insert('intel',id,{},fields,archived,1,spu);
  // 两店允许各自使用相同配置 ID；技嘉资料用标准接口店名。
  await insert('gigabyte','active',{actualParts:[part('psu','电源','','待匹配电源')]},{},null,459900,'3784578033684447503');
- await insert('jonsbo','active',{}, {},null,629900,'3740251314878283861');
+ const legacy=part('legacy','硬盘','123','旧硬盘',{sourceId:'legacy',upgrade:'硬盘升级'});
+ await insert('jonsbo','active',{parts:[legacy],actualParts:[legacy]}, {},null,629900,'3740251314878283861');
+ await pg.query("INSERT INTO jonsbo_live.sources(source_id,name,goodsid,attrs,owner_shop,shared) VALUES('legacy','旧硬盘','123',$1,'jonsbo',false)",[
+  {addonText:'硬盘升级',addonGoodsId:'456',addonPriceCents:9900}]);
  await pg.query("INSERT INTO intel_live.sources(source_id,name,goodsid,attrs,owner_shop,shared) VALUES('cooler-target','360 水冷','375673','{}','intel',false)");
  await pg.query("INSERT INTO intel_live.costs VALUES('29156',1,'{}',850,780,'intel',false),('439662',1,'{}',335,NULL,'intel',false),('99999',1,'{}',NULL,NULL,'intel',false)");
  await pg.query("INSERT INTO intel_live.intel_cost_overrides VALUES('29156',$1,2),('375673',$2,2)",[
@@ -91,7 +94,8 @@ export async function salesFixtures(){
   await pg.query("UPDATE intel_live.configuration_documents SET document=jsonb_set(jsonb_set(document,'{addons,0,priceCents}','25000'),'{addons,0,text}',to_jsonb('+250元升级360水冷'::text)) WHERE configuration_id='active'");
   await pg.query("UPDATE intel_live.configurations SET version=2 WHERE configuration_id='active'");
  };
- return {databases,change,close:()=>pg.close()};
+ const changeSource=()=>pg.query("UPDATE jonsbo_live.sources SET version=version+1, attrs=attrs||$1::jsonb WHERE source_id='legacy'",[{addonGoodsId:'789'}]);
+ return {databases,change,changeSource,close:()=>pg.close()};
 }
 
 export async function fixtureServer(fixture,tls,options={}){
@@ -168,6 +172,13 @@ if(process.argv[1]&&realpathSync(process.argv[1])===realpathSync(fileURLToPath(i
   assert.deepEqual(current.shops.map(s=>s.count),[2,0,1]);
   assert.deepEqual((await get(path)).body,plain.body);
   assert.equal(parse(await get(snapPath)).configurations[0].addons[0].additional_price_cents,25000);
+  // 只改测试来源的版本和目标货号，已保存旧配置也应读到新的销售快照。
+  const originalOffer=snap.configurations.find(row=>row.shop_id==='jonsbo').addons[0];
+  assert.equal(originalOffer.items[0].goods_id,'456');
+  await fixture.changeSource();
+  const refreshed=parse(await get(snapPath));
+  assert.notEqual(refreshed.revision,current.revision);
+  assert.equal(refreshed.configurations.find(row=>row.shop_id==='jonsbo').addons[0].items[0].goods_id,'789');
   // 真正通过 LiveStore 写成本事务，观察提交回调和三店读取驱动的临时价格文件。
   const testRoot=process.env.NAS_CUSTOM_PRICE_TEST_ROOT;
   const dir=await mkdtemp(join(testRoot||tmpdir(),'nas-price-tls-'));

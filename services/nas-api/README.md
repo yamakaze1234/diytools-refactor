@@ -240,3 +240,11 @@ ERP 商品类别上线顺序：
 新建配件也可先切换三店共用及各店范围，身份字段共用，各范围输入分别保留；保存时必须有共用名称。创建文档可同时携带 `edits.shared` 与合法店铺差异，沿用022保存函数在同一目录事务中写入；仍要求三店运营权限，并保留原操作编号和回执校验。未保存前的范围切换不提交请求。隔离验证：`node test/source-scope-create.integration.mjs <合成三店SQL目录>`，覆盖同事务创建、原号重放和缺少权限时整笔拒绝。
 
 “加购选配和福利”页编辑图片底部独立的加购与选配、专属福利文字，沿用配置保存和出图流程；历史商品、数量、价格和实际 BOM 字段原位保留。配件绑定的加购继续在总表和输出源维护。隔离验证：`node test/source-tax-extras.integration.mjs <合成三店SQL目录>`，核对旧核算价覆盖、三店有效价及独立文字保存。
+
+## 链接移入草稿后的销售快照
+
+在售链接移入草稿时，NAS 在同一笔事务中冻结整条链接已生效的公开配置。草稿中的价格、加购、出货配件和成员增删在移回链接区后一起生效。新建草稿、复制草稿和迁移前的历史草稿在首次移回前不出现在 `/sales-snapshot/v1/`。移回仍沿用现有运营权限，由团队指定组长操作。
+
+数据库先安装 `sql/036-sales-link-freeze.sql`，再更新 NAS API 及使用轻量操作的工作台。工作台从 `workspace-catalog` 取得 `sourceDigest` 和 `settingsVersion`，将复核过的配置版本随 `POST /api/v1/operations/workspace/link-zone?shop_id=...` 提交。操作为 `freeze`、`thaw` 或 `delete`，超时按原操作号通过工作区回执查询。旧版工作台支持原有大小限制内的整组移动；显式删除冻结链接和超过旧批量上限的移动需要新版工作台。回退 API 前核对三店仍有内容的 `sales_link_freezes`，保留能读取冻结记录的服务，否则旧 API 会令这些链接从销售快照消失。
+
+三店回归使用隔离 SQL 和测试 TLS 证书，运行 `node test/sales-link-freeze.integration.mjs <合成SQL目录> <key> <cert> <CA>`。发布前按销售机实际解压上限核验最新三店整包。

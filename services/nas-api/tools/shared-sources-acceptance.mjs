@@ -81,6 +81,8 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
  }
  // 合成验收服务与桌面使用同一回收站接口；这里只安装函数，不在服务启动时直接清理样本。
  await db.exec(await readFile(new URL('../sql/032-recycle-retention.sql',import.meta.url),'utf8'));
+ // 在本机验收库安装与正式三店相同的冻结表、索引和授权。
+ await db.exec(await readFile(new URL('../sql/036-sales-link-freeze.sql',import.meta.url),'utf8'));
  let pending = Promise.resolve();
  // PGlite 验收库只使用一个连接，真实 PostgreSQL 使用各店池及各自运行角色。
  const underRole = task => {
@@ -131,7 +133,7 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
   });
  }
  const port = server.address().port;
- return {url:(tls?'https:':'http:')+'//127.0.0.1:'+port, db, stores,
+ return {url:(tls?'https:':'http:')+'//127.0.0.1:'+port, db, stores, databases,
   async close() {
    await new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});
    await pending;

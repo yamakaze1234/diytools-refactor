@@ -20,7 +20,7 @@ export const receiptLookupError=error=>receiptNotFound(error)?new NasApiError('R
 // 重放时鉴权、权限或临时失败不能证明原请求未落库；只有不可通过的原版本条件可结束此次尝试。
 export const originalVersionRejected=error=>error?.status===409&&['VERSION_CONFLICT','ERP_WORKER_OUTDATED'].includes(error.code);
 // 这些受限接口明确回滚缺少迁移的事务；其它 5xx 仍视为提交结果未知。
-export const migrationNotInstalled=error=>error?.status===503&&['NAS_GLOBAL_TAX_NOT_INSTALLED','NAS_GLOBAL_UPGRADE_NOT_INSTALLED','NAS_ERP_ADOPTION_NOT_INSTALLED','NAS_COST_SYNC_NOT_INSTALLED','NAS_RETENTION_NOT_INSTALLED','NAS_SOURCE_CREATION_NOT_INSTALLED'].includes(error.code);
+export const migrationNotInstalled=error=>error?.status===503&&['NAS_SALES_FREEZE_NOT_INSTALLED','NAS_GLOBAL_TAX_NOT_INSTALLED','NAS_GLOBAL_UPGRADE_NOT_INSTALLED','NAS_ERP_ADOPTION_NOT_INSTALLED','NAS_COST_SYNC_NOT_INSTALLED','NAS_RETENTION_NOT_INSTALLED','NAS_SOURCE_CREATION_NOT_INSTALLED'].includes(error.code);
 
 /** 每次请求读取当前登录令牌；禁止自动重试，避免未来写请求出现重复提交。 */
 export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,timeoutMs=15000,nativeRequest,shopId='intel',onSaved}){
@@ -97,7 +97,7 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   async workspaceCatalog(){return (await request('operations/workspace-catalog',{shop_id:shopId})).data;},
   async costSyncSnapshot(){return (await request('operations/workspace/costs/sync-preview',{shop_id:shopId})).data;},
   async workspaceWrite(kind,body){
-   if(!['configurations','costs','settings','quotations'].includes(kind))throw new NasApiError('INVALID_RESOURCE');
+   if(!['configurations','link-zone','costs','settings','quotations'].includes(kind))throw new NasApiError('INVALID_RESOURCE');
    return (await request('operations/workspace/'+kind,{shop_id:shopId},'POST',body)).data;
   },
   async workspaceReceipt(op){return (await request('operations/workspace/receipts/'+segment(op),{shop_id:shopId})).data;},

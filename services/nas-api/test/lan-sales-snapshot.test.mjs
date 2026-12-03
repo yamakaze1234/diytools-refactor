@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {projectShop,salesPackageCache} from '../src/lan-sales-snapshot.mjs';
+import {validateSalesConfiguration} from '../src/sales-configuration-contract.mjs';
 
 const part=(lineId,slot,goodsId,name,extra={})=>({lineId,slot,goodsId,name,qty:1,...extra});
 const row=(changes={},columns={})=>({configuration_id:'cfg',spu:'10001',workspace_order:'0.5',version:'6',
@@ -23,6 +24,8 @@ test('销售字段显式投影，使用实际 BOM、分期和价格语义',()=>{
  assert.equal(a.shop_name,'技嘉旗舰店');
  assert.deepEqual(a.actual_parts,[]);
  assert.equal(a.arrival_price_cents,599900);
+ const [legacy]=projectShop('intel',[row({name:' ',shortName:'联系客服升级'})],[],[]);
+ assert.equal(legacy.name,'联系客服升级');
  assert.equal(a.installment,6);
  assert.equal(a.workspace_order,.5);
  assert.equal(b.price_status,'pending');
@@ -138,4 +141,68 @@ test('单飞生成、字节校验、保留旧版本与超时，内容未变时�
  fail=false;
  now+=60;
  await assert.rejects(cache.version(a.revision),{code:'SNAPSHOT_REVISION_NOT_FOUND'});
+});
+
+// 同一结构化来源分别通过旧文案和显式跟随进入接口，两种路径应提供相同报价。
+const upgradeSource={sourceId:'base',goodsId:'123',name:'原件',addonChoices:[
+ {id:'one',label:'换新件',enabled:true,goodsId:'456',qty:2,priceCents:9900},
+ {id:'two',label:'加装一件',enabled:true,goodsId:'789',mode:'add',qty:1,priceCents:0},
+]};
+const oldPart=part('display','配件','123','原件',{sourceId:'base',upgrade:'【+99元换新件】【+0元加装一件】'});
+function legacySale(doc={},source=upgradeSource,more=[]){
+ return projectShop('intel',[row({parts:[oldPart],actualParts:[{...oldPart,lineId:'original'}],...doc})],[source,...more],[])[0];
+}
+test('历史加购只挂到匹配的展示行，保留显式同步的标识与整组报价',()=>{
+ const first={...oldPart,lineId:'first',upgrade:'客服专属文案'};
+ const doc={parts:[first,oldPart]},sale=legacySale(doc);
+ assert.deepEqual(sale.display_parts.map(display=>display.addon_keys.length),[0,2]);
+ assert.deepEqual(sale.addons,legacySale({addons:[{sourceId:'base',followPolicy:'follow',followAll:true}]}).addons);
+ assert.deepEqual(sale.addons.map(offer=>[offer.mode,offer.original_targets.length,offer.items[0].qty]),[['replace',1,2],['add',0,1]]);
+ const source={sourceId:'base',goodsId:'123',addonMode:'add',addonText:'加装套件',addonPriceCents:100,addonItems:[{goodsId:'456',qty:2},{goodsId:'789',qty:1}]};
+ const bundle=legacySale({parts:[{...oldPart,upgrade:'加装套件'}],actualParts:[]},source);
+ assert.deepEqual(bundle.addons[0].items.map(item=>[item.goods_id,item.qty]),[['456',2],['789',1]]);
+});
+test('旧文案兜底尊重人工、隐藏、按槽位保存及无效的替换原件',()=>{
+ for(const change of [{upgrade:'改过价'},{sourceId:''},{goodsId:''},{goodsId:'987'},{posterVisible:false},{overviewAddonHidden:true},
+  {sourceFollow:{upgrade:{mode:'manual'}}},{sourceFollow:{upgrade:{mode:'follow',textOnly:true}}}]){
+  assert.deepEqual(legacySale({parts:[{...oldPart,...change}]}).addons,[],JSON.stringify(change));
+ }
+ for(const doc of [{showUpgrades:false},{textStyles:{'part.配件.upgrade':{hidden:true}}},{textStyles:{'part.配件.upgrade':{text:'独立说明'}}},
+  {addons:[{slot:'配件',text:'独立说明'}]},{addons:[{sourceId:'base',text:'原文案'}]},
+  {actualParts:[]},{actualParts:[{...oldPart,goodsId:''}]},{actualParts:[{...oldPart,goodsId:'987'}]},
+  {actualParts:[{...oldPart,sourceId:'other'}]},{actualParts:[oldPart,{...oldPart,lineId:'second'}]}]){
+  assert.deepEqual(legacySale(doc).addons,[],JSON.stringify(doc));
+ }
+ assert.deepEqual(legacySale({},{...upgradeSource,deletedAt:'2026-01-01'}).addons,[]);
+});
+test('新按钮须完整兑现可见文案，尊重内存确认及机箱板型',()=>{
+ const mixed={...upgradeSource,addonChoices:[...upgradeSource.addonChoices,{id:'custom',label:'客服赠品',enabled:true,customText:true,goodsId:''}]};
+ assert.deepEqual(legacySale({parts:[{...oldPart,upgrade:oldPart.upgrade+'客服赠品'}]},mixed).addons,[]);
+ const memory={...oldPart,slot:'内存',qty:2,upgrade:'升级16G*2'};
+ assert.deepEqual(legacySale({parts:[memory]}, {...upgradeSource,addonChoices:undefined,addonText:memory.upgrade,addonGoodsId:'456',addonPriceCents:100}).addons,[]);
+ const incompatible={sourceId:'new-board',goodsId:'456',name:'ATX 主板',erpCategory:'主板',hardwareOverrides:{boardType:'ATX'}};
+ const box=part('case','机箱','222','小机箱',{hardwareOverrides:{caseBoards:['ITX']}});
+ assert.deepEqual(legacySale({parts:[oldPart,box]},upgradeSource,[incompatible]).addons,[]);
+});
+
+test('确认候选时逐套验证大象会跳过的加购、出货、展示错误',()=>{
+ const sale=legacySale();
+ const check=row=>validateSalesConfiguration(row,'intel','cfg');
+ check(sale);
+ for(const [field,change] of [
+  ['actual_parts',row=>row.actual_parts.push(row.actual_parts[0])],
+  ['original_targets',row=>row.addons[0].original_targets[0].qty=999],
+  ['addons.items',row=>row.addons[0].items[0].name=''],
+  ['display_parts',row=>row.display_parts[0].addon_keys.push('不属于本套的加购')],
+  ['addon_key/pack_id',row=>row.addons.push(row.addons[0])],
+  ['addon_packs.rules',row=>row.addon_packs.push({pack_id:'pack',rules:[],additional_price_cents:5})],
+  ['original_targets',row=>{
+   const remove={kind:'remove',original_targets:row.addons[0].original_targets,target_name:null,target_goods_id:null,target_qty:0};
+   row.addon_packs.push({pack_id:'pack',additional_price_cents:-100,rules:[remove,remove]});
+  }],
+ ]){
+  const row=structuredClone(sale);
+  change(row);
+  assert.throws(()=>check(row),{code:'SALES_PROJECTION_INVALID',details:{configuration_id:'cfg',field}});
+ }
 });

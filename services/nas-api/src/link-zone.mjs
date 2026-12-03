@@ -1,0 +1,121 @@
+import {isDeepStrictEqual} from 'node:util';
+import {Fault} from './config.mjs';
+import {shopLock} from './shop-scope.mjs';
+import {clearFreeze,freezeProduct,readSalesReview,salesFreezeInstalled,validateThaw} from './lan-sales-snapshot.mjs';
+
+export async function lockProduct(db,shop,product){
+ await shopLock(db,shop,814519,'product:'+product);
+}
+
+// 新建与恢复继承已有成员的分区。未建立链接的普通新建仍沿用原入口的标记。
+export async function currentProductDraft(db,shop,product){
+ const {rows:[row]}=await db.query(`SELECT bool_or(fields->'productDraft'='true'::jsonb) IS TRUE AS draft
+  FROM intel_live.configurations WHERE shop_id=$1 AND product_id=$2 AND archived_at IS NULL
+  GROUP BY product_id`,[shop,product]);
+ return row?.draft;
+}
+
+// 草稿删去的单套可能在七日后彻底清理，冻结期间原 ID 仍属于销售记录。
+export async function guardFrozenConfigurationIds(db,shop,product,ids){
+ if(!await salesFreezeInstalled(db))return;
+ const {rows}=await db.query(`SELECT id AS configuration_id FROM intel_live.sales_link_freezes f,unnest($3::text[]) AS candidate(id)
+  WHERE f.shop_id=$1 AND f.product_id<>$2 AND f.sort_keys ? id LIMIT 1`,[shop,product,ids]);
+ if(rows.length)throw new Fault('CONFIGURATION_EXISTS',409,rows[0]);
+}
+
+export async function assertSkuAvailable(db,shop,product,id,spu,sku){
+ if(!sku?.trim())return;
+ const keys=[shop,spu.trim(),sku.trim()];
+ const active=await db.query(`SELECT 1 FROM intel_live.configurations
+  WHERE shop_id=$1 AND btrim(spu)=$2 AND btrim(sku)=$3 AND configuration_id<>$4 AND archived_at IS NULL LIMIT 1`,[...keys,id]);
+ if(active.rows.length)throw new Fault('SKU_ALREADY_USED',409,{configuration_id:id});
+ if(await salesFreezeInstalled(db)){
+  const frozen=await db.query(`SELECT 1 FROM intel_live.sales_frozen_skus
+   WHERE shop_id=$1 AND spu=$2 AND sku_id=$3 AND product_id<>$4 LIMIT 1`,[...keys,product]);
+  if(frozen.rows.length)throw new Fault('SKU_ALREADY_USED',409,{configuration_id:id});
+ }
+}
+
+// 复合操作允许在同一事务里删旧套、加新套；根据最终成员集合检查是否误删整链。
+export async function guardFrozenArchives(db,shop,ids){
+ if(!ids.length||!await salesFreezeInstalled(db))return;
+ const {rows}=await db.query(`SELECT f.product_id FROM intel_live.sales_link_freezes f
+  WHERE f.shop_id=$1 AND EXISTS(SELECT FROM intel_live.configurations c WHERE c.shop_id=$1
+   AND c.product_id=f.product_id AND c.configuration_id=ANY($2::text[]))
+  AND NOT EXISTS(SELECT FROM intel_live.configurations c WHERE c.shop_id=$1 AND c.product_id=f.product_id AND c.archived_at IS NULL)
+  LIMIT 1`,[shop,ids]);
+ if(rows.length)throw new Fault('LINK_DELETE_REQUIRED',409,rows[0]);
+}
+
+async function checkThawedSkus(db,shop,product){
+ // 锁住本店写入后一次核对整链；同链的两个活跃配置也不能占用相同身份。
+ const {rows}=await db.query(`SELECT c.configuration_id FROM intel_live.configurations c
+  WHERE c.shop_id=$1 AND c.product_id=$2 AND c.archived_at IS NULL AND btrim(c.sku)<>''
+  AND (EXISTS(SELECT FROM intel_live.configurations a WHERE a.shop_id=$1 AND a.archived_at IS NULL
+   AND a.configuration_id<>c.configuration_id AND btrim(a.spu)=btrim(c.spu) AND btrim(a.sku)=btrim(c.sku))
+  OR EXISTS(SELECT FROM intel_live.sales_frozen_skus f WHERE f.shop_id=$1 AND f.product_id<>$2
+   AND f.spu=btrim(c.spu) AND f.sku_id=btrim(c.sku))) LIMIT 1`,[shop,product]);
+ if(rows.length)throw new Fault('SKU_ALREADY_USED',409,rows[0]);
+}
+
+export async function applyLinkZone(db,shop,body,op,{legacy=false}={}){
+ const {product_id:product,members,action}=body;
+ if(!await salesFreezeInstalled(db))throw new Fault('NAS_SALES_FREEZE_NOT_INSTALLED',503);
+ await lockProduct(db,shop,product);
+ const {rows}=await db.query(`SELECT configuration_id,version::text,fields->'productDraft'='true'::jsonb AS draft
+  FROM intel_live.configurations WHERE shop_id=$1 AND product_id=$2 AND archived_at IS NULL ORDER BY configuration_id FOR UPDATE`,[shop,product]);
+ const current=new Map(rows.map(row=>[row.configuration_id,row]));
+ if(current.size!==members.length||members.some(m=>!current.has(m.id)))throw new Fault('PRODUCT_MEMBERS_CHANGED',409);
+ for(const member of members){
+  const row=current.get(member.id);
+  if(row.version!==member.expected_version)
+   throw new Fault('VERSION_CONFLICT',409,{configuration_id:member.id,current_version:row.version});
+ }
+ if(action!=='delete'&&rows.every(row=>(row.draft===true)===(action==='freeze')))
+  throw new Fault('LINK_ZONE_REQUIRED',409,{product_id:product});
+ if(!legacy&&action==='thaw'){
+  const review=await readSalesReview(db,shop);
+  if(review.settingsVersion!==body.settingsVersion||review.sourceDigest!==body.sourceDigest)
+   throw new Fault('DEPENDENCY_CONFLICT',409,{field:'salesReview'});
+ }
+ if(action==='freeze')await freezeProduct(db,shop,product,op);
+ // 轻量更新只触碰区域、排序或归档标记；配置原文和大尺寸设计数据不会随请求重传。
+ const {rows:changed}=await db.query(`UPDATE intel_live.configurations c SET version=c.version+1,
+  fields=CASE WHEN $3='delete' THEN c.fields ELSE c.fields||jsonb_build_object('productDraft',$3='freeze') END,
+  workspace_order=coalesce(m."workspaceOrder",c.workspace_order),
+  archived_at=CASE WHEN $3='delete' THEN now() ELSE c.archived_at END
+  FROM jsonb_to_recordset($4::jsonb) AS m(id text,"workspaceOrder" numeric)
+  WHERE c.shop_id=$1 AND c.product_id=$2 AND c.configuration_id=m.id RETURNING c.configuration_id,c.version::text`,
+  [shop,product,action,JSON.stringify(members)]);
+ if(action==='thaw'){
+  await checkThawedSkus(db,shop,product);
+  // 事务内先切到预期状态复用正式 SQL 筛选，验证失败会同时回滚区域和版本。
+  await validateThaw(db,shop,product);
+ }
+ if(action==='delete')await db.query('SELECT intel_live.withdraw_publication(id) FROM unnest($1::text[]) AS member(id)',[members.map(m=>m.id)]);
+ if(action!=='freeze')await clearFreeze(db,shop,product);
+ const versions=new Map(changed.map(row=>[row.configuration_id,row.version]));
+ return members.map(({id,expected_version})=>({id,action:action==='delete'?'archive':'replace',previousVersion:expected_version,
+  result:{configuration_id:id,shop_id:shop,operation_id:op,version:versions.get(id),archived:action==='delete'}}));
+}
+
+// 旧客户端只会发送整组 replace。用已经保存的原文比较，拒绝夹带其他业务键值的移动。
+export async function legacyLinkZone(db,shop,group,items,op){
+ if(items.length!==group.configuration_ids.length||!items.every(row=>row.action==='replace'))
+  throw new Fault('LINK_ZONE_REQUIRED',409);
+ const {rows}=await db.query(`SELECT configuration_id,document FROM intel_live.configuration_documents
+  WHERE shop_id=$1 AND configuration_id=ANY($2::text[])`,[shop,items.map(row=>row.id)]);
+ const saved=new Map(rows.map(row=>[row.configuration_id,row.document]));
+ const draft=items[0].doc.document.productDraft===true;
+ const members=items.map(({id,doc})=>{
+  const old=saved.get(id);
+  if(!old||old.productId!==group.product_id||(doc.document.productDraft===true)!==draft)
+   throw new Fault('LINK_ZONE_REQUIRED',409,{configuration_id:id});
+  const {productDraft,workspaceOrder,...actual}=doc.document;
+  const {productDraft:oldDraft,workspaceOrder:oldOrder,...expected}=old;
+  if(!isDeepStrictEqual(actual,expected))throw new Fault('UNSAVED_DRAFT',409,{configuration_id:id});
+  // 客户端 Number 只能近似旧 numeric 排序；菜单没调整位置时保留数据库原精度。
+  return {id,expected_version:doc.expected_version,...(workspaceOrder===oldOrder?{}:{workspaceOrder})};
+ });
+ return applyLinkZone(db,shop,{product_id:group.product_id,members,action:draft?'freeze':'thaw'},op,{legacy:true});
+}

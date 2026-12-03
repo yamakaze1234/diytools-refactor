@@ -77,7 +77,7 @@ const routes = Object.fromEntries(Object.entries({
     `operations/catalog/templates(?:/${id}/(?:archive|restore|copy|apply))?`,
     `operations/configurations(?:/${id}/(?:archive|restore))?`,
     `operations/${catalog}(?:/${id}/(?:archive|restore|purge))?`,
-    'operations/workspace/(?:configurations|costs|settings|activity/purge|source-usage)',
+    'operations/workspace/(?:configurations|link-zone|costs|settings|activity/purge|source-usage)',
     'operations/workspace/profit/(?:start|status|history|reset)',
     'operations/workspace/price-history/(?:list|detail|day|handle)',
   ],
