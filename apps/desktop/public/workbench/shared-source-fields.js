@@ -2,6 +2,7 @@
 import {copyHardware} from './component-hardware.js';
 import {copyCapacity} from './component-capacity.js';
 import {effectiveNasAddons,selectedSourceAddons} from './addon-data.js';
+import {attachAddonHardware} from './hardware-upgrade.js';
 export const sharedSourceAddonKeys = [
  'addonText','addonNote','addonGoodsId','addonPriceCents','addonQty','addonItems',
  'addonOriginalQty','addonVariants','addonShowTogether','addonChoices','addonMode',
@@ -45,6 +46,8 @@ export function withSourceFields(row, fields) {
 /** 只刷新已明确跟随来源的展示资料，配置写入仍使用工作台原有草稿投影。 */
 export function withCurrentSharedSource(config,byId,{deferText=false}={}) {
  config.addons=effectiveNasAddons(config.addons,byId,config.parts).map(row=>row.addon);
+ // 跟随组重建后补齐选项的板型，旧编辑器与配置图继续读取同一份加购资料。
+ if(config.addons.length)attachAddonHardware(config,[...byId.values()]);
  for (const part of [...config.parts,...config.actualParts]) {
   const source = byId.get(part.sourceId);
   if (!source?.sharedSourceId || source.deletedAt || source.goodsId!==part.goodsId) continue;

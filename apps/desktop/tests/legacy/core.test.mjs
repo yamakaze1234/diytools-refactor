@@ -103,6 +103,40 @@ test('模板导入保留 CPU 至机箱八行，展示及实际配置独立补空
  assert.equal(copy.actualParts[0].name,'独立实际 CPU');assert.deepEqual(source,before);
 });
 
+test('同链接以模板配置为参考，新建空白配置和升级展示页均不继承占位标记',()=>{
+ const product={id:'upgrade-link',name:'升级展示链接',shopId:'intel',installment:0,configs:[]};
+ const [reference]=importTemplateConfigs([seed.configs[0]],product);
+ product.configs.push(reference);
+ // NAS 传入参考行，本地创建可从链接的已有配置取参考样式。
+ for(const source of [reference,null]){
+  for(const name of ['配置2','颜值升级包']){
+   const page=blankConfig(source,product,name);
+   assert.equal(Object.hasOwn(page,'keepCorePartPlaceholders'),false);
+   assert.equal(page.parts.length,8);
+   assert.deepEqual(posterParts(page),[]);
+  }
+ }
+ assert.equal(reference.keepCorePartPlaceholders,true);
+});
+
+test('已勾选配件清单的升级展示页只返回有内容的可见配件，兼容历史占位标记',()=>{
+ for(const legacy of [false,true]){
+  const page=blankConfig(null,{id:'upgrade-link',name:'升级展示链接'},'颜值升级包');
+  page.version='';page.posterFields={name:true,version:false,subtitle:false};
+  page.modules.push({type:'custom',visible:true});
+  if(legacy)page.keepCorePartPlaceholders=true;
+  page.parts.find(p=>p.slot==='CPU').name=' \t ';
+  assert.deepEqual(posterParts(page),[]);
+  page.parts.find(p=>p.slot==='散热').name='测试散热';
+  page.parts.find(p=>p.slot==='机箱').displayName='自定义机箱';
+  assert.deepEqual(posterParts(page).map(p=>[p.slot,p.name]),[['散热','测试散热'],['机箱','自定义机箱']]);
+  page.parts.find(p=>p.slot==='散热').posterVisible=false;
+  page.parts.find(p=>p.slot==='机箱').displayName='';
+  page.parts.push({slot:'风扇',name:'测试风扇'},{slot:'配件1',name:'测试配件'},{slot:'配件2',displayName:'　'});
+  assert.deepEqual(posterParts(page).map(p=>p.slot),['风扇','配件1']);
+ }
+});
+
 // 同链接新增取本链接众数，合法的零费率也要保留。
 test('新配置继承链接最常用运营费率并兼容未设置费率的旧配置',async()=>{
  const {commonOverviewFeeRate}=await import('../../public/workbench/overview-table-model.js');

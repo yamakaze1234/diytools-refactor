@@ -77,6 +77,13 @@ test('手动展示主板升级可恢复默认，重载保留，修改文案或�
  selectHardwareUpgrade(part,c,true);part.upgrade='【升级Z790】';assert.equal(displayUpgrade(part,c),'');
  selectHardwareUpgrade(part,c,true);c.parts[1].goodsId='new-case';assert.equal(displayUpgrade(part,c),'');
 });
+test('手动隐藏加购只控制输出，兼容判断仍依据原文案和机箱',()=>{
+ const c={parts:[{slot:'机箱',goodsId:'2',name:'M-ATX 机箱'}]};
+ const part={slot:'主板',upgrade:'【升级B760M】',overviewAddonHidden:true};
+ assert.equal(partHardwareWarning(part,c),false);
+ assert.equal(displayUpgrade(part,c),'');
+ assert.equal(partHardwareWarning({...part,upgrade:'【升级Z890】'},c),true);
+});
 test('混合加购手动展示仅恢复已勾选选项，并保留兼容提示',()=>{
  const c={parts:[{slot:'机箱',goodsId:'2',name:'M-ATX 机箱'}]};
  const a={text:'【大板】【小板】',choices:[{enabled:true,customText:true,label:'【大板】',hardwareFacts:{boardType:'ATX'}},{enabled:true,customText:true,label:'【小板】',hardwareFacts:{boardType:'MATX'}},{enabled:false,customText:true,label:'不应显示',hardwareFacts:{boardType:'ATX'}}]};
@@ -84,6 +91,25 @@ test('混合加购手动展示仅恢复已勾选选项，并保留兼容提示',
  assert.equal(displayedAddon(a,c).text,a.text);assert.equal(addonHardwareWarning(a,c),true);
  selectHardwareUpgrade(a,c,false);assert.equal(displayedAddon(a,c).text,'【小板】');
  assert.equal(a.choices[2].enabled,false);
+});
+
+test('加购挂载覆盖同型号多别名和嵌套选项配件，主板槽位按上下文识别板型',()=>{
+ const c={shopId:'intel',parts:[{slot:'机箱',goodsId:'case-1',name:'测试机箱',hardwareOverrides:{caseBoards:['MATX','ITX']}}],addons:[{
+  sourceId:'mb-base',text:'【+699元升级Z890】',
+  choices:[
+   {id:'atx-nested',label:'升级旗舰配置',enabled:true,priceCents:69900,goodsId:'900',items:[{goodsId:'900',qty:1}]},
+   {id:'atx-label',label:'升级Z890',enabled:true,priceCents:59900,goodsId:'901'},
+   {id:'matx-ok',label:'升级B760M',enabled:true,priceCents:19900,goodsId:'902'},
+  ],
+ }]};
+ // 同一主板货号存在两个别名输出源且板型一致，仍能挂载并过滤不兼容大板。
+ const catalog=[
+  {sourceId:'a1',shopId:'intel',goodsId:'900',name:'旗舰大板 A',erpCategory:'主板',hardwareOverrides:{boardType:'ATX'}},
+  {sourceId:'a2',shopId:'intel',goodsId:'900',name:'旗舰大板 B',erpCategory:'主板',hardwareOverrides:{boardType:'ATX'}},
+  {sourceId:'m1',shopId:'intel',goodsId:'902',name:'技嘉 B760M 小雕',erpCategory:'主板',hardwareOverrides:{boardType:'MATX'}},
+ ];
+ attachAddonHardware(c,catalog);
+ assert.equal(displayedAddon(c.addons[0],c,'主板').text,'【+199元升级B760M】');
 });
 
 // 专业显卡人工简称需完整保留，覆盖保存、清空和两种配置命名格式。

@@ -106,7 +106,18 @@ export const modulesDefault=(shopId,theme)=>[
 /** 兼容旧模块列表补入服务承诺，保留原有内容、样式和顺序。 */
 export function posterModules(config){const modules=config.modules||modulesDefault(config.shopId,config.theme);if(modules.some(m=>m.type==='service'))return modules;const next=[...modules],footer=next.findIndex(m=>m.type==='footer');let service=serviceModule(config.shopId,config.theme);while(next.some(m=>m.id===service.id))service.id+='-new';next.splice(footer<0?next.length:footer,0,service);return next;}
 export const posterPalette=theme=>theme==='dark'?{bg:'#07172e',text:'#eef5ff',accent:'#57bdff',line:'#213a59',muted:'#a3b7d0',panel:'#0e2643'}:{bg:'#ffffff',text:'#132b50',accent:'#0070dc',line:'#deebf7',muted:'#6b85a3',panel:'#eff6fd'};
-export const posterParts=config=>config.parts.filter(p=>(p.displayName||p.name||(config.keepCorePartPlaceholders&&slots.slice(0,8).includes(p.slot)))&&p.posterVisible!==false).map(p=>p.displayName?{...p,name:p.displayName}:p);
+/** 用已有标题字段和自定义模块识别历史升级页，勾选配件清单后仍跳过空槽位。 */
+export function keepsCorePartPlaceholders(config){
+ if(!config?.keepCorePartPlaceholders)return false;
+ const upgradePage=!String(config.version||'').trim()&&config.posterFields?.version===false&&config.posterFields?.subtitle===false&&
+  Array.isArray(config.modules)&&config.modules.some(m=>m?.type==='custom');
+ return !upgradePage;
+}
+export function posterParts(config){
+ const placeholders=keepsCorePartPlaceholders(config)?slots.slice(0,8):[];
+ return config.parts.filter(p=>p.posterVisible!==false&&(String(p.displayName||p.name||'').trim()||placeholders.includes(p.slot)))
+  .map(p=>p.displayName?{...p,name:p.displayName}:p);
+}
 // Copy presentation only. Content and per-component visibility belong to each configuration.
 /** 按颜色、格式和图片选项复制外观，配置业务内容保持目标自身的值。 */
 export function applyPosterStyle(source,target,{colors=true,format=true,images=false}={}){
@@ -197,7 +208,11 @@ export function defaultBlankConfigStyle(shopId){
  return {theme:'light',layout:'long',fontFamily:'Microsoft YaHei',upgradeColor:'',upgradeSize:16,upgradeWeight:400,showUpgrades:true,showWarranty:false,caseImage:'',footer:'配置以所选方案为准',modules:modulesDefault(shopId,'light')};
 }
 /** 按当前链接和参考样式生成新配置，初始化必要的业务字段。 */
-export function blankConfig(reference,product,name='配置1',serviceText=DEFAULT_SERVICE_TEXT){const term=product.installment===undefined?productInstallment(product.configs):product.installment;if(!INSTALLMENT_TERMS.includes(term))throw Error('请先在编辑链接中统一分期设置');const c=clone(reference??product.configs?.find(c=>!c.deletedAt)??defaultBlankConfigStyle(product.shopId));Object.assign(c,{showWarranty:false,id:crypto.randomUUID(),shopId:product.shopId||reference?.shopId||'intel',productId:product.id,product:product.name,productCategory:product.category||'',productCardColor:product.cardColor||'',productUrl:product.url||'',spu:product.spu||'',skuId:'',name,version:'进阶版',shortName:'',shortNameAuto:true,installment:term,pricingRule:clone(product.pricingRule??null),price:null,updatedAt:null,taxUpdatedAt:null,erpImportedAt:null,addons:[],benefits:[],parts:slots.slice(0,8).map(slot=>({slot,name:'',goodsId:'',qty:1,erp:null,tax:null,upgrade:''}))});c.actualParts=clone(c.parts);c.modules=posterModules(c).map(m=>m.type==='service'?{...m,text:serviceText}:m);c.overviewFeeRate=commonOverviewFeeRate(product.configs?.length?product.configs:reference?[reference]:[]).rate;c.productDraft=!!product.configs?.some(row=>row.productDraft);c.overviewPrice99=!!product.configs?.length&&product.configs.every(row=>row.overviewPrice99===true);c.overviewAccessoryLimit=4;delete c.workspaceOrder;delete c.sampleNote;delete c.emptyLinkDraft;delete c.deletedAt;delete c.deletionSessionId;return c;}
+export function blankConfig(reference,product,name='配置1',serviceText=DEFAULT_SERVICE_TEXT){const term=product.installment===undefined?productInstallment(product.configs):product.installment;if(!INSTALLMENT_TERMS.includes(term))throw Error('请先在编辑链接中统一分期设置');const c=clone(reference??product.configs?.find(c=>!c.deletedAt)??defaultBlankConfigStyle(product.shopId));Object.assign(c,{showWarranty:false,id:crypto.randomUUID(),shopId:product.shopId||reference?.shopId||'intel',productId:product.id,product:product.name,productCategory:product.category||'',productCardColor:product.cardColor||'',productUrl:product.url||'',spu:product.spu||'',skuId:'',name,version:'进阶版',shortName:'',shortNameAuto:true,installment:term,pricingRule:clone(product.pricingRule??null),price:null,updatedAt:null,taxUpdatedAt:null,erpImportedAt:null,addons:[],benefits:[],parts:slots.slice(0,8).map(slot=>({slot,name:'',goodsId:'',qty:1,erp:null,tax:null,upgrade:''}))});c.actualParts=clone(c.parts);c.modules=posterModules(c).map(m=>m.type==='service'?{...m,text:serviceText}:m);c.overviewFeeRate=commonOverviewFeeRate(product.configs?.length?product.configs:reference?[reference]:[]).rate;c.productDraft=!!product.configs?.some(row=>row.productDraft);c.overviewPrice99=!!product.configs?.length&&product.configs.every(row=>row.overviewPrice99===true);c.overviewAccessoryLimit=4;delete c.workspaceOrder;delete c.sampleNote;delete c.emptyLinkDraft;delete c.deletedAt;delete c.deletionSessionId;
+ // 新建空白配置和升级页只借用参考样式，模板占位开关只由模板导入设置。
+ delete c.keepCorePartPlaceholders;
+ return c;
+}
 export function wrapText(ctx,text,maxWidth){const lines=[];for(const para of String(text||'').split('\n')){let line='';const tokens=para.match(/[A-Za-z0-9][A-Za-z0-9._/+*-]*|[^A-Za-z0-9]/gu)||[];for(const token of tokens){if(ctx.measureText(token).width>maxWidth){for(const ch of token){if(line&&ctx.measureText(line+ch).width>maxWidth){lines.push(line.trimEnd());line='';}line+=ch;}}else{if(line&&ctx.measureText(line+token).width>maxWidth){lines.push(line.trimEnd());line='';}line+=!line?token.trimStart():token;}}lines.push(line);}return lines;}
 
 export const liveConfigs=configs=>configs.filter(c=>!c.deletedAt);

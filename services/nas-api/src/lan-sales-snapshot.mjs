@@ -4,9 +4,10 @@ import {gzipSync} from 'node:zlib';
 import {validateSalesConfiguration} from './sales-configuration-contract.mjs';
 import {Fault,requireValue} from './config.mjs';
 import {addonItems,choiceAddon,effectiveNasAddons,sourceAddonsForSync} from '../../../apps/desktop/public/workbench/addon-data.js';
+import {copyHardware} from '../../../apps/desktop/public/workbench/component-hardware.js';
 import {posterModules,posterParts} from '../../../apps/desktop/public/workbench/core.js';
-import {attachAddonHardware,displayedAddon,hardwareUpgradeSelected,upgradeHiddenReason} from '../../../apps/desktop/public/workbench/hardware-upgrade.js';
-import {displayUpgrade} from '../../../apps/desktop/public/workbench/memory-upgrade.js';
+import {addonMatchesPart,attachAddonHardware,displayedAddon,hardwareUpgradeSelected,upgradeHiddenReason} from '../../../apps/desktop/public/workbench/hardware-upgrade.js';
+import {displayUpgrade,doubleMemoryUpgrade,memoryUpgradeHidden,memoryUpgradeKey} from '../../../apps/desktop/public/workbench/memory-upgrade.js';
 import {addonPackInputs,addonPackPosterText,assessAddonPack} from '../../../apps/desktop/public/workbench/link-addon-packs.js';
 import {posterAddonEntries} from '../../../apps/desktop/public/workbench/poster-addon-entries.js';
 import {productInstallment} from '../../../apps/desktop/public/workbench/pricing.js';
@@ -153,22 +154,31 @@ function publicAddons(config,actual,byGoods,parts=posterParts(config)){
  const displayParts=parts.filter(part=>str(part.name)).map(part=>{
   const slot=str(part.slot)||'配件',keys=[];
   const visible=config.showUpgrades!==false&&part.overviewAddonHidden!==true;
+  const memoryHidden=memoryUpgradeHidden(part);
+  const memoryConfirmed=part.memoryUpgradeConfirmed===memoryUpgradeKey(part);
   const actualText=visible?displayUpgrade(part,config):'';
   const upgrade=str(actualText),extra=[];
   const hiddenText=config.textStyles?.['part.'+slot+'.upgrade']?.hidden===true;
-  if(visible&&!hiddenText){
+  // 工作台自动隐藏的升级（例如两根内存默认不展示 *2 加购）不同步给销售。
+  if(visible&&!hiddenText&&!memoryHidden){
    for(const a of config.addons){
     // 确认加购归属，避免只因槽位名称相同将另一行的加购发出去。
-    if(usedAddons.has(a)||(a.sourceId?a.sourceId!==part.sourceId:str(a.displaySlot??a.slot)!==slot))continue;
+    if(usedAddons.has(a)||!addonMatchesPart(a,part,slot))continue;
     if(a.choices===undefined&&a.showTogether===false)continue;
-    if(!a.choices&&!hardwareUpgradeSelected(a,config)&&upgradeHiddenReason(a,config))continue;
-    const display=displayedAddon(a,config),description=str(display.text);
+    if(!a.choices&&!hardwareUpgradeSelected(a,config)&&upgradeHiddenReason(a,config,slot))continue;
+    const display=displayedAddon(a,config,slot),description=str(display.text);
     if(!description)continue;
-    if(!usedCopy.has(a)&&!upgrade.includes(description))extra.push(description);
-    usedCopy.add(a);
-    const choices=a.choices===undefined?[display]:a.choices.filter(c=>c.enabled===true&&
-      (hardwareUpgradeSelected(a,config)||!upgradeHiddenReason(c,config))).map(c=>({...choiceAddon(c,a.sourceId),
+    // 配件行未填升级文案时，仍按两根内存规则过滤未手动确认的双条加购项。
+    if(!a.choices&&!memoryConfirmed&&doubleMemoryUpgrade({...part,upgrade:description}))continue;
+    const rawChoices=a.choices===undefined?[display]:a.choices.filter(c=>c.enabled===true&&
+      (hardwareUpgradeSelected(a,config)||!upgradeHiddenReason(c,config,slot))).map(c=>({...choiceAddon(c,a.sourceId),
        choiceId:c.id,customText:c.customText,label:c.label,mode:c.mode??a.mode,originalQty:c.originalQty}));
+    const choices=a.choices===undefined?rawChoices:rawChoices.filter(option=>
+      memoryConfirmed||!doubleMemoryUpgrade({...part,upgrade:str(option.text)||str(option.label)}));
+    if(!choices.length)continue;
+    const visibleCopy=a.choices===undefined?description:choices.map(option=>str(option.text)||str(option.label)).filter(Boolean).join('');
+    if(visibleCopy&&!usedCopy.has(a)&&!upgrade.includes(visibleCopy))extra.push(visibleCopy);
+    usedCopy.add(a);
     for(const option of choices){
      if(option.customText===true||!Number.isSafeInteger(option.priceCents)||option.priceCents<0)continue;
      const items=addonItems(option).map(item=>({goods_id:skuCode(item.goodsId),
@@ -242,6 +252,8 @@ function publicPacks(config,packs,sources,actual){
   .flatMap(pack=>{
    const result=assessAddonPack({...config,actualParts:rows},pack,inputs);
    if(result.issue)return [];
+   // 过滤目标主板与当前机箱板型不兼容的加购包，避免文案未显式标注板型时仍同步给销售。
+   if(result.lines.some(line=>!line.same&&line.target&&upgradeHiddenReason(line.target,config,line.rule.slot)))return [];
    const description=addonPackPosterText(pack,result);
    const rules=result.lines.filter(line=>!line.same).map(line=>{
     // 兼容单值字段取实际首件；original_targets 逐行保留该套实际命中的全部原件。
@@ -266,15 +278,39 @@ function publicPacks(config,packs,sources,actual){
   .map(pack=>({...pack,description:visible.get(pack.pack_id)??pack.description}));
 }
 
+// 从当前店铺有效输出源补齐配件最新硬件识别字段（例如机箱支持的板型），与工作台载入逻辑保持一致。
+function syncPartHardware(parts,byId,byGoodsAll){
+ return (parts??[]).map(part=>{
+  const next={...part};
+  const direct=part.sourceId?byId.get(part.sourceId):null;
+  let source=direct&&direct.goodsId===part.goodsId?direct:null;
+  if(!source&&part.goodsId){
+   const matches=byGoodsAll.get(part.goodsId)??[];
+   const exact=matches.filter(row=>row.name===part.name||row.originalName===part.name);
+   source=exact.length===1?exact[0]:matches.length===1?matches[0]:null;
+  }
+  if(source)copyHardware(source,next);
+  return next;
+ });
+}
+
 export function projectShop(shop,rows,sources,packs,checked=false){
  const byId=new Map(sources.map(source=>[source.sourceId,source]));
  const getFallback=fallbackCatalog(shop,sources);
- const byGoods=new Map();
- for(const source of sources)if(skuCode(source.goodsId)&&str(source.name)&&!byGoods.has(source.goodsId))byGoods.set(source.goodsId,source);
+ const byGoods=new Map(),byGoodsAll=new Map();
+ for(const source of sources){
+  if(skuCode(source.goodsId)&&str(source.name)&&!byGoods.has(source.goodsId))byGoods.set(source.goodsId,source);
+  if(source.goodsId){
+   const list=byGoodsAll.get(source.goodsId)??[];
+   list.push(source);
+   byGoodsAll.set(source.goodsId,list);
+  }
+ }
  function project(row){
   const d=row.document,spu=str(row.spu??d.spu);
   if(!spu||d.isTemplate===true||d.productCategory==='主机模板'||d.emptyLinkDraft===true||d.productDraft===true)return [];
-  const config={...d,id:row.configuration_id,shopId:shop,parts:d.parts??[]};
+  const config={...d,id:row.configuration_id,shopId:shop,parts:syncPartHardware(d.parts,byId,byGoodsAll),
+   ...(d.actualParts?{actualParts:syncPartHardware(d.actualParts,byId,byGoodsAll)}:{})};
   config.addons=effectiveNasAddons(d.addons??[],byId,config.parts).filter(value=>value.available).map(value=>value.addon);
   attachAddonHardware(config,sources);
   const actual=publicParts(config,byId,shop),price=cents(row.workbench_price_cents);

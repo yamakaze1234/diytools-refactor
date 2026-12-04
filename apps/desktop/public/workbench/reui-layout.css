@@ -633,6 +633,28 @@ html.ui-font-system :is(#continuous-workbench,[data-pp-card]) :is(.ov-number,.ov
 :is(#continuous-workbench,[data-pp-card]) .ov-addon-line > .ov-addon{flex:1 1 auto}
 :is(#continuous-workbench,[data-pp-card]) .ov-addon-apply{order:0;flex:none;flex-basis:auto;margin-top:0;align-self:center}
 
+/* 自动隐藏和人工确认都贴在同一个加购行内，长文案只占剩余列宽。 */
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-auto-line :is(.ov-addon-collapsed,.ov-addon,.ov-addon.ov-addon-bracket > .ov-editable){
+ min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-auto-line :is(.ov-addon-collapsed,.ov-addon.ov-addon-bracket){
+ box-sizing:border-box;contain:inline-size;height:18px;padding-block:0;font-size:11px;line-height:16px
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-line.ov-addon-auto-line > button{
+ height:18px;padding-block:0;line-height:16px
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-collapsed{
+ flex:1 1 auto;padding-inline:6px;border:1px solid #ddc28a;background:#fff6d6;color:#8a3800
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-seg-hidden{color:#7a5a00;text-decoration:line-through}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-auto-line .ov-addon.ov-addon-forced{
+ border-left:3px solid #b54708;background:#fff6d6;color:#8a3800
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-apply :is(.ov-addon-auto-btn,.ov-addon-auto-revert){
+ border-radius:0;border-color:#ddc28a;background:#fff6d6;color:#8a3800
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-apply .ov-addon-auto-revert{background:#fff}
+
 /* 真实长型号在桌面小窗口里保持可读；不足时横向滚动，不把加购文字挤成竖排。 */
 @media (min-width: 761px) {
  :is(#continuous-workbench,[data-pp-card]) .ov-table { min-width: 1120px; }
@@ -696,6 +718,17 @@ html.ui-font-system :is(#continuous-workbench,[data-pp-card]) :is(.ov-number,.ov
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-bracket{color:var(--ef-ink-2)!important;}
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-addon-apply button{background:var(--ef-chip)!important;color:var(--ef-ink)!important;border-color:#555!important;}
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-addon-apply .ov-addon-apply-all{background:var(--ef-chip)!important;color:var(--ef-signal)!important;border-color:#3f3f3f!important;}
+ html.dark :is(#continuous-workbench,[data-pp-card]) .ov-addon-collapsed{
+  border-color:var(--ef-rule);background:var(--ef-panel);color:var(--ef-warning-ink)
+ }
+ html.dark :is(#continuous-workbench,[data-pp-card]) .ov-addon-seg-hidden{color:var(--ef-warning-ink)}
+ html.dark :is(#continuous-workbench,[data-pp-card]) .ov-addon.ov-addon-forced{
+  border-left-color:var(--ef-signal);background:var(--ef-warning-surface)!important;color:var(--ef-warning-ink)!important
+ }
+ html.dark :is(#continuous-workbench,[data-pp-card]) .ov-addon-apply :is(.ov-addon-auto-btn,.ov-addon-auto-revert){
+  background:var(--ef-warning-surface)!important;color:var(--ef-warning-ink)!important;border-color:var(--ef-rule)!important
+ }
+ html.dark :is(#continuous-workbench,[data-pp-card]) .ov-addon-apply .ov-addon-auto-revert{background:var(--ef-chip)!important}
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-addon-apply button:hover{background:var(--ef-signal)!important;color:var(--ef-on-signal)!important;}
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-table [data-ov-selected]{background:#333018!important;color:var(--ef-ink)!important;}
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-table [data-sel-anchor]{background:var(--ef-panel)!important;}

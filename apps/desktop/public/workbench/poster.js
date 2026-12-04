@@ -7,7 +7,7 @@ import {ensurePosterFonts,withPosterFonts} from './poster-fonts.js';
 import {moduleFrame,textFrame,displayedText} from './poster-geometry.js';
 import {richTextLayout,fitTextScale,drawPosterText} from './poster-text.js';
 import {displayUpgrade,doubleMemoryUpgrade} from './memory-upgrade.js';
-import {wrapText,posterModules,posterParts,posterPalette,slots} from './core.js';
+import {wrapText,posterModules,posterParts,posterPalette} from './core.js';
 import {posterShortName} from './short-name-poster.js';
 import {shopById,shopPalette,shopAddonColors,shopServiceTextColor,shopServiceColor,shopPosterOuterColor,productPosterConfig} from './shops.js';
 import {posterImageRegion} from './poster-images.js';
@@ -57,7 +57,7 @@ export async function renderPoster(c,width=defaultPosterWidth(c),{interactive=fa
  const measure=measureCanvas.getContext('2d');
  if(autoWidth&&!fixed)base=modelCanvasWidth(measure,c,{tightRows,unifiedPanel});
  const font=s=>`${s.italic?'italic ':''}${s.weight} ${s.size}px "${s.fontFamily}",sans-serif`;
- const parts=posterParts(c).filter(p=>hasText(p.name)||(c.keepCorePartPlaceholders&&slots.slice(0,8).includes(p.slot))); 
+ const parts=posterParts(c);
  const visible=posterModules(c).map(m=>c.shopId==='gigabyte'&&!dark&&m.type==='service'&&m.background?.toLowerCase()==='#383a3e'?{...m,background:shopServiceColor(c.shopId,c.theme)}:m).filter(m=>m.visible&&(!square||!['service','footer'].includes(m.type))&&(m.type==='parts'?parts.length:m.type==='footer'?hasText(c.footer):m.type==='service'?hasText(m.text):['addons','benefits','custom'].includes(m.type)?moduleEntries(c,m).length:true));
  // Extra room belongs mostly inside content rows, not in a large gap above the footer.
  const rowUnits=visible.reduce((sum,m)=>sum+(m.type==='parts'?parts.length*2:m.type==='service'?2:['addons','benefits','custom'].includes(m.type)?2*Math.ceil(moduleEntries(c,m).length/(m.type==='custom'?1:2)):0),0);

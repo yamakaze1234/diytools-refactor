@@ -1,6 +1,6 @@
 import {mountConfigRecycle} from './recycle-bin-ui.js';
 import {commonOverviewFeeRate,overviewFeeRate,readOverviewFeeRate} from './overview-table-model.js';
-import {matchingSnapshot,erpMatchingRequest} from './erp-matching-model.js';
+import {matchingSnapshots,erpMatchingRequest} from './erp-matching-model.js';
 import {shopErpExtras} from './erp-default-extras.js';
 import {createErpMatchingUi} from './erp-matching-ui.js';
 let erpMatching=null;
@@ -45,7 +45,7 @@ let nasDataTime={updatedAt:null,firstImport:false,state:'checking'},nasDataTimeG
 let nasAutosave;
 import {linkKey,planIdEdit} from './price-profit-model.js';
 import {skuImageMode,skuImageConfig,applySkuImageMode} from './sku-image-mode.js';
-import {partHardwareWarning,addonHardwareWarning,hardwareUpgradeSelected,selectHardwareUpgrade,partUpgradeText} from './hardware-upgrade.js';
+import {partHardwareWarning,addonHardwareWarning,hardwareUpgradeSelected,selectHardwareUpgrade,partUpgradeText,withUpgradeHardware} from './hardware-upgrade.js';
 import './endfield-motion.js';
 import {changeActual,changeQuantity,createContinuousWorkbench,isUpgradePage} from './continuous-workbench.js';
 import {taxOverrideLines,taxLineKey} from './tax-override-model.js';
@@ -174,7 +174,7 @@ import {bindErpSync} from './erp-ui.js';
 import {setSourceDeleted,sourceCatalog,bindSources,alignDisplaySourceNames,replaceSourcePart,syncSource} from './source.js';
 import {openSourceEditor} from './source-editor.js';
 import {sourceBatch} from './source-batch.js';
-import {liveConfigs,deleteConfigs,restoreConfigs,clone,totals,erpUnitCost,copyText,erpFormula,maintenanceUsesLocator,modulesDefault,posterModules,posterParts,posterPalette,applyPosterStyle,slots,normalizeProducts,productGroups,templateConfigs,productTemplate,importTemplateConfigs,blankConfig,defaultBlankConfigStyle} from './core.js';
+import {liveConfigs,deleteConfigs,restoreConfigs,clone,totals,erpUnitCost,copyText,erpFormula,maintenanceUsesLocator,modulesDefault,posterModules,posterParts,keepsCorePartPlaceholders,posterPalette,applyPosterStyle,slots,normalizeProducts,productGroups,templateConfigs,productTemplate,importTemplateConfigs,blankConfig,defaultBlankConfigStyle} from './core.js';
 import {renderPoster as drawPoster,defaultPosterWidth} from './poster.js';
 import {makeZip} from './zip.js';
 import {numberedImageEntries,imageArchiveName} from './image-export-order.js';
@@ -263,6 +263,7 @@ const currentShop=()=>shopById(activeShopId);
 const currentSettings=()=>settingsFor(state,activeShopId);
 const currentPricingSettings=()=>({...currentSettings(),linkInstallment:currentProduct()?.installment});
 const currentCatalog=()=>sourcesFor(state,activeShopId);
+const upgradeCatalog=()=>catalog.filter(row=>!row.deletedAt);
 let erpCandidateFlight=null,erpCandidateCache=null;
 async function findErpCandidates(query,existing=null,limit=20){
  // 工作表离线时沿用相同搜索口径，只从本机已经缓存的 ERP 配件读出候选。
@@ -1576,7 +1577,8 @@ function setOverviewPreviewLayout(layout){
 }
 // 只覆盖渲染用副本的版式，展开自由编辑时继续读取配置本身。
 function previewConfigForLayout(){
- const config=withAddonPackText(clone(current()));
+ // 撤销或目录更新后，机箱资料仍跟随当前输出源，预览与总表按同一板型过滤。
+ const config=withAddonPackText(withUpgradeHardware(clone(current()),upgradeCatalog()));
  if(overviewPreviewActive()){
   const mode=overviewPreviewMode(config);
   config.layout=overviewPreviewLayout;
@@ -1674,7 +1676,14 @@ function renderEditor(){
    $('#reset-palette').onclick=()=>{checkpointConfig([c.id]);c.palette=shopPalette(c.shopId,c.theme);if(c.themePalettes)delete c.themePalettes[c.theme];c.upgradeColor=shopUpgradeColor(c.shopId,c.theme);for(const m of c.modules)if(m.type==='service')m.background=shopServiceColor(c.shopId,c.theme);else m.color='';for(const [key,style] of Object.entries(c.textStyles||{}))if(!c.modules.some(m=>m.type==='service'&&key.startsWith(m.id+'.')))delete style.color;changed('恢复整体主题配色');renderEditor();};
   $('#batch-style-editor').onclick=openBatchStyle;
   for(const [selector,key,kind] of [['#shop-title','shop','text'],['#font-family','fontFamily','text'],['#case-visible','caseVisible','check'],['#upgrades-visible','showUpgrades','check'],['#upgrade-color','upgradeColor','text'],['#upgrade-size','upgradeSize','number'],['#upgrade-weight','upgradeWeight','number'],['#footer-text','footer','text']]){const input=$(selector);input.onfocus=()=>checkpointConfig();input.oninput=()=>{c[key]=kind==='check'?input.checked:kind==='number'?Math.max(10,Number(input.value)||14):input.value;changed('调整模块样式');};}
-  $$('[data-module-visible]').forEach(input=>input.onchange=()=>{checkpointConfig([c.id]);c.modules[input.dataset.moduleVisible].visible=input.checked;changed('切换模块显示');});
+  $$('[data-module-visible]').forEach(input=>input.onchange=()=>{
+   checkpointConfig([c.id]);
+   const module=c.modules[input.dataset.moduleVisible];
+   // 重新启用清单时清除历史升级页的残留标记，普通模板保留占位设置。
+   if(module.type==='parts'&&!module.visible&&input.checked&&!keepsCorePartPlaceholders(c))delete c.keepCorePartPlaceholders;
+   module.visible=input.checked;
+   changed('切换模块显示');
+  });
   $$('[data-module-field]').forEach(input=>{input.onfocus=()=>checkpointConfig();input.oninput=()=>{const key=input.dataset.moduleField,m=c.modules[input.dataset.index];m[key]=['size','weight','gap'].includes(key)?Math.max(key==='gap'?0:10,Math.min(key==='weight'?700:60,Number(input.value)||0)):input.value;changed('调整模块样式');};});
   $$('[data-custom-text]').forEach(input=>{input.onfocus=()=>checkpointConfig();input.oninput=()=>{c.modules[input.dataset.customText].text=input.value;changed('编辑文字模块');};});
   const move=(from,to)=>{if(from===to||to<0||to>=c.modules.length)return;checkpointConfig([c.id]);c.modules.splice(to,0,c.modules.splice(from,1)[0]);changed('调整模块顺序');renderEditor();};
@@ -4511,6 +4520,12 @@ function bind(){
   const term=productInstallment(rows);
   acceptedTerms.set(key,{rows,term});return term;
  }
+ async function locatePriceConfig(config){
+  if(activeShopId!==config.shopId){activeShopId=config.shopId;localStorage.setItem('diy-active-shop',activeShopId);selected.clear();collapsedProducts.clear();}
+  collapsedProducts.delete(config.productId);
+  await activate(config.id);
+  if(current()?.id===config.id){switchTab('parts');continuousWorkbench?.locate(config.id);}
+ }
  const priceProfitView=globalThis.workbenchPriceProfitView=mountPriceProfit($('#price-profit-page'),{
   shops:nasMain?shops.filter(s=>s.id===activeShopId):shops,activeShop:()=>activeShopId,currentConfig:current,settings:id=>settingsFor(state,id),costs:()=>state.costSource||[],
   links:priceConfigs,nas:nasMain,openStockCheck:(product,shopId)=>openStockCheckFull(product,shopId),
@@ -4553,7 +4568,7 @@ function bind(){
   discard:()=>{if(nasMain&&nasWorkspace.priceDraft().length&&confirm('放弃旧版价格利润草稿？当前配置草稿仍保留。')){nasWorkspace.priceDraft([]);syncNasControls();}},
   openDialog,closeDialog,toast,download:downloadBlob,
   onClose:()=>{renderAll();setTimeout(()=>compactWorkspace().catch(()=>{}),0);},
-  locate:async c=>{if(activeShopId!==c.shopId){activeShopId=c.shopId;localStorage.setItem('diy-active-shop',activeShopId);selected.clear();collapsedProducts.clear();}await activate(c.id);if(current()?.id===c.id){switchTab('parts');continuousWorkbench?.locate(c.id);}}
+  locate:locatePriceConfig
  });
  // 每次打开匹配窗口刷新本机名称索引，后台轮询只按 GoodID 查表。
  const matchingPartNames=new Map();
@@ -4579,6 +4594,13 @@ function bind(){
  }
  if(!webLite)erpMatching=createErpMatchingUi({request:erpMatchingRequest,openDialog:openMatchingDialog,closeDialog,errorText:error=>nasErrorText(error,listConfigs()),
   selectedIds:()=>priceProfitView.selectedIds(),
+  locateConfig:async id=>{
+   const target=state.configs.find(c=>c.id===id&&!c.deletedAt);
+   if(!target)return toast('该配置已变化，请重新选择。');
+   // 价格页先按既有流程处理离页，配置总表可直接展开并滚到当前卡片。
+   if(priceProfitView.visible())await priceProfitView.hide(target);
+   else await locatePriceConfig(target);
+  },
   partName:id=>matchingPartNames.get(id),
   validTargets:(ids,shopId)=>{
    const wanted=new Set(ids);
@@ -4598,14 +4620,16 @@ function bind(){
    const fresh=verifyFresh?(nasMain?await nasWorkspace.matchingBasis():await request('/api/workspace/index')):null;
    if(activeShopId!==shopId||(!nasMain&&fresh&&fresh.revision!==acceptedState.revision))
     throw Error('已保存配置或店铺已变化，请刷新后重新预览。');
-   return ids.map(id=>{
+   const costs=nasMain&&fresh?fresh.costs:state.costSource;
+   const entries=ids.map(id=>{
     const saved=nasMain?nasWorkspace.acceptedDocument(id):acceptedState.configs.find(c=>c.id===id);
     if(!saved||saved.deletedAt)throw Error('配置尚未保存或已移入回收站，请重新选择。');
     const version=nasMain?nasWorkspace.configurationVersion(id):acceptedState.revision;
     if(nasMain&&fresh&&(!version||fresh.versions.get(id)!==version))
      throw Error('服务端配置已变化，请刷新后重新预览。');
-    return matchingSnapshot(saved,settingsFor(nasMain&&fresh?fresh:state,saved.shopId),{version,costs:nasMain&&fresh?fresh.costs:state.costSource});
+    return {config:saved,settings:settingsFor(nasMain&&fresh?fresh:state,saved.shopId),options:{version,costs}};
    });
+   return matchingSnapshots(entries);
   }
  });
  if(!webLite)window.addEventListener('unload',()=>erpMatching?.dispose(),{once:true});
@@ -4815,6 +4839,7 @@ continuousWorkbench=reactWorkbench.continuousAvailable?createContinuousWorkbench
  current,available,cardAvailable:()=>ordinaryConfigs(liveConfigs(listConfigs())),configs:()=>state.configs,
  // 总表和价格页都按目标配置所属店铺取有效成本，避免换件重新带入来源旧价。
  catalog:shopId=>sourcesFor(state,shopId||activeShopId).filter(row=>!row.deletedAt),
+ upgradeCatalog,
  costs:()=>state.costSource||[],settings:shopId=>shopId?settingsFor(state,shopId):currentPricingSettings(),selected:()=>selected,
  configurationBenefits,errorText:error=>nasErrorText(error,listConfigs()),
  // 总表工具栏复用现有撤销和重做栈。

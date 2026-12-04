@@ -131,18 +131,29 @@ const PartPicker=memo(function PartPicker({part,slot,c,model,initial,close}:{par
  </AutocompleteList></AutocompleteContent></Autocomplete>;
 });
 
-/** 展示明细和加购自然换行，初次单击全选，再次单击可以移动光标。 */
-function EditableText({value,label,placeholder,onCommit}:{value:string;label:string;placeholder?:string;onCommit:(value:string)=>void}){
+type AddonSegment={text:string;hidden:boolean};
+/** 展示明细和加购初次单击全选；部分隐藏时，聚焦后仍编辑原始文案。 */
+function EditableText({value,label,placeholder,onCommit,segments}:{value:string;label:string;placeholder?:string;onCommit:(value:string)=>void;segments?:AddonSegment[]}){
  const node=useRef<HTMLDivElement>(null),original=useRef(''),cancel=useRef(false),firstClick=useRef(false);
  const select=(element:HTMLElement)=>{const doc=element.ownerDocument,range=doc.createRange();range.selectNodeContents(element);const selection=doc.defaultView?.getSelection();selection?.removeAllRanges();selection?.addRange(range);};
- useLayoutEffect(()=>{if(node.current&&node.current!==node.current.ownerDocument.activeElement)node.current.textContent=value;},[value]);
+ const updateText=useCallback((element:HTMLElement)=>{
+  if(!segments){element.textContent=value;return;}
+  const doc=element.ownerDocument;
+  element.replaceChildren(...segments.map(({text,hidden})=>{
+   if(!hidden)return doc.createTextNode(text);
+   const span=doc.createElement('span');
+   span.textContent=text;span.className='ov-addon-seg-hidden';span.title='当前机箱不支持此加购的主板板型，已自动隐藏';
+   return span;
+  }));
+ },[value,segments]);
+ useLayoutEffect(()=>{if(node.current&&node.current!==node.current.ownerDocument.activeElement)updateText(node.current);},[updateText]);
  return <div ref={node} role="textbox" tabIndex={0} aria-label={label} data-placeholder={placeholder} className="ov-editable" contentEditable="plaintext-only"
   onPointerDown={event=>{firstClick.current=event.currentTarget!==event.currentTarget.ownerDocument.activeElement;}}
   onMouseUp={event=>{if(firstClick.current){event.preventDefault();select(event.currentTarget);firstClick.current=false;}}}
-  onFocus={event=>{original.current=value;cancel.current=false;select(event.currentTarget);}}
+  onFocus={event=>{original.current=value;cancel.current=false;if(segments)event.currentTarget.textContent=value;select(event.currentTarget);}}
   onKeyDown={event=>{if(!event.nativeEvent.isComposing&&['Enter','Escape'].includes(event.key)){event.preventDefault();cancel.current=event.key==='Escape';event.currentTarget.blur();}}}
   onBlur={event=>{const text=(event.currentTarget.innerText||'').replace(/\s+/g,' ').trim();
-   event.currentTarget.textContent=value;
+   updateText(event.currentTarget);
    if(!cancel.current&&text!==original.current)onCommit(text);
   }} />;
 }
@@ -157,22 +168,33 @@ function DisplayPart({row,c,model,addons}:{row:Row;c:Row;model:Row;addons:boolea
  // 空描述有独立的添加入口，原有描述仍可隐藏或显示。
  const hasAddon=Boolean(String(part?.upgrade??'').trim());
  const bracketed=/^【[\s\S]*】$/.test(String(part?.upgrade??'').trim());
- const addonVisible=addons&&(hasAddon?!part.overviewAddonHidden:showEmpty);
+ const auto=hasAddon&&part.overviewAddonHidden!==true?row.addonAuto:null;
+ const collapsed=auto?.mode==='collapsed',forced=auto?.mode==='forced';
+ const addonVisible=addons&&!collapsed&&(hasAddon?part.overviewAddonHidden!==true:showEmpty);
+ const shortReason=auto?.memory&&!auto.memoryConfirmed?'2条内存重复升级':'主板机箱不兼容';
+ const reasons=[
+  auto?.memory&&!auto.memoryConfirmed&&'本配置已有 2 条内存，双条升级文案已自动隐藏。',
+  auto?.hardware&&!auto.hardwareConfirmed&&'当前机箱不支持加购选项对应的主板板型，已自动隐藏不兼容项。',
+ ].filter(Boolean).join('\n');
+ const autoTitle=forced?'已手动打开显示，将输出到配置图与销售':auto?[reasons,part.upgrade].join('\n'):undefined;
  return <><div className="ov-display-line">
   <div className="ov-display-name"><EditableText value={name} placeholder="填写展示明细" label={slot+'展示明细'} onCommit={value=>model.partField(c.id,slot,false,'displayName',value)}/>
   {part?.qty>1&&<small>×{part.qty}</small>}</div>
   {(name||part?.upgrade)&&<button onClick={()=>model.partField(c.id,slot,false,'posterVisible',false)}>隐藏展示配件</button>}
   {!addons&&sourceAction}
  </div>
- {addons&&<div className="ov-addon-line">
-  {addonVisible&&<div className="ov-addon ov-addon-bracket" ref={editor}>{!bracketed&&<span className="ov-bracket">【</span>}<EditableText value={hasAddon?part.upgrade:''} label={slot+'加购'} placeholder="填写加购描述"
+ {addons&&<div className={'ov-addon-line'+(auto?' ov-addon-auto-line':'')}>
+  {collapsed&&<div className="ov-addon-collapsed" title={autoTitle}>⚠ {shortReason}·自动隐藏 · {part.upgrade}</div>}
+  {addonVisible&&<div className={'ov-addon ov-addon-bracket'+(forced?' ov-addon-forced':'')} ref={editor} title={autoTitle}>{!bracketed&&<span className="ov-bracket">【</span>}<EditableText value={hasAddon?part.upgrade:''} label={slot+'加购'} placeholder="填写加购描述" segments={auto?.segments}
     onCommit={value=>{setShowEmpty(false);model.partField(c.id,slot,false,'upgrade',value);}}/>{!bracketed&&<span className="ov-bracket">】</span>}</div>}
   <span className="ov-addon-apply">
    {sourceAction}
    {addonVisible&&hasAddon&&<><button onClick={()=>model.upgradeScope(c.id,slot,'link')}>本链接</button><button className="ov-addon-apply-all" onClick={()=>model.upgradeScope(c.id,slot,'all')}>全局</button></>}
+   {auto&&<button type="button" className={forced?'ov-addon-auto-revert':'ov-addon-auto-btn'} onClick={()=>model.toggleAutoHiddenAddon(c.id,slot,!forced)}>
+    {forced?'恢复自动隐藏':collapsed?'打开隐藏':'显示全部'}</button>}
   </span>
-  <button onClick={()=>{if(!hasAddon)setShowEmpty(v=>!v);else model.partField(c.id,slot,false,'overviewAddonHidden',addonVisible);}}>
-    {hasAddon?(addonVisible?'隐藏加购':'显示加购'):(showEmpty?'收起输入框':'添加加购')}</button>
+  {!collapsed&&<button onClick={()=>{if(!hasAddon)setShowEmpty(v=>!v);else model.partField(c.id,slot,false,'overviewAddonHidden',addonVisible);}}>
+    {hasAddon?(addonVisible?'隐藏加购':'显示加购'):(showEmpty?'收起输入框':'添加加购')}</button>}
  </div>}</>;
 }
 

@@ -4,6 +4,16 @@ export const actions={create:'新建套餐',update:'更新原套餐',already:'�
 const states={pending:'待读取',previewed:'待确认执行',running:'处理中',verified:'已核验',needs_review:'待人工核验',not_run:'未执行',conflict:'已阻断',failed:'失败'};
 const steps={get_code:'获取套餐编码',create_package:'创建套餐',save_bom:'保存套餐明细',set_bom_type:'设置套餐类型',link_sku:'关联网店 SKU',repair_link:'刷新网店关联'};
 
+export function renderValidationRow(row){
+ const problems=row.problems.map(({slot,partName,message})=>`<li class="erp-reason">
+  ${slot?`<strong>${esc(slot)}${partName?' · '+esc(partName):''}</strong>`:''}<span>${esc(message)}</span></li>`).join('');
+ return `<tr class="erp-validation-row"><td><strong>${esc(row.name||row.configId)}</strong>
+ <div class="erp-identities">${row.product?`<span>链接 ${esc(row.product)}</span>`:''}${row.shortName?`<span>简称 ${esc(row.shortName)}</span>`:''}
+ <span>SPU ${esc(row.spu||'未填写')}</span><span>SKU ${esc(row.sku||'未填写')}</span></div>
+ <button type="button" data-erp-locate="${esc(row.configId)}">定位配置</button></td>
+ <td class="erp-action-cell"><b class="erp-badge conflict">校验未通过</b><small>阻断</small></td><td><ul class="erp-validation-reasons">${problems}</ul></td></tr>`;
+}
+
 export function renderMatchRow(row,partName,complete){
  const diff=row.diff??[],expected=Object.entries(row.expected??{}),kind=Object.hasOwn(actions,row.action)?row.action:'loading';
  const qty=expected.reduce((sum,[,count])=>sum+count,0);

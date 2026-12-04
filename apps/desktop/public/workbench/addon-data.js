@@ -84,10 +84,17 @@ export function sourceAddonsForSync(row,{follow=false,keepEmpty=false}={}){
 }
 export function effectiveNasAddons(saved,byId,parts=[]){
  const result=[],seen=new Set(),groups=new Set(saved.filter(a=>a.followPolicy==='follow'&&a.followAll===true).map(a=>a.sourceId));
+ // 整组报价随来源重建，手动展示确认仍归该配置的对应方案。
+ const confirmations=new Map(saved.filter(a=>a.followPolicy==='follow'&&a.followAll===true&&a.hardwareUpgradeConfirmed)
+  .map(a=>[JSON.stringify([a.sourceId,a.variantId||'']),a.hardwareUpgradeConfirmed]));
  for(const part of parts)if(part.sourceId&&part.sourceFollow?.upgrade?.mode==='follow'&&part.sourceFollow.upgrade.structured===true)groups.add(part.sourceId);
  const addGroup=(id,fallback)=>{if(seen.has(id))return;seen.add(id);const row=byId.get(id);
   if(!row||row.deletedAt){result.push({addon:copy(fallback??{sourceId:id,text:'',items:[],followPolicy:'follow',followAll:true}),available:false});return;}
-  result.push(...sourceAddonsForSync(row,{follow:true}).map(addon=>({addon,available:true})));
+  for(const addon of sourceAddonsForSync(row,{follow:true})){
+   const confirmed=confirmations.get(JSON.stringify([id,addon.variantId||'']));
+   if(confirmed)addon.hardwareUpgradeConfirmed=confirmed;
+   result.push({addon,available:true});
+  }
  };
  for(const addon of saved)if(addon.followPolicy==='follow'&&addon.followAll===true)addGroup(addon.sourceId,addon);else result.push(effectiveNasAddon(addon,byId.get(addon.sourceId)));
  for(const id of groups)addGroup(id);

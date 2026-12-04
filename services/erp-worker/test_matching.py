@@ -94,6 +94,23 @@ class MatchingTests(unittest.TestCase):
         for parts,extras in [([], [{'goodsId':'1','qty':1}]),([{'special':True}],[]),([{'goodsId':'1','qty':True}],[]),([{'goodsId':'1','qty':0}],[])]:
             with self.assertRaises(MatchError):build_bom(parts,extras)
 
+    def test_blank_actual_slots_are_skipped_but_missing_goods_ids_are_blocked(self):
+        blanks = [{'goodsId':'', 'name':'', 'erpName':'', 'qty':1}, {'goodsId':'\t', 'name':'  ', 'qty':1}]
+        actual = [{'goodsId':'1', 'name':'CPU', 'qty':1}, *blanks]
+        self.assertEqual(build_bom(actual, []), {'1':1})
+        with self.assertRaisesRegex(MatchError, '没有实际出货配件'):
+            build_bom(blanks, [{'goodsId':'2', 'qty':1}])
+        for invalid in [{'name':'风扇'}, {'erpName':'电源'}, {'goodsId':0}]:
+            with self.subTest(invalid=invalid), self.assertRaises(MatchError):
+                build_bom([*actual, {'goodsId':'', 'qty':1, **invalid}], [])
+
+        # 直接传给 worker 的旧快照也能预览，空行不触发远端商品查询。
+        service, gateway = self.fixture()
+        job = self.preview(service, [{**snapshot(), 'actualParts':actual}])
+        self.assertEqual(job['items'][0]['expected'], {'1':1})
+        self.assertEqual(job['items'][0]['action'], 'create')
+        self.assertEqual([payload['goodsId'] for op, payload, _ in gateway.calls if op == 'product_info'], ['1'])
+
     def test_decision_all_branches(self):
         expected={'1':1};matching={'goodsId':'90','isPackage':True,'bom':expected}
         different={**matching,'bom':{'1':2}}

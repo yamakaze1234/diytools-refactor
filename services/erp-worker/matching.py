@@ -53,12 +53,19 @@ def bom(items):
     return dict(sorted(result.items(), key=lambda row: int(row[0])))
 
 
+def blank_part(part):
+    # 零值仍交给编号校验。只有空值或纯空白才视为占位。
+    return part.get('special') is not True and all(
+        part.get(key) is None or not str(part[key]).strip() for key in ('goodsId', 'name', 'erpName'))
+
+
 def build_bom(parts, extras):
     require(isinstance(parts, list) and isinstance(extras, list), '实际配件和默认附加必须为数组。')
     require(all(isinstance(part,dict) for part in parts+extras), '配件明细格式无效。')
     # 即使默认附加有出货项目，主机自身也必须至少有一项真实出货配件。
-    actual = [p for p in parts if isinstance(p, dict) and p.get('special') is not True and MARKER not in str(p.get('erpName') or p.get('name') or '')]
-    require(actual, '排除特殊件后没有实际出货配件。')
+    actual = [p for p in parts if p.get('special') is not True and not blank_part(p)
+              and MARKER not in str(p.get('erpName') or p.get('name') or '')]
+    require(actual, '排除特殊件、非出货件和空行后没有实际出货配件。')
     return bom(actual + [p for p in extras if MARKER not in str(p.get('erpName') or p.get('name') or '')])
 
 
@@ -346,6 +353,9 @@ class MatchingService:
         for key in ('actualParts', 'extras'):
             parts = []
             for part in item['snapshot'].get(key, []):
+                # 与初次 BOM 校验使用同一规则，预览解析不查询空槽位。
+                if key == 'actualParts' and blank_part(part):
+                    continue
                 if part.get('special') is True or MARKER in str(part.get('erpName') or part.get('name') or ''):
                     parts.append(part)
                 else:

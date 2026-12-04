@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {projectedRows,copyRows,planPasteRows,appendAccessoryRow,planRemoveRow} from '../../public/workbench/continuous-parts.js';
+import {hardwareUpgradeSelected,selectHardwareUpgrade} from '../../public/workbench/hardware-upgrade.js';
 
 const catalog=['cpu','gpu','extra','actual'].map((id,i)=>({sourceId:id,goodsId:`g-${id}`,shopId:'intel',name:id,erp:100+i,tax:120+i,stockAvailable:10}));
 const part=(id,slot,extra={})=>({...catalog.find(row=>row.sourceId===id),slot,qty:1,upgrade:'',...extra});
@@ -54,6 +55,21 @@ test('refreshes current costs while preserving manual source following, tax over
  assert.equal(row.part.name,'manual');assert.equal(row.part.displayName,'custom');assert.equal(row.part.qty,2);assert.equal(row.part.erp,100);
  assert.equal(row.actual.tax,88);assert.equal(row.actual.qty,3);assert.equal(row.actual.sourceId,'actual');assert.deepEqual(row.actual.taxOverride,{value:88});
  assert.equal(row.actual.displayName,undefined);
+});
+
+test('粘贴保留手动隐藏和硬件确认，机箱不同则重新判定',()=>{
+ const board=part('cpu','主板',{upgrade:'【升级Z890】',overviewAddonHidden:true});
+ const chassis={slot:'机箱',goodsId:'box',name:'ITX 机箱'};
+ const source={shopId:'intel',parts:[board,chassis],addons:[]};
+ selectHardwareUpgrade(board,source,true);
+ const index=projectedRows(source).find(row=>row.slot==='主板').index;
+ const payload=copyRows(source,[index]);
+ const paste=box=>planPasteRows({...source,parts:[box]},index,payload,catalog);
+ const same=paste(chassis),different=paste({...chassis,goodsId:'new-box'});
+ assert.equal(same.parts[1].overviewAddonHidden,true);
+ assert.equal(same.parts[1].hardwareUpgradeConfirmed,board.hardwareUpgradeConfirmed);
+ assert.equal(hardwareUpgradeSelected(same.parts[1],same),true);
+ assert.equal(hardwareUpgradeSelected(different.parts[1],different),false);
 });
 
 test('legacy actual fallback is cloned before display edits and full fourteen-row transfer works',()=>{

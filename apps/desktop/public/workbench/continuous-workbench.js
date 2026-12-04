@@ -1,5 +1,8 @@
 import {resetConfigCost} from './config-cost.js';
 import {configHardwareIssues} from './component-hardware.js';
+import {createSourceIndex} from './component-index.js';
+import {doubleMemoryUpgrade,memoryUpgradeHidden,memoryUpgradeKey,displayUpgrade} from './memory-upgrade.js';
+import {addonMatchesPart,addonHardwareWarning,hardwareUpgradeSelected,partHardwareWarning,selectHardwareUpgrade,upgradeDisplaySegments,withUpgradeHardware} from './hardware-upgrade.js';
 /** 连续编辑只编排现有领域操作；业务保存、批量、同步仍由原工作台持有。 */
 import {projectedRows,copyRows,planPasteRows,continuousSlotsFor,appendAccessoryRow,planRemoveRow,removeLastAccessoryRow,setAccessoryRowCount,filledAccessoryRowsBeyond} from './continuous-parts.js';
 import {totals} from './core.js';
@@ -91,6 +94,52 @@ export function changeQuantity(config,slot,qty){
  part.qty=qty;
 }
 
+// 加购没有独立来源时，沿用销售快照的显式槽位归属。
+const incompatibleAddons=(config,part)=>(config.addons||[]).filter(addon=>
+ addonMatchesPart(addon,part)&&addonHardwareWarning(addon,config,part.slot));
+
+/** 总表呈现实际输出的过滤结果，也识别只有关联报价被过滤的情况。 */
+export function addonAutoState(config,part){
+ if(!String(part?.upgrade??'').trim()||part.overviewAddonHidden===true)return null;
+ const memory=doubleMemoryUpgrade(part),memoryHidden=memoryUpgradeHidden(part);
+ const related=incompatibleAddons(config,part),partWarning=partHardwareWarning(part,config);
+ const hardware=partWarning||related.length>0;
+ if(!memory&&!hardware)return null;
+ const hardwarePending=partWarning&&!hardwareUpgradeSelected(part,config)||
+  related.some(addon=>!hardwareUpgradeSelected(addon,config));
+ const visible=displayUpgrade(part,config);
+ const mode=memoryHidden||!visible.trim()?'collapsed':hardwarePending?'partial':'forced';
+ return {mode,memory,hardware,memoryConfirmed:memory&&!memoryHidden,hardwareConfirmed:hardware&&!hardwarePending,
+  segments:mode==='partial'?upgradeDisplaySegments(part,config):undefined};
+}
+
+/** 在撤销快照所覆盖的配置副本中，同时更新配件文案与相关报价的确认。 */
+export function setAutoHiddenAddon(config,slot,show,catalog){
+ const live=withUpgradeHardware(config,catalog);
+ const part=live.parts?.find(part=>part.slot===slot);
+ if(!part)throw Error('配件行已变化，请重新选择');
+ const memory=doubleMemoryUpgrade(part),related=incompatibleAddons(live,part);
+ const hardware=partHardwareWarning(part,live)||related.length>0;
+ if(!memory&&!hardware)throw Error('加购状态已变化，请重新选择');
+ if(memory){
+  if(show)part.memoryUpgradeConfirmed=memoryUpgradeKey(part);
+  else delete part.memoryUpgradeConfirmed;
+ }
+ if(hardware){
+  // 写入指纹时同步真实配置的机箱资料，预览和保存回读使用相同机箱。
+  config.parts=live.parts;
+  if(live.actualParts)config.actualParts=live.actualParts;
+  const targets=new Set(related);
+  live.addons.forEach((addon,index)=>{
+   if(!targets.has(addon))return;
+   selectHardwareUpgrade(addon,config,show);
+   config.addons[index]=addon;
+  });
+  selectHardwareUpgrade(part,config,show);
+ }
+ if(show)delete part.overviewAddonHidden;
+}
+
 export function createContinuousWorkbench(api){
  const host=document.createElement('section');host.id='continuous-workbench';document.querySelector('.tabs').after(host);
  let epoch=0,clipboard=null,loading=false,lastError='',disposed=false;
@@ -118,7 +167,7 @@ export function createContinuousWorkbench(api){
  const lookupErp=api.erpSearch?async query=>(await api.erpSearch(query,null,Infinity)).map(row=>({
   ...row,...productSearchDocument(row,row),sourceId:'erp-only:'+row.goodsId,erpOnly:true,stock:componentStockView(row,[row]),
  })):null;
- let catalogVersion,costRevision=0,catalogRows=[],stockCosts=new Map(),sharedCosts=new Map(),sourcesById=new Map();const projections=new Map();
+ let catalogVersion,costRevision=0,catalogRows=[],stockCosts=new Map(),sharedCosts=new Map(),sourcesById=new Map(),upgradeSources=[],sourceIndex;const projections=new Map();
  // 只复制展示和实际配件，保护原配置及其草稿基线。
  function withErpCosts(config,costs){
   const copyPart=part=>({...normalizeSpecialComponent(part)});
@@ -137,6 +186,10 @@ export function createContinuousWorkbench(api){
   // 以前读配件自己记的名称（常是成本表名称，不含 ATX 等板型字样），格子写着 ATX 却提示「缺板型资料」。
   const hardwarePart=part=>{const live=withLiveHardware(part),cost=isSpecialComponent(part)?null:costs.get(String(part?.goodsId??''));return cost?{...live,erpName:partErpName(cost,part.erpName)}:live;};
   const hardwareView={...view,parts:(view.parts||[]).map(hardwarePart),actualParts:(view.actualParts||[]).map(hardwarePart)};
+  if(rows.some(row=>String(row.part?.upgrade??'').trim())){
+   const upgradeConfig=withUpgradeHardware(config,upgradeSources,sourceIndex);
+   for(const row of rows)row.addonAuto=addonAutoState(upgradeConfig,row.part);
+  }
   const value={...view,hardwareIssues:configHardwareIssues(hardwareView),rows,extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
   projections.set(config.id,{version,value});
   return value;
@@ -157,6 +210,9 @@ export function createContinuousWorkbench(api){
   stockCosts=costs;
   sharedCosts=new Map([...costs].map(([id,rows])=>[id,rows[0]]));
   sourcesById=new Map(catalogRows.map(row=>[row.sourceId,row]));
+  // 加购板型使用配置图的原始来源目录，避免把成本候选的类别和别名带进判断。
+  upgradeSources=api.upgradeCatalog?.()??catalogRows;
+  sourceIndex=createSourceIndex(upgradeSources);
   catalogVersion=version;costRevision++;
   return catalogRows;
  };
@@ -213,6 +269,9 @@ export function createContinuousWorkbench(api){
  partField:(id,slot,actual,key,value)=>safe(()=>{if(!find(id)||!continuousSlotsFor(find(id)).includes(slot)||!['qty','displayName','upgrade','posterVisible','overviewAddonHidden'].includes(key))throw Error('不支持的配件字段');if(key==='qty'&&(!Number.isInteger(Number(value))||Number(value)<1||Number(value)>1000))throw Error('数量必须为 1–1000 的整数');api.update(id,c=>{if(actual&&key==='qty'){changeQuantity(c,slot,Number(value));return;}const i=ensure(c,slot,actual),p=c[actual?'actualParts':'parts'][i];// 新增加购时清除旧描述遗留的隐藏状态，两项记录在同一次编辑里。
  if(key==='upgrade'&&!String(p.upgrade??'').trim()&&value)delete p.overviewAddonHidden;
  if(key==='displayName'&&(!value||value===p.name))delete p.displayName;else p[key]=key==='qty'?Number(value):value;if(key==='displayName'||key==='upgrade')markSourceFieldManual(p,key==='displayName'?'name':'upgrade');},'连续编辑配件',actual);}),
+ toggleAutoHiddenAddon:(id,slot,show)=>safe(()=>api.update(id,c=>{
+  setAutoHiddenAddon(c,slot,show,api.upgradeCatalog?.()??api.catalog(c.shopId));
+ },show?'打开自动隐藏的加购':'恢复加购自动隐藏')),
  pick:(id,slot,actual,sourceId)=>safe(()=>pickSource(id,slot,actual,sourceId)),
  // 与粘贴空型号共用逻辑，把同槽位两列的修改记为一次编辑。
  clearActual:(id,slot)=>safe(()=>{

@@ -5,6 +5,11 @@ import {createHash} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {projectShop,salesPackageCache} from '../src/lan-sales-snapshot.mjs';
 import {validateSalesConfiguration} from '../src/sales-configuration-contract.mjs';
+import {memoryUpgradeKey} from '../../../apps/desktop/public/workbench/memory-upgrade.js';
+import {setAutoHiddenAddon} from '../../../apps/desktop/public/workbench/continuous-workbench.js';
+import {sourceAddonsForSync} from '../../../apps/desktop/public/workbench/addon-data.js';
+import {withCurrentSharedSource} from '../../../apps/desktop/public/workbench/shared-source-fields.js';
+import {projectNasEdits} from '../../../apps/desktop/public/workbench/nas-main-workspace.js';
 
 const part=(lineId,slot,goodsId,name,extra={})=>({lineId,slot,goodsId,name,qty:1,...extra});
 const row=(changes={},columns={})=>({configuration_id:'cfg',spu:'10001',workspace_order:'0.5',version:'6',
@@ -183,6 +188,101 @@ test('新按钮须完整兑现可见文案，尊重内存确认及机箱板型',
  const incompatible={sourceId:'new-board',goodsId:'456',name:'ATX 主板',erpCategory:'主板',hardwareOverrides:{boardType:'ATX'}};
  const box=part('case','机箱','222','小机箱',{hardwareOverrides:{caseBoards:['ITX']}});
  assert.deepEqual(legacySale({parts:[oldPart,box]},upgradeSource,[incompatible]).addons,[]);
+});
+
+test('工作台默认隐藏的两根内存加购与机箱不兼容主板加购不同步给销售',()=>{
+ const memPart=part('mem-1','内存','212695','七彩虹 白羊座 3200C18 白甲 16G',{
+  sourceId:'src-mem',qty:2,upgrade:'【+799元升级16G*2】',
+ });
+ const memAddon={sourceId:'src-mem',text:'【+799元升级16G*2】',goodsId:'212695',qty:2,originalQty:1,priceCents:79900};
+ const [hiddenMem]=projectShop('intel',[row({parts:[memPart],actualParts:[memPart],addons:[memAddon]})],[],[]);
+ assert.equal(hiddenMem.display_parts[0].upgrade_text,'');
+ assert.deepEqual(hiddenMem.display_parts[0].addon_keys,[]);
+ assert.deepEqual(hiddenMem.addons,[]);
+
+ // 配件行未填升级文案，但结构化加购为 *2 或 x2 时，两根内存默认也不同步。
+ const memNoText={...memPart,upgrade:''};
+ const memChoices={sourceId:'src-mem',text:'【+799元升级16G*2】【+1599元升级同款16Gx2】',choices:[
+  {id:'c1',label:'升级16G*2',goodsId:'212695',qty:2,originalQty:1,enabled:true,priceCents:79900},
+  {id:'c2',label:'升级同款16Gx2',goodsId:'212695',qty:2,originalQty:1,enabled:true,priceCents:159900},
+ ]};
+ const [hiddenChoices]=projectShop('intel',[row({parts:[memNoText],actualParts:[memPart],addons:[memChoices]})],[],[]);
+ assert.equal(hiddenChoices.display_parts[0].upgrade_text,'');
+ assert.deepEqual(hiddenChoices.addons,[]);
+
+ // 多选内存加购只要主文案被工作台双条规则隐藏，整行不同步；手动确认后恢复同步。
+ const multiMemPart={...memPart,upgrade:'【+399元升级24G*1】【+1799元升级16G*2】'};
+ const multiMemAddon={sourceId:'src-mem',text:multiMemPart.upgrade,choices:[
+  {id:'m1',label:'升级24G*1',goodsId:'424438',qty:1,originalQty:1,enabled:true,priceCents:39900},
+  {id:'m2',label:'升级16G*2',goodsId:'212695',qty:2,originalQty:1,enabled:true,priceCents:179900},
+ ]};
+ const [hiddenMulti]=projectShop('intel',[row({parts:[multiMemPart],actualParts:[memPart],addons:[multiMemAddon]})],[],[]);
+ assert.equal(hiddenMulti.display_parts[0].upgrade_text,'');
+ assert.deepEqual(hiddenMulti.addons,[]);
+ const confirmedPart={...memPart,memoryUpgradeConfirmed:memoryUpgradeKey(memPart)};
+ const [confirmedMem]=projectShop('intel',[row({parts:[confirmedPart],actualParts:[memPart],addons:[memAddon]})],[],[]);
+ assert.equal(confirmedMem.addons.length,1);
+ assert.equal(confirmedMem.display_parts[0].upgrade_text,'【+799元升级16G*2】');
+
+ // 机箱板型仅在输出源维护为 MATX（配置文档未落盘硬件字段），不兼容 ATX 主板加购及加购包均不输出。
+ const mbPart=part('mb-1','主板','1001','B760M 小板',{sourceId:'src-mb',upgrade:'【+199元升级B760M小雕】【+699元升级Z890】'});
+ const matxBox=part('case-1','机箱','2001','未标板型的小机箱',{sourceId:'src-box'});
+ const mbAddon={sourceId:'src-mb',text:mbPart.upgrade,choices:[
+  {id:'ok-matx',label:'升级B760M小雕',goodsId:'1002',qty:1,enabled:true,priceCents:19900},
+  {id:'bad-atx',label:'升级Z890',goodsId:'1003',qty:1,enabled:true,priceCents:69900},
+ ]};
+ const sources=[
+  {sourceId:'src-box',shopId:'intel',goodsId:'2001',name:'未标板型的小机箱',erpCategory:'机箱',hardwareOverrides:{caseBoards:['MATX','ITX']}},
+  {sourceId:'src-mb-ok',shopId:'intel',goodsId:'1002',name:'技嘉 B760M 小雕',erpCategory:'主板',hardwareOverrides:{boardType:'MATX'}},
+  {sourceId:'src-mb-atx-a',shopId:'intel',goodsId:'1003',name:'技嘉 Z890 小雕',erpCategory:'主板',hardwareOverrides:{boardType:'ATX'}},
+  {sourceId:'src-mb-atx-b',shopId:'intel',goodsId:'1003',name:'技嘉 Z890 小雕 别名',erpCategory:'主板',hardwareOverrides:{boardType:'ATX'}},
+ ];
+ const atxPack={id:'pack-atx',productId:'product',name:'旗舰主板套餐',mode:'parts',priceCents:69900,
+  copyMode:'custom',preset:'parts',customCopy:'旗舰主板升级套餐',presetEdits:{},rules:[
+   {kind:'replace',originalGoodsId:'1001',slot:'主板',sourceId:'src-mb-atx-a',targetGoodsId:'1003',qtyMode:'fixed',qty:1},
+  ]};
+ const [projectedMb]=projectShop('intel',[row({parts:[mbPart,matxBox],actualParts:[mbPart,matxBox],addons:[mbAddon]})],sources,[atxPack]);
+ assert.deepEqual(projectedMb.addons.map(a=>a.items[0].goods_id),['1002']);
+ assert.equal(projectedMb.display_parts[0].upgrade_text,'【+199元升级B760M小雕】');
+ assert.deepEqual(projectedMb.addon_packs,[]);
+});
+
+test('总表手动展示经 NAS 草稿投影及来源重建后，销售同时恢复主板文案和相关报价',()=>{
+ const compatible='【+199元小板方案】',incompatible='【+699元旗舰方案】',upgrade=compatible+incompatible;
+ const source={sourceId:'mb',shopId:'intel',goodsId:'200',name:'原主板',addonChoices:[
+  {id:'ok',label:'小板方案',goodsId:'202',qty:1,enabled:true,priceCents:19900},
+  {id:'bad',label:'旗舰方案',goodsId:'201',qty:1,enabled:true,priceCents:69900},
+ ]};
+ const chassis={sourceId:'chassis',shopId:'intel',sharedSourceId:'shared-case',goodsId:'203',name:'测试机箱',
+  hardwareOverrides:{caseBoards:['MATX']},hardwareFacts:{caseType:'MATX'}};
+ const sources=[source,chassis,
+  {sourceId:'mb-201',shopId:'intel',goodsId:'201',name:'旗舰',hardwareOverrides:{boardType:'ATX'}},
+  {sourceId:'mb-202',shopId:'intel',goodsId:'202',name:'小板',hardwareOverrides:{boardType:'MATX'}}];
+ const board=part('board','主板','200','原主板',{sourceId:'mb',upgrade});
+ const box=part('box','机箱','203','测试机箱',{sourceId:'chassis'});
+ const independent={displaySlot:'主板',text:'【独立主板加购】',goodsId:'204',qty:1,priceCents:100,mode:'add',hardwareFacts:{boardType:'ATX'}};
+ const raw=row({id:'cfg',shopId:'intel',parts:[board,box],actualParts:[board,box],addons:[...sourceAddonsForSync(source,{follow:true}),independent]}).document;
+ const byId=new Map(sources.map(value=>[value.sourceId,value]));
+ const visible=withCurrentSharedSource(structuredClone(raw),byId,{deferText:true});
+ const edited=structuredClone(visible);
+ const output=document=>projectShop('intel',[row(document)],sources,[])[0];
+ assert.equal(output(raw).display_parts[0].upgrade_text,compatible);
+ assert.deepEqual(output(raw).addons.map(addon=>addon.items[0].goods_id),['202']);
+
+ setAutoHiddenAddon(edited,'主板',true,sources);
+ // 模拟 JSONB 中不同的字段顺序及服务端仍从来源计算板型。
+ const reorder=value=>Array.isArray(value)?value.map(reorder):value&&typeof value==='object'
+  ?Object.fromEntries(Object.keys(value).sort().reverse().map(key=>[key,reorder(value[key])])):value;
+ const saved=reorder(projectNasEdits(raw,visible,edited));
+ assert.ok(saved.addons.every(addon=>addon.hardwareUpgradeConfirmed));
+ assert.equal(saved.parts[1].hardwareOverrides,undefined);
+ const confirmed=output(saved);
+ assert.equal(confirmed.display_parts[0].upgrade_text,upgrade+independent.text);
+ assert.deepEqual(confirmed.addons.map(addon=>addon.items[0].goods_id),['202','201','204']);
+ const reloaded=withCurrentSharedSource(structuredClone(saved),byId,{deferText:true});
+ setAutoHiddenAddon(reloaded,'主板',false,sources);
+ assert.equal(output(reloaded).display_parts[0].upgrade_text,compatible);
+ assert.deepEqual(output(reloaded).addons.map(addon=>addon.items[0].goods_id),['202']);
 });
 
 test('确认候选时逐套验证大象会跳过的加购、出货、展示错误',()=>{

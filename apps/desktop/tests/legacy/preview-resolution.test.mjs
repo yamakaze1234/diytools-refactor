@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {previewRasterWidth,renderPreviewPoster,PREVIEW_PIXEL_BUDGET} from '../../public/workbench/preview-resolution.js';
 import {renderPoster,defaultPosterWidth} from '../../public/workbench/poster.js';
-import {modulesDefault} from '../../public/workbench/core.js';
+import {blankConfig,importTemplateConfigs,modulesDefault} from '../../public/workbench/core.js';
 import {seed} from './fixtures/workspace.mjs';
 import {suggestedName} from '../../public/workbench/legacy-names.js';
 import {syncPosterShortName} from '../../public/workbench/short-name-poster.js';
@@ -55,6 +55,44 @@ function canvasDOM(t){
 }
 const config=layout=>({...structuredClone(seed.configs[0]),layout,caseVisible:false,posterImages:[]});
 const geometry=result=>({base:result.base,height:result.height,regions:result.regions,textRegions:result.textRegions,imageRegion:result.imageRegion,addedImageRegions:result.addedImageRegions,overflow:result.overflow,needed:result.needed});
+
+test('升级展示页显示配件清单时自动隐藏空面板，只布局已填写的配件',async t=>{
+ canvasDOM(t);
+ const product={id:'upgrade-link',name:'升级展示链接',shopId:'intel'};
+ const blank=blankConfig(null,product,'颜值升级包');
+ blank.version='';blank.posterFields={name:true,version:false,subtitle:false};
+ blank.modules=blank.modules.map(m=>({...m,visible:m.type==='header'}));
+ blank.modules.push({id:'upgrade-note',type:'custom',title:'升级说明',text:'保留此模块',visible:true,size:22,weight:600,gap:16});
+ blank.parts[0].name=' \t ';
+ for(const layout of ['long','square']){
+  for(const legacy of [false,true]){
+   const page={...structuredClone(blank),layout,autoWidth:true,skuExportMode:'dedicated'};
+   if(legacy)page.keepCorePartPlaceholders=true;
+   const hidden=await renderPoster(page);
+   page.modules.find(m=>m.type==='parts').visible=true;
+   const empty=await renderPoster(page);
+   assert.deepEqual(geometry(empty),geometry(hidden));
+   assert.ok(!empty.regions.some(r=>r.id==='parts'));
+   assert.ok(!empty.textRegions.some(r=>r.key==='parts.title'));
+   for(const entries of [[['散热','测试散热'],['机箱','测试机箱']],[['风扇','测试风扇'],['配件1','测试配件']]]){
+    page.parts=blank.parts.map(p=>({...p}));
+    for(const [slot,name] of entries){
+     const part=page.parts.find(p=>p.slot===slot);
+     if(part)part.name=name;else page.parts.push({slot,name,qty:1});
+    }
+    const filled=await renderPoster(page);
+    assert.ok(filled.regions.some(r=>r.id==='parts'));
+    assert.equal(filled.textRegions.find(r=>r.key==='parts.title')?.value,'配件清单');
+    assert.deepEqual(filled.textRegions.filter(r=>r.key.startsWith('part.')&&r.key.endsWith('.label')).map(r=>r.key),entries.map(([slot])=>`part.${slot}.label`));
+    assert.deepEqual(filled.textRegions.filter(r=>r.key.startsWith('part.')&&r.key.endsWith('.name')).map(r=>r.value),entries.map(([,name])=>name));
+   }
+  }
+ }
+ // 同样为空时，模板导入的普通配置仍绘制八个分类标签。
+ const [ordinary]=importTemplateConfigs([blankConfig(null,product)],product);
+ const rendered=await renderPoster(ordinary);
+ assert.deepEqual(rendered.textRegions.filter(r=>r.key.startsWith('part.')&&r.key.endsWith('.label')).map(r=>r.value),['CPU','散热','主板','内存','硬盘','显卡','电源','机箱']);
+});
 
 test('preview uses the production layout unchanged while export dimensions stay explicit',async t=>{
  const canvases=canvasDOM(t),c=config('long');const exported=await renderPoster(c,1000);const before=JSON.stringify(c);const preview=await renderPreviewPoster(c,{displayWidth:360,devicePixelRatio:1.5});

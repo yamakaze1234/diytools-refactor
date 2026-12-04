@@ -47,6 +47,11 @@
 #erp-match-panel .erp-action-cell small {display:block;margin-top:5px;}
 .erp-reason,.erp-diff {padding:5px 8px;margin-bottom:5px;border-radius:3px;}
 .erp-reason {border-inline-start:3px solid currentColor;}
+/* 校验项沿用阻断配色，配件名称和字段原因分行显示。 */
+.erp-validation-row [data-erp-locate] {margin-top:8px;}
+.erp-validation-reasons {list-style:none;margin:0;padding:0;}
+.erp-validation-reasons strong {display:block;margin-bottom:2px;}
+.erp-validation-reasons li:last-child {margin-bottom:0;}
 .erp-diff {display:flex;align-items:baseline;justify-content:space-between;gap:5px;}
 .erp-diff strong {white-space:nowrap;}
 .erp-bom {border:1px solid var(--erp-line);border-radius:4px;}

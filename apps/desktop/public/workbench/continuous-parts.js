@@ -107,7 +107,8 @@ function rebound(part,slot,shopId,catalog){
  if(!part.sourceId||!source)throw Error('复制的配件尚未绑定有效输出源或已删除，请重新选择配件');
  // sourcePart enforces the same excluded-component policy as the existing picker.
  const next={...clone(part),...sourcePart(source),slot};
- for(const key of ['qty','upgrade','displayName','sourceFollow','taxOverride','memoryUpgradeConfirmed'])if(Object.hasOwn(part,key))next[key]=clone(part[key]);
+ // 保留加购开关；硬件确认在目标机箱不同时由指纹自动失效。
+ for(const key of ['qty','upgrade','displayName','sourceFollow','taxOverride','memoryUpgradeConfirmed','hardwareUpgradeConfirmed','overviewAddonHidden'])if(Object.hasOwn(part,key))next[key]=clone(part[key]);
  if(part.sourceFollow?.name?.mode==='manual')next.name=part.name;
  if(part.taxOverride)next.tax=part.tax;
  return next;

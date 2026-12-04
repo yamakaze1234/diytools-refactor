@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {defaultErpExtrasForShop,normalizeErpDefaultExtras} from '../../public/workbench/erp-default-extras.js';
-import {erpMatchingRequest,matchingSnapshot} from '../../public/workbench/erp-matching-model.js';
+import {erpMatchingRequest,matchingSnapshot,matchingSnapshots} from '../../public/workbench/erp-matching-model.js';
 const config={id:'c',shopId:'intel',name:'配置1',shortName:'简称',spu:'001',skuId:'002',actualParts:[{goodsId:'1',qty:2,name:'CPU'},{specialComponent:true,slot:'显卡',qty:1},{goodsId:'2',qty:1,name:'【写配置用/不会出货】占位'}]};
 
 test('原生和浏览器 ERP 请求均按发起顺序串行，失败不会阻塞队列',async t=>{
@@ -57,4 +57,58 @@ test('冻结已保存实际配件、店铺与 SPU/SKU，特殊件只留排除标
  assert.equal(snapshot.actualParts[0].qty,2);assert.deepEqual(snapshot.extras,[{goodsId:'9',qty:1,name:'固定附加'}]);
  for(const changes of [{skuId:''},{actualParts:[{specialComponent:true}]},{actualParts:[{goodsId:'1',qty:0,name:'CPU'}]}])assert.throws(()=>matchingSnapshot({...config,...changes},{}));
  assert.throws(()=>matchingSnapshot(config,{erpShopId:'99'}));
+});
+
+test('快照移除实际配件空槽位，兼容只有 parts 的旧配置',()=>{
+ const blanks=['配件1','配件3','配件4','风扇'].map(slot=>({slot,name:'',goodsId:'',qty:1}));
+ blanks[2].name='  ';blanks[3].goodsId='\t';
+ const before=[...config.actualParts,...blanks],expected=matchingSnapshot(config,{}).actualParts;
+ const {actualParts,...legacy}=config;
+ assert.deepEqual(matchingSnapshot({...config,actualParts:before},{}).actualParts,expected);
+ assert.deepEqual(matchingSnapshot({...legacy,parts:before},{}).actualParts,expected);
+ assert.equal(before.length,actualParts.length+4);
+ assert.throws(()=>matchingSnapshot({...config,actualParts:[...blanks,actualParts[1],actualParts[2]]},{}),/没有实际出货配件/);
+});
+
+test('无效出货配件精确显示槽位、名称、字段和值',()=>{
+ const base={...config,product:'合成链接'};
+ const part={slot:'显卡',name:'合成显卡',goodsId:'12',qty:1};
+ const cases=[
+  [{goodsId:''},/缺少有效 GoodID（当前为空；如不出货请设为特殊配件）/],
+  [{goodsId:'ABC'},/GoodID「ABC」无效（须为 1–20 位正整数）/],
+  [{goodsId:'0'},/GoodID「0」无效/],
+  [{goodsId:'123456789012345678901'},/GoodID「123456789012345678901」无效/],
+  ...[0,-1,1.5,NaN].map(qty=>[{qty},new RegExp(`数量「${String(qty).replace('.','\\.')}」无效（须为正整数）`)]),
+  [{goodsId:'BAD',qty:0},/GoodID「BAD」无效.*数量「0」无效/],
+ ];
+ for(const [fields,reason] of cases)assert.throws(()=>matchingSnapshot({...base,actualParts:[{...part,...fields}]},{}),error=>{
+  assert.equal(error.code,'MATCHING_VALIDATION');
+  assert.match(error.message,/合成链接 \/ 配置1 \/ 简称 \/ SPU 001 \/ SKU 002.*槽位「显卡」 配件「合成显卡」/);
+  assert.match(error.message,reason);
+  return true;
+ });
+});
+
+test('汇总所有不合规配置、配件和编号，保留已保存配置身份',()=>{
+ const first={...config,product:'链接 A',spu:'bad-spu',skuId:'',actualParts:[
+  {slot:'显卡',name:'旧显卡',goodsId:'',qty:1},{slot:'配件2',name:'线材',goodsId:'100',qty:0},
+ ]};
+ const second={...config,id:'c2',product:'链接 B',name:'配置2',shortName:'配置2',spu:'',skuId:'sku!',actualParts:[
+  {slot:'风扇',name:'机箱风扇',goodsId:'NaN',qty:-1},
+ ]};
+ const entries=[{config:first,settings:{}},{config,settings:{}},{config:second,settings:{erpShopId:'99'}}];
+ assert.throws(()=>matchingSnapshots(entries),error=>{
+  assert.equal(error.code,'MATCHING_VALIDATION');
+  assert.match(error.message,/2 套配置、共 8 处.*链接 A \/ 配置1.*SPU「bad-spu」无效/);
+  const [a,b]=error.issues;
+  assert.deepEqual(error.issues.map(issue=>[issue.configId,issue.name,issue.shortName]),[['c','配置1','简称'],['c2','配置2','']]);
+  assert.match(a.problems[1].message,/缺少 SKU（当前为空）/);
+  assert.deepEqual(a.problems.slice(2).map(part=>[part.slot,part.partName]),[['显卡','旧显卡'],['配件2','线材']]);
+  assert.match(b.problems[0].message,/ERP 店铺 ID「99」无效/);
+  assert.match(b.problems[1].message,/缺少 SPU（当前为空）/);
+  assert.match(b.problems[2].message,/SKU「sku!」无效/);
+  assert.match(b.problems[3].message,/GoodID「NaN」无效.*数量「-1」无效/);
+  return true;
+ });
+ assert.throws(()=>matchingSnapshot(first,{}),/槽位「显卡」.*槽位「配件2」/);
 });

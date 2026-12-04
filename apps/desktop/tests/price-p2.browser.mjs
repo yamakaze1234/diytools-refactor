@@ -23,6 +23,7 @@ const configs=[0,6,12,24].map((term,i)=>{
   parts:[...sources.slice(0,2).map(p=>({...p,qty:1})),{slot:'显卡',name:'特殊核显',specialComponent:true,qty:1}],
   actualParts:[...sources.slice(0,2).map(p=>({...p,qty:1})),{slot:'显卡',name:'特殊核显',specialComponent:true,qty:1}]};
 });
+configs[0].actualParts.push({slot:'配件1',name:'',goodsId:'',qty:1});
 let saved=normalizeWorkspaceState({revision:1,dataVersion:3,configs,sourceCatalog:sources,costSource:sources,shopSettings:{intel:{coupon:400,pricingRule:{fee6:3.25,fee12:6.75}}},templates:[],caseGallery:[],logs:[]},[]);
 const queueRoot=await fs.mkdtemp(join(tmpdir(),'diy-erp-match-browser-'));
 const python=process.env.WORKBENCH_TEST_PYTHON||fileURLToPath(new URL('../../../services/erp-worker/.venv/Scripts/python.exe',import.meta.url));
@@ -47,7 +48,11 @@ try{
  await import('/workbench/app.js');document.body.classList.remove('login-required');</script>`);
  const app=await fs.readFile(new URL('../public/workbench/app.js',import.meta.url),'utf8');
  await page.route('**/workbench/p2-fixture',r=>r.fulfill({contentType:'text/html',body:html}));
- await page.route('**/workbench/app.js',r=>r.fulfill({contentType:'text/javascript',body:app+'\nwindow.p2Probe={snapshot:()=>structuredClone(state),history:()=>history.length,pending:()=>[...pendingImages],standard:()=>fullAction(openLocalStandardProduct)()};'}));
+ await page.route('**/workbench/app.js',r=>r.fulfill({contentType:'text/javascript',body:app+`\nwindow.p2Probe={
+  snapshot:()=>structuredClone(state),history:()=>history.length,pending:()=>[...pendingImages],standard:()=>fullAction(openLocalStandardProduct)(),
+  // 模拟预览后已保存配件发生变化，覆盖确认执行时的二次校验。
+  acceptedParts:(id,parts)=>{const c=acceptedState.configs.find(c=>c.id===id);if(c)c.actualParts=parts;}
+ };`}));
  await page.route('**/catalog.json',r=>r.fulfill({json:[]}));
  await page.route('**/api/**',async route=>{
   const request=route.request(),path=new URL(request.url()).pathname,payload=request.method()==='POST'?request.postDataJSON():null;
@@ -64,10 +69,11 @@ try{
   await route.fulfill({json:value});
  });
  let rejectNextPreview=false,rejectNextPoll=false,legacyClear=false,inFlight=0,maxInFlight=0;
- const matchingActions=[];
+ const matchingActions=[],previewRequests=[];
  await page.route('**/api/erp-matching',async route=>{
   const input=route.request().postDataJSON();
   matchingActions.push(input.action);
+  if(input.action==='match_preview')previewRequests.push(input.payload.items);
   inFlight++;maxInFlight=Math.max(maxInFlight,inFlight);
   try{
    // 延迟会话请求，保证打开时并发发送的状态查询一定能被观测到。
@@ -174,6 +180,7 @@ try{
  await page.locator('#erp-match-close').click();await toolbar.click();
  await page.locator('#erp-match-preview.primary').click();
  await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').hidden&&!document.querySelector('#erp-match-execute').disabled);
+ assert.equal(previewRequests[0].find(item=>item.configId==='c0').actualParts.some(part=>!part.name&&!part.goodsId&&!part.special),false);
  assert.equal(await page.locator('#erp-match-execute.primary').isVisible(),true);assert.equal(await page.locator('#erp-match-background').isVisible(),false);
  assert.equal((await control({})).result.writes.length,0);await page.locator('[data-erp-filter="update"]').click();
  await page.locator('.erp-empty').waitFor();await page.locator('[data-erp-filter="create"]').click();
@@ -334,5 +341,50 @@ try{
  assert.equal(maxInFlight,1,'打开面板、轮询、登录及主动操作共用同一请求队列');
  assert.ok(matchingActions.includes('match_clear'));
  if(process.env.P2_SCREENSHOT)await page.screenshot({path:process.env.P2_SCREENSHOT,fullPage:true});
- assert.deepEqual(errors,[]);assert.equal(stderr,'');console.log(JSON.stringify({ok:true,settingsTabs:true,extrasMergedSaved:true,noAutomaticSkuReads:true,backgroundEditing:true,closeConfirmation:true,costLock:true,readRetry:true,unknownWriteReviewed:true,serialRequests:true,inlineCancel:true,autoCleared:true,legacyClearFallback:true,queueRoot}));
+
+ // 执行前与只读预览均汇总阻断项，关闭重开后可重新校验并从两种入口定位。
+ await open();await checks('c0').check();await checks('c1').check();await toolbar.click();
+ const previewButton=page.locator('#erp-match-preview'),executeButton=page.locator('#erp-match-execute');
+ const blockedRows=page.locator('#erp-match-results tbody .erp-validation-row');
+ await previewButton.click();
+ await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').disabled);
+ const replaceParts=async(id,parts)=>{
+  // 从价格页返回时工作区会重新读存储，夹具和已加载基线都要反映本次变更。
+  const config=saved.configs.find(c=>c.id===id),previous=config.actualParts;
+  config.actualParts=parts;
+  await page.evaluate(([id,parts])=>window.p2Probe.acceptedParts(id,parts),[id,parts]);
+  return previous;
+ };
+ const originalC0=await replaceParts('c0',[{slot:'显卡',name:'合成显卡',goodsId:'',qty:1},{slot:'配件2',name:'合成线材',goodsId:'1001',qty:0}]);
+ const originalC1=await replaceParts('c1',[{slot:'内存',name:'合成坏内存 <tag>',goodsId:'invalid-id',qty:0}]);
+ const executions=matchingActions.filter(action=>action==='match_execute').length,previews=previewRequests.length;
+ await executeButton.click();
+ await blockedRows.nth(1).waitFor();
+ assert.equal(await blockedRows.count(),2);
+ assert.match(await blockedRows.first().innerText(),/配置1[\s\S]*合成链接0[\s\S]*SPU 9000[\s\S]*SKU 8000[\s\S]*校验未通过[\s\S]*显卡 · 合成显卡[\s\S]*缺少有效 GoodID[\s\S]*配件2 · 合成线材[\s\S]*数量「0」无效/);
+ assert.match(await blockedRows.nth(1).innerText(),/合成坏内存 <tag>[\s\S]*GoodID「invalid-id」无效.*数量「0」无效/);
+ assert.match(await page.locator('#erp-match-message').innerText(),/2 套配置、共 3 处/);
+ for(const [theme,background] of [['light','rgb(253, 236, 236)'],['dark','rgb(68, 38, 41)']]){
+  await page.evaluate(theme=>window.dispatchEvent(new CustomEvent('workbench-ui-theme-change',{detail:theme})),theme);
+  assert.equal(await blockedRows.first().locator('.erp-reason').first().evaluate(el=>getComputedStyle(el).backgroundColor),background);
+ }
+ assert.equal(await executeButton.isDisabled(),true);
+ assert.equal(matchingActions.filter(action=>action==='match_execute').length,executions);
+ await page.locator('#erp-match-close').click();await toolbar.click();
+ await blockedRows.first().waitFor({state:'detached'});
+ await previewButton.click();await blockedRows.nth(1).waitFor();
+ assert.equal(previewRequests.length,previews,'校验阻断时不发送预览请求');
+ const dialog=page.locator('#dialog'),pricePage=page.locator('#price-profit-page');
+ const activeCard=id=>page.locator(`#continuous-workbench [data-continuous-config="${id}"][data-active]`);
+ await blockedRows.nth(1).getByRole('button',{name:'定位配置'}).click();
+ await dialog.waitFor({state:'hidden'});await pricePage.waitFor({state:'hidden'});await activeCard('c1').waitFor();
+ await floating.getByRole('button',{name:'查看任务'}).click();await previewButton.click();await blockedRows.nth(1).waitFor();
+ await blockedRows.first().getByRole('button',{name:'定位配置'}).click();
+ await dialog.waitFor({state:'hidden'});await activeCard('c0').waitFor();
+ await floating.getByRole('button',{name:'查看任务'}).click();await previewButton.click();await blockedRows.nth(1).waitFor();
+ await replaceParts('c0',originalC0);await replaceParts('c1',originalC1);
+ await previewButton.click();await blockedRows.first().waitFor({state:'detached'});
+ await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').disabled);
+ assert.equal(previewRequests.length,previews+1);
+ assert.deepEqual(errors,[]);assert.equal(stderr,'');console.log(JSON.stringify({ok:true,settingsTabs:true,extrasMergedSaved:true,noAutomaticSkuReads:true,backgroundEditing:true,closeConfirmation:true,costLock:true,readRetry:true,unknownWriteReviewed:true,serialRequests:true,inlineCancel:true,autoCleared:true,legacyClearFallback:true,validationRowsAndLocate:true,queueRoot}));
 }finally{await browser.close();worker.stdin.end();worker.kill();}
