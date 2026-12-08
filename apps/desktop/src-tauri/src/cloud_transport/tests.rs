@@ -420,6 +420,34 @@ fn reject_invalid_env_action_protocol_and_renderer_url() {
 }
 
 #[test]
+fn fresh_access_and_obsolete_epochs_do_not_wait_for_refresh_gate() {
+    let server = Server::new(|wire| match wire.path.as_str() {
+        "/auth/v1/signin" => Reply::json(token("fresh-access")),
+        _ => Reply::json(member()),
+    });
+    let transport = Arc::new(server.transport());
+    transport.login("test-user", "test-password").unwrap();
+    let epoch = transport.state().unwrap().epoch;
+    let gate = transport.gate().unwrap();
+    let worker = transport.clone();
+    let (tx, rx) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        // 即使续期门被占用，新令牌也可复用，旧代次则须立即拒绝。
+        let fresh = worker.ensure_fresh(epoch, "fresh-access", false);
+        let rotated = worker.ensure_fresh(epoch, "previous-access", true);
+        let stale = worker.ensure_fresh(epoch.wrapping_sub(1), "fresh-access", false);
+        tx.send((fresh, rotated, stale)).unwrap();
+    });
+    let received = rx.recv_timeout(Duration::from_secs(2));
+    drop(gate);
+    thread.join().unwrap();
+    let (fresh, rotated, stale) = received.unwrap();
+    assert_eq!(fresh.unwrap(), "fresh-access");
+    assert_eq!(rotated.unwrap(), "fresh-access");
+    assert!(stale.unwrap_err().contains("已取消"));
+}
+
+#[test]
 fn near_expiry_refresh_is_single_flight() {
     let refreshes = Arc::new(AtomicUsize::new(0));
     let count = refreshes.clone();

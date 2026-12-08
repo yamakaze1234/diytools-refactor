@@ -616,7 +616,7 @@ html.ui-font-system :is(#continuous-workbench,[data-pp-card]) :is(.ov-number,.ov
 :is(#continuous-workbench,[data-pp-card]) .ov-addon.ov-addon-bracket{align-items:baseline;padding:3px 6px 3px 7px;line-height:1.45}
 :is(#continuous-workbench,[data-pp-card]) .ov-addon.ov-addon-bracket:hover{background:#f7f3c2}
 :is(#continuous-workbench,[data-pp-card]) .ov-bracket{flex:none;color:#8a8320;font-weight:700}
-:is(#continuous-workbench,[data-pp-card]) .ov-addon.ov-addon-bracket > :not(.ov-bracket){flex:0 1 auto;min-width:3em}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon.ov-addon-bracket > :not(.ov-bracket,.ov-addon-tag){flex:0 1 auto;min-width:3em}
 :is(#continuous-workbench,[data-pp-card]) .ov-addon-apply{flex:none;display:inline-flex;gap:3px;align-self:center}
 :is(#continuous-workbench,[data-pp-card]) .ov-addon-apply button{min-height:0;height:18px;padding:0 5px;font-size:11px;line-height:16px;border:1px solid #c9c27a;border-radius:3px;background:#fff;color:#555016;white-space:nowrap;cursor:pointer}
 :is(#continuous-workbench,[data-pp-card]) .ov-addon-apply button:hover{background:#f7f3c2}
@@ -624,14 +624,10 @@ html.ui-font-system :is(#continuous-workbench,[data-pp-card]) :is(.ov-number,.ov
 .gup-text{margin:8px 0;padding:4px 8px;background:#fcfbe7;color:#383a26}
 .addon-sync-summary{margin:12px 0;padding:12px;background:var(--ef-chip);color:var(--ef-ink);border:1px solid var(--ef-rule);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}
 .gtax ul s{color:#999}
-/* 本链接/全局 放在加购条下面一行靠右，不挤压加购文字 */
-:is(#continuous-workbench,[data-pp-card]) .ov-addon-line{flex-wrap:wrap}
-:is(#continuous-workbench,[data-pp-card]) .ov-addon-line > .ov-addon{flex:1 1 calc(100% - 80px)}
-:is(#continuous-workbench,[data-pp-card]) .ov-addon-apply{order:9;flex-basis:100%;justify-content:flex-end;margin-top:2px}
-/* 11-19 16:51：「本链接 / 全局」挪回加购条同一行（加购条右边、隐藏加购左边），不再单占一行 */
-:is(#continuous-workbench,[data-pp-card]) .ov-addon-line{flex-wrap:nowrap;align-items:center}
-:is(#continuous-workbench,[data-pp-card]) .ov-addon-line > .ov-addon{flex:1 1 auto}
-:is(#continuous-workbench,[data-pp-card]) .ov-addon-apply{order:0;flex:none;flex-basis:auto;margin-top:0;align-self:center}
+/* 预览栏挤窄总表时，文案条和动作组可各自换行。 */
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-line{flex-wrap:wrap;align-items:center}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-line > .ov-addon{flex:1 1 150px;max-width:100%}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-apply{flex:0 1 auto;flex-wrap:wrap;max-width:100%;min-width:0;justify-content:flex-end}
 
 /* 自动隐藏和人工确认都贴在同一个加购行内，长文案只占剩余列宽。 */
 :is(#continuous-workbench,[data-pp-card]) .ov-addon-auto-line :is(.ov-addon-collapsed,.ov-addon,.ov-addon.ov-addon-bracket > .ov-editable){
@@ -639,9 +635,6 @@ html.ui-font-system :is(#continuous-workbench,[data-pp-card]) :is(.ov-number,.ov
 }
 :is(#continuous-workbench,[data-pp-card]) .ov-addon-auto-line :is(.ov-addon-collapsed,.ov-addon.ov-addon-bracket){
  box-sizing:border-box;contain:inline-size;height:18px;padding-block:0;font-size:11px;line-height:16px
-}
-:is(#continuous-workbench,[data-pp-card]) .ov-addon-line.ov-addon-auto-line > button{
- height:18px;padding-block:0;line-height:16px
 }
 :is(#continuous-workbench,[data-pp-card]) .ov-addon-collapsed{
  flex:1 1 auto;padding-inline:6px;border:1px solid #ddc28a;background:#fff6d6;color:#8a3800
@@ -1208,3 +1201,92 @@ html body :is(#continuous-workbench,[data-pp-card]) .ov-count-form input[aria-in
  #ov-tabs-tools .ov-search { min-width: 0; }
  #ov-tabs-tools .ov-hint-pop { width: min(460px, calc(100cqw - 2 * var(--ov-gutter))); }
 }
+/* 总表加购识别使用同一组边线和胶囊，颜色随 Endfield 主题调整。 */
+:is(#continuous-workbench,[data-pp-card],#dialog.overview-special-dialog) {
+ --ov-special-bg:#f0f6ff;--ov-special-ink:#163a63;--ov-special-edge:#2b6cb0;--ov-special-tag:#2b6cb0;--ov-special-tag-ink:#fff;
+ --ov-unbound-bg:#fff6d6;--ov-unbound-ink:#7a3400;--ov-unbound-border:#c87a00;--ov-unbound-edge:#b54708;--ov-unbound-tag:#b54708;--ov-unbound-tag-ink:#fff;
+ --ov-loss-bg:#fdecec;--ov-loss-ink:#7a1c1c;--ov-loss-border:#d97575;--ov-loss-edge:#b42318;--ov-loss-tag:#b42318;
+}
+html.dark :is(#continuous-workbench,[data-pp-card],#dialog.overview-special-dialog) {
+ --ov-special-bg:#1d2b3a;--ov-special-ink:#dcecff;--ov-special-edge:#63a4ff;--ov-special-tag:#2e5f96;--ov-special-tag-ink:#e6f2ff;
+ --ov-unbound-bg:#382c15;--ov-unbound-ink:#f6d586;--ov-unbound-border:#9e6c1c;--ov-unbound-edge:#f0a830;--ov-unbound-tag:#b37300;--ov-unbound-tag-ink:#181a18;
+ --ov-loss-bg:#3d1f1f;--ov-loss-ink:#ffb8b8;--ov-loss-border:#9e3b3b;--ov-loss-edge:#f06a6a;--ov-loss-tag:#d94b4b;
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-special {
+ --ov-state-bg:var(--ov-special-bg);--ov-state-ink:var(--ov-special-ink);--ov-state-edge:var(--ov-special-edge);
+ --ov-state-tag:var(--ov-special-tag);--ov-state-tag-ink:var(--ov-special-tag-ink);--ov-state-frame:0;
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-unbound {
+ --ov-state-bg:var(--ov-unbound-bg);--ov-state-ink:var(--ov-unbound-ink);--ov-state-edge:var(--ov-unbound-edge);
+ --ov-state-tag:var(--ov-unbound-tag);--ov-state-tag-ink:var(--ov-unbound-tag-ink);--ov-state-frame:1px dashed var(--ov-unbound-border);
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-loss {
+ --ov-state-bg:var(--ov-loss-bg);--ov-state-ink:var(--ov-loss-ink);--ov-state-edge:var(--ov-loss-edge);
+ --ov-state-tag:var(--ov-loss-tag);--ov-state-tag-ink:#fff;--ov-state-frame:1px solid var(--ov-loss-border);
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon.ov-addon-bracket:has(> .ov-addon-tag) {
+ align-items:center;gap:4px;height:auto;contain:none;overflow:visible;padding-block:2px;
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon.ov-addon-bracket:has(> .ov-addon-tag) > .ov-editable {min-width:0;white-space:pre-wrap}
+@layer workbench-interaction {
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-line .ov-addon.ov-addon-bracket:is(.ov-addon-special,.ov-addon-unbound,.ov-addon-loss) {
+ color:var(--ov-state-ink)!important;background:var(--ov-state-bg)!important;box-shadow:none!important;
+ border:var(--ov-state-frame)!important;border-inline-start:3px solid var(--ov-state-edge)!important;
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon.ov-addon-bracket:has(> .ov-addon-tag) .ov-bracket {color:var(--ov-state-ink)!important}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon.ov-addon-bracket > .ov-addon-tag {
+ display:inline-flex;align-items:center;flex:none;min-width:0;min-height:0!important;white-space:nowrap;margin:0;
+ color:var(--ov-state-tag-ink)!important;background:var(--ov-state-tag)!important;border:0!important;border-radius:2px!important;
+ height:18px!important;padding:0 5px!important;font-size:11px!important;line-height:18px;font-weight:700!important;
+}
+:is(#continuous-workbench,[data-pp-card]) button.ov-addon-tag:hover {text-decoration:underline}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-line .ov-addon-apply button.ov-addon-special-btn {
+ background:var(--ov-special-bg)!important;color:var(--ov-special-ink)!important;border-color:var(--ov-special-edge)!important;
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-line .ov-addon-apply button.ov-addon-fix-btn {
+ background:var(--ov-unbound-bg)!important;color:var(--ov-unbound-ink)!important;border-color:var(--ov-unbound-border)!important;font-weight:650;
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-apply :is(.ov-addon-special-btn,.ov-addon-fix-btn):hover {text-decoration:underline}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-apply button.ov-addon-hide-btn {background:transparent!important;border-color:transparent!important;color:var(--ov-muted)!important}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-apply button.ov-addon-hide-btn:hover {text-decoration:underline}
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-special-meta {margin-top:4px;padding-inline:7px;color:var(--ov-special-ink);font-size:11px;overflow-wrap:anywhere}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-special-meta[data-loss] {color:var(--ov-loss-ink)}
+:is(#continuous-workbench,[data-pp-card]) :is(.ov-addon-inline-shift,.ov-addon-audit-bar) {
+ display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;padding:4px 8px;font-size:11px;
+ color:var(--ov-unbound-ink);background:var(--ov-unbound-bg);border-inline-start:3px solid var(--ov-unbound-border);
+}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-inline-shift {margin-top:4px}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-inline-shift > div {display:flex;flex-wrap:wrap;gap:4px;margin-inline-start:auto}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-audit-bar {margin-bottom:4px;border-inline-start-color:#c87a00}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-audit-bar[data-loss] {border-inline-start-color:#b42318}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-audit-bar > span {flex:1 1 260px;min-width:0;overflow-wrap:anywhere}
+:is(#continuous-workbench,[data-pp-card]) .ov-addon-audit-bar > button {margin-inline-start:auto}
+:is(#continuous-workbench,[data-pp-card]) :is(.ov-addon-inline-shift,.ov-addon-audit-bar) button {
+ min-height:0;padding:2px 6px;color:inherit;background:transparent;border:1px solid var(--ov-unbound-border);
+ border-radius:3px;font:inherit;line-height:1.25;
+}
+:is(#continuous-workbench,[data-pp-card]) :is(.ov-addon-inline-shift,.ov-addon-audit-bar) button:hover {text-decoration:underline}
+#dialog.overview-special-dialog .ov-special-editor {display:grid;gap:12px}
+#dialog.overview-special-dialog .ov-special-scope {justify-self:start;margin:0;padding:3px 6px;background:var(--wb-control);color:var(--wb-muted);font-size:11px;font-weight:700}
+#dialog.overview-special-dialog .sq-identity {background:var(--wb-control);border:1px solid var(--wb-line);border-inline-start:3px solid var(--wb-focus);border-radius:2px;padding:7px 10px}
+#dialog.overview-special-dialog .sq-identity-line {display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+#dialog.overview-special-dialog .sq-identity-line > strong {white-space:normal;overflow-wrap:anywhere}
+#dialog.overview-special-dialog .sq-identity-line .sq-price {margin-inline-start:auto;white-space:normal;color:var(--wb-muted)}
+#dialog.overview-special-dialog .ov-special-prefill {margin:0;padding:6px 10px;color:var(--ov-special-ink);background:var(--ov-special-bg);border-inline-start:3px solid var(--ov-special-border);font-size:12px}
+#dialog.overview-special-dialog .ov-special-prefill button {margin-inline-start:6px}
+#dialog.overview-special-dialog .ac-special-mode:not([hidden]) {display:flex;align-items:center;gap:8px;font-size:12px}
+#dialog.overview-special-dialog .ac-special-mode select {width:auto}
+#dialog.overview-special-dialog .ov-special-combination {margin-block:6px;padding:10px;border:1px solid var(--ef-rule)}
+#dialog.overview-special-dialog .ov-special-combination header {display:flex;justify-content:space-between;align-items:center}
+#dialog.overview-special-dialog .ov-special-combination > label {margin-inline-end:12px}
+#dialog.overview-special-dialog .ov-special-footer {position:sticky;bottom:0;z-index:2;background:var(--ef-panel);border-top:1px solid var(--ef-rule);padding:8px 0 0}
+#dialog.overview-special-dialog .ov-special-footer .actions {margin:0;justify-content:space-between;flex-wrap:wrap}
+#dialog.overview-special-dialog .ov-special-save-actions {display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-inline-start:auto}
+@layer workbench-interaction {
+ #dialog.overview-special-dialog .ov-special-save-actions .primary.ef-cut {
+  background:var(--ef-signal)!important;color:var(--ef-on-signal)!important;border-color:var(--ef-signal)!important;
+  clip-path:polygon(0 0,100% 0,100% calc(100% - var(--ef-cut)),calc(100% - var(--ef-cut)) 100%,0 100%);
+ }
+}
+#dialog.overview-special-dialog [data-special-error]:empty,#dialog.overview-special-dialog [data-special-combinations]:empty {display:none}

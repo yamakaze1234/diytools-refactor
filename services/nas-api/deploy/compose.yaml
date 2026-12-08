@@ -20,11 +20,11 @@ services:
       PGPASSWORD_FILE: /run/secrets/database-password
     volumes:
       - type: bind
-        source: /volume3/运营部共享盘/Yyb/运营部共享盘/diy-workbench-api/app
+        source: ${NAS_APP_DIR:?填写已打包的应用目录}
         target: /app
         read_only: true
       - type: bind
-        source: /volume3/运营部共享盘/Yyb/运营部共享盘/diy-workbench-api/config/database-password
+        source: ${NAS_DATABASE_PASSWORD_FILE:?填写数据库密码文件的路径}
         target: /run/secrets/database-password
         read_only: true
     networks: [database]

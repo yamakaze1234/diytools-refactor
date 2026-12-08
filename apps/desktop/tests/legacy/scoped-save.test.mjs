@@ -89,7 +89,7 @@ test('实际归一/未知入口源审计：renderAll、全baseline、globalcheck
  assert.match(app,/function renderAll\([^)]*\)\{if\(!fullWorkspace\)return renderCompact\(\);invalidateSaveScope\(state,'renderAll/);
  assert.match(app,/function rememberDisplayParts\(ids=null\)\{if\(ids===null\)invalidateSaveScope/);
  assert.match(app,/function checkpoint\(\)\{if\(!fullWorkspace\)throw Error\('[^']+'\);invalidateSaveScope/);
- assert.match(app,/function changed\([^\n]*\)\s*\{\s*changeSaveScope\(state,acceptedState,ids\)/);
+ assert.match(app,/function changed\([^\n]*\)\s*\{\s*if\(nasMain&&nasWorkspace.isViewer\(\)\)return;\s*changeSaveScope\(state,acceptedState,ids\)/);
  for(const reason of ['conflict resolution draft','asynchronous batch request','batch request failure'])assert.ok(app.includes(reason));
 });
 test('未知顶层字段新增、删除与嵌套修改明确拒绝保存，保留dirty和草稿且不发送请求',async()=>{

@@ -4,7 +4,7 @@ use super::*;
 const GOODS: &str = "9007199254740993";
 
 fn fixture() -> WorkbenchStore {
-    let root = PathBuf::from("D:/diytools/sandbox/sql-store-tests").join(unique());
+    let root = std::env::temp_dir().join("diytools-sql-store-tests").join(unique());
     fs::create_dir_all(&root).unwrap();
     let source = root.join("source.json");
     fs::write(&source, initial().to_string()).unwrap();
@@ -329,7 +329,7 @@ fn receipt_write_failure_rolls_back_state_history_and_consumption() {
 #[test]
 #[ignore = "requires private SQL observations and an explicitly prepared isolated SQLite backup"]
 fn live_sql_observations_apply_to_isolated_backup() {
-    let root = PathBuf::from("D:/diytools/sandbox/sql-live-20261012");
+    let root = PathBuf::from(std::env::var_os("DIYTOOLS_SQL_PROBE_ROOT").expect("set DIYTOOLS_SQL_PROBE_ROOT to the isolated probe directory"));
     let release_probe = std::env::var("DIYTOOLS_SQL_PROBE_RELEASE").as_deref() == Ok("1");
     let isolated_path = root.join(if release_probe {
         "isolated-release-workbench.sqlite"

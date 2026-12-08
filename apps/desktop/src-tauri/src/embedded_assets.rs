@@ -20,7 +20,15 @@ pub fn run_embedded_asset_probe() -> Option<i32> {
         if args.next().is_some() { return Err("unexpected probe argument".into()); }
         let context = context();
         let required = ["index.html", "workbench/index.html", "workbench/app.js",
-            "workbench/cloud-worker.js", "workbench/cloud-engine.js", "workbench/workspace-sync-ui.js"];
+            "workbench/cloud-worker.js", "workbench/cloud-engine.js", "workbench/workspace-sync-ui.js",
+            "workbench/nas-detail-cache.js", "workbench/nas-main-workspace.js",
+            "workbench/nas-draft-controller.js", "workbench/price-profit-ui.js",
+            "workbench/price-profit.css", "workbench/reui-layout.css",
+            "workbench/endfield-workbench.css", "workbench/endfield-init.js", "workbench/endfield-theme.js",
+            // 总表独立加购的规则与弹窗均为页面必需模块。
+            "workbench/overview-special-addon.js", "workbench/overview-special-addon-ui.js",
+            "workbench/lite-maintenance-workbook.js", "workbench/lite-maintenance-addons.js", "workbench/lite-maintenance-sync.js",
+            "workbench/lite-maintenance-store.js", "workbench/lite-maintenance.css"];
         let mut files = Vec::new();
         for (path, _) in context.assets().iter() {
             let data = context.assets().get(&path.as_ref().into()).ok_or("embedded resource unreadable")?;

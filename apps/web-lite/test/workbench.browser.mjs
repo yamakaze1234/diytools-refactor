@@ -11,10 +11,13 @@ import {chromium} from 'playwright';
 import {startSourceAcceptance, fixtureActor, fixtureWorkspace, fixtureDeployment} from '../../../services/nas-api/tools/shared-sources-acceptance.mjs';
 import {createLocalAuth, hashPassword} from '../../../services/nas-api/src/local-auth.mjs';
 import {serve} from '../../../services/nas-api/src/http.mjs';
+import {createWorkbenchViewer} from '../../../services/nas-api/tools/create-workbench-viewer.mjs';
+import {createNasMainWorkspace} from '../../desktop/public/workbench/nas-main-workspace.js';
 import {createWebServer} from '../server.mjs';
 import {close, listen, tlsFixture} from './tls-fixture.mjs';
 
 const username = 'web-lite-fixture', password = 'web-lite-fixture-password';
+const viewerLogin = {username: 'workbench-viewer-fixture', password: 'viewer-fixture-password'};
 const configId = 'fixture-overlap';
 const operations = '/api/v1/operations';
 const detailPath = operations + '/configurations/' + configId + '?shop_id=intel';
@@ -38,7 +41,7 @@ function nasCall(origin, cert, path, {method = 'GET', access, data} = {}) {
   });
 }
 
-async function startAcceptance(t) {
+async function startAcceptance(t, {withViewer = false} = {}) {
   const tls = await tlsFixture(), fixture = join(tls.output, 'three-shops');
   const py = process.env.PYTHON || (process.platform === 'win32' ? 'py' : 'python3');
   execFileSync(py, [fileURLToPath(new URL('tools/build-production-three-fixture.py', fixtures)), '--output', fixture],
@@ -61,6 +64,21 @@ async function startAcceptance(t) {
   await seed.db.query(`INSERT INTO nas_auth.accounts
     (workspace_id,uid,username_key,member_id,display_name,password_salt,password_hash)
     VALUES($1,$2,$3,$2,'网页隔离验收',$4,$5)`, [fixtureWorkspace, fixtureActor, username, salt, hash]);
+  if (withViewer) {
+    // 模拟已有销售只读组的正式库，确认新迁移保留原销售分配。
+    await seed.db.exec(`ALTER TABLE nas_business.operation_group_shops
+      DROP CONSTRAINT operation_group_shops_role_check,
+      ADD CONSTRAINT operation_group_shops_role_check
+       CHECK (role='operations' OR group_code='workbench-sales-readonly' AND role='sales');
+      INSERT INTO nas_business.operation_groups(workspace_id,group_code,display_name)
+        VALUES ('workbench-main','workbench-sales-readonly','销售只读组');
+      INSERT INTO nas_business.operation_group_shops(workspace_id,group_code,shop_id,role)
+        VALUES ('workbench-main','workbench-sales-readonly','intel','sales');`);
+    await seed.db.exec(await readFile(new URL('sql/037-workbench-viewers.sql', fixtures), 'utf8'));
+    const account = {...viewerLogin, name: '只读验收'};
+    await createWorkbenchViewer(seed.db, account);
+    await assert.rejects(createWorkbenchViewer(seed.db, {...account, password: 'replacement-fixture-password'}), {code: '23505'});
+  }
   await seed.db.exec(`INSERT INTO intel_live.costs(goodsid,owner_shop,shared,erp,tax,attrs)
     VALUES('100002','intel',false,20,21,'{"name":"备用测试 CPU","stockAvailable":12}')`);
   await seed.db.query(`UPDATE intel_live.configurations SET
@@ -110,7 +128,7 @@ async function startAcceptance(t) {
     assert.equal(reply.status, 200, JSON.stringify(reply.data));
     return reply.data.data;
   };
-  return {webOrigin, read, externalEdit, db: seed.db};
+  return {webOrigin, read, externalEdit, db: seed.db, call};
 }
 
 const spin = async (read, check, label) => {
@@ -122,6 +140,97 @@ const spin = async (read, check, label) => {
   assert.fail(label);
 };
 const picker = (frame, selector) => frame.locator(selector).filter({visible: true});
+
+test('工作台只读角色能查看三店配置并被 NAS 拒绝业务写入', {timeout: 75000}, async t => {
+  const app = await startAcceptance(t, {withViewer: true});
+  const before = await app.read(detailPath);
+  const identity = await app.call('/api/v1/auth/login', {method: 'POST', data: viewerLogin});
+  assert.equal(identity.status, 200);
+  const access = identity.data.access_token;
+  const profile = await app.call('/api/v1/me', {access});
+  assert.deepEqual(profile.data.shops.map(row => [row.shop_id, row.role]), shopIds.map(shop => [shop, 'viewer']));
+  for (const shop of shopIds) {
+    const capabilities = profile.data.shop_capabilities[shop];
+    assert.equal(capabilities.configuration_writes || capabilities.workspace_writes ||
+      capabilities.catalog_writes || capabilities.image_upload, false);
+    const index = await app.call(operations + '/workspace-index?shop_id=' + shop, {access});
+    assert.equal(index.status, 200);
+    assert.ok(index.data.data.summaries.length > 0);
+  }
+  const configs = await app.call(detailPath, {access});
+  assert.equal(configs.status, 200);
+  assert.deepEqual(configs.data.data.document, before.document);
+  const catalog = await app.call(operations + '/catalog/sources?shop_id=intel', {access});
+  assert.equal(catalog.status, 200);
+  assert.ok(catalog.data.data.length && catalog.data.data.every(row => row.editable === false));
+  for (const [method, path] of [
+    ['POST', '/configurations'], ['PUT', '/configurations/' + configId],
+    ['PUT', '/configurations/' + configId + '/design'], ['POST', '/configurations/' + configId + '/archive'],
+    ['POST', '/configurations/' + configId + '/restore'], ['POST', '/workspace/configurations'],
+    ['POST', '/workspace/settings'], ['POST', '/workspace/costs'], ['POST', '/workspace/link-zone'],
+    ['POST', '/workspace/activity/purge'], ['POST', '/workspace/price-history/handle'],
+    ['POST', '/catalog/templates'], ['POST', '/catalog/sources/example/purge'],
+    ['POST', '/catalog/assets'], ['GET', '/workspace-export-snapshot'],
+  ]) {
+    const result = await app.call(operations + path + '?shop_id=intel', {method, access, ...(method!=='GET'?{data:{}}:{})});
+    assert.equal(result.status, 403, method + ' ' + path);
+  }
+  assert.deepEqual(await app.read(detailPath), before);
+
+  // 桌面模式走原生请求形状，连接同一个真实 NAS 夹具。
+  const desktop = createNasMainWorkspace({
+    storage: {length: 0, getItem: () => null}, planStorage: null, detailCache: null,
+    nativeRequest: async (path, options) => {
+      if (path === '/settings') return Response.json({
+        configured: true, main_editor: true, endpoint_id: 'native-viewer-fixture', deployment_id: fixtureDeployment,
+      });
+      const reply = await app.call(path, {access, method: options.method, ...(options.body && {data: JSON.parse(options.body)})});
+      return Response.json(reply.data, {status: reply.status});
+    },
+  });
+  t.after(() => desktop.close());
+  await desktop.initialize();
+  assert.deepEqual(desktop.shops(), shopIds);
+  const head = await desktop.request('/api/workspace/index');
+  const loaded = await desktop.request('/api/configs/load', {method: 'POST', body: JSON.stringify({ids: [configId], revision: head.revision})});
+  assert.equal(loaded.configs[0].skuId, before.document.skuId);
+  assert.equal(desktop.canWrite(), false);
+  assert.throws(() => desktop.stage(loaded.configs[0]), {code: 'WRITES_DISABLED'});
+  await assert.rejects(desktop.submit(loaded.configs[0]), {code: 'WRITES_DISABLED'});
+
+  const channel = (process.env.PLAYWRIGHT_CHANNEL ?? (process.platform === 'win32' ? 'msedge' : '')) || undefined;
+  const browser = await chromium.launch({channel, headless: true});
+  t.after(() => browser.close());
+  const context = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width: 1580, height: 980}});
+  const page = await context.newPage();
+  const frame = page.frameLocator('.legacy-workbench-frame');
+  await page.goto(app.webOrigin);
+  await page.getByLabel('账号', {exact: true}).fill(viewerLogin.username);
+  await page.getByLabel('密码', {exact: true}).fill(viewerLogin.password);
+  await page.getByRole('button', {name: '登录', exact: true}).click();
+  await frame.locator('[data-continuous-config="' + configId + '"]').waitFor({timeout: 15000});
+  assert.equal(await frame.locator('.topbar .prototype').textContent(), '英特尔 · 只读查看');
+  assert.equal(await frame.locator('#save').isVisible(), false);
+  assert.equal(await frame.locator('#shop-picker option').count(), 3);
+  const priceEntry = frame.locator('#price-profit-open');
+  assert.equal(await priceEntry.getAttribute('hidden'), null);
+  await priceEntry.evaluate(button => button.click());
+  const price = frame.locator('[data-pp-row="' + configId + '"] [data-pp-cell="price"]');
+  await price.waitFor({timeout: 15000});
+  assert.equal(await price.evaluate(input => input.readOnly), true);
+  assert.equal(await frame.locator('#pp-save').isVisible(), false);
+  await frame.locator('#pp-stock-check').click();
+  await frame.locator('#stock-title').waitFor();
+  assert.equal(await frame.locator('.stock-side').isVisible(), false);
+  assert.equal(await frame.locator('#stock-erp-tasks').isVisible(), false);
+  const session = await context.request.get(app.webOrigin + '/api/web-auth/session');
+  assert.equal((await session.json()).shops.every(shop => shop.role === 'viewer'), true);
+  const proxyWrite = await context.request.put(app.webOrigin + '/api/native-nas' + detailPath, {
+    data: {},
+    headers: {origin: app.webOrigin},
+  });
+  assert.equal(proxyWrite.status(), 403);
+});
 
 test('Web Lite 构建产物的真实三店 HTTPS 工作流', {timeout: 210000}, async t => {
   const app = await startAcceptance(t);
@@ -194,7 +303,7 @@ test('Web Lite 构建产物的真实三店 HTTPS 工作流', {timeout: 210000}, 
     const [cookie] = await context.cookies();
     assert.equal(cookie.httpOnly && cookie.secure && cookie.sameSite === 'Strict', true);
     assert.equal(await frame.locator('.preview-side').isVisible(), false);
-    assert.equal(await frame.locator('.maintenance-tools').evaluate(el => el.open), false);
+    assert.equal(await frame.locator('#workspace-tools').evaluate(el => el.open), false);
     assert.equal(await frame.locator('#shop-picker option').count(), 3);
     assert.equal(await frame.getByRole('navigation', {name: '工作台功能'}).getByRole('button', {name: '图片', exact: true}).count(), 0);
     await frame.locator('#template-section-toggle').waitFor();

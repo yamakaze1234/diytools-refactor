@@ -747,6 +747,74 @@ pub(crate) fn valid_overview_fee_rate(value: &Value) -> bool {
     })
 }
 
+// 完整保留历史数字标识用于查重；所有新值由入口强制为文本，前导零也参与精确比较。
+fn lite_id(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn lite_link(raw: &Value) -> String {
+    if let Some(id) = raw["productId"].as_str().filter(|s| !s.is_empty()) {
+        return id.to_owned();
+    }
+    let id = ["spu","product","id"].iter().map(|k| lite_id(&raw[k])).find(|s| !s.is_empty()).unwrap_or_default();
+    format!("legacy:{id}")
+}
+
+// 在同一 SQLite 写事务的原快照上模拟整批结果。只检查受影响的链和目标编号，保留历史无关数据。
+fn lite_identity_conflict(configs: &[Value], rows: &[Value]) -> Option<&'static str> {
+    let shop = rows[0]["base"]["shopId"].as_str().unwrap_or("intel");
+    let mut changed = HashMap::new();
+    let mut links = HashSet::new();
+    let mut target_spus = HashSet::new();
+    let mut target_skus = HashMap::new();
+    for row in rows {
+        let base = &row["base"];
+        let next = &row["after"];
+        if base["shopId"].as_str().unwrap_or("intel") != shop {
+            return Some("轻量维护表写回不得跨店铺");
+        }
+        if base.get("spu") != next.get("spu") {
+            links.insert(lite_link(base));
+            if let Some(spu) = next["spu"].as_str().filter(|s| !s.is_empty()) { target_spus.insert(spu); }
+        }
+        if base.get("skuId") != next.get("skuId") {
+            if let Some(sku) = next["skuId"].as_str().filter(|s| !s.is_empty()) {
+                if target_skus.insert(sku,row["id"].as_str()).is_some() { return Some("同店铺的目标 SKU 重复"); }
+            }
+        }
+        changed.insert(row["id"].as_str(),next);
+    }
+    if links.is_empty() && target_skus.is_empty() {return None;}
+    let mut link_spus = HashMap::new();
+    let mut spu_links = HashMap::new();
+    for raw in configs.iter().filter(|c| c["shopId"].as_str().unwrap_or("intel") == shop
+        && c["archived"] != true && (c["deletedAt"].is_null() || c["deletedAt"] == "")) {
+        let id = raw["id"].as_str();
+        let current_sku = lite_id(&raw["skuId"]);
+        if target_skus.get(current_sku.as_str()).is_some_and(|owner| *owner != id) {
+            return Some("目标 SKU 已被本店其他配置占用，请重新读取差异");
+        }
+        if links.is_empty() {continue;}
+        let link = lite_link(raw);
+        if links.contains(&link) && !changed.contains_key(&id) {
+            return Some("SPU 整链成员或版本未全部核对，请重新读取差异");
+        }
+        let next = changed.get(&id).copied().unwrap_or(raw);
+        let spu = lite_id(&next["spu"]);
+        if links.contains(&link) && link_spus.insert(link.clone(),spu.clone()).is_some_and(|prior| prior != spu) {
+            return Some("同一链接须整链写回同一个 SPU");
+        }
+        if target_spus.contains(spu.as_str()) && spu_links.insert(spu,link.clone()).is_some_and(|prior| prior != link) {
+            return Some("目标 SPU 已被本店其他链接占用，请重新读取差异");
+        }
+    }
+    None
+}
+
 fn save_batch(store: &WorkbenchStore, input: &Value) -> Result<ApiResponse> {
     profile_start!(total_timer);
     profile_start!(input_timer);
@@ -787,9 +855,10 @@ fn save_batch(store: &WorkbenchStore, input: &Value) -> Result<ApiResponse> {
         .filter(|r| !r.is_empty() && r.len() <= 1000)
         .ok_or("批量配置数量无效，最多 1000 套")?;
     let config_fields = input["mode"] == "configFields";
+    let lite_sheet = input["mode"] == "liteMaintenance";
     let ordinary = match input.get("mode").and_then(Value::as_str) {
         None => false,
-        Some("configFields") => false,
+        Some("configFields" | "liteMaintenance") => false,
         Some("ordinary") => true,
         _ => return Ok(failure(400, "配置增量模式无效")),
     };
@@ -821,6 +890,32 @@ fn save_batch(store: &WorkbenchStore, input: &Value) -> Result<ApiResponse> {
         return Ok(failure(409, "批量基线版本无效"));
     }
     let rebased = base_revision != revision(&before);
+    if lite_sheet {
+        // 表格的版本锁覆盖整套配置，编号禁止由数字、科学记数或其他字段间接写入。
+        allowed = ["price", "overviewFeeRate", "installment", "spu", "skuId"].into_iter().collect();
+        for row in rows {
+            let desired = &row["after"];
+            let changed = |key: &str| row["base"].get(key) != desired.get(key);
+            for key in ["spu","skuId"] {
+                if changed(key) && !desired[key].as_str().is_some_and(|s| s.len() <= 30 && s.bytes().all(|b| b.is_ascii_digit())) {
+                    return Ok(failure(400, "SPU、SKU 须为空文本或 1–30 位数字文本"));
+                }
+            }
+            if changed("price") && !desired.get("price").is_some_and(|price| {
+                price.is_null() || price.as_f64().is_some_and(|n|
+                    (0.0..=1_000_000.0).contains(&n) && (n * 100.0 - (n * 100.0).round()).abs() < 1e-7)
+            }) { return Ok(failure(400, "到手价须为空或 0–1000000，最多两位小数")); }
+            if changed("overviewFeeRate") && !valid_overview_fee_rate(&desired["overviewFeeRate"]) {
+                return Ok(failure(400, "运营费率须为 0–30，最多四位小数"));
+            }
+            if changed("installment") && !matches!(desired["installment"].as_i64(), Some(0 | 6 | 12 | 24)) {
+                return Ok(failure(400, "分期仅支持 0、6、12、24"));
+            }
+        }
+        if let Some(reason) = lite_identity_conflict(before["configs"].as_array().unwrap(),rows) {
+            return Ok(failure(409,reason));
+        }
+    }
     if config_fields {
         if rebased { return Ok(failure(409, "配置字段计划版本已变化，请重新预览")); }
         if rows.len() > 64 { return Ok(failure(400, "配置字段每批最多 64 套")); }
@@ -857,6 +952,7 @@ fn save_batch(store: &WorkbenchStore, input: &Value) -> Result<ApiResponse> {
         let Some(current) = configs.iter_mut().find(|c| {
             c["id"].as_str() == Some(id)
                 && c.get("deletedAt").is_none_or(|v| v.is_null() || v == "")
+                && (!lite_sheet || c["archived"] != true)
         }) else {
             return Ok(failure(409, "目标配置已删除或不存在"));
         };
@@ -874,7 +970,7 @@ fn save_batch(store: &WorkbenchStore, input: &Value) -> Result<ApiResponse> {
         {
             return Ok(failure(400, "配置增量接口包含超出允许范围的修改"));
         }
-        if !rebased && !same_json(base, current) {
+        if (lite_sheet || !rebased) && !same_json(base, current) {
             return Ok(failure(409, "配置基线与当前版本不一致"));
         }
         if base["shopId"] != desired["shopId"]
@@ -1867,6 +1963,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lite_sheet_compares_whole_config_and_preserves_other_fields() {
+        let (s, _) = fixture();
+        let initial = full_state(&db(&s.path).unwrap()).unwrap();
+        let base = &initial["configs"][0];
+        let make = |op: &str, after: Value| json!({"operationId":op, "mode":"liteMaintenance",
+            "baseRevision":7, "changes":[{"id":base["id"],"base":base,"after":after}]});
+        // 字段白名单、可清空到手价、精度和版本冲突都在同一个 SQLite 事务内验证。
+        for (field, value) in [("skuId",json!(100)),("spu",json!("1E2")),("skuId",json!("1234567890123456789012345678901")),("name",json!("额外修改")),("price",json!(0.001)),("price",json!(1000001)),
+            ("overviewFeeRate",json!(0.00001)),("installment",json!(36))] {
+            let mut after=base.clone(); after[field]=value;
+            assert_eq!(call(&s,"POST","/api/configs/batch",make(field,after)).0,400);
+        }
+        let mut after=base.clone();
+        after["price"]=Value::Null; after["overviewFeeRate"]=json!(4.1234); after["installment"]=json!(12);
+        let body=make("sheet-price",after.clone());
+        let (status,receipt)=call(&s,"POST","/api/configs/batch",body.clone());
+        assert_eq!(status,200); assert_eq!(receipt["configs"][0],after);
+        assert_eq!(call(&s,"POST","/api/configs/batch",body).1,receipt);
+        let mut stale=base.clone(); stale["installment"]=json!(6);
+        assert_eq!(call(&s,"POST","/api/configs/batch",make("sheet-stale",stale)).0,409);
+    }
+    #[test]
+    fn lite_sheet_identifiers_are_checked_inside_atomic_shop_and_link_transaction() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("seed.json");
+        let config = |id,shop,link,spu,sku| json!({"id":id,"shopId":shop,"productId":link,"spu":spu,"skuId":sku,"price":10});
+        let a = config("a","intel","L","010","0001");
+        let b = config("b","intel","L","010","0002");
+        let c = config("c","intel","M","020","0003");
+        let other = config("other","jonsbo","L","030","0004");
+        let mut removed = config("removed","intel","M","030","0004"); removed["deletedAt"]=json!("before");
+        fs::write(&source,json!({"revision":7,"configs":[a,b,c,other,removed],"templates":[],"logs":[]}).to_string()).unwrap();
+        let store=initialize(&temp.path().join("state.sqlite"),&source,&temp.path().join("assets")).unwrap();
+        let patch=|base: &Value, fields: Value| {
+            let mut after=base.clone();
+            for (key,v) in fields.as_object().unwrap(){after[key]=v.clone();}
+            json!({"id":base["id"],"base":base,"after":after})
+        };
+        let submit=|op: &str,rows| call(&store,"POST","/api/configs/batch",json!({"operationId":op,"mode":"liteMaintenance","baseRevision":7,"changes":rows}));
+        let read=|| full_state(&db(&store.path).unwrap()).unwrap();
+        let original=read();
+        for (op,rows) in [
+            ("partial",vec![patch(&a,json!({"spu":"030","price":12}))]),
+            ("mismatched",vec![patch(&a,json!({"spu":"030"})),patch(&b,json!({"spu":"031"}))]),
+            ("occupied-spu",vec![patch(&a,json!({"spu":"020"})),patch(&b,json!({"spu":"020"}))]),
+            ("occupied-sku",vec![patch(&a,json!({"skuId":"0003","price":18}))]),
+            ("moving-sku",vec![patch(&c,json!({"skuId":""})),patch(&b,json!({"skuId":"0003"}))]),
+            ("duplicate-sku",vec![patch(&a,json!({"skuId":"009"})),patch(&b,json!({"skuId":"009"}))]),
+            ("mixed-shops",vec![patch(&a,json!({"price":25})),patch(&other,json!({"skuId":"0005"}))]),
+        ] {
+            assert_eq!(submit(op,rows).0,409,"{op}");assert_eq!(read(),original,"{op}");
+        }
+        let exact="000000000000000000000000123456";
+        let valid=vec![patch(&b,json!({"spu":exact,"skuId":""})),patch(&a,json!({"spu":exact,"skuId":"0004"}))];
+        let (status,receipt)=submit("all",valid.clone());
+        assert_eq!(status,200);assert_eq!(receipt["configs"][0]["id"],"b");assert_eq!(receipt["configs"][1]["spu"],exact);
+        assert_eq!(receipt["configs"][1]["skuId"],"0004");assert_eq!(submit("all",valid).1,receipt);
+    }
     #[test]
     fn config_fields_save_is_scoped_atomic_and_idempotent() {
         let (s, _) = fixture();

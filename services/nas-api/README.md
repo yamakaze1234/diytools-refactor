@@ -101,6 +101,13 @@ py -3 tools/prepare-operations-role.py --output <当前用户私有目录内的�
 
 `deploy/compose-intel-trial.yaml` 是同一长期服务接入试验库的更新候选，沿用 `diy-workbench-api` 和本机回环端口 `18080`。需要新程序目录、已核对的迁移素材目录、NAS 私有密码文件以及现有可信 HTTPS 入口。准备配置、在本机测试或在数据库中安装角色，均不表示 NAS 服务已更新或桌面已发布。
 
+## 工作台只读账号
+
+正式三店安装 `sql/037-workbench-viewers.sql` 并更新 NAS API 后，管理员可使用
+`node tools/create-workbench-viewer.mjs <登录名> <显示名>` 创建新账号。命令使用正式库管理员的 PostgreSQL 连接环境，密码从标准输入读取。重名会回滚整次创建。
+
+`viewer` 可通过支持此角色的桌面版和 Web Lite 浏览各授权店铺的配置、展示和实际配件、价格、利润及目录资料，无需发布配置。写入配置、成本、报价、模板、图片和其他业务记录仍要求运营权限。
+
 ## 旧样本模式
 
 - `GET /api/v1/me`：本人 UID、工作区、授权店铺及角色。

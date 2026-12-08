@@ -13,14 +13,14 @@ export function mountTaxOverrideTools(root,api){
  function draw(){
   banner.hidden=!summary.count||hidden;reopen.hidden=!summary.count||!hidden;
   reopen.textContent='单独核算价 '+summary.count+' 套';
-  banner.innerHTML=`<strong>单独核算价：${summary.count} 套配置 <small>（${summary.itemCount} 项 · 涉及 ${summary.partCount} 款配件）</small></strong><div class="pp-tax-chips">${summary.groups.slice(0,3).map(group=>`<button data-tax-part="${esc(group.goodsId)}" title="${esc(group.name)}">${esc(group.slot)}·${esc(group.name)} · ${group.ids.size}套 (${deltaLabel(taxDelta(group.lines))})</button>`).join('')}${summary.partCount>3?`<button data-tax-summary>+${summary.partCount-3} 款</button>`:''}</div><div class="pp-tax-actions"><button data-tax-only aria-pressed="${!!filter}">只看改动 (${summary.count})</button><button data-tax-summary>查看汇总 / 批量还原</button><button data-tax-hide aria-label="暂时收起单独核算价提醒">×</button></div>`;
+  banner.innerHTML=`<strong>单独核算价：${summary.count} 套配置 <small>（${summary.itemCount} 项 · 涉及 ${summary.partCount} 款配件）</small></strong><div class="pp-tax-chips">${summary.groups.slice(0,3).map(group=>`<button data-tax-part="${esc(group.goodsId)}" title="${esc(group.name)}">${esc(group.slot)}·${esc(group.name)} · ${group.ids.size}套 (${deltaLabel(taxDelta(group.lines))})</button>`).join('')}${summary.partCount>3?`<button data-tax-summary>+${summary.partCount-3} 款</button>`:''}</div><div class="pp-tax-actions"><button data-tax-only aria-pressed="${!!filter}">只看改动 (${summary.count})</button><button data-tax-summary>${api.readOnly?"查看汇总":"查看汇总 / 批量还原"}</button><button data-tax-hide aria-label="暂时收起单独核算价提醒">×</button></div>`;
  }
  // 配置简称可在价格表局部更新，打开明细时读取最新简称，不重建整店核算价汇总。
  const configName=line=>api.configName?.(line.configId)??line.configName;
  const selections=lines=>lines.map(line=>({configId:line.configId,lineKey:line.lineKey}));
  async function open(){
   let tab='parts',query='',chosen=new Set(),busy=false;
-  api.openDialog('单独核算价汇总与批量管理',`<section id="tax-summary-panel"><div class="pp-tax-tabs" role="tablist"><button data-tax-tab="parts" role="tab">按配件聚合</button><button data-tax-tab="configs" role="tab">按配置明细</button></div><div id="tax-summary-body"></div><p id="tax-summary-status" role="status"></p></section>`);
+  api.openDialog(api.readOnly?'单独核算价汇总':'单独核算价汇总与批量管理',`<section id="tax-summary-panel"><div class="pp-tax-tabs" role="tablist"><button data-tax-tab="parts" role="tab">按配件聚合</button><button data-tax-tab="configs" role="tab">按配置明细</button></div><div id="tax-summary-body"></div><p id="tax-summary-status" role="status"></p></section>`);
   // 事件只挂本次弹窗节点，关闭移除后不会被永久 dialog-body 保留。
   const panel=document.querySelector('#tax-summary-panel'),body=panel.querySelector('#tax-summary-body'),status=panel.querySelector('#tax-summary-status');
   function render(){
@@ -31,6 +31,7 @@ export function mountTaxOverrideTools(root,api){
     body.innerHTML=`<label class="field">搜索配置或配件<input id="tax-summary-query" value="${esc(query)}" type="search"></label><div class="pp-tax-scroll"><table class="pp-tax-summary-table"><thead><tr><th>选择</th><th>链接 / 配置</th><th>配件</th><th>单独价 / 共用价</th><th>数量 / 总差额</th><th>操作</th></tr></thead><tbody>${lines.map(line=>`<tr><td><input type="checkbox" data-tax-select="${esc(line.key)}" aria-label="选择${esc(configName(line)+' '+line.slot)}" ${chosen.has(line.key)?'checked':''}></td><td>${esc(line.product)}<small>${esc(configName(line))}</small></td><td>${esc(line.slot+' '+line.name)}</td><td>${amount(line.value)} / ${amount(line.base)}</td><td>${line.qty} / ${deltaLabel(line.delta)}</td><td><button data-tax-jump="${esc(line.configId)}">定位</button></td></tr>`).join('')}</tbody></table></div><div class="actions"><button id="tax-restore-selected" ${chosen.size?'':'disabled'}>还原已勾选 ${chosen.size} 项</button><button id="tax-restore-all">全部恢复共用价 (${summary.count}套 · ${summary.itemCount}项)</button></div>`;
     const search=body.querySelector('#tax-summary-query');search.oninput=()=>{const pos=search.selectionStart;query=search.value;render();const next=body.querySelector('#tax-summary-query');next.focus();next.setSelectionRange(pos,pos);};
    }
+   if(api.readOnly)body.querySelectorAll('[data-tax-restore-part],[data-tax-select],#tax-restore-all,#tax-restore-selected').forEach(control=>control.remove());
   }
   panel.onclick=async event=>{
    if(busy)return;
@@ -38,6 +39,7 @@ export function mountTaxOverrideTools(root,api){
    if(data.taxTab){tab=data.taxTab;render();return;}
    if(data.taxShowPart!==undefined){const group=summary.groups[Number(data.taxShowPart)];api.closeDialog();setFilter({part:group.goodsId});return;}
    if(data.taxJump){api.closeDialog();filter=null;api.locate(data.taxJump);return;}
+   if(api.readOnly)return;
    const lines=data.taxRestorePart!==undefined?summary.groups[Number(data.taxRestorePart)]?.lines:button?.id==='tax-restore-all'?summary.lines:button?.id==='tax-restore-selected'?summary.lines.filter(l=>chosen.has(l.key)):null;
    if(!lines?.length)return;
    busy=true;panel.querySelectorAll('button').forEach(b=>b.disabled=true);

@@ -4,6 +4,7 @@ import {followPendingSourcePlan,initializeSourceFollow,sourceFollowPlan,sourceFo
 import {applySourceSync,sourceExportEntries,SourceChangeSession} from '../../public/workbench/source-sync-data.js';
 import {sourceBatch} from '../../public/workbench/source-batch.js';
 import {withCurrentSharedSource} from '../../public/workbench/shared-source-fields.js';
+import {createSourceIndex} from '../../public/workbench/component-index.js';
 
 const now=Date.parse('2026-11-26T10:00:00Z');
 const source={shopId:'intel',sourceId:'s',goodsId:'123',name:'配件',tax:10,addonText:'旧文案'};
@@ -30,6 +31,21 @@ test('重新载入 NAS 共用输出源保留图片原文及跟随模式',()=>{
  assert.equal(c.parts[0].name,source.name);assert.equal(c.parts[0].upgrade,'旧文案');
  const details=sourceFollowPlan([c],[changed],['name','upgrade'],'intel').changes[0].details;
  assert.deepEqual(details.map(d=>d.kind),['follow','follow']);
+});
+
+test('价格页批量投影共用一次目录索引，嵌套加购仍按本店在用货号补板型',()=>{
+ const board={shopId:'intel',sourceId:'board',goodsId:'789',name:'在用主板',hardwareOverrides:{boardType:'MATX'}};
+ const rows=[board,{...board,sourceId:'archived',deletedAt:'2026-12-01',hardwareOverrides:{boardType:'ATX'}},
+  {...board,shopId:'gigabyte',sourceId:'other-shop',hardwareOverrides:{boardType:'ATX'}}];
+ const byId=new Map(rows.map(row=>[row.sourceId,row])),sourceIndex=createSourceIndex(byId.values());
+ // 列表读取只能用现成索引，逐套遍历来源目录会让这个代理迭代器抛错。
+ byId.values=function*(){throw Error('批量投影重复遍历来源目录');};
+ for(const id of ['a','b']){
+  const c={...config(id),addons:[{text:'加购主板',items:[{goodsId:'789',qty:1}]}]};
+  withCurrentSharedSource(c,byId,{deferText:true,sourceIndex});
+  assert.equal(c.addons[0].items[0].hardwareOverrides.boardType,'MATX');
+  assert.equal(c.addons[0].items[0].hardwareName,board.name);
+ }
 });
 
 test('跟随和人工都能忽略或恢复，七天到期仍静默，换新值重新提醒',()=>{

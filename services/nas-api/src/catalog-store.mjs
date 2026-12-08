@@ -98,16 +98,16 @@ export class CatalogStore {
   return (await db.query("SELECT "+info.id+" AS id,"+info.owner+" AS owner_shop,"+info.share+" AS shared,version::text, "+info.doc+
    " AS document FROM intel_live."+info.table+" WHERE ("+info.owner+"=$2 OR "+info.owner+"='shared' OR ("+info.share+")) AND ($1::text IS NULL OR "+info.id+"=$1) ORDER BY "+info.id,[id,this.shopId])).rows;
  }
- async list(member,kind,id){
+ async list(member,kind,id,{canEdit=true}={}){
   if(kind==='shared-sources'){
    requireValue(this.sharedSources,'NOT_FOUND',404);
    return this.tx(false,db=>listSharedSources(db,member,this.shopId,id));
   }
   return this.tx(false,async db=>{
-   const grants=await this.grants(db,member);
+   const grants=canEdit?await this.grants(db,member):new Set();
    const rows=kind==='gallery'&&this.sharedGallery?await sharedGalleryRows(db,this.shopId,id,{includeArchived:true}):await this.read(db,kind,id);
    const output=rows.map(({source_shop,sha256,extension,...row})=>({...row,
-    editable:(!source_shop||source_shop===this.shopId)&&this.writable&&(kind!=='addons'||!archives(row.document))&&mayWrite(row,grants,descriptor(kind).kind,this.shopId),
+    editable:canEdit&&(!source_shop||source_shop===this.shopId)&&this.writable&&(kind!=='addons'||!archives(row.document))&&mayWrite(row,grants,descriptor(kind).kind,this.shopId),
     document:kind==='addons'?{sourceId:row.id,shopId:row.document.shopId,...subset(row.document,[...sharedAddonFields,'deletedAt'])}:row.document}));
    if(kind==='sources'){
     const deleted=output.filter(row=>archives(row.document));

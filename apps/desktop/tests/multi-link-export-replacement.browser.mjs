@@ -7,7 +7,7 @@ import {normalizeWorkspaceState} from '../public/workbench/shops.js';
 import {summaryOf} from '../public/workbench/lazy-workspace.js';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const base=process.env.REACT_TEST_URL||'http://127.0.0.1:5199';
-const output=process.env.EXPORT_REGRESSION_OUTPUT||'D:/diytools/sandbox/workbench-regression-finish-20261120/multi-link-export';
+const output=process.env.EXPORT_REGRESSION_OUTPUT||'sandbox/regression/multi-link-export';
 await fs.mkdir(output,{recursive:true});
 
 const configs=Array.from({length:4},(_,i)=>{

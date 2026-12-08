@@ -198,7 +198,9 @@ export async function createWebServer(env = process.env) {
         identity.data.uid !== uid || identity.data.workspaceId !== me.workspace_id) {
       throw new Fault(403, 'MEMBER_NOT_AUTHORIZED');
     }
-    const shops = Array.isArray(me.shops) ? me.shops.filter(row => row?.role === 'operations' && validString(row.shop_id, 128)) : [];
+    // 销售接口账号不能进入工作台。浏览账号的业务请求仍由 NAS 逐次鉴权。
+    const shops = Array.isArray(me.shops) ? me.shops.filter(row =>
+      ['operations', 'viewer'].includes(row?.role) && validString(row.shop_id, 128)) : [];
     if (!shops.length) throw new Fault(403, 'MEMBER_NOT_AUTHORIZED');
     return {uid, workspaceId: me.workspace_id, name: typeof identity.data.name === 'string' ? identity.data.name : '',
       shops, shopCapabilities: me.shop_capabilities || {}};

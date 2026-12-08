@@ -10,7 +10,7 @@ const self=fileURLToPath(import.meta.url);
 const production={NAS_PROFILE:'intel-production',NAS_DATASET:'intel_live',PGDATABASE:'diy_workbench',PGUSER:'diy_api_intel_production',
  WORKSPACE_ID:'workbench-main',AUTH_ORIGIN:'https://accounts.test.local',PGPASSWORD:'fixture-only',NAS_ENABLE_WRITES:'true',
  NAS_DEPLOYMENT_ID:'intel-production-v1',NAS_BOOTSTRAP_BATCH_ID:'intel-8151-9824e38b051851d8-fd417cd8',NAS_TLS_CERT_FILE:self,NAS_TLS_KEY_FILE:self,
- NAS_TLS_LAN_CIDR:'192.168.50.0/24',NAS_TLS_LISTEN_HOST:'192.168.50.10',NAS_TLS_PORT:'19443',LISTEN_HOST:'127.0.0.1',PORT:'19080'};
+ NAS_TLS_LAN_CIDR:'192.168.201.0/24',NAS_TLS_LISTEN_HOST:'192.168.201.10',NAS_TLS_PORT:'19443',LISTEN_HOST:'127.0.0.1',PORT:'19080'};
 
 test('正式运行必须绑定独立角色、库、批次、TLS 端口和部署标识',()=>{
  const config=settings(production);assert.equal(config.pg.database,'diy_workbench');assert.equal(config.pg.user,'diy_api_intel_production');

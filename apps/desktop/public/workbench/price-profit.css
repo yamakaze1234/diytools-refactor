@@ -1,10 +1,15 @@
 @import url('./erp-matching.css');
 /* 价格与利润确认稿：页标题、操作行、状态行、公式栏和工作表共用一套尺寸。 */
 body:has(.price-profit-active) { --desktop-toolbar-height: 52px; }
-body.has-reui-rail:has(.price-profit-active) { padding-left: 57px; }
+/* 独立窗隐藏导航轨，初始化与页面状态切换时也不为它预留宽度。 */
+body.price-window, html body.price-window.has-reui-rail { padding-left: 0; }
+body.price-window .reui-rail { display: none; }
+#pp-window-notice { font-size: 12px; color: var(--pp-muted); }
+body.has-reui-rail:has(.price-profit-active):not(.price-window) { padding-left: 57px; }
 body:has(.price-profit-active) .reui-rail { width: 57px; }
 body .workspace.price-profit-active > :not(#price-profit-page) { display: none !important; }
 #price-profit-page[hidden], .pp-pricing-fieldset[hidden] { display: none; }
+#price-profit-page .pp-actions [hidden] { display: none !important; }
 #price-profit-page {
  grid-area: 1 / 1 / -1 / -1;
  display: flex; flex-direction: column; gap: 13px; min-height: 0; min-width: 0;

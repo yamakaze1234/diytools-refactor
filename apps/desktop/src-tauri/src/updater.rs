@@ -860,6 +860,7 @@ impl Drop for HelperChild {
 #[tauri::command]
 // 再次校验新程序并启动隐藏助手，确认助手就绪后才请求主程序退出。
 pub async fn updater_install(app: tauri::AppHandle) -> Result<InstallReport, String> {
+    let _price_window = crate::price_window::prepare_close(&app).await?;
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         install_capability()?;

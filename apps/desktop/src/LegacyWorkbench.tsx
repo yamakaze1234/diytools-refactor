@@ -1,8 +1,9 @@
 /** 完整工作台 iframe 宿主：先安装本机桥接，再接收页面状态，并接入原生关闭保护。 */
 import { useEffect, useRef, useState } from 'react';
-import { isTauri } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { installWorkbenchBridge } from './legacy/local-bridge';
+import { installWorkbenchBridge, type PriceWindowUpdate } from './legacy/local-bridge';
 import { createWorkbenchCloseController } from './legacy/close-controller';
 import './LegacyWorkbench.css';
 import { createWorkbenchReactRenderer } from './legacy/react-workbench';
@@ -27,8 +28,16 @@ window.createWorkbenchReactRenderer = () => {
 };
 
 /** 管理 iframe 生命周期，卸载时释放消息及关闭监听。 */
-export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false}: {onDirty: (dirty: boolean) => void;onHeaderTarget?: (target:HTMLElement|null)=>void;nasMain?:boolean}) {
+type PriceEditor = Window & {
+ workbenchReady?: boolean;
+ workbenchLocatePrice?: (target: unknown) => void;
+ workbenchSwitchPriceShop?: (shop: string) => Promise<void>;
+ workbenchReceivePriceUpdate?: (update: PriceWindowUpdate) => void;
+ workbenchPriceCloseCheck?: () => Promise<void>;
+};
+export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false,priceShop}: {onDirty: (dirty: boolean) => void;onHeaderTarget?: (target:HTMLElement|null)=>void;nasMain?:boolean;priceShop?:string}) {
  const frame = useRef<HTMLIFrameElement>(null);
+ const independent=priceShop!==undefined;
  useEffect(()=>()=>onHeaderTarget?.(null),[onHeaderTarget]);
  useEffect(()=>()=>{for(const renderer of reactRenderers)renderer.dispose();},[]);
  const [error, setError] = useState('');
@@ -47,6 +56,62 @@ export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false}: 
   return () => { window.removeEventListener('message', receive); onDirty(false); };
  }, [onDirty]);
  useEffect(() => {
+  if (!nasMain || !isTauri()) return;
+  // 切店期间 iframe 会重建。只交付最后一次点击，编辑器收到后仍会核对成员和店铺。
+  let pending: unknown, pendingShop: string | undefined, disposed = false;
+  let closeNonce: string | undefined;
+  const updates: PriceWindowUpdate[] = [];
+  const label=independent?'price-profit':'main';
+  const editorWindow=()=>frame.current?.contentWindow as PriceEditor | null;
+  const deliver = () => {
+   const editor=editorWindow();
+   if (disposed || !editor?.workbenchReady) return;
+   for(const update of updates.splice(0))editor.workbenchReceivePriceUpdate?.(update);
+   if(pendingShop){const shop=pendingShop;pendingShop=undefined;void editor.workbenchSwitchPriceShop?.(shop);}
+   if(pending){const target=pending;pending=undefined;editor.workbenchLocatePrice?.(target);}
+  };
+  const ready = (event: MessageEvent) => {
+   if (event.source === frame.current?.contentWindow && event.origin === location.origin && event.data?.type === 'workbench-ready') deliver();
+  };
+  window.addEventListener('message', ready);
+  const subscriptions=[listen<PriceWindowUpdate>('workbench:data-updated',event=>{
+   updates.push(event.payload);deliver();
+  },{target:label})];
+  function thaw(nonce:string){
+   if(closeNonce!==nonce)return;
+   closeNonce=undefined;window.workbenchUpdatePending=false;
+   if(frame.current)frame.current.inert=Boolean(window.workbenchClosePending);
+  }
+  if(independent){
+   subscriptions.push(listen<string>('price-profit:shop',event=>{pendingShop=event.payload;deliver();},{target:label}));
+   subscriptions.push(listen<string>('price-profit:before-close',async event=>{
+    const nonce=event.payload,editor=editorWindow();
+    let blocked:string|null=null;
+    if(window.workbenchClosePending||window.workbenchUpdatePending||!editor?.workbenchReady||!editor.workbenchPriceCloseCheck){
+     blocked='独立价格窗还在处理操作，请稍后重试。';
+    }else{
+     closeNonce=nonce;window.workbenchUpdatePending=true;
+     if(frame.current)frame.current.inert=true;
+     try{await editor.workbenchPriceCloseCheck();}
+     catch(reason){blocked=reason instanceof Error?reason.message:String(reason);}
+    }
+    try{if(!await invoke<boolean>('price_window_close_reply',{nonce,blocked}))thaw(nonce);}
+    catch{thaw(nonce);}
+    if(blocked){thaw(nonce);setCloseError(blocked);}
+   },{target:label}));
+   subscriptions.push(listen<string>('price-profit:close-cancelled',event=>thaw(event.payload),{target:label}));
+   void subscriptions[1].then(()=>invoke<string|null>('price_window_shop')).then(shop=>{
+    if(!disposed&&shop&&!pendingShop){pendingShop=shop;deliver();}
+   }).catch(()=>{});
+  }else subscriptions.push(listen('workbench:locate',event=>{pending=event.payload;deliver();},{target:label}));
+  for(const subscription of subscriptions)void subscription.catch(error=>{if(!disposed)setError(String(error));});
+  return () => {
+   disposed = true; pending = undefined; window.removeEventListener('message', ready);
+   for(const subscription of subscriptions)void subscription.then(unlisten=>unlisten(),()=>{});
+   if(closeNonce)thaw(closeNonce);
+  };
+ }, [nasMain,independent]);
+ useEffect(() => {
   if (!isTauri()) return;
   let disposed = false;
   let unlisten: (() => void) | undefined;
@@ -55,6 +120,16 @@ export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false}: 
   if (frame.current) frame.current.inert = true;
   const controller = createWorkbenchCloseController({
    getWorkbench: () => frame.current?.contentWindow ?? null,
+   beforeClose: async workbench => {
+    if(independent){
+     const editor=workbench as PriceEditor | null;
+     if(!editor?.workbenchReady||!editor.workbenchPriceCloseCheck)throw Error('独立价格窗尚未完成载入。');
+     await editor.workbenchPriceCloseCheck();
+    }else{
+     await workbench?.workbenchBeforeQuit?.();
+     if(nasMain)await invoke('close_price_profit_window');
+    }
+   },
    closeWindow: () => nativeWindow.close(),
    onPending: pending => {
     if (disposed) return;
@@ -85,11 +160,13 @@ export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false}: 
    window.workbenchClosePending = false;
    if (frame.current) frame.current.inert = false;
   };
- }, []);
+ }, [independent,nasMain]);
+ const source=independent?'/workbench/index.html?workspace=nas&window=price-profit&nas_shop='+encodeURIComponent(priceShop):
+  nasMain?'/workbench/index.html?workspace=nas':'/workbench/index.html';
  return <section className="legacy-workbench-host" aria-label="完整配置工作台">
   {error && <p className="legacy-workbench-error" role="alert">工作台载入失败：{error}</p>}
   {closeError && <p className="legacy-workbench-error" role="alert">退出未完成：{closeError} 当前窗口与输入已保留，请处理后重新关闭。</p>}
   {closing && <p className="legacy-workbench-error" role="status">正在保存当前修改，请稍候…</p>}
-  <iframe ref={frame} className="legacy-workbench-frame" src={nasMain?"/workbench/index.html?workspace=nas":"/workbench/index.html"} onLoad={()=>onHeaderTarget?.(frame.current?.contentDocument?.getElementById("desktop-host-actions")??null)} title="DIY 配置工作台" />
+  <iframe ref={frame} className="legacy-workbench-frame" src={source} onLoad={()=>onHeaderTarget?.(frame.current?.contentDocument?.getElementById("desktop-host-actions")??null)} title="DIY 配置工作台" />
  </section>;
 }

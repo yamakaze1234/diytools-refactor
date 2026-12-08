@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
 const {chromium}=createRequire(import.meta.url)('playwright');
 const base=process.env.REACT_TEST_URL||'http://127.0.0.1:5199';
-const out=new URL(process.env.HARDWARE_TEST_OUT||'file:///D:/diytools/sandbox/source-gpu-short-name-20261116/');
+const out=new URL(process.env.HARDWARE_TEST_OUT||'../../../sandbox/source-gpu-short-name-test/',import.meta.url);
 await fs.mkdir(out,{recursive:true});
 const errors=[],blockedRequests=[],checks=[];
 const browser=await chromium.launch({channel:'msedge',headless:true});

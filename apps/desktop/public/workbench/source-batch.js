@@ -3,7 +3,7 @@ import {validateHardware,copyHardware,hardwareFacts} from './component-hardware.
 import {validateCapacities,copyCapacity} from './component-capacity.js';
 /** 输出源批量保存规则：统一处理来源修改及依赖配置的跟随更新。 */
 import {shops} from './shops.js';
-import {createConfigPartIndex} from './component-index.js';
+import {createConfigPartIndex,createSourceIndex} from './component-index.js';
 import {followSourceChanges} from './source-follow.js';
 
 // 批量输出源维护先在深拷贝上校验和更新，返回 next 供调用方保存；失败不修改传入的 state。
@@ -90,6 +90,7 @@ export function sourceBatch(state,changes,at=new Date().toISOString(),{deferUpgr
  for(const c of next.configs){if(c.deletedAt)continue;for(const p of [...(c.parts||[]),...(c.actualParts||[])]){const row=sourceMap.get(JSON.stringify([c.shopId||'intel',p.sourceId]));if(row&&row.goodsId===p.goodsId&&JSON.stringify([row.capacityOverrides,row.hardwareOverrides,row.hardwareFacts,row.erpSpec,row.erpModel])!==JSON.stringify([p.capacityOverrides,p.hardwareOverrides,p.hardwareFacts,p.erpSpec,p.erpModel])){copyCapacity(row,p);copyHardware(row,p);capacityIds.add(c.id);}}}
  // 在改动前的来源上识别旧配置是否跟随；决策窗确认之前保留相应的配置文案。
  const followed=followSourceChanges(next.configs,state.sourceCatalog,next.sourceCatalog,{captureChanges:true,deferUpgrade,deferText});
- for(const c of next.configs){const before=JSON.stringify(c.addons);attachAddonHardware(c,next.sourceCatalog);if(before!==JSON.stringify(c.addons))capacityIds.add(c.id);}
+ const addonSources=createSourceIndex(next.sourceCatalog);
+ for(const c of next.configs){const before=JSON.stringify(c.addons);attachAddonHardware(c,next.sourceCatalog,addonSources);if(before!==JSON.stringify(c.addons))capacityIds.add(c.id);}
  return {next,configIds:[...new Set([...configIds,...erpIds,...capacityIds,...followed.configIds])],autoUpdatedFields:followed.count,autoChanges:followed.autoChanges,count:changes.length,skipped};
 }

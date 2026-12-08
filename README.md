@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.66">
+  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.67">
   <img src="docs/assets/badges/platform.svg" height="26" alt="Windows x64">
   <img src="docs/assets/badges/backend.svg" height="26" alt="NAS · PostgreSQL">
   <img src="docs/assets/badges/updater.svg" height="26" alt="Ed25519 签名更新">
@@ -20,16 +20,16 @@
   <a href="#文档中心">文档中心</a>
 </p>
 
-0.2.66 的销售快照会过滤工作台自动隐藏的加购。配置总表支持折叠和手动查看自动隐藏的加购，升级展示页仅显示有内容的配件。ERP 勾选匹配会跳过空白行，并可逐项查看和定位阻断的配件。
+0.2.67 在配置总表加入独立加购与亏损预警。价格与利润页优先加载首屏，支持在独立窗口编辑和定位配置，并可与轻量维护表双向同步到手价、运营费率、分期和文本 SPU/SKU。
 
 ## 立即下载
 
 | 发行入口 | 适用场景 | 通道与校验 |
 | --- | --- | --- |
-| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.66/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.66.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
-| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
-| [网页轻量版 · NAS](https://192.168.50.10:19444/) | Windows / macOS 浏览器使用配置总表、价格利润、输出源和主机模板 | 公司内网直连，外网经公司代理访问 · [网页版说明](apps/web-lite/README.md) |
-| [Gitea Releases](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases) · [GitHub Releases](https://github.com/yamakaze1234/diytools-refactor/releases) | 查看版本和附件 | [0.2.66 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.66) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases) |
+| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.67/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.67.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
+| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.67/DIY-0.2.67.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
+| [网页轻量版说明](apps/web-lite/README.md) | Windows / macOS 浏览器使用配置总表、价格利润、输出源和主机模板 | 向管理员获取访问地址 |
+| [0.2.67 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.67) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.67) | 查看本版更新内容和附件 | 两站使用同一发行版本 |
 
 <details>
 <summary>首次连接 4 步</summary>

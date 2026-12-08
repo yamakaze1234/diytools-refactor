@@ -664,7 +664,6 @@ impl CloudTransport {
         Ok(bytes)
     }
 
-    #[cfg(feature = "agent-tools")]
     pub(crate) fn nas_actor(&self) -> Option<(String, String)> {
         let state = self.state().ok()?;
         let member = &state.session.as_ref()?.member;
@@ -761,6 +760,20 @@ impl CloudTransport {
 
     // 刷新门让并发请求复用一次令牌刷新；等待后再次检查代次和其他请求的刷新结果。
     fn ensure_fresh(&self, epoch: u64, old_access: &str, force: bool) -> Result<String, String> {
+        let reusable = |tokens: &Tokens| {
+            tokens.access != old_access || (!force && tokens.expires > Instant::now() + Duration::from_secs(30))
+        };
+        // 普通详情请求只短暂读取会话，不与其他请求争抢登录和续期使用的独占锁。
+        {
+            let state = self.state()?;
+            if state.epoch != epoch {
+                return Err("云端请求已取消，请重新登录".into());
+            }
+            let session = state.session.as_ref().ok_or(LOGIN_REQUIRED)?;
+            if reusable(&session.tokens) {
+                return Ok(session.tokens.access.clone());
+            }
+        }
         let _gate = self.gate()?;
         let refresh = {
             let state = self.state()?;
@@ -768,9 +781,8 @@ impl CloudTransport {
                 return Err("云端请求已取消，请重新登录".into());
             }
             let session = state.session.as_ref().ok_or(LOGIN_REQUIRED)?;
-            if session.tokens.access != old_access
-                || (!force && session.tokens.expires > Instant::now() + Duration::from_secs(30))
-            {
+            // 等待期间另一请求可能已经退出或完成令牌轮换。
+            if reusable(&session.tokens) {
                 return Ok(session.tokens.access.clone());
             }
             session.tokens.refresh.clone()

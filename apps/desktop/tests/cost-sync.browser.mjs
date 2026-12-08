@@ -4,7 +4,7 @@ import {readFile,mkdir} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 let settings={mode:'cloud',path:'',sheet:'库存数据',goodsColumn:54,taxColumn:67},calls=[],fail=false,cancelPick=false;
-const legacyCost='D:/SynologyDrive/主机成本表V2.xlsb',repairedCost='D:\\SynologyDrive\\主机成本表V2新_修复版.xlsb';
+const legacyCost='D:/ExampleWorkbooks/样例成本表.xlsb',repairedCost='D:\\ExampleWorkbooks\\样例成本表新_修复版.xlsb';
 let pickedPath=legacyCost;
 const server=createServer(async(req,res)=>{try{
  if(req.url==='/'){res.setHeader('content-type','text/html');res.end(`<meta charset="UTF-8"><button id="open">ERP 同步</button><dialog id="dialog"></dialog><script type="module">import {bindCostSync} from '/workbench/cost-sync-ui.js';window.messages=[];window.received=[];window.paused=0;window.workbenchPauseCloud=async()=>paused++;const ui=bindCostSync({flush:async()=>{},hasPending:()=>false,receive:async v=>received.push(v),toast:m=>messages.push(m),openDialog:(title,html)=>{const d=document.querySelector('dialog');d.innerHTML='<div class="dialog-title"><h2>'+title+'</h2></div><div id="dialog-body">'+html+'</div>';if(!d.open)d.showModal();}},()=>{document.querySelector('dialog').close();window.sqlOpened=true;});document.querySelector('#open').onclick=ui.setup;window.ready=true;</script>`);return;}

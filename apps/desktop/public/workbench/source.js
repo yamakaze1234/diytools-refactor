@@ -15,7 +15,7 @@ import {createSourceIndex} from './component-index.js';
 export function sourceCatalog(rows){return rows.map((r,i)=>({...clone(r),sourceId:r.sourceId||`catalog-${i}`,shopId:r.shopId||'intel',originalName:r.originalName||r.name,addonText:r.addonText||'',addonNote:r.addonNote||''}));}
 /** 通过可复用来源索引给配置配件补来源绑定，避免重复扫描整个来源表。 */
 export function bindSources(configs,catalog,index=createSourceIndex(catalog)){
- for(const c of configs)attachAddonHardware(c,catalog);
+ for(const c of configs)attachAddonHardware(c,catalog,index);
  for(const c of configs)for(const p of allConfigParts(c)){
   const shopId=c.shopId||'intel';
   // 已有 sourceId 在本店存在时不重绑；重名或重复 goodsId 无法唯一消歧时保持未绑定。

@@ -21,6 +21,7 @@ import {isSpecialComponent,normalizeSpecialComponent} from './special-components
 import {visibleNasCosts} from './nas-cost-overlay.js';
 import {taxOverrideLines} from './tax-override-model.js';
 import {changeOverviewTax,differentTax,overviewTableTotals,overviewTaxDifferenceCount,readOverviewFeeRate} from './overview-table-model.js';
+import {detachInlineAddon,detectInlinePriceShift,inspectPartAddonStatus,overviewAddonContext,specialAddonEditKey,summarizeConfigAddonAlerts} from './overview-special-addon.js';
 const blank=(slot,lineId)=>({slot,lineId:lineId||crypto.randomUUID(),name:'',goodsId:'',qty:1,erp:null,tax:null,upgrade:''});
 const ensure=(c,slot,actual)=>{const key=actual?'actualParts':'parts';c[key]??=actual?structuredClone(actualParts(c)):[];let i=c[key].findIndex(p=>p.slot===slot);if(i<0){i=c[key].length;c[key].push(blank(slot));}return i;};
 // 空白展示行和同型号展示行随实际型号变动，独立选择的展示配件保留。
@@ -144,6 +145,7 @@ export function createContinuousWorkbench(api){
  const host=document.createElement('section');host.id='continuous-workbench';document.querySelector('.tabs').after(host);
  let epoch=0,clipboard=null,loading=false,lastError='',disposed=false;
  let renderedCanUndo,renderedCanRedo,historySyncQueued=false;
+ const inlinePriceShifts=new Map();
  // 11-19：总表显示时，在页面任意位置按 Ctrl/⌘+Z 撤销、Ctrl+Y 或 Ctrl/⌘+Shift+Z 重做；输入框里交给浏览器自己处理。
  host.ownerDocument.addEventListener('keydown',event=>{
    if(disposed||host.hidden||document.querySelector('.workspace:is(.price-profit-active,.source-sheet-active,.inventory-check-active)')||document.body.classList.contains('host-template-mode')||event.defaultPrevented||event.isComposing||event.altKey||!(event.ctrlKey||event.metaKey))return;
@@ -187,10 +189,13 @@ export function createContinuousWorkbench(api){
   const hardwarePart=part=>{const live=withLiveHardware(part),cost=isSpecialComponent(part)?null:costs.get(String(part?.goodsId??''));return cost?{...live,erpName:partErpName(cost,part.erpName)}:live;};
   const hardwareView={...view,parts:(view.parts||[]).map(hardwarePart),actualParts:(view.actualParts||[]).map(hardwarePart)};
   if(rows.some(row=>String(row.part?.upgrade??'').trim())){
-   const upgradeConfig=withUpgradeHardware(config,upgradeSources,sourceIndex);
-   for(const row of rows)row.addonAuto=addonAutoState(upgradeConfig,row.part);
+   const addons=overviewAddonContext(config,upgradeSources,stockCosts,sourceIndex);
+   for(const row of rows){
+    row.addonAuto=addonAutoState(addons.view,row.part);
+    row.addonStatus=inspectPartAddonStatus(addons,row.part,row.addonAuto);
+   }
   }
-  const value={...view,hardwareIssues:configHardwareIssues(hardwareView),rows,extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
+  const value={...view,hardwareIssues:configHardwareIssues(hardwareView),rows,addonAlerts:summarizeConfigAddonAlerts(rows),extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
   projections.set(config.id,{version,value});
   return value;
  }
@@ -221,7 +226,13 @@ export function createContinuousWorkbench(api){
   const source=sources.get(part?.sourceId);
   return source&&source.goodsId===part?.goodsId?{...part,hardwareOverrides:source.hardwareOverrides,hardwareFacts:source.hardwareFacts}:part;
  };
- const model=(cardId=null)=>{const editing=cardId?find(cardId):api.current(),visible=cardId?(api.cardAvailable?.()??api.available()).filter(c=>c.productId===editing?.productId&&c.shopId===editing?.shopId):configs(),details=visible.map(c=>find(c.id)).filter(Boolean),term=details.length===visible.length?productInstallment(details):undefined,settings=api.settings(editing?.shopId),ids=new Set(visible.map(c=>c.id));const catalog=pickerCatalog(editing?.shopId),cardCosts=stockCosts,cardSources=sourcesById,sharedIndex=sharedCosts;const cost=part=>isSpecialComponent(part)?null:cardCosts.get(String(part?.goodsId??''))?.[0];return {portalContainer:host.ownerDocument.body,cardId,active:editing?.id,productId:editing?.productId,loading,error:lastError,retry:()=>render(),configs:visible.map(c=>({...project(c,settings,term,sharedIndex),taxOverrides:find(c.id)?taxOverrideLines(find(c.id),sharedIndex):[]})),
+ const shiftKey=(id,slot)=>JSON.stringify([id,slot]);
+ function currentShift(id,slot){
+  const key=shiftKey(id,slot),shift=inlinePriceShifts.get(key),config=find(id);
+  if(shift&&(!config||shift.baseline!==specialAddonEditKey(config,slot))){inlinePriceShifts.delete(key);return null;}
+  return shift;
+ }
+ const model=(cardId=null)=>{const editing=cardId?find(cardId):api.current(),visible=cardId?(api.cardAvailable?.()??api.available()).filter(c=>c.productId===editing?.productId&&c.shopId===editing?.shopId):configs(),details=visible.map(c=>find(c.id)).filter(Boolean),term=details.length===visible.length?productInstallment(details):undefined,settings=api.settings(editing?.shopId),ids=new Set(visible.map(c=>c.id));const catalog=pickerCatalog(editing?.shopId),cardCosts=stockCosts,cardSources=sourcesById,sharedIndex=sharedCosts;const cost=part=>isSpecialComponent(part)?null:cardCosts.get(String(part?.goodsId??''))?.[0];return {portalContainer:host.ownerDocument.body,cardId,active:editing?.id,productId:editing?.productId,viewer:api.isViewer?.()===true,loading,error:lastError,retry:()=>render(),configs:visible.map(c=>({...project(c,settings,term,sharedIndex),taxOverrides:find(c.id)?taxOverrideLines(find(c.id),sharedIndex):[]})),
  restoreTaxes:id=>safe(()=>api.restoreTaxes(taxOverrideLines(find(id),sharedIndex).map(line=>({configId:id,lineKey:line.lineKey})))),
  catalog,rankProductMatches,manualTax:part=>cost(part)?.nasManualTax===true,stock:part=>componentStockView(part,cardCosts),different:part=>differentTax(part,cost(part)),globalTax:part=>cost(part)?.globalTax||null,baseTax:part=>cost(part)?.tax??part.taxOverride?.base??null,
  describePart:(part,shown,slot)=>erpDescription(withLiveHardware(part,cardSources),withLiveHardware(shown,cardSources),
@@ -260,15 +271,43 @@ export function createContinuousWorkbench(api){
  remove:id=>safe(()=>api.remove(id)),
  // 快捷入口仍使用输出源维护会话，商品关联与计价不从展示文字反推。
  editSource:(id,slot)=>safe(()=>api.editSource(id,slot)),
+ editSpecialAddon:(id,slot)=>safe(()=>api.editSpecialAddon(id,slot)),
+ inlinePriceShift:currentShift,
+ applyInlinePriceShift:(id,slot,action)=>safe(async()=>{
+  const shift=currentShift(id,slot);
+  if(!shift)return;
+  if(action!=='dismiss')await api.commitSpecialAddon(id,slot,action,shift.draft,shift.baseline);
+  inlinePriceShifts.delete(shiftKey(id,slot));
+  if(cardId)api.refreshCard?.();else draw();
+ }),
  // 11-19：到手价 ±100、取 99 结尾。
  priceStep:(id,delta)=>safe(()=>{const c=find(id);if(!c)throw Error('配置已变化');const now=Number(c.price);if(c.price==null||c.price===''||!Number.isFinite(now))throw Error('请先填写到手价');let next=now+delta;if(c.overviewPrice99)next=snap99(next);if(next<0)throw Error('到手价不能小于 0');api.update(id,x=>{x.price=next;},delta>0?'到手价 +100':'到手价 −100');}),
  // 整链取 99：和整链分期一样，一开整个链接的配置都按 99 结尾。
  price99:enabled=>safe(async()=>{await api.loadScope?.([...ids]);return api.updateMany([...ids],c=>{c.overviewPrice99=!!enabled;if(enabled&&c.price!=null&&Number.isFinite(Number(c.price))&&c.price!=='')c.price=snap99(Number(c.price));},enabled?'整链到手价取 99 结尾':'取消整链取 99');}),
  price99On:details.length>0&&details.every(c=>c.overviewPrice99===true),
  field:(id,key,value)=>safe(()=>{if(!['name','shortName','version','price'].includes(key))throw Error('不支持的配置字段');let next=key==='price'?parseArrival(String(value).replace(/[,，]/g,'')):value;if(key==='price'&&next!=null&&find(id)?.overviewPrice99&&Number.isFinite(Number(next)))next=snap99(Number(next));if(find(id)?.[key]!==next)api.update(id,c=>{c[key]=next;if(key==='shortName')c.shortNameAuto=false;},'连续编辑配置');}),
- partField:(id,slot,actual,key,value)=>safe(()=>{if(!find(id)||!continuousSlotsFor(find(id)).includes(slot)||!['qty','displayName','upgrade','posterVisible','overviewAddonHidden'].includes(key))throw Error('不支持的配件字段');if(key==='qty'&&(!Number.isInteger(Number(value))||Number(value)<1||Number(value)>1000))throw Error('数量必须为 1–1000 的整数');api.update(id,c=>{if(actual&&key==='qty'){changeQuantity(c,slot,Number(value));return;}const i=ensure(c,slot,actual),p=c[actual?'actualParts':'parts'][i];// 新增加购时清除旧描述遗留的隐藏状态，两项记录在同一次编辑里。
- if(key==='upgrade'&&!String(p.upgrade??'').trim()&&value)delete p.overviewAddonHidden;
- if(key==='displayName'&&(!value||value===p.name))delete p.displayName;else p[key]=key==='qty'?Number(value):value;if(key==='displayName'||key==='upgrade')markSourceFieldManual(p,key==='displayName'?'name':'upgrade');},'连续编辑配件',actual);}),
+ partField:(id,slot,actual,key,value)=>safe(()=>{
+  const config=find(id);
+  if(!config||!continuousSlotsFor(config).includes(slot)||!['qty','displayName','upgrade','posterVisible','overviewAddonHidden'].includes(key))throw Error('不支持的配件字段');
+  if(key==='qty'&&(!Number.isInteger(Number(value))||Number(value)<1||Number(value)>1000))throw Error('数量必须为 1–1000 的整数');
+  const editingAddon=!actual&&key==='upgrade';
+  const shift=editingAddon?detectInlinePriceShift(project(config,settings,term,sharedIndex).rows.find(row=>row.slot===slot)?.addonStatus,value):null;
+  api.update(id,c=>{
+   if(actual&&key==='qty'){changeQuantity(c,slot,Number(value));return;}
+   const i=ensure(c,slot,actual),p=c[actual?'actualParts':'parts'][i];
+   if(editingAddon){
+    // 文案与旧报价的解除记录在同一检查点，撤销会一并恢复原绑定。
+    if(!String(p.upgrade??'').trim()&&value)delete p.overviewAddonHidden;
+    if(String(p.upgrade??'').trim()!==String(value).trim())detachInlineAddon(c,p);
+   }
+   if(key==='displayName'&&(!value||value===p.name))delete p.displayName;else p[key]=key==='qty'?Number(value):value;
+   if(key==='displayName'||key==='upgrade')markSourceFieldManual(p,key==='displayName'?'name':'upgrade');
+  },'连续编辑配件',actual);
+  if(editingAddon){
+   inlinePriceShifts.delete(shiftKey(id,slot));
+   if(shift)inlinePriceShifts.set(shiftKey(id,slot),{...shift,baseline:specialAddonEditKey(find(id),slot)});
+  }
+ }),
  toggleAutoHiddenAddon:(id,slot,show)=>safe(()=>api.update(id,c=>{
   setAutoHiddenAddon(c,slot,show,api.upgradeCatalog?.()??api.catalog(c.shopId));
  },show?'打开自动隐藏的加购':'恢复加购自动隐藏')),

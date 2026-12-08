@@ -16,15 +16,15 @@ cargo test --manifest-path packages/agent-cli/Cargo.toml
 一并构建 CLI 与三店 NAS 桌面程序。请先按[开发说明](../../docs/DEVELOPMENT.md)准备 Excel 读取组件。
 
 ```powershell
-pwsh.exe -File 'D:\diytools\source\packages\agent-cli\build-local.ps1'
+pwsh.exe -File packages/agent-cli/build-local.ps1
 ```
 
 脚本只构建本地 EXE，不生成安装包、不安装、不启动或替换现用程序。构建需要现有前端依赖及 Windows Rust/Tauri 开发环境；脚本不会自动安装依赖。Windows agent-tools 构建默认开启入口并内置先行构建的 CLI；启动后读取程序目录的 agent-connection.json。设置 `DIYTOOLS_AGENT_ENABLED=0` 可关闭。未连接或忙碌的界面会明确拒绝任务，CLI 不会绕开业务校验直接修改数据库。
 
-使用生成的 EXE 的绝对路径，可从任意目录运行。下面以仓库位于 `D:\diytools` 为例；如果设置了 `CARGO_TARGET_DIR`，按实际输出目录调整。`desktop-12345` 必须换成已启用入口的桌面进程 ID 对应的实例标识，可用 `Get-Process` 核对路径与 ID；启用方式见[接入说明](../../docs/AGENT-TOOLS.md)。
+使用生成的 EXE 的绝对路径，可从任意目录运行。下面从仓库根目录取得路径。如果设置了 `CARGO_TARGET_DIR`，按实际输出目录调整。`desktop-12345` 必须换成已启用入口的桌面进程 ID 对应的实例标识，可用 `Get-Process` 核对路径与 ID；启用方式见[接入说明](../../docs/AGENT-TOOLS.md)。
 
 ```powershell
-$agent = 'D:\diytools\packages\agent-cli\target\release\diytools-agent.exe'
+$agent = (Resolve-Path 'packages/agent-cli/target/release/diytools-agent.exe').Path
 & $agent --help
 & $agent --instance desktop-12345 status
 & $agent --json --instance desktop-12345 doctor

@@ -1,0 +1,349 @@
+use super::*;
+use std::os::windows::fs::OpenOptionsExt;
+
+#[test]
+fn v1_checks_original_python_checksum_before_converting_numeric_fields() {
+    // 固定摘要来自旧版 Python json.dumps(..., ensure_ascii=False, separators=(',', ':'))。
+    let raw = r#"{"fields":{"fee_rate":"4.125","installment":"6","price":"122.00"},"key":"配置①","link":"link","version":"7"}"#;
+    let fixture = json!({"schema":"lite-maintenance-v1","deployment":"fixture",
+        "baselineDigest":"d25b4ab60b69f077a23b95bf494a424e43d58eabb6a323ca023d596b7520ecf7",
+        "rows":[{"key":"配置①","link":"link","version":"7","baseline":raw}]});
+    let mut valid = fixture.clone();
+    convert_legacy_rows(&mut valid, "jonsbo").unwrap();
+    let converted: Value =
+        serde_json::from_str(valid["rows"][0]["baseline"].as_str().unwrap()).unwrap();
+    assert_eq!(converted["shopId"], "jonsbo");
+    assert_eq!(converted["fields"]["overviewFeeRate"], 4.125);
+    assert_eq!(converted["fields"]["price"], 122.0);
+    for (pointer, value) in [
+        ("/rows", json!([])),
+        ("/rows/0/version", json!("8")),
+        ("/deployment", json!("")),
+    ] {
+        let mut broken = fixture.clone();
+        *broken.pointer_mut(pointer).unwrap() = value;
+        assert!(convert_legacy_rows(&mut broken, "jonsbo").is_err());
+    }
+}
+
+#[test]
+fn three_bindings_survive_restart_and_only_allow_the_selected_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(root.path().join("data"));
+    assert_eq!(rt.allowed_open("intel", "backupDir").unwrap(), rt.folder.join(BACKUP_FOLDER));
+    for shop in ["intel", "gigabyte", "jonsbo"] {
+        let path = root
+            .path()
+            .join(format!("{}--轻量维护表.xlsb", shop_name(shop).unwrap()));
+        rt.bind(shop, &path).unwrap();
+        assert_eq!(rt.status(shop).unwrap()["exists"], false);
+        fs::write(&path, shop).unwrap();
+    }
+    let reopened = Runtime::new(rt.folder);
+    let bound = reopened.allowed_open("intel", "file").unwrap();
+    assert!(bound.ends_with("英特尔官方旗舰店--轻量维护表.xlsb"));
+    let dir = reopened.allowed_open("intel", "backupDir").unwrap();
+    assert_eq!(dir, reopened.folder.join(BACKUP_FOLDER));
+    assert_eq!(reopened.status("jonsbo").unwrap()["backupDir"], json!(dir));
+    assert!(reopened.bind("jonsbo", &bound).is_err());
+    assert!(
+        reopened
+            .bind("intel", &root.path().join("英特尔--主机维护表.xlsb"))
+            .is_err()
+    );
+    assert!(reopened.bind("intel", &dir.join("backup.xlsb")).is_err());
+    let nested = dir.join("nested");
+    let legacy = root.path().join("_backup").join("nested");
+    for backup_dir in [nested, legacy] {
+        fs::create_dir_all(&backup_dir).unwrap();
+        assert!(reopened.bind("intel", &backup_dir.join("backup.xlsb")).is_err());
+    }
+    assert!(
+        reopened
+            .allowed_open("gigabyte", bound.to_str().unwrap())
+            .is_err()
+    );
+    assert!(
+        reopened
+            .allowed_open("intel", "C:\\Windows\\System32\\cmd.exe")
+            .is_err()
+    );
+    assert!(reopened.state_path().is_file());
+}
+
+#[test]
+fn five_backup_rotations_keep_three_and_leave_unrelated_files() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(root.path().join("data"));
+    let documents = root.path().join("documents");
+    let other_documents = root.path().join("other");
+    fs::create_dir_all(&documents).unwrap();
+    fs::create_dir_all(&other_documents).unwrap();
+    let target = documents.join("test.xlsb");
+    rt.bind("gigabyte", &other_documents.join("test.xlsb")).unwrap();
+    rt.bind("intel", &target).unwrap();
+    let target = rt.load().unwrap().shops["intel"].clone();
+    let dir = checked_backup_dir(&rt.folder, true).unwrap();
+    assert_eq!(dir, rt.folder.join(BACKUP_FOLDER));
+    let unrelated_name = "test.lite-12345678-1234-1234-1234-123456789abc.xlsb";
+    let unrelated = dir.join(unrelated_name);
+    fs::write(&unrelated, "另一店铺同名绑定表的备份").unwrap();
+    let mut bindings = rt.load().unwrap();
+    bindings.histories.entry(bindings.shops["gigabyte"].clone()).or_default().backups.push(Backup {
+        name: unrelated_name.into(),
+        digest: digest(&unrelated).unwrap(),
+        time: "0".into(),
+        direction: "pull".into(),
+        summary: "另一店铺".into(),
+    });
+    let history = bindings.histories.entry(target.clone()).or_default();
+    for seq in 1..=5 {
+        let name = format!("test.lite-{}.xlsb", uuid::Uuid::new_v4());
+        let file = dir.join(&name);
+        fs::write(&file, seq.to_string()).unwrap();
+        history.backups.insert(
+            0,
+            Backup {
+                name,
+                digest: digest(&file).unwrap(),
+                time: seq.to_string(),
+                direction: "pull".into(),
+                summary: format!("同步 {seq}"),
+            },
+        );
+        // 用隔离的回收目录验证轮换，测试不向用户回收站投递测试文件。
+        trim_backups(&rt.folder, &target, history, |p| {
+            fs::rename(p, root.path().join(p.file_name().unwrap())).map_err(file_error)
+        })
+        .unwrap();
+    }
+    rt.save(&bindings).unwrap();
+    let records = rt.status("intel").unwrap()["backups"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r["time"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["5", "4", "3"]
+    );
+    assert_eq!(records[0]["size"], 1);
+    assert!(records.iter().all(|r| Path::new(r["path"].as_str().unwrap()).parent() == Some(&dir)));
+    assert!(!documents.join("_backup").exists());
+    assert!(!other_documents.join("_backup").exists());
+    assert!(
+        rt.allowed_open("intel", records[0]["path"].as_str().unwrap())
+            .unwrap()
+            .is_file()
+    );
+    assert!(
+        rt.allowed_open("intel", unrelated.to_str().unwrap())
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    assert_eq!(rt.allowed_open("gigabyte", unrelated.to_str().unwrap()).unwrap(), unrelated);
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "另一店铺同名绑定表的备份");
+}
+
+#[test]
+fn existing_registered_backup_is_available_from_data_after_upgrade() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(root.path().join("data"));
+    let path = root.path().join("test.xlsb");
+    rt.bind("intel", &path).unwrap();
+    let legacy = root.path().join("_backup");
+    fs::create_dir(&legacy).unwrap();
+    let name = format!("test.lite-{}.xlsb", uuid::Uuid::new_v4());
+    let old = legacy.join(&name);
+    fs::write(&old, "旧版备份").unwrap();
+    let mut bindings = rt.load().unwrap();
+    let target = bindings.shops["intel"].clone();
+    bindings.histories.entry(target).or_default().backups.push(Backup {
+        name: name.clone(),
+        digest: digest(&old).unwrap(),
+        time: "0".into(),
+        direction: "pull".into(),
+        summary: "旧版记录".into(),
+    });
+    rt.save(&bindings).unwrap();
+    let dir = rt.allowed_open("intel", "backupDir").unwrap();
+    let status = rt.status("intel").unwrap();
+    assert_eq!(status["backups"][0]["path"], json!(dir.join(&name)));
+    assert_eq!(digest(&dir.join(name)).unwrap(), digest(&old).unwrap());
+    assert!(rt.allowed_open("intel", old.to_str().unwrap()).is_err());
+}
+
+#[test]
+fn verify_requires_the_same_binding_contents_and_completed_read() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(root.path().join("data"));
+    let path = root.path().join("test.xlsb");
+    fs::write(&path, b"first").unwrap();
+    rt.bind("intel", &path).unwrap();
+    let path = rt.load().unwrap().shops["intel"].clone();
+    let fingerprint = digest(&path).unwrap();
+    // 单有文件摘要不足以写回；必须有同店、同路径的已读证明。
+    assert!(rt.verify("intel", &path, &fingerprint).is_err());
+    rt.read_proofs.lock().unwrap().insert(("intel".into(), path.clone()), fingerprint.clone());
+    rt.verify("intel", &path, &fingerprint).unwrap();
+    fs::write(&path, b"second").unwrap();
+    assert!(rt.verify("intel", &path, &fingerprint).is_err());
+    fs::write(&path, b"first").unwrap();
+    rt.bind("intel", &root.path().join("another.xlsb")).unwrap();
+    assert!(rt.verify("intel", &path, &fingerprint).is_err());
+}
+
+#[test]
+fn fingerprint_and_excel_share_lock_stop_concurrent_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("test.xlsb");
+    assert!(verified_file(&path, None).unwrap().is_none());
+    fs::write(&path, "first").unwrap();
+    let original = digest(&path).unwrap();
+    assert!(verified_file(&path, Some(&original)).unwrap().is_some());
+    fs::write(&path, "second").unwrap();
+    assert_eq!(verified_file(&path, Some(&original)).unwrap_err(), CHANGED);
+    assert_eq!(verified_file(&path, None).unwrap_err(), CHANGED);
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    assert_eq!(verified_file(&path, Some(&original)).unwrap_err(), BUSY);
+    drop(opened);
+    let _lock = PathLock::acquire(&path).unwrap();
+    assert!(
+        std::thread::spawn(move || PathLock::acquire(&path).is_err())
+            .join()
+            .unwrap()
+    );
+}
+
+// 真实 Excel 测试只使用临时目录和 JS 合成配置，测试可在装有 Office 的桌面开发机单独运行。
+pub(super) fn fixture(root: &Path) -> PathBuf {
+    let xlsx = root.join("fixture.xlsx");
+    let source = r#"
+        import {buildLiteWorkbook} from './lite-maintenance-workbook.js';
+        import {writeFileSync} from 'node:fs';
+        const bytes = await buildLiteWorkbook({shopId:'intel', configs:[
+          {id:'synthetic',shopId:'intel',productId:'g',spu:'0001',skuId:'0002',name:'配置一',actualParts:[],price:500,overviewFeeRate:4,installment:0}]});
+        writeFileSync(process.argv[1], bytes);
+    "#;
+    let result = Command::new("node")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/workbench"))
+        .args(["--input-type=module", "-e", source])
+        .arg(&xlsx)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    xlsx
+}
+
+#[test]
+#[ignore = "需要 Windows Microsoft Excel 与 Node；单独运行真实工作簿验收"]
+fn real_excel_publish_read_republish_and_recover_history() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(root.path().join("data"));
+    let path = root.path().join("英特尔官方旗舰店--轻量维护表.xlsb");
+    let bytes = fs::read(fixture(root.path())).unwrap();
+    rt.bind("intel", &path).unwrap();
+    let path = rt.load().unwrap().shops["intel"].clone();
+    let status = rt
+        .publish("intel", &path, None, &bytes, "工作台 → 表格", "首次同步")
+        .unwrap();
+    assert_eq!(status["exists"], true);
+    assert_eq!(status["records"][0]["summary"], "首次同步");
+    assert!(status["records"][0]["backup"].is_null());
+    assert!(!root.path().join("_backup").exists());
+    let read = rt.read("intel", &path).unwrap();
+    let fingerprint = read["fingerprint"].as_str().unwrap();
+    assert_eq!(fingerprint, digest(&path).unwrap());
+    assert_eq!(read["rows"][0]["key"], "synthetic");
+    assert_eq!(read["rows"][0]["price"].as_f64(), Some(500.0));
+    assert_eq!(read["rows"][0]["overviewFeeRate"].as_f64(), Some(0.04));
+    assert_eq!(read["rows"][0]["feeIsPercent"], true);
+    let status = rt
+        .publish(
+            "intel",
+            &path,
+            Some(fingerprint),
+            &bytes,
+            "表格 → 工作台",
+            "回读",
+        )
+        .unwrap();
+    let backup = &status["backups"][0];
+    assert_eq!(backup["summary"], "回读");
+    let dir = rt.folder.join(BACKUP_FOLDER);
+    assert_eq!(status["backupDir"], json!(dir));
+    assert_eq!(rt.allowed_open("intel", "backupDir").unwrap(), dir);
+    assert_eq!(Path::new(backup["path"].as_str().unwrap()).parent(), Some(dir.as_path()));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(!root.path().join("_backup").exists());
+    assert!(fs::read_dir(root.path()).unwrap().all(|entry| {
+        !entry.unwrap().file_name().to_string_lossy().starts_with(".lite-maintenance-")
+    }));
+    assert_eq!(
+        digest(Path::new(backup["path"].as_str().unwrap())).unwrap(),
+        fingerprint
+    );
+    assert_eq!(Runtime::new(rt.folder).status("intel").unwrap(), status);
+}
+
+#[test]
+#[ignore = "需要本机 Microsoft Excel、PowerShell 7 及系统 PowerShell 5.1"]
+fn real_excel_releases_only_owned_pid_in_both_powershell_hosts() {
+    let root = tempfile::tempdir().unwrap();
+    let xlsx = fixture(root.path());
+    let script = root.path().join("excel.ps1");
+    fs::write(&script, ["\u{feff}", EXCEL_SCRIPT].concat()).unwrap();
+    // 先创建一个隔离的陪测 Excel 实例。两个宿主分别使用另外的 PID，结束后陪测工作簿仍可操作。
+    let harness = r#"
+      $ErrorActionPreference='Stop'
+      [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
+      Add-Type -Name PidWindow -Namespace TestExcel -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);'
+      $before=@(Get-Process EXCEL -ErrorAction SilentlyContinue | ForEach-Object Id)
+      $keep=New-Object -ComObject Excel.Application
+      [uint32]$keepPid=0
+      [void][TestExcel.PidWindow]::GetWindowThreadProcessId([IntPtr]$keep.Hwnd,[ref]$keepPid)
+      if (!$keepPid -or $before -contains $keepPid) {throw 'Unverified test instance'}
+      try {
+        $keep.DisplayAlerts=$false
+        foreach($engine in 'pwsh.exe','powershell.exe') {
+          $out=Join-Path $env:LITE_TEST_STAGE ($engine+'.xlsb')
+          $line=& $engine -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File $env:LITE_TEST_SCRIPT -Mode publish -Shop intel -Source $env:LITE_TEST_SOURCE -Destination $out
+          if ($LASTEXITCODE -ne 0) { throw "$engine failed" }
+          $result=$line | ConvertFrom-Json
+          $readLine=& $engine -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File $env:LITE_TEST_SCRIPT -Mode read -Shop intel -Source $out
+          if ($LASTEXITCODE -ne 0) {throw "$engine read failed"}
+          $read=$readLine | ConvertFrom-Json
+          if ($read.rows[0].price -ne 500 -or !$read.rows[0].feeIsPercent) {throw 'Wrong value or format'}
+          foreach($run in $result,$read) {
+            if (!$run.excelPid -or $run.excelPid -eq $keepPid -or $before -contains $run.excelPid) {throw 'Reused existing Excel!'}
+            $worker=Get-Process -Id $run.excelPid -ErrorAction SilentlyContinue
+            if ($worker -and !$worker.WaitForExit(12000)) {throw 'Owned Excel has not exited'}
+          }
+          if (!$keep.Version -or !(Get-Process -Id $keepPid -ErrorAction SilentlyContinue)) {throw 'Sentinel Excel did not survive'}
+        }
+      } finally { $keep.Quit(); [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($keep) }
+    "#;
+    let result = shell_command("pwsh.exe")
+        .args(["-Command", harness])
+        .env("LITE_TEST_STAGE", root.path())
+        .env("LITE_TEST_SCRIPT", script)
+        .env("LITE_TEST_SOURCE", xlsx)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

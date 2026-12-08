@@ -70,6 +70,120 @@ try{
  const config=(id='case-0')=>page.evaluate(id=>window.readFixtureDrafts().find(c=>c.id===id),id);
  const verifyCpu=async(goodsId,id)=>assert.equal((await config(id)).parts.find(p=>p.slot==='CPU').goodsId,goodsId);
  await table.waitFor();
+ const unboundTitle='未捆绑加购配件，销售端仅显示文案，无法勾选加购';
+ const specialTitle='独立加购（非维护表同步的数据）：独立保存于当前配置或本链接，不会同步改动输出源维护表及其他链接；绑定配件和价格后，销售端仍可正常勾选加购。';
+ const rgb=hex=>'rgb('+hex.match(/../g).map(pair=>parseInt(pair,16)).join(', ')+')';
+ async function verifyPalette(kind,palettes){
+  const selector=`[data-continuous-config="case-0"] .ov-addon-${kind}`;
+  for(const [theme,style] of Object.entries(palettes)){
+   const [bar,ink,edge,frame,frameStyle,tag,tagInk]=style;
+   await page.evaluate(theme=>window.dispatchEvent(new CustomEvent('workbench-ui-theme-change',{detail:theme})),theme);
+   await page.waitForFunction(({selector,bar,tag})=>{
+    const el=document.querySelector(selector);
+    return el&&getComputedStyle(el).backgroundColor===bar&&getComputedStyle(el.firstElementChild).backgroundColor===tag;
+   },{selector,bar:rgb(bar),tag:rgb(tag)});
+   const properties=await page.locator(selector).evaluate(el=>{
+    const bar=getComputedStyle(el),badge=el.firstElementChild,tag=getComputedStyle(badge);
+    return {badge:badge.className,ink:bar.color,edge:bar.borderLeftColor,edgeWidth:bar.borderLeftWidth,edgeStyle:bar.borderLeftStyle,
+     frame:bar.borderTopColor,frameStyle:bar.borderTopStyle,frameWidth:bar.borderTopWidth,tagInk:tag.color,
+     tagBorder:tag.borderTopWidth,tagRadius:tag.borderTopLeftRadius,tagHeight:tag.height,tagPadding:tag.padding,
+     tagSize:tag.fontSize,tagWeight:tag.fontWeight};
+   });
+   assert.deepEqual(properties,{badge:'ov-addon-tag',ink:rgb(ink),edge:rgb(edge),edgeWidth:'3px',edgeStyle:'solid',
+    frame:rgb(frame??ink),frameStyle,frameWidth:frame?'1px':'0px',tagInk:rgb(tagInk),
+    tagBorder:'0px',tagRadius:'2px',tagHeight:'18px',tagPadding:'0px 5px',tagSize:'11px',tagWeight:'700'});
+  }
+ }
+ // 通过总表回读独立加购弹窗、两套配色与悬停说明，再演练内联转换与撤销。
+ const newSpecial=table.getByRole('button',{name:'＋独立加购',exact:true}).first();
+ assert.equal(await newSpecial.getAttribute('title'),specialTitle);
+ await newSpecial.click();
+ assert.equal(await dialog.locator('#dialog-title').textContent(),'独立加购');
+ assert.equal(await dialog.locator('.ov-special-scope').textContent(),'仅作用于本配置 / 本链接 · 非维护表同步');
+ assert.equal(await dialog.locator('.sq-identity strong').textContent(),'原配件：CPU · 原测试处理器');
+ assert.equal(await dialog.locator('.sq-identity .sq-price').textContent(),'GoodID #1001 · ERP ¥180.00 · 核算 ¥200.00');
+ assert.deepEqual(await dialog.locator('.ov-special-save-actions button').allTextContents(),['取消','仅保存本套','保存并同步本链接']);
+ assert.equal(await dialog.locator('.ov-special-save-actions .primary.ef-cut').textContent(),'保存并同步本链接');
+ await dialog.locator('[data-choice-product] [data-product-query]').fill('1002');
+ await dialog.locator('[data-choice-product] [data-product-id="1002"]').click();
+ await dialog.locator('[data-choice-price]').fill('0');
+ await dialog.getByRole('button',{name:'仅保存本套'}).click();
+ await dialog.waitFor({state:'hidden'});
+ await page.locator('#toast').getByText('保存本套独立加购 · 可撤销',{exact:true}).waitFor();
+ const warning=table.getByRole('button',{name:'⚠ 独立亏¥55'});
+ await warning.waitFor();
+ assert.match(await warning.getAttribute('title'),/ERP 差价 −¥55 · 核算 差价 −¥50/);
+ assert.equal(await table.locator('.ov-addon-special-meta').textContent(),'⚠ 独立加购亏损超 ¥50：新测试处理器（ERP 差价 −¥55 · 核算 差价 −¥50），请点「独立加购」核对调价');
+ assert.equal(await table.getByRole('button',{name:'独立加购',exact:true}).getAttribute('title'),specialTitle);
+ const accessory=table.getByRole('row').filter({has:page.getByRole('rowheader',{name:'配件1',exact:true})});
+ await accessory.getByRole('button',{name:'添加加购',exact:true}).click();
+ const accessoryCopy=accessory.getByLabel('配件1加购');
+ await accessoryCopy.fill('额外赠品');await accessoryCopy.press('Enter');
+ await accessory.getByRole('button',{name:'⚠ 仅文案',exact:true}).waitFor();
+ assert.deepEqual(await accessory.locator('.ov-addon-unbound').evaluate(el=>[el.firstElementChild.textContent,el.firstElementChild.nextElementSibling.textContent]),['⚠ 仅文案','【']);
+ const audit=table.locator('.ov-addon-audit-bar');
+ assert.equal(await audit.locator(':scope > span').textContent(),`⚠ 本配置加购提醒：1 处独立加购亏超 ¥50（CPU）；1 处仅文案（配件1，${unboundTitle}）`);
+ assert.equal(await audit.evaluate(el=>getComputedStyle(el).borderLeftColor),rgb('b42318'));
+ await table.getByRole('button',{name:'调整「CPU」独立价'}).click();
+ assert.equal(await dialog.locator('[data-choice-price]').inputValue(),'0.00');
+ await dialog.getByRole('button',{name:'取消',exact:true}).click();
+ await dialog.waitFor({state:'hidden'});
+ await verifyPalette('loss',{dark:['3d1f1f','ffb8b8','f06a6a','9e3b3b','solid','d94b4b','ffffff'],
+  light:['fdecec','7a1c1c','b42318','d97575','solid','b42318','ffffff']});
+ await page.keyboard.press('Control+z');
+ await accessory.getByRole('button',{name:'⚠ 仅文案',exact:true}).waitFor({state:'hidden'});
+ const specialCopy=table.getByLabel('CPU加购');
+ await specialCopy.fill('【+70元升级新测试处理器】');await specialCopy.press('Enter');
+ const unbound=table.getByRole('button',{name:'⚠ 仅文案',exact:true});
+ await unbound.hover();
+ assert.equal(await unbound.getAttribute('title'),unboundTitle);
+ assert.equal(await table.locator('.ov-addon-unbound').getAttribute('title'),unboundTitle);
+ const fixSpecial=table.getByRole('button',{name:'补绑独立',exact:true});
+ assert.equal(await fixSpecial.getAttribute('title'),specialTitle);
+ await audit.getByRole('button',{name:'补绑「CPU」'}).waitFor();
+ assert.equal(await audit.evaluate(el=>getComputedStyle(el).borderLeftColor),rgb('c87a00'));
+ await verifyPalette('unbound',{dark:['382c15','f6d586','f0a830','9e6c1c','dashed','b37300','181a18'],
+  light:['fff6d6','7a3400','b54708','c87a00','dashed','b54708','ffffff']});
+ await fixSpecial.click();
+ assert.equal(await dialog.locator('#dialog-title').textContent(),'补绑独立加购');
+ await dialog.getByRole('button',{name:'取消',exact:true}).click();
+ await dialog.waitFor({state:'hidden'});
+ await page.setViewportSize({width:1280,height:960});
+ const preview=page.locator('.preview-side:not(.preview-expanded)');
+ if(!await preview.isVisible())await page.locator('#preview-toggle').click();
+ await preview.waitFor();
+ const layout=await table.locator('.ov-addon-unbound').evaluate(bar=>{
+  const line=bar.parentElement,cell=line.closest('.ov-display').getBoundingClientRect();
+  const buttons=[...line.querySelectorAll('button')];
+  const fits=el=>{const {left,right}=el.getBoundingClientRect();return left>=cell.left-1&&right<=cell.right+1;};
+  return {fits:[bar,...buttons].every(fits),wrap:getComputedStyle(line).flexWrap,buttons:buttons.map(button=>button.textContent)};
+ });
+ assert.deepEqual(layout,{fits:true,wrap:'wrap',buttons:['⚠ 仅文案','修改输出源','补绑独立','本链接','全局','隐藏加购']});
+ await page.setViewportSize({width:1500,height:960});
+ await table.getByRole('button',{name:'转本套独立',exact:true}).waitFor();
+ await table.getByRole('button',{name:'保持仅文案',exact:true}).click();
+ await table.locator('.ov-addon-inline-shift').waitFor({state:'hidden'});
+ await unbound.waitFor();
+ await page.keyboard.press('Control+z');await warning.waitFor();
+ await specialCopy.fill('【+70元升级新测试处理器】');await specialCopy.press('Enter');
+ await table.getByRole('button',{name:'转独立并同步本链接'}).click();
+ await page.locator('#toast').getByText('同步本链独立加购 · 2 套 · 可撤销',{exact:true}).waitFor();
+ await table.locator('.ov-addon-special').getByText('独立',{exact:true}).waitFor();
+ assert.equal(await table.locator('.ov-addon-special-meta').textContent(),'已绑独立加购：新测试处理器（货号 1002） · +¥70 · 不影响输出源');
+ await verifyPalette('special',{dark:['1d2b3a','dcecff','63a4ff',null,'none','2e5f96','e6f2ff'],
+  light:['f0f6ff','163a63','2b6cb0',null,'none','2b6cb0','ffffff']});
+ for(const id of ['case-0','case-1']){
+  const [addon]=(await config(id)).addons;
+  assert.equal(addon.followPolicy,'snapshot');
+  assert.equal(addon.choices[0].goodsId,'1002');assert.equal(addon.choices[0].priceCents,7000);
+ }
+ await page.keyboard.press('Control+z');
+ await unbound.waitFor();
+ assert.deepEqual((await config('case-1')).addons,[]);
+ await page.keyboard.press('Control+z');await warning.waitFor();
+ await page.keyboard.press('Control+z');await table.locator('.ov-addon-audit-bar').waitFor({state:'hidden'});
+ console.log('通过：三种状态的浅深主题、悬停文案、窄栏操作、弹窗、内联整链转换及撤销');
+
  // 已有手改草稿上运行本链接同步，并在同一行演练全局保护。
  await table.getByRole('button',{name:'添加加购',exact:true}).first().click();
  const editor=table.getByLabel('CPU加购');

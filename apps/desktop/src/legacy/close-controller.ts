@@ -4,6 +4,7 @@ export interface SaveBeforeClose { workbenchBeforeQuit?: () => Promise<void> }
 export interface CloseControllerOptions {
   getWorkbench(): SaveBeforeClose | null;
   closeWindow(): Promise<void>;
+  beforeClose?(workbench: SaveBeforeClose | null): Promise<void>;
   onPending(pending: boolean): void;
   onError(message: string): void;
 }
@@ -29,7 +30,8 @@ export function createWorkbenchCloseController(options: CloseControllerOptions) 
       options.onPending(true);
       const workbench = options.getWorkbench();
       try {
-        await workbench?.workbenchBeforeQuit?.();
+        if (options.beforeClose) await options.beforeClose(workbench);
+        else await workbench?.workbenchBeforeQuit?.();
         if (disposed) return;
         if (options.getWorkbench() !== workbench) throw Error('工作台页面已变化，请重新关闭窗口。');
         allowNextClose = true;

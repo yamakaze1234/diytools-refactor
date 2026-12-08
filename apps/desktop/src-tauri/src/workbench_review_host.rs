@@ -36,6 +36,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let stdin = std::io::stdin();
+    // 浏览器验收沿用生产 Excel 转换、指纹和备份实现；路径限定为隔离工作区。
+    let maintenance = crate::lite_maintenance::Runtime::new(review.clone());
     let mut stdout = std::io::BufWriter::new(std::io::stdout());
     for line in stdin.lock().lines() {
         let line = line?;
@@ -43,6 +45,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Development-only local checkpoint probe; no transport, member login or
         // network. The directory gate above prevents using a production store.
         let result = match input["probe"].as_str() {
+            Some("lite-maintenance") => maintenance.review(input["command"].as_str().unwrap_or(""), &input["args"], &review.join("workbooks"))
+                .map(|value| workbench_store::ApiResponse {status:200, body:value.to_string()}),
             Some("version-hashes") => {
                 let file=review.join(input["file"].as_str().ok_or("Missing isolated database file")?).canonicalize()?;
                 if !file.starts_with(review.canonicalize()?) || file.extension().and_then(|v|v.to_str())!=Some("sqlite") {

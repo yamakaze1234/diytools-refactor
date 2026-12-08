@@ -4,8 +4,13 @@ const known=new Set(['WRITES_DISABLED','FORBIDDEN','CATALOG_SHARED_READ_ONLY','I
  'PAYLOAD_TOO_LARGE','VALIDATION_FAILED','CATALOG_EXISTS','NOT_FOUND','INVALID_CONFIGURATION_STATE','OPERATION_REUSED','VERSION_CONFLICT',
  'CATALOG_IN_USE','INVALID_CATALOG_STATE','SHARED_SOURCE_VALUE_REQUIRED','SHARED_SOURCE_EDITOR_REQUIRED','IMAGE_UPLOAD_DISABLED','UNAUTHENTICATED','ERP_SOURCE_ARCHIVED']);
 const pendingOp=(kind,id)=>JSON.stringify([kind,id]);
-export function createNasCatalogController({client,storage,scope,shopId='intel',uuid=()=>crypto.randomUUID()}){
+export function createNasCatalogController({client,storage,scope,shopId='intel',uuid=()=>crypto.randomUUID(),lock=globalThis.navigator?.locks}){
  const prefix='diy-nas-catalog:'+JSON.stringify(scope)+':',flights=new Map();
+ // 同源的两个编辑窗先取得资源锁，再读取或修改原操作回执。
+ const exclusive=(key,task)=>lock?lock.request(prefix+key,{ifAvailable:true},guard=>{
+  if(!guard)throw new NasApiError('SAVE_IN_PROGRESS');
+  return task();
+ }):task();
  const read=key=>{
   try{return JSON.parse(storage.getItem(prefix+key)||'null');}
   catch{throw new NasApiError('DRAFT_STORAGE_UNAVAILABLE');}
@@ -46,7 +51,7 @@ export function createNasCatalogController({client,storage,scope,shopId='intel',
  async function receipt(op){
   const key=pendingOp(op.kind,op.id);
   if(flights.has(key))throw new NasApiError('SAVE_IN_PROGRESS');
-  const flight=confirmReceipt(op);flights.set(key,flight);
+  const flight=exclusive(key,()=>confirmReceipt(op));flights.set(key,flight);
   try{return await flight;}catch(error){throw receiptLookupError(error);}finally{flights.delete(key);}
  }
  async function imageDetails(file){
@@ -59,9 +64,9 @@ export function createNasCatalogController({client,storage,scope,shopId='intel',
  async function retry(op,file){
   const key=pendingOp(op.kind,op.id);
   if(flights.has(key))throw new NasApiError('SAVE_IN_PROGRESS');
-  const original=read(key);
-  if(original?.operationId!==op.operationId)throw new NasApiError('CATALOG_PENDING_RESOLVED');
-  const flight=(async()=>{
+  const flight=exclusive(key,async()=>{
+   const original=read(key);
+   if(original?.operationId!==op.operationId)throw new NasApiError('CATALOG_PENDING_RESOLVED');
    try{return await confirmReceipt(original);}catch(error){if(!receiptNotFound(error))throw error;}
    let result;
    try{
@@ -78,15 +83,15 @@ export function createNasCatalogController({client,storage,scope,shopId='intel',
     }
    }catch(error){if(originalVersionRejected(error)&&read(key)?.operationId===original.operationId)persist(key,null);throw error;}
    verify(result,original);if(read(key)?.operationId===original.operationId)persist(key,null);return result;
-  })();
+  });
   flights.set(key,flight);
   try{return await flight;}finally{flights.delete(key);}
  }
  async function execute(op,send,sameDraft){
   const key=pendingOp(op.kind,op.id);
   if(flights.has(key))throw new NasApiError('SAVE_IN_PROGRESS');
-  const prior=read(key);
-  const flight=(async()=>{
+  const flight=exclusive(key,async()=>{
+   const prior=read(key);
    if(prior){
     const result=await confirmReceipt(prior).catch(error=>{throw receiptLookupError(error);});
     if(!sameDraft(prior))throw new NasApiError('CATALOG_PENDING_RESOLVED');
@@ -95,9 +100,12 @@ export function createNasCatalogController({client,storage,scope,shopId='intel',
    persist(key,op);
    let result;
    try{result=await send();}
-   catch(error){if(known.has(error.code)&&error.status>=400&&error.status<500||migrationNotInstalled(error))persist(key,null);throw error;}
-   verify(result,op);persist(key,null);return result;
-  })();
+   catch(error){
+    if((known.has(error.code)&&error.status>=400&&error.status<500||migrationNotInstalled(error))&&read(key)?.operationId===op.operationId)persist(key,null);
+    throw error;
+   }
+   verify(result,op);if(read(key)?.operationId===op.operationId)persist(key,null);return result;
+  });
   flights.set(key,flight);
   try{return await flight;}finally{flights.delete(key);}
  }

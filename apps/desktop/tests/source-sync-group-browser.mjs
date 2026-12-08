@@ -6,7 +6,7 @@ import {createRequire} from 'node:module';
 import {applySourceSync} from '../public/workbench/source-sync-data.js';
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const base=process.env.REACT_TEST_URL||'http://127.0.0.1:5199';
-const out=process.env.SOURCE_SYNC_REGRESSION_OUTPUT||'D:/diytools/sandbox/workbench-regression-finish-20261120/source-sync-group';
+const out=process.env.SOURCE_SYNC_REGRESSION_OUTPUT||'sandbox/regression/source-sync-group';
 await fs.mkdir(out,{recursive:true});
 const clone=value=>structuredClone(value),errors=[],blocked=[],checks=[];
 let backend,conflictNext=null,savedPlans=[];

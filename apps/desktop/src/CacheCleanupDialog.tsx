@@ -4,7 +4,7 @@ import {invoke,isTauri} from '@tauri-apps/api/core';
 type AddonDraft={id:string;productId:string;productName:string;name:string;mode:'parts'|'text';canLocate:boolean;failed:boolean};
 type Status={count:number;drafts:{id:string;name?:string;product?:string;pending?:boolean}[];blocker:string|null;addonDrafts?:AddonDraft[]};
 type Report={recycledFiles:number;recycledBytes:number;matchingFiles:number;matchingBytes:number;retained:number;browserCacheCleared:boolean;warnings:string[]};
-type CacheFrame=Window&{workbenchReady?:boolean;workbenchCacheStatus?:()=>Promise<Status>;workbenchPrepareCacheCleanup?:(choice:string)=>Promise<Status>;workbenchReloadAfterCache?:()=>void;
+type CacheFrame=Window&{workbenchReady?:boolean;workbenchCacheStatus?:()=>Promise<Status>;workbenchPrepareCacheCleanup?:(choice:string)=>Promise<Status>;workbenchReloadAfterCache?:()=>void|Promise<void>;
  workbenchLocateAddonDraft?:(id:string)=>Promise<void>;workbenchDiscardAddonDrafts?:(ids:string[])=>Promise<Status>};
 const frame=()=>document.querySelector<HTMLIFrameElement>('.legacy-workbench-frame')?.contentWindow as CacheFrame|null;
 function reloadWorkbench(workbench:CacheFrame){
@@ -13,7 +13,7 @@ function reloadWorkbench(workbench:CacheFrame){
   const receive=(event:MessageEvent)=>{if(event.source===workbench&&event.origin===location.origin&&event.data?.type==='workbench-ready'){cleanup();resolve();}};
   const cleanup=()=>{clearTimeout(timer);window.removeEventListener('message',receive);};
   window.addEventListener('message',receive);
-  try{workbench.workbenchReloadAfterCache!();}catch(error){cleanup();reject(error);}
+  Promise.resolve().then(()=>workbench.workbenchReloadAfterCache!()).catch(error=>{cleanup();reject(error);});
  });
 }
 export default function CacheCleanupDialog({onClose,onFreeze,webLite=false}:{onClose:()=>void;onFreeze:(value:boolean)=>void;webLite?:boolean}){

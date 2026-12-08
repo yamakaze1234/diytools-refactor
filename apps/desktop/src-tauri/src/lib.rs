@@ -16,9 +16,11 @@ mod sql_sync;
 mod local_store;
 mod migration_store;
 mod workbench_store;
+pub mod lite_maintenance;
 mod updater;
 mod cache_cleanup;
 mod embedded_assets;
+mod price_window;
 mod agent_commands;
 #[cfg(feature = "agent-tools")]
 mod agent_jobs;
@@ -75,6 +77,7 @@ pub fn run_update_helper() -> Option<i32> {
 // 按便携标记或应用目录初始化独立本机库，再装配 IPC 和资源协议。
 pub fn run() {
     tauri::Builder::default()
+        .manage(price_window::PriceWindowState::default())
         .manage(updater::UpdaterState::default())
         .manage(erp_session::ErpSessionState::default())
         .setup(|app| {
@@ -95,6 +98,8 @@ pub fn run() {
             };
             let cloud=std::sync::Arc::new(cloud_native::CloudRuntime::new(&folder).map_err(std::io::Error::other)?);
             let nas_main=cloud.nas_main();
+            // 轻量表绑定只保存在本机，两种运行模式共用同一个原生命令入口。
+            app.manage(lite_maintenance::Runtime::new(folder.clone()));
             app.manage(cloud.clone());
             // 只向查询 worker 给出系统加密凭据位置；NAS 不打开任何本机业务库。
             app.state::<erp_session::ErpSessionState>().configure_vault(folder.join("sql-credentials.dpapi.json"))
@@ -196,7 +201,19 @@ pub fn run() {
                     .header("Cache-Control","no-store").body(bytes).unwrap());
             });
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(price_window::guard_commands(tauri::generate_handler![
+            price_window::open_price_profit_window,
+            price_window::price_window_shop,
+            price_window::close_price_profit_window,
+            price_window::price_window_close_reply,
+            price_window::focus_main_and_locate,
+            price_window::broadcast_workbench_updated,
+            lite_maintenance::lite_maintenance_status,
+            lite_maintenance::lite_maintenance_pick_file,
+            lite_maintenance::lite_maintenance_read,
+            lite_maintenance::lite_maintenance_verify,
+            lite_maintenance::lite_maintenance_publish,
+            lite_maintenance::lite_maintenance_open,
             agent_commands::agent_ui,
             agent_commands::agent_permissions_get,
             agent_commands::agent_permissions_set,
@@ -238,7 +255,7 @@ pub fn run() {
             workbench_store::workbench_read_asset,
             workbench_store::workbench_export_folder,
             workbench_store::workbench_save_file
-        ])
+        ]))
         .build(embedded_assets::context())
         .expect("error while building tauri application")
         .run(|app, event| {

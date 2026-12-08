@@ -125,12 +125,13 @@ pub async fn nas_connection_test(config:ConnectionConfig)->Result<ConnectionConf
     require_formal()?;tauri::async_runtime::spawn_blocking(move||probe(config)).await.map_err(|_|"连接检查异常")?
 }
 #[tauri::command]
-pub async fn nas_connection_save(config:ConnectionConfig)->Result<(),String>{
+pub async fn nas_connection_save(app:tauri::AppHandle,config:ConnectionConfig)->Result<(),String>{
     require_formal()?;let dir=directory()?;
+    let _price_window=crate::price_window::prepare_close(&app).await?;
     tauri::async_runtime::spawn_blocking(move||{let config=probe(config)?;persist(&dir,&config)}).await.map_err(|_|"连接保存异常")?
 }
 #[tauri::command]
-pub fn nas_connection_restart(app:tauri::AppHandle)->Result<(),String>{require_formal()?;app.restart()}
+pub async fn nas_connection_restart(app:tauri::AppHandle)->Result<(),String>{require_formal()?;let _price_window=crate::price_window::prepare_close(&app).await?;app.restart()}
 
 #[cfg(test)] mod tests {
     use super::*;

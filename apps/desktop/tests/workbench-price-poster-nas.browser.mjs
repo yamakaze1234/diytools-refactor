@@ -168,7 +168,8 @@ try{
  const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#download').click()]);
  assert.match(download.suggestedFilename(),/\.png$/);assert.equal(await download.failure(),null);
  await checkDrawing();
- // 价格页和图片导出会预取详情；在两者之后再重载，定价范围检查才从冷缓存开始。
+ // 定价范围检查需要真实的冷读。显式清除持久详情缓存，保留本浏览器的草稿。
+ await page.evaluate(async()=>{const {clearNasDetailCache}=await import('/workbench/nas-detail-cache.js');await clearNasDetailCache();});
  await reloadFixture();
  await openLink('b');await openRow(row('b',3));
  await openLink('a');await openRow(target);

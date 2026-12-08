@@ -70,12 +70,14 @@ export function displayedAddon(a,config,slot){
  if(a.choices){const choices=a.choices.filter(c=>c.enabled&&(selected||!upgradeHiddenReason(c,config,fallbackSlot)));return {...a,note:choices.length?a.note:'',text:choices.map(choiceText).join('')};}
  const text=selected?a.text:upgradeHiddenReason(a,config,fallbackSlot)?'':compatibleUpgradeText(a.text,config,fallbackSlot);return {...a,text,note:text?a.note:''};
 }
-export function attachAddonHardware(config,catalog){
- const shop=config.shopId||'intel',rows=catalog.filter(r=>(r.shopId||'intel')===shop&&!r.deletedAt),byId=new Map();
- for(const r of rows){const list=byId.get(r.goodsId)||[];list.push(r);byId.set(r.goodsId,list);}
+export function attachAddonHardware(config,catalog,index){
+ if(!config.addons?.length)return;
+ const shop=config.shopId||'intel';
+ index??=createSourceIndex(catalog);
  const apply=item=>{
   if(!item?.goodsId)return;
-  const source=consistentHardwareSource(byId.get(item.goodsId));
+  // 只检查本店同货号的在用来源，排除归档别名以保留原有的板型消歧规则。
+  const source=consistentHardwareSource(index.byGoodsId(shop,item.goodsId).filter(row=>!row.deletedAt));
   if(source){copyHardware(source,item);item.hardwareName=source.name;}
  };
  for(const a of config.addons||[]){
@@ -106,7 +108,7 @@ export function withUpgradeHardware(config,catalog,index=createSourceIndex(catal
  };
  const view={...config,parts:config.parts?.map(withChassis),addons:structuredClone(config.addons||[])};
  if(Array.isArray(config.actualParts))view.actualParts=config.actualParts.map(withChassis);
- if(view.addons.length)attachAddonHardware(view,catalog);
+ attachAddonHardware(view,catalog,index);
  return view;
 }
 

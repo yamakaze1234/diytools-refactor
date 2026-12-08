@@ -1,5 +1,5 @@
 /** NAS 试验入口草稿：按服务和成员隔离，保留服务器版本、提交编号和完整原提交正文。 */
-import {NasApiError,nasOperationsCapability,receiptNotFound,receiptLookupError,originalVersionRejected} from './nas-api-client.js';
+import {NasApiError,nasWorkbenchCapability,receiptNotFound,receiptLookupError,originalVersionRejected} from './nas-api-client.js';
 import {effectiveNasAddons} from './addon-data.js';
 import {applyNasRenumber} from './nas-renumber-receipt.js';
 const clone=value=>structuredClone(value);
@@ -66,21 +66,34 @@ export async function nasDependencies(client,document,prior={sources:{},costs:{}
  return result;
 }
 
-export function createNasDraftController({client,storage,draftStorage=null,endpointId,shopId='intel',uuid=()=>crypto.randomUUID(),onStorageError=null,alignDraftCosts=null}){
- let owner=null,key=null,record=null,configurationId=null,remote=null,working=false;
+export function createNasDraftController({client,storage,draftStorage=null,editorWindow=null,endpointId,shopId='intel',uuid=()=>crypto.randomUUID(),onStorageError=null,alignDraftCosts=null}){
+ let owner=null,key=null,record=null,configurationId=null,remote=null,working=false,foreign=false,viewer=false;
  const read=()=>record?clone(record):null;
  // 价格表仅按引用读取已保存基线，调用方不得修改这份对象。
  const baseRef=()=>record?.base??null;
  // 链接列表只需版本号，避免渲染时复制全部配件和设计正文。
  const baseVersion=()=>record?.version;
+ const hasEdits=()=>working||!!record?.pending||!!record&&record.base!==record.document&&!same(record.document,record.base);
  let serialized=null;
  const summaries=new Map();
+ const isForeign=value=>Boolean(editorWindow&&value?.editorWindow&&value.editorWindow!==editorWindow);
+ const assertOwned=()=>{if(foreign)throw new NasApiError('DRAFT_OTHER_WINDOW',409,{configuration_id:configurationId});};
+ async function assertEditable(id){
+  if(viewer)throw new NasApiError('WRITES_DISABLED',405);
+  if(!editorWindow||!draftStorage)return;
+  const text=await draftStorage.getFresh(prefix()+JSON.stringify(id));
+  if(isForeign(JSON.parse(text||'null')))throw new NasApiError('DRAFT_OTHER_WINDOW',409,{configuration_id:id});
+ }
  const persist=(value,immediate=false)=>{
+  if(viewer)throw new NasApiError('WRITES_DISABLED',405);
+  assertOwned();
+  if(value&&editorWindow)value={...value,editorWindow};
+
   if(!key)throw new NasApiError('UNAUTHENTICATED',401);
   const text=value?JSON.stringify(value):null;
   if(draftStorage){
    const id=configurationId;
-   const options={expected:serialized,notify:(_,error)=>onStorageError?.(id,error)};
+   const options={expected:serialized,...(editorWindow?{conflictCode:'DRAFT_OTHER_WINDOW'}:{}),notify:(_,error)=>onStorageError?.(id,error)};
    if(immediate){
     const task=value?draftStorage.setNow(key,text,options):draftStorage.removeNow(key,options);
     return task.then(()=>{record=value;serialized=text;});
@@ -91,32 +104,67 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
   catch{throw new NasApiError('DRAFT_STORAGE_UNAVAILABLE');}
   record=value;
  };
- async function verify({preload=true}={}){
-  const me=await client.me();
-  const capability=nasOperationsCapability(me,shopId);
+ function bindMember(me){
+  const capability=nasWorkbenchCapability(me,shopId);
   if(!capability)
    throw new NasApiError('FORBIDDEN',403);
   const next=JSON.stringify([endpointId,me.workspace_id,me.uid]);
   if(owner&&owner!==next)throw new NasApiError('MEMBER_CHANGED',403);
-  owner=next;client.bindIdentity?.(me.workspace_id,me.uid);
-  if(preload&&draftStorage){await draftStorage.migrateLegacy(prefix());await draftStorage.loadPrefix(prefix());}
+  owner=next;viewer=capability.viewer===true;client.bindIdentity?.(me.workspace_id,me.uid);
   // 旧顶层写能力仅表示英特尔；保存与原回执重试必须使用本店的最新授权。
   return {...me,configuration_writes:capability.configuration_writes===true};
+ }
+ async function verify({preload=true,verified=null}={}){
+  const result=bindMember(verified??await client.me());
+  if(preload&&!viewer&&draftStorage){await draftStorage.migrateLegacy(prefix());await draftStorage.loadPrefix(prefix());}
+  return result;
+ }
+ function useText(id,text){
+  const saved=JSON.parse(text||'null');
+  key=prefix()+JSON.stringify(id);configurationId=id;serialized=text??null;remote=null;
+  foreign=isForeign(saved);
+  record=!foreign&&saved&&saved.id===id&&saved.document?.id===id&&saved.document?.shopId===shopId&&saved.format===1?saved:null;
  }
  async function useKey(id){
   const name=prefix()+JSON.stringify(id);
   try{
    const text=draftStorage?await draftStorage.getFresh(name):storage.getItem(name);
-   const saved=JSON.parse(text||'null');
-   key=name;configurationId=id;serialized=text??null;remote=null;
-   record=saved&&saved.id===id&&saved.document?.id===id&&saved.document?.shopId===shopId&&saved.format===1?saved:null;
+   useText(id,text);
   }catch(error){throw error instanceof NasApiError?error:new NasApiError('DRAFT_STORAGE_UNAVAILABLE');}
  }
  const prefix=()=>'diy-nas-draft:'+owner+':';
+ // 批次只扫描一次帐号草稿。保留原字节作持久化 CAS，另一窗口随后修改会在写盘时被发现。
+ async function snapshotDrafts(){
+  if(!owner)throw new NasApiError('UNAUTHENTICATED',401);
+  // 浏览账号加载保存版详情时，批次不打开草稿存储，也不识别另一窗的编辑锁。
+  if(viewer)return ()=>null;
+  const p=prefix(),entries=draftStorage?await draftStorage.listFresh(p):new Map();
+  if(!draftStorage)for(let i=0;i<storage.length;i++){
+   const name=storage.key(i);
+   if(name?.startsWith(p))entries.set(name,storage.getItem(name));
+  }
+  return id=>{
+   const name=p+JSON.stringify(id);
+   // 空项免去逐套事务；已知草稿或刚在本窗出现的草稿取最新原文并更新同步镜像。
+   if(draftStorage)return entries.has(name)||draftStorage.getCached(name)!=null?draftStorage.getFresh(name):null;
+   return entries.has(name)?storage.getItem(name)??null:null;
+  };
+ }
+ function openVerified(id,member,text,detail){
+  if(working)throw new NasApiError('SAVE_IN_PROGRESS');
+  bindMember(member);
+  try{useText(id,viewer?null:text);}catch{throw new NasApiError('DRAFT_STORAGE_UNAVAILABLE');}
+  if(detail){
+   if(detail.document?.shopId!==shopId||detail.document.id!==id)throw new NasApiError('INVALID_API_RESPONSE');
+   remote=detail;
+   if(!record)record={format:1,id,version:detail.version,dependencies:detail.dependencies,base:detail.document,document:detail.document,pending:null};
+  }
+  return {record,remote};
+ }
  // 两种存储返回相同的草稿摘要，链接名称采用草稿内的实际文案。
  function draftSummary(value){
   if(value?.format!==1||value.id!==value.document?.id||value.document?.shopId!==shopId)return null;
-  return {id:value.id,name:value.document.name,product:value.document.product,version:value.version,pending:!!value.pending};
+  return {id:value.id,name:value.document.name,product:value.document.product,version:value.version,pending:!!value.pending,...(isForeign(value)?{foreign:true}:{})};
  }
  function listEntries(entries,memo){
   const result=[];
@@ -134,10 +182,11 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
  async function draftsFresh(){
   if(!draftStorage)return drafts();
   if(!owner)await verify({preload:false});
+  if(viewer)return [];
   return listEntries(await draftStorage.listFresh(prefix()));
  }
  function drafts(){
-  if(!owner)return [];
+  if(!owner||viewer)return [];
   const result=[];
   try{
    if(draftStorage)return listEntries(draftStorage.listCached(prefix()),summaries);
@@ -152,11 +201,13 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
  }
  // 回收站确认后，仅清本账号、本店且早于归档版本的草稿。保留待查回执及恢复后新建的草稿。
  function discardLocalDrafts(ids){
+  if(viewer)throw new NasApiError('WRITES_DISABLED',405);
   // 仅供已明确确认放弃草稿的缓存清理使用；先整批检查，未知提交绝不丢弃。
   if(!owner||working)throw new NasApiError('SAVE_IN_PROGRESS');
   const targets=[...new Set(ids)].map(id=>({id,key:prefix()+JSON.stringify(id)}));
   if(draftStorage)return draftStorage.discardBatch(targets,(text,{id})=>{
    const value=JSON.parse(text);
+   if(isForeign(value))throw new NasApiError('DRAFT_OTHER_WINDOW',409,{configuration_id:id});
    if(value&&(value.format!==1||value.id!==id||value.document?.id!==id||value.document?.shopId!==shopId||value.pending))throw new NasApiError('SAVE_STATUS_UNKNOWN');
    return true;
   }).then(()=>{if(ids.includes(configurationId)){record=null;remote=null;serialized=null;}});
@@ -168,11 +219,11 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
   }catch(error){if(error instanceof NasApiError)throw error;throw new NasApiError('DRAFT_STORAGE_UNAVAILABLE');}
  }
  function discardArchived(id,archivedVersion){
-  if(!owner)return;
+  if(!owner||viewer)return;
   const name=prefix()+JSON.stringify(id);
   const older=text=>{
    const saved=JSON.parse(text);
-   return saved?.format===1&&saved.id===id&&saved.document?.id===id&&saved.document.shopId===shopId&&
+   return !isForeign(saved)&&saved?.format===1&&saved.id===id&&saved.document?.id===id&&saved.document.shopId===shopId&&
     !saved.pending&&/^[1-9]\d{0,18}$/.test(saved.version)&&BigInt(saved.version)<BigInt(archivedVersion);
   };
   if(draftStorage)return draftStorage.discardIf(name,older);
@@ -182,7 +233,9 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
  }
  async function open(id,{archived=false}={}){
   if(working)throw new NasApiError('SAVE_IN_PROGRESS');
-  await verify();await useKey(id);
+  await verify();
+  if(viewer)useText(id,null);
+  else await useKey(id);
   try{
    const detail=await client.detail(id,{archived});
    if(detail?.document?.shopId!==shopId||detail?.document?.id!==id)throw new NasApiError('INVALID_API_RESPONSE');
@@ -195,17 +248,22 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
  async function resume(id){
   if(working)throw new NasApiError('SAVE_IN_PROGRESS');
   if(!owner)await verify();
+  if(viewer)throw new NasApiError('WRITES_DISABLED',405);
   if(draftStorage||configurationId!==id||!record)await useKey(id);
-  return read();
+  assertOwned();return read();
  }
  async function create(document){
   if(document?.shopId!==shopId)throw new NasApiError('INVALID_DRAFT');
-  await verify();await useKey(document.id);
+  await verify();
+  if(viewer)throw new NasApiError('WRITES_DISABLED',405);
+  await useKey(document.id);
   if(record)throw new NasApiError('DRAFT_ALREADY_EXISTS');
   await persist({format:1,id:document.id,version:null,base:null,dependencies:{sources:{},costs:{}},document:clone(document),pending:null},true);
   return read();
  }
  function edit(document){
+  if(viewer)throw new NasApiError('WRITES_DISABLED',405);
+  assertOwned();
   if(!record||record.pending||working||document?.id!==configurationId||document?.shopId!==shopId)throw new NasApiError('INVALID_DRAFT');
   const next={...record,document:clone(document)};
   if(next.version&&same(next.base,next.document)){persist(null);record=next;}
@@ -250,6 +308,7 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
   return finish(receipt);
  }
  async function save(action=record?.version?'replace':'create'){
+  assertOwned();
   if(working||!record||record.pending)throw new NasApiError('SAVE_IN_PROGRESS');
   if(['archive','restore'].includes(action)&&!same(record.base,record.document))throw new NasApiError('UNSAVED_DRAFT');
   working=true;
@@ -332,7 +391,7 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
   const loaded=record?.id===row.configuration_id,name=prefix()+JSON.stringify(row.configuration_id);
   let saved=loaded?record:null;
   if(!loaded)try{saved=JSON.parse((draftStorage?draftStorage.getCached(name):storage.getItem(name))||'null');}catch{throw new NasApiError('DRAFT_STORAGE_UNAVAILABLE');}
-  if(!saved||saved.format!==1||saved.id!==row.configuration_id||saved.document?.id!==saved.id||saved.document.shopId!==shopId||
+  if(foreign&&loaded||isForeign(saved)||!saved||saved.format!==1||saved.id!==row.configuration_id||saved.document?.id!==saved.id||saved.document.shopId!==shopId||
      saved.pending||saved.version!==row.previous_version||saved.base?.name!==row.before)return false;
   // 干净记录的 base 与 document 可能共用同一对象；分别生成基线和可编辑快照。
   const next={...saved,version:row.version,base:clone(saved.base),document:clone(saved.document)};
@@ -371,5 +430,5 @@ export function createNasDraftController({client,storage,draftStorage=null,endpo
   // 只替换当前窗口的依赖映射，保留配置原文和其他窗口的持久草稿。
   record={...record,dependencies};return true;
  }
- return {verify,open,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies};
+ return {verify,open,openVerified,assertEditable,snapshotDrafts,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,hasEdits,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies};
 }

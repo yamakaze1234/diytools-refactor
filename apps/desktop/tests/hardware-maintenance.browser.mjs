@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
 const {chromium}=createRequire(import.meta.url)('playwright');
 const base=process.env.REACT_TEST_URL||'http://127.0.0.1:5199';
-const out=new URL(process.env.HARDWARE_TEST_REPORT_URL||'file:///D:/diytools/sandbox/hardware-maintenance-20261101/');
+const out=new URL(process.env.HARDWARE_TEST_REPORT_URL||'../../../sandbox/hardware-maintenance-test/',import.meta.url);
 const errors=[],blockedRequests=[],checks=[];
 const browser=await chromium.launch({channel:'msedge',headless:true});
 let page;

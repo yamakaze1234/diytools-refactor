@@ -63,7 +63,7 @@ function cardMarkup(choice,only){
 }
 
 /** 外置预览与当前店铺的编辑器一一对应；没有固定栏的入口复用编辑器自带的置顶预览。 */
-export function mountAddonChoices(root,{initial=[],getCosts,getOriginals=()=>[],sourceId,onChange=()=>{},previewHost,legacyPreview,preserveSelection=true}){
+export function mountAddonChoices(root,{initial=[],getCosts,getOriginals=()=>[],sourceId,onChange=()=>{},previewHost,legacyPreview,preserveSelection=true,checkChoice,special=false}){
  root.querySelectorAll('.product-search').forEach(destroyProductSearch);
  root.classList.add('addon-choices-editor');
  root.innerHTML=`<div class="ac-tools"><div><strong>加购升级方案</strong><span data-choice-risks></span></div><div>
@@ -80,11 +80,11 @@ export function mountAddonChoices(root,{initial=[],getCosts,getOriginals=()=>[],
   const price=field('price'),raw=price.value;
   if(strict&&(price.validity.badInput||raw!==''&&!/^\d+(\.\d{1,2})?$/.test(raw)))throw Error('每项加购价最多两位小数');
   if(strict&&!field('text-only').checked&&!choice.goodsId)throw Error('请选择加购商品，或勾选仅文字说明');
-  return {...choice,originalQty:Number(field('original-qty').value),qty:Number(field('qty').value),priceCents:raw===''?null:Math.round(Number(raw)*100),label:field('label').value.trim(),enabled:field('enabled').checked};
+  return {...choice,...(special?{mode:field('mode').value}:{}),originalQty:Number(field('original-qty').value),qty:Number(field('qty').value),priceCents:raw===''?null:Math.round(Number(raw)*100),label:field('label').value.trim(),enabled:field('enabled').checked};
  }
  function read(required=true){
   const rows=cards.map(card=>readCard(card,true));
-  if(required)validateAddon({text:choiceDescription(rows),choices:rows},{required:true,costs:getCosts()});
+  if(required)validateAddon({text:choiceDescription(rows),choices:rows},{required:!special||rows.some(choice=>choice.enabled),costs:getCosts()});
   return rows;
  }
  function fold(card,collapsed){
@@ -102,7 +102,7 @@ export function mountAddonChoices(root,{initial=[],getCosts,getOriginals=()=>[],
   cards.forEach((card,index)=>{
    const {node}=card,c=rows[index],$=s=>node.querySelector(s),only=$('[data-choice-text-only]').checked;
    const product=c.goodsId?costs.find(row=>row.goodsId===c.goodsId):null;
-   const stock=componentStock(c.goodsId,costs),check=addonCheck(choiceAddon(c,sourceId),costs,originals);
+   const stock=componentStock(c.goodsId,costs),check=checkChoice?checkChoice(c):addonCheck(choiceAddon(c,sourceId),costs,originals);
    const erp=check.fields[0],tax=check.fields[1],loss=check.fields.some(f=>f.diffCents!=null&&f.diffCents<0);
    if(!only){products++;if(stock.status==='out')out++;if(loss)negative++;if(stock.value==null||check.fields.some(f=>f.diffCents==null))unknown++;}
    node.classList.toggle('ac-risk',!only&&(stock.status==='out'||loss));
@@ -114,7 +114,11 @@ export function mountAddonChoices(root,{initial=[],getCosts,getOriginals=()=>[],
    $('[data-choice-summary] span').textContent=(only?'纯文字说明':product?.name||'未选商品')+' · '+(choiceText(c)||'未填文案');
    $('[data-choice-summary] strong').textContent=only?'—':c.priceCents==null?'待定价':'+'+amount(c.priceCents);
    $('[data-choice-product]').hidden=only;$('[data-choice-pricing]').hidden=only;
-   const prices=sourceId&&!only?addonQuickPrices(erp):[],chips=$('[data-choice-chips]');
+   if(special){
+    $('[data-choice-mode]').closest('label').hidden=only;
+    $('[data-choice-original-qty]').closest('label').hidden=c.mode==='add';
+   }
+   const prices=(sourceId||special)&&!only?addonQuickPrices(erp):[],chips=$('[data-choice-chips]');
    // 只有数量或成本变化时替换按钮，连续操作可保持键盘焦点。
    const pricesKey=prices.join(',');
    if(chips.dataset.prices!==pricesKey){
@@ -139,8 +143,15 @@ export function mountAddonChoices(root,{initial=[],getCosts,getOriginals=()=>[],
   const node=document.createElement('section');node.className='ac-card';node.dataset.choice=choice.id;
   node.innerHTML=cardMarkup(choice,only);
   const card={node,choice,collapsed},$=s=>node.querySelector(s);
+  if(special){
+   // 仅特例编辑器允许为每个方案切换加装与替换，原有来源维护继续使用既有字段。
+   $('[data-choice-pricing]').before(Object.assign(document.createElement('label'),{className:'ac-special-mode',innerHTML:'加购方式<select data-choice-mode class="wb-input"><option value="replace">替换原配件</option><option value="add">加装配件</option></select>'}));
+   $('[data-choice-mode]').value=choice.mode??'replace';
+   $('[data-choice-mode]').onchange=()=>refresh();
+  }
   list.insertBefore(node,cards[index]?.node??null);cards.splice(index,0,card);fold(card,collapsed);
   const picker=mountProductSearch($('[data-choice-product]'),{getRows:()=>selectableComponents(getCosts()),getCosts,selected:choice.goodsId,label:'加购商品',compact:true,preserveSelection,renderCompactSelection:pickedProduct,onChange:row=>{
+   if(special&&row&&!choice.goodsId)delete choice.customText;
    choice.goodsId=row?.goodsId||'';
    if(row&&!$('[data-choice-label]').value.trim())$('[data-choice-label]').value='升级'+row.name;
    refresh();
@@ -175,7 +186,7 @@ export function mountAddonChoices(root,{initial=[],getCosts,getOriginals=()=>[],
   const card=insert({id:crypto.randomUUID(),goodsId:'',qty:1,originalQty:1,priceCents:null,label:'',enabled:true},false,false);
   refresh();card.node.querySelector('[data-product-query]').focus();
  };
- initial.forEach((choice,index)=>insert(structuredClone(choice),!choice.goodsId,index>0));
+ initial.forEach((choice,index)=>insert(structuredClone(choice),!choice.goodsId&&(!special||choice.customText===true),index>0));
  if(legacyPreview)legacyBaseline=JSON.stringify(cards.map(card=>readCard(card,false)));
  refresh();return {read,refresh};
 }

@@ -114,7 +114,7 @@ if(process.argv[1]&&realpathSync(process.argv[1])===realpathSync(fileURLToPath(i
  const ca=await readFile(caFile);
  const fixture=await salesFixtures();
  const {deps,server}=await fixtureServer(fixture,tls);
- const blocked=serve(deps,{...tls,network:'192.168.50.0'});
+ const blocked=serve(deps,{...tls,network:'192.168.201.0'});
  const disabled=serve({},tls);
  const servers=[server,blocked,disabled];
  const get=(url,headers={},target=server,method='GET')=>new Promise((resolve,reject)=>{
@@ -128,7 +128,7 @@ if(process.argv[1]&&realpathSync(process.argv[1])===realpathSync(fileURLToPath(i
  const auth={authorization:'Bearer '+fixtureToken};
  try{
   await Promise.all(servers.map(listen));
-  assert.equal((await get(manifestPath,{'x-forwarded-for':'192.168.50.4'},blocked)).status,403);
+  assert.equal((await get(manifestPath,{'x-forwarded-for':'192.168.201.4'},blocked)).status,403);
   assert.equal((await get(costPath,auth,blocked)).status,403);
   assert.equal((await get(manifestPath,{},disabled)).status,404);
   assert.equal((await get(costPath,auth,disabled)).status,404);

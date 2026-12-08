@@ -38,4 +38,6 @@ export class Store {
   return rows.filter(r=>!sales||r.addon_type!=='text_only').map(r=>{const {follow_policy,relation_kind,...publicFields}=r;return {...(sales?publicFields:r),items:items.filter(i=>i.addon_id===r.addon_id).map(({addon_id,...i})=>i)};});
  }
 }
-export function authorize(roles,shop,sales){requireValue(roles.some(r=>r.shop_id===shop&&(sales||r.role==='operations')),'FORBIDDEN',403);}
+export function authorize(roles,shop,sales,viewerRead=false){
+ requireValue(roles.some(r=>r.shop_id===shop&&(sales||r.role==='operations'||viewerRead&&r.role==='viewer')),'FORBIDDEN',403);
+}

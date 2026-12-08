@@ -43,6 +43,8 @@ function capabilities(store,operations,dataSource){
   ...(store?.sharedSources?{shared_sources:operations}:{}),
   workspace_writes:operations&&store?.workspaceWritable===true,image_upload:operations&&!!store?.catalog?.writeImage};
 }
+// 只读账号只访问明确审核过的查询。新路由和批量数据导出默认仍需运营权限。
+const viewerReadRoutes=/^\/api\/v1\/operations\/(?:workspace-(?:index|catalog)|workspace\/quotations\/[^/]+|configurations(?:\/[^/]+(?:\/addons)?)?|(?:sources|costs|templates|gallery)\/[^/]+|catalog\/(?:sources|addons|gallery|templates)(?:\/[^/]+)?)$/;
 export function createHandler({authenticate,store:defaultStore,shopStores=null,serveImage,clientOrigins=[],deploymentId=null,lanGallery=null,lanSalesSnapshot=null,internalHostTax=null,localAuth=null,authMode='cloud'}){
  const live=!!shopStores||typeof defaultStore?.lookupReceipt==='function';
  return async(req,res)=>{
@@ -142,7 +144,8 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    requireValue(url.searchParams.getAll('shop_id').length<=1);
    const store=shopStores?shopStores.get(shop):defaultStore;
    requireValue(store&&(!live||shopStores||shop==='intel'),'FORBIDDEN',403);
-   authorize(await store.roles(member),shop,sales);
+   const roles=await store.roles(member);
+   authorize(roles,shop,sales,live&&method==='GET'&&viewerReadRoutes.test(url.pathname));
    const catalogRoute=live&&!sales&&/^\/api\/v1\/operations\/catalog\/(sources|addons|gallery|templates|assets|receipts|shared-sources)(?:\/([^/]+)(?:\/(archive|restore|copy|apply|purge))?)?$/.exec(url.pathname);
    const isUpload=catalogRoute?.[1]==='assets'&&!catalogRoute[2]&&method==='POST';
    const activityPage=live&&!sales&&url.pathname==='/api/v1/operations/workspace/activity';
@@ -223,7 +226,10 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
      return send(201,{ok:true,data:await store.catalog.save(member,shop,kind,image.uri,'upload',{operation_id},requestId,image)});
     }
     requireValue(kind!=='assets','METHOD_NOT_ALLOWED',405);
-    if(method==='GET'&&!extra)return send(200,{ok:true,data:await store.catalog.list(member,kind,id)});
+    if(method==='GET'&&!extra){
+     const canEdit=roles.some(row=>row.shop_id===shop&&row.role==='operations');
+     return send(200,{ok:true,data:await store.catalog.list(member,kind,id,{canEdit})});
+    }
     requireValue(store.catalog.writable,'WRITES_DISABLED',405);
     const action=method==='POST'&&id&&extra?extra:method==='POST'&&!id?'create':method==='PUT'&&id&&!extra?'replace':null;
     requireValue(action,'METHOD_NOT_ALLOWED',405);

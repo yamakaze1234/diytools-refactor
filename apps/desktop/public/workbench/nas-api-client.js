@@ -5,13 +5,25 @@ export class NasApiError extends Error{
 
 // 固定三个正式店铺；旧正式与试验接口只在没有新能力表时沿用英特尔合同。
 export const nasShopIds=Object.freeze(['intel','gigabyte','jonsbo']);
-export function nasOperationsCapability(me,shop){
- if(!nasShopIds.includes(shop)||!Array.isArray(me?.shops)||!me.shops.some(row=>row?.shop_id===shop&&row.role==='operations'))return null;
+function shopCapability(me,shop){
  if(me.shop_capabilities!==undefined){
   const entry=Object.hasOwn(me.shop_capabilities||{},shop)?me.shop_capabilities[shop]:null;
   return entry?.data_source===shop+'_live'?entry:null;
  }
  return shop==='intel'&&me.data_source==='intel_live'?me:null;
+}
+export function nasOperationsCapability(me,shop){
+ if(!nasShopIds.includes(shop)||!Array.isArray(me?.shops)||!me.shops.some(row=>row?.shop_id===shop&&row.role==='operations'))return null;
+ return shopCapability(me,shop);
+}
+export function nasWorkbenchCapability(me,shop){
+ const operator=nasOperationsCapability(me,shop);
+ if(operator)return operator;
+ if(!nasShopIds.includes(shop)||!Array.isArray(me?.shops)||!me.shops.some(row=>row?.shop_id===shop&&row.role==='viewer'))return null;
+ const entry=shopCapability(me,shop);
+ // 只读权限只采用服务端声明的读取范围，拒绝继承运营写能力。
+ return entry?{data_source:entry.data_source,viewer:true,configuration_writes:false,workspace_writes:false,
+  catalog_writes:false,image_upload:false,shared_sources:false}:null;
 }
 
 // 仅由用户点“重试原提交”调用。404 不意味着未提交：原请求仍可能在途，必须由服务用同编号去重。

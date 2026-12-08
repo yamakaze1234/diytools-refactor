@@ -13,11 +13,17 @@ import {stockHistory,stockHistoryRecord} from './inventory-check-history.js';
 export function openInventoryCheck(api){
  const {root,esc,getConfigs:getAllConfigs,getCosts,shop,product,download,getCatalog}=api;
  const $=selector=>root.querySelector(selector);
+ const readOnly=api.readOnly===true;
  let single=!!api.single,threshold=savedInventoryThreshold(),report,plan,retry,busy=false,visible=[],folder=null;
- const history=stockHistory(shop.id);
+ const history=readOnly?null:stockHistory(shop.id);
  const filters={status:'issues',category:'',group:'status'},expanded=new Set();
  const getConfigs=()=>single?inventoryLinks(getAllConfigs(),shop.id).find(g=>g.id===product?.id)?.configs||[]:getAllConfigs();
  root.innerHTML=inventoryShell(api,threshold);
+ if(readOnly){
+  $('.stock-body').setAttribute('data-stock-readonly','');
+  $('.stock-heading').append($('#stock-message'));
+  $('.stock-side').hidden=true;
+ }
  const message=text=>$('#stock-message').textContent=text;
  const invalidate=()=>{plan=null;$('#stock-apply').disabled=true;$('#stock-diff').replaceChildren();};
  const layouts=()=>[...root.querySelectorAll('[data-stock-layout]:checked')].map(el=>el.dataset.stockLayout);
@@ -46,6 +52,7 @@ export function openInventoryCheck(api){
  const snapshot=()=>checkInventory(getConfigs(),getCosts(),shop.id,threshold,getCatalog());
  const tasks=stockTaskEditor({$,esc,getCatalog,getCosts,getConfigs:getAllConfigs,shop,invalidate,drawReport});
  function drawHistory(){
+  if(!history)return;
   const records=history.read();$('#stock-history-count').textContent=records.length+'/3';
   $('#stock-history-tab').setAttribute('aria-label','任务记录（'+records.length+'/3）');
   const cost=p=>esc(p.name)+' <small>#'+esc(p.goodsId)+' · ERP ¥'+stockMoney(p.erp)+' · 核算 ¥'+stockMoney(p.tax)+'</small>';
@@ -72,6 +79,7 @@ export function openInventoryCheck(api){
    ${cards||'<p>暂无已保存的替换记录。</p>'}`;
  }
  const showHistory=view=>{
+  if(readOnly)return;
   const historyMode=view==='history';$('#stock-history').hidden=!historyMode;
   for(const selector of ['#stock-task-tabs','.stock-editor','#stock-task-actions'])$(selector).hidden=historyMode;
   for(const button of root.querySelectorAll('[data-stock-view]'))button.setAttribute('aria-pressed',String(button.dataset.stockView===view));
@@ -82,7 +90,7 @@ export function openInventoryCheck(api){
  $('#stock-erp-tasks').onclick=()=>api.openMatching?.();
  $('#stock-history').onclick=async event=>{
   const id=event.target.closest('[data-stock-rematch]')?.dataset.stockRematch;
-  const record=history.read().find(row=>row.id===id);if(!record||!api.rematch||busy)return;
+  const record=history?.read().find(row=>row.id===id);if(!record||!api.rematch||busy)return;
   lock(true);
   try{await api.rematch({configIds:record.configs.map(c=>c.id),shopId:shop.id,sourceLabel:'来自替换记录 '+stockTime(Date.parse(record.savedAt))});}
   catch(error){api.toast?.(error.message);}
@@ -91,6 +99,7 @@ export function openInventoryCheck(api){
  drawHistory();
  function drawReport(){
   visible=drawInventoryResults({$,esc,issues:report?.issues||[],threshold,filters,categories:inventoryCategories,expanded,drafts:tasks.drafts,active:tasks.active});
+  if(readOnly)for(const button of root.querySelectorAll('[data-stock-edit]'))button.hidden=true;
  }
  function showSnapshot(){
   report=snapshot();expanded.clear();
@@ -108,7 +117,7 @@ export function openInventoryCheck(api){
    threshold=inventoryThreshold($('#stock-threshold').value);
    lock(true);await api.load(single?product?.id:null);
    showSnapshot();clearRetry();try{localStorage.setItem('diy-stock-threshold',String(threshold));}catch{}
-   message('检查完成。点击中间配件的「展示和实际一起替换」即可开始。');
+   message(readOnly?'库存检查完成。':'检查完成。点击中间配件的「展示和实际一起替换」即可开始。');
   }catch(error){message(error.message);}finally{lock(false);}
  }
  function resetReport(){
@@ -121,7 +130,7 @@ export function openInventoryCheck(api){
   if(b.hasAttribute('data-stock-toggle')){
    const key=b.dataset.stockToggle;if(expanded.has(key))expanded.delete(key);else expanded.add(key);
    drawReport();
-  }else if(b.hasAttribute('data-stock-edit')){
+  }else if(!readOnly&&b.hasAttribute('data-stock-edit')){
    const row=report.issues.find(r=>r.key===b.dataset.stockEdit);
    tasks.open(row);message('已载入替换任务，核对链接与新配件后点击「预览全部任务」。');
   }
@@ -213,7 +222,7 @@ export function openInventoryCheck(api){
   message('已保存 '+saved.count+' 套配置。');return true;
  }
  async function apply(){
-  if(busy||!plan)return;
+  if(readOnly||busy||!plan)return;
   const approved=plan;
   const saved={count:plan.changes.length,productIds:plan.productIds,changedIds:plan.changes.map(c=>c.id),
    exportScope:$('#stock-export-scope').value,layouts:layouts(),skuMode:$('#stock-sku-mode').value,record:stockHistoryRecord(approved,shop),

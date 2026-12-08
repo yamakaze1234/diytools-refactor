@@ -25,6 +25,10 @@ export function createCacheCleanupBridge(api){
    if(status.blocker||status.count)throw Error(status.blocker||'仍有未保存的本地草稿，尚未清理缓存。');
    return status;
   },
-  reload(){api.clearDerived();api.reload();},
+  async reload(){
+   // 等详情缓存的清空事务提交后再跳转，避免窗口销毁中断 IndexedDB 写入。
+   await api.clearDerived();
+   api.reload();
+  },
  };
 }

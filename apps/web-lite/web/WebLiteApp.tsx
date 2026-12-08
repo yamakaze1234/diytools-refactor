@@ -13,7 +13,7 @@ type WorkbenchWindow = Window & {workbenchHasPendingChanges?: () => boolean};
 type Session = {ok: boolean; authenticated?: boolean; error?: string; nas_session_revoked?: boolean};
 const authErrors: Record<string, string> = {
   INVALID_CREDENTIALS: '账号或密码不正确。',
-  MEMBER_NOT_AUTHORIZED: '账号没有此工作区的店铺运营权限，或部署身份不一致。',
+  MEMBER_NOT_AUTHORIZED: '账号没有此工作区的店铺访问权限，或部署身份不一致。',
   LOGIN_RATE_LIMIT: '登录尝试过多，请稍后再试。',
   SESSION_CAPACITY: '在线会话已满，请稍后再试。',
 };

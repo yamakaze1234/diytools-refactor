@@ -8,6 +8,7 @@ export type WorkbenchInvoke = <T = unknown>(command: string, args?: Record<strin
 export interface WorkbenchResponse { status: number; body: string }
 export interface WorkbenchAsset { mime: string; base64: string }
 export interface WorkbenchFolderPayload { name: string; files: Array<{ name: string; base64: string }> }
+export interface PriceWindowUpdate { shop: string; shared: boolean; kind: string; ids: string[] }
 export interface WorkbenchBridgeOptions {
   /** Explicit dependency injection for tests. Never supplies an implicit success fixture. */
   invoke?: WorkbenchInvoke;
@@ -16,6 +17,12 @@ export interface WorkbenchBridgeOptions {
   nasMain?: boolean;
 }
 export type WorkbenchWindow = Window & {
+  workbenchPriceWindow?: {
+    open(shop: string): Promise<void>;
+    updated(update: PriceWindowUpdate): Promise<void>;
+    locate(target: {shop: string; linkId: string; configurationId: string | null; actor: [string,string]}): Promise<void>;
+  };
+  workbenchLiteMaintenance?: WorkbenchInvoke;
   workbenchExportDiagnostics?: () => Promise<string>;
   workbenchDiagnosticText?: () => string;
   workbenchRecordDiagnostic?: (stage: string, error?: unknown) => void;
@@ -138,10 +145,17 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
   const invoke: WorkbenchInvoke | undefined = options.invoke ?? (native ? tauriInvoke : undefined);
   const originalFetch = targetWindow.fetch.bind(targetWindow);
   const nasMain=options.nasMain??(new URLSearchParams(targetWindow.location.search).get('workspace')==='nas');
+  const independentPrice=nasMain&&new URLSearchParams(targetWindow.location.search).get('window')==='price-profit';
   const origin = native ? options.assetOrigin ?? nativeAssetOrigin() : undefined;
   const nasOrigin=/Windows|Android/.test(globalThis.navigator?.userAgent??'')?'http://nas-workbench-asset.localhost':'nas-workbench-asset://localhost';
   targetWindow.resolveWorkbenchAsset = url => nasMain?resolveNasWorkbenchAsset(url,nasOrigin):resolveWorkbenchAsset(url, origin);
 
+  // 两个编辑窗共用 NAS 桥，仅跨窗导航和通知需要单独命令。
+  if (nasMain && invoke) targetWindow.workbenchPriceWindow = {
+    open: shop => invoke<void>('open_price_profit_window', {shop}),
+    updated: update => invoke<void>('broadcast_workbench_updated', {update}),
+    locate: payload => invoke<void>('focus_main_and_locate', {payload}),
+  };
   targetWindow.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(inputUrl(input), targetWindow.location.href);
     // Only this frame's local routes are adapted. No unrelated website request becomes a local API call.
@@ -241,7 +255,14 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
   // Native batch export preserves the old file contract; a failed native command rejects visibly.
   // Browser preview has no pywebview bridge, so the existing browser ZIP download remains active.
   if (invoke) {
-    if (typeof targetWindow.setInterval === 'function') installAgentBridge(targetWindow, invoke);
+    // 维护表在桌面 iframe 内沿用当前宿主，只开放这五个固定命令。
+    // 指纹核验与完整读表分别暴露，写回既有预览时无需重复传输整表。
+    const sheetCommands = new Set(['status', 'pick_file', 'read', 'verify', 'publish', 'open'].map(action => 'lite_maintenance_' + action));
+    targetWindow.workbenchLiteMaintenance = (command, args) => {
+      if (!sheetCommands.has(command)) return Promise.reject(Error('未知的轻量维护表操作'));
+      return invoke(command, args);
+    };
+    if (!independentPrice && typeof targetWindow.setInterval === 'function') installAgentBridge(targetWindow, invoke);
     // 导出不排队等待同步锁，卡住时仍能保存当前运行阶段。
     targetWindow.workbenchExportDiagnostics = () => exportDiagnostics(invoke);
     // 仅通过固定原生会话协议访问本机 ERP，页面不能指定适配器路径或远端地址。

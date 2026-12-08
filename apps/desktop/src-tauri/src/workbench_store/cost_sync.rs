@@ -360,7 +360,7 @@ mod tests {
         json!({"revision":7,"configs":[{"id":"c1","shopId":"intel","price":8999,"parts":[{"goodsId":"1","tax":400,"erp":380,"stockAvailable":3}],"actualParts":[{"goodsId":"1","tax":350,"taxOverride":{"goodsId":"1","value":350,"base":400}},{"goodsId":"2","tax":600},{"goodsId":"1","specialComponent":true,"tax":0}]},{"id":"deleted","deletedAt":"old","parts":[{"goodsId":"1","tax":99}]}],"sourceCatalog":[{"sourceId":"s1","goodsId":"1","tax":400,"name":"CPU"}],"costSource":[{"goodsId":"1","tax":400,"erp":380}],"costSync":{"mode":"nas","path":"D:/cost.xlsx","sheet":"库存数据","goodsColumn":1,"taxColumn":2},"templates":[],"shopSettings":{},"caseGallery":[]})
     }
     fn fixture() -> WorkbenchStore {
-        let root = PathBuf::from("D:/diytools/sandbox/cost-store-tests").join(unique());
+        let root = std::env::temp_dir().join("diytools-cost-store-tests").join(unique());
         fs::create_dir_all(&root).unwrap();
         let seed = root.join("source.json");
         fs::write(&seed, source().to_string()).unwrap();

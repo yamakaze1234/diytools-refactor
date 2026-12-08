@@ -1,0 +1,279 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createLiteSession,liteSheetEdits} from '../public/workbench/lite-maintenance-sync.js';
+import {liteWorkbookBaseline,liteConfigVersion} from '../public/workbench/lite-maintenance-workbook.js';
+
+// 用实际导出的 XLSX 可编辑单元格模拟 COM 的 Value2 回读，避免只验证内存里的 pending。
+function rowsFromWorkbook(bytes) {
+ const buffer = Buffer.from(bytes);
+ let xml;
+ for (let off=0; buffer.readUInt32LE(off) === 0x04034b50;) {
+  const size = buffer.readUInt32LE(off+18), nameSize = buffer.readUInt16LE(off+26), extra = buffer.readUInt16LE(off+28);
+  const name = buffer.toString('utf8',off+30,off+30+nameSize), start = off+30+nameSize+extra;
+  if (name === 'xl/worksheets/sheet1.xml') { xml = buffer.toString('utf8',start,start+size); break; }
+  off = start+size;
+ }
+ assert.ok(xml, '主工作表应随 XLSX 分发');
+ const records = [], keys = new Map();
+ for (const match of xml.matchAll(/<row r="(\d+)"[^>]*>([\s\S]*?)<\/row>/g)) {
+  const index = Number(match[1]), row = {};
+  for (const cell of match[2].matchAll(/<c r="([A-Z]+)\d+"[^>]*?(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+   const content = cell[2] || '', text = content.match(/<t[^>]*>(.*?)<\/t>/s)?.[1];
+   const numeric = content.match(/<v>(.*?)<\/v>/)?.[1];
+   const value = text === undefined ? numeric === undefined ? null : Number(numeric) :
+    text.replace(/&quot;/g,'"').replace(/&gt;/g,'>').replace(/&lt;/g,'<').replace(/&amp;/g,'&');
+   if (index === 2) keys.set(cell[1],value); else row[keys.get(cell[1])] = value;
+  }
+  if (row._配置键) records.push({row:index,key:row._配置键,link:row._链接键,version:row._版本,baseline:row._基线摘要,
+   name:row.简称,price:row.到手价,overviewFeeRate:row.运营费率,installment:row.分期,feeIsPercent:true,
+   spu:row.SPU??row._归档SPU??'',sku:row.SKU??'',spuIsText:row.SPU==null||typeof row.SPU==='string',skuIsText:row.SKU==null||typeof row.SKU==='string'});
+ }
+ return records;
+}
+
+function config(id, extras={}) {
+ const actualParts = [{slot:'CPU',goodsId:'101',name:'合成 CPU',tax:100,erp:90,qty:1}];
+ return {id,shopId:'intel',productId:'one',product:'合成链接',name:'合成配置 '+id,price:1000,overviewFeeRate:4,
+  installment:0,parts:[],actualParts,nasVersion:1,...extras};
+}
+
+function fixture(configs, mode='nas') {
+ const deployment=mode==='local'?'local':'test-deployment';
+ const path='TEST.xlsb', sheet={path,deployment,fingerprint:'hash-1',rows:configs.map((c,i) => {
+  const base = liteWorkbookBaseline(c,mode);
+  return {row:i+3,key:c.id,link:base.link,version:base.version,baseline:JSON.stringify(base),name:c.name,
+   ...base.fields,sku:base.fields.skuId,spuIsText:true,skuIsText:true,overviewFeeRate:base.fields.overviewFeeRate/100,feeIsPercent:true};
+ })};
+ const model = {sheet,configs,deployment,drafts:false,patches:[],publications:[],settings:{coupon:100},reject:new Set(),actions:[]};
+ const status = () => ({shop:'intel',path,exists:true,lastSync:null,backupDir:null,backups:[]});
+ const api = {
+  hasDrafts:async () => model.drafts,
+  loadSnapshot:async () => structuredClone({shopId:'intel',configs:model.configs,mode,deployment:model.deployment,settings:model.settings,sources:[],costs:[]}),
+  invoke:async (cmd,args) => {
+   assert.equal(args.shop,'intel');
+   model.actions.push(cmd.replace('lite_maintenance_',''));
+   if (cmd.endsWith('status')) return status();
+   if (cmd.endsWith('read')) { assert.equal(args.expectedPath,path); return structuredClone(sheet); }
+   if (cmd.endsWith('verify')) {
+    if(args.expectedPath!==sheet.path||args.expectedFingerprint!==sheet.fingerprint)throw Error('绑定路径或表格已变化，请重新读取调价。');
+    return true;
+   }
+   assert.ok(cmd.endsWith('publish'));
+   assert.equal(args.expectedPath,path); assert.equal(args.expectedFingerprint,sheet.fingerprint);
+   model.publications.push(args);
+   if (model.publishError) throw Error(model.publishError);
+   sheet.rows = rowsFromWorkbook(Buffer.from(args.bytesBase64,'base64')); sheet.fingerprint += '-new';
+   return status();
+  },
+  applyChanges:async (shop,patches) => {
+   const applied=[],conflicts=[];
+   for (const patch of patches) {
+    const c=model.configs.find(c=>c.id===patch.id);
+    if (model.reject.has(c.id)) { conflicts.push({id:c.id,reason:'并发修改'}); continue; }
+    assert.equal(String(patch.version),String(liteConfigVersion(c,mode)));
+    model.patches.push(patch); Object.assign(c,patch.fields); c.nasVersion++;
+    applied.push({id:c.id,version:liteConfigVersion(c,mode)});
+   }
+   return {applied,conflicts};
+  }
+ };
+ return {model,session:createLiteSession(api,'intel')};
+}
+
+test('编号默认不勾选，长文本去单引号并保留前导零；数字、公式及非数字不会写回',async()=>{
+ const {model,session}=fixture([config('a',{spu:'00001',skuId:'00002'})]),r=model.sheet.rows[0];
+ Object.assign(r,{spu:"  '000000000000000000000000000003 ",sku:''});
+ await session.diff();
+ assert.deepEqual(session.state.selected,['price','overviewFeeRate','installment']);assert.equal(session.preview().counts.unselected,2);
+ session.state.selected=['spu','skuId'];
+ assert.deepEqual(session.preview().changes.map(e=>e.after),['000000000000000000000000000003','']);
+ for(const value of [2,1e20,'00003',null]){
+  Object.assign(r,{sku:value,skuIsText:false});await session.diff();
+  const change=session.preview().changes.find(e=>e.field==='skuId');assert.equal(change.status,'invalid');assert.match(change.reason,/Excel 数字格式/);
+ }
+ Object.assign(r,{sku:'７2x',skuIsText:true});await session.diff();
+ assert.match(session.preview().changes.find(e=>e.field==='skuId').reason,/半角数字/);
+});
+
+test('历史非规范文本与可无损比对的旧数字不产生差异，原本空白的错误单元格仍须修正',async()=>{
+ const {model,session}=fixture([config('a',{spu:'0001',skuId:'123'})]),row=model.sheet.rows[0];
+ const base=JSON.parse(row.baseline);base.fields.spu='旧编号A';row.baseline=JSON.stringify(base);model.configs[0].spu='旧编号A';
+ Object.assign(row,{spu:'旧编号A',sku:123,skuIsText:false,price:1200});await session.diff();
+ assert.deepEqual(session.preview().changes.map(c=>c.field),['price']);
+ base.fields.skuId='';row.baseline=JSON.stringify(base);row.sku=null;model.configs[0].skuId='';
+ await session.diff();assert.ok(session.preview().changes.find(c=>c.field==='skuId').invalid);
+});
+
+test('已勾选整链 SPU 时，任意字段的非法值或占号均保留同链全部修改',async()=>{
+ const {model,session}=fixture([config('a',{spu:'01',skuId:'001'}),config('b',{spu:'01',skuId:'002'}),config('c',{productId:'two',spu:'02',skuId:'003'})]);
+ const [a,b]=model.sheet.rows;session.state.selected=['price','spu'];
+ a.price=1100;a.spu=b.spu='08';
+ for(const bad of [{overviewFeeRate:'错误'},{price:'错误'},{sku:'003'},{sku:33,skuIsText:false}]){
+  const backup={...b};Object.assign(b,bad);await session.diff();
+  assert.equal(session.preview().counts.ready,0);
+  await assert.rejects(session.push(),/请先读取/);
+  assert.equal(model.patches.length,0);Object.assign(b,backup);
+ }
+});
+
+test('SPU 全链一致且成员版本齐备才可选，SKU 检查已保存号与同批互换',async()=>{
+ const {model,session}=fixture([config('a',{spu:'01',skuId:'01'}),config('b',{spu:'01',skuId:'02'}),config('c',{productId:'two',spu:'03',skuId:'03'})]);
+ const [a,b]=model.sheet.rows;
+ a.spu='09';session.state.selected=['spu','skuId'];await session.diff();
+ assert.match(session.preview().changes.find(e=>e.field==='spu').reason,/全部 SPU 必须一致/);
+ a.spu='01';a.sku='02';b.sku='01';await session.diff();
+ assert.ok(session.preview().changes.filter(e=>e.field==='skuId').every(e=>e.reason.includes('暂不支持同批互换')));
+ a.sku='03';await session.diff();assert.match(session.preview().changes.find(e=>e.id==='a'&&e.field==='skuId').reason,/其他配置使用此 SKU/);
+ a.sku='01';b.sku='02';a.spu=b.spu='03';await session.diff();assert.match(session.preview().changes.find(e=>e.field==='spu').reason,/其他链接使用此 SPU/);
+ a.spu=b.spu='09';b.spuIsText=false;await session.diff();assert.equal(session.preview().counts.ready,0);
+ b.spuIsText=true;await session.diff();assert.equal(session.preview().counts.ready,2);
+ model.configs[1].nasVersion=2;await session.push();assert.equal(model.patches.length,0);
+ model.configs[1].nasVersion=1;model.sheet.rows.splice(1,1);await session.diff();assert.match(session.preview().changes.find(e=>e.field==='spu').reason,/缺少/);
+});
+
+test('三字段按单元格单位与精度读取，金额可清空，跨店或重复身份不能继续', () => {
+ const {model:{sheet}}=fixture([config('a')]), row=sheet.rows[0];
+ // v2 没有编号基线，即便可见编号被修改也不能作写回依据。
+ const base=JSON.parse(row.baseline);delete base.fields.spu;delete base.fields.skuId;row.baseline=JSON.stringify(base);sheet.schema='workbench-lite-maintenance-v2';
+ Object.assign(row,{price:'',overviewFeeRate:'4.1234%',installment:'24',name:'编辑简称',spu:'更改',parts:['更改']});
+ assert.deepEqual(liteSheetEdits(sheet,'intel').map(c=>[c.field,c.after,c.invalid]),[
+  ['price',null,''],['overviewFeeRate',4.1234,''],['installment',24,'']]);
+ Object.assign(row,{price:1000000.01,overviewFeeRate:0.04123456,installment:18});
+ assert.ok(liteSheetEdits(sheet,'intel').every(c=>c.invalid));
+ Object.assign(row,{price:1000.001,overviewFeeRate:0.041234,installment:0});
+ assert.ok(liteSheetEdits(sheet,'intel')[0].invalid);
+ assert.deepEqual(liteSheetEdits(sheet,'intel').slice(1).map(c=>c.after),[4.1234]);
+ Object.assign(row,{price:1000000,overviewFeeRate:30,feeIsPercent:false,installment:12});
+ assert.ok(liteSheetEdits(sheet,'intel').every(c=>!c.invalid));
+ assert.throws(()=>liteSheetEdits(sheet,'jonsbo'),/店铺/);
+ assert.throws(()=>liteSheetEdits({...sheet,rows:[row,row]},'intel'),/身份/);
+});
+
+test('预览勾选实时改变逐项核算、混合分期提示与计数，包括全部取消',async()=>{
+ const {model,session}=fixture([config('a'),config('b')]);
+ Object.assign(model.sheet.rows[0],{price:1100,overviewFeeRate:0.05,installment:6});
+ await session.diff();
+ const all=session.preview();
+ assert.equal(all.counts.ready,3);
+ assert.equal(all.changes[0].taxBefore,796);
+ assert.equal(all.changes[0].erpAfter,988);
+ assert.equal(all.changes[1].taxBefore,896);
+ assert.equal(all.changes[1].taxAfter,895);
+ assert.equal(all.changes[2].taxAfter,null);
+ assert.ok(all.changes.every(c=>c.reason.includes('不同分期')));
+ session.state.selected=['overviewFeeRate'];
+ assert.deepEqual(session.preview().counts,{ready:1,conflict:0,invalid:0,unselected:2});
+ assert.equal(session.preview().changes[1].taxAfter,795);
+ session.state.selected=[];
+ assert.equal(session.preview().counts.unselected,3);
+});
+
+test('已有调价先保护；草稿、提醒后文件变化均不能覆盖；明确确认后发布',async()=>{
+ const {model,session}=fixture([config('a')]);
+ model.sheet.rows[0].installment='非法内容';
+ model.drafts=true;
+ await assert.rejects(session.pull(),/先保存/);
+ model.drafts=false;
+ await session.pull();
+ assert.equal(session.state.guard.count,1);
+ assert.equal(model.publications.length,0);
+ model.sheet.fingerprint='changed';
+ await assert.rejects(session.pull(true),/重新核对/);
+ await session.pull(); await session.pull(true);
+ assert.equal(model.publications.length,1);
+ assert.equal(model.sheet.rows[0].installment,0);
+});
+
+test('独立写回白名单，生成的新表保持未选、无效、NAS 版本冲突及原锁',async()=>{
+ const {model,session}=fixture([config('a'),config('b'),config('c'),config('d')]);
+ Object.assign(model.sheet.rows[0],{price:null,overviewFeeRate:0.06,parts:['修改配件'],name:'假简称'});
+ model.sheet.rows[1].price=1010; model.configs[1].nasVersion=2;
+ model.sheet.rows[2].installment='错误';
+ model.sheet.rows[3].price=1230; model.reject.add('d');
+ await session.diff(); session.state.selected=['price','installment'];
+ assert.deepEqual(session.preview().counts,{ready:2,conflict:1,invalid:1,unselected:1});
+ await session.push();
+ assert.deepEqual(model.actions,['status','read','verify','publish','read']);
+ assert.deepEqual(model.patches,[{id:'a',version:'1',fields:{price:null}}]);
+ assert.equal(model.configs[0].name,'合成配置 a');
+ assert.equal(model.sheet.rows.find(r=>r.key==='a').overviewFeeRate,0.06);
+ const a=model.sheet.rows.find(r=>r.key==='a'),b=model.sheet.rows.find(r=>r.key==='b');
+ assert.equal(JSON.parse(a.baseline).fields.overviewFeeRate,4);
+ assert.equal(a.version,'2'); assert.equal(b.version,'1'); assert.equal(b.price,1010);
+ assert.equal(model.sheet.rows.find(r=>r.key==='c').installment,'错误');
+ assert.deepEqual(session.preview().counts,{ready:0,conflict:2,invalid:1,unselected:1});
+ session.state.selected=['overviewFeeRate'];
+ assert.equal(session.preview().counts.ready,1);
+});
+
+test('调价全部结清只核验指纹，按分写回并清空预览；绑定变化后不能提交',async()=>{
+ const {model,session}=fixture([config('a')]);
+ model.sheet.rows[0].price=5299.49;
+ await session.diff();
+ model.sheet.path='OTHER.xlsb';
+ await assert.rejects(session.push(),/绑定路径或表格已变化/);
+ assert.equal(model.patches.length,0);
+ model.sheet.path='TEST.xlsb'; model.actions=[];
+ await session.diff(); await session.push();
+ assert.deepEqual(model.actions,['status','read','verify','publish']);
+ assert.equal(session.state.input,null); assert.match(session.state.message,/已刷新本机表格/);
+ assert.equal(model.configs[0].price,5299.49);
+});
+
+test('本地模式按整套文档检查基线，首次预览后修改配件或文件时均不能写回',async()=>{
+ const {model,session}=fixture([config('a')],'local');
+ model.sheet.rows[0].price=1200;
+ await session.diff();
+ model.configs[0].actualParts[0].name='已修改的实际配件';
+ await session.push();
+ assert.equal(session.preview().counts.conflict,1);
+ assert.equal(model.patches.length,0);
+ model.configs[0].actualParts[0].name='合成 CPU';
+ await session.diff(); model.sheet.fingerprint='another';
+ await assert.rejects(session.push(),/表格已变化/);
+ assert.equal(model.patches.length,0);
+});
+
+test('确认前利润预估发生变化或有草稿时停止，写回后遇到占用明确提示已写项数',async()=>{
+ const {model,session}=fixture([config('a')]);
+ model.sheet.rows[0].price=1100;
+ await session.diff(); model.drafts=true;
+ await assert.rejects(session.push(),/先保存/); model.drafts=false;
+ model.configs[0].actualParts[0].tax=99;
+ await session.push();
+ assert.equal(session.preview().counts.conflict,1);
+ assert.equal(model.patches.length,0);
+ await session.diff(); model.publishError='请先在 Excel 中保存并关闭表格后再同步';
+ await assert.rejects(session.push(),/工作台已写回 1 项.*Excel/);
+ assert.equal(session.state.input,null);
+ assert.equal(model.configs[0].price,1100);
+});
+
+test('若冲突配置已归档，新表保留原表中的未写回行及旧锁',async()=>{
+ const {model,session}=fixture([config('a'),config('b')]);
+ model.sheet.rows.forEach(r=>r.price=1100); model.configs[1].deletedAt='today';
+ await session.diff(); await session.push();
+ assert.equal(model.patches.length,1); assert.equal(model.publications.length,1);
+ assert.equal(model.sheet.rows.length,2);
+ assert.equal(model.sheet.rows.find(r=>r.key==='b').price,1100);
+ assert.equal(session.preview().counts.conflict,1);
+});
+
+test('不同 NAS 部署、本地与 NAS 间不能写回或强制覆盖，即便配置键及版本相同',async()=>{
+ for (const mode of ['nas','local']) {
+  const {model,session}=fixture([config('a')],mode);
+  model.sheet.rows[0].price=1100;
+  await session.diff();
+  await session.pull(); assert.equal(session.state.guard.count,1);
+  model.sheet.deployment=mode==='nas'?'other-nas':'test-deployment';
+  await assert.rejects(session.pull(true),/部署或运行模式/);
+  await assert.rejects(session.diff(),/部署或运行模式/);
+  assert.equal(model.publications.length,0);
+  model.sheet.deployment=mode==='nas'?'test-deployment':'local';
+  await session.diff();
+  // 确认期间工作台切换部署；表格字节和指纹保持不变也必须重新核对部署。
+  model.deployment=mode==='nas'?'other-nas':'other-workspace';
+  await assert.rejects(session.push(),/部署或运行模式/);
+  assert.equal(model.patches.length,0);
+ }
+});

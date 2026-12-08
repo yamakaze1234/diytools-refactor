@@ -25,5 +25,14 @@ test('缓存清理草稿检查不依赖退出脏状态；明确保存或放弃�
  await assert.rejects(bridge.prepare('check'),/未保存/);assert.equal(saves+discards,0);
  await bridge.prepare('save');assert.equal(saves,1);drafts=[{id:'a'}];blocker='存在待确认提交';
  await assert.rejects(bridge.prepare('discard'),/待确认/);assert.equal(discards,0);blocker=null;
- await bridge.prepare('discard');assert.equal(discards,1);assert.equal(clears,0);bridge.reload();assert.equal(clears,1);
+ await bridge.prepare('discard');assert.equal(discards,1);assert.equal(clears,0);await bridge.reload();assert.equal(clears,1);
+});
+test('清理详情缓存等待事务完成，写盘失败时保留当前窗口',async()=>{
+ let complete,reloads=0;
+ const transaction=new Promise(resolve=>{complete=resolve;});
+ const bridge=createCacheCleanupBridge({clearDerived:()=>transaction,reload:()=>reloads++});
+ const loading=bridge.reload();
+ assert.equal(reloads,0);complete();await loading;assert.equal(reloads,1);
+ const failed=createCacheCleanupBridge({clearDerived:async()=>{throw Error('详情缓存清理失败');},reload:()=>reloads++});
+ await assert.rejects(failed.reload(),/清理失败/);assert.equal(reloads,1);
 });

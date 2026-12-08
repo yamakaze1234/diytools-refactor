@@ -106,7 +106,7 @@ export function createNasDraftStorage({indexedDB=globalThis.indexedDB,legacyStor
    else read(store.get(key),old=>{if((old??null)===expected)apply();else done(false);});
   });
  }
- function write(key,value,{expected,notify:callback}={},background=false){
+ function write(key,value,{expected,notify:callback,conflictCode='UNSAVED_DRAFT'}={},background=false){
   const token={};latest.set(key,token);
   if(background){
    remember(key,value);
@@ -121,7 +121,7 @@ export function createNasDraftStorage({indexedDB=globalThis.indexedDB,legacyStor
    const retryingEdit=failed?.background&&failed.value===slot.expected;
    const base=retryingEdit?failed.expected:slot.expected;
    try{
-    if(!await change(key,slot.value,base))throw new NasApiError('UNSAVED_DRAFT',409);
+    if(!await change(key,slot.value,base))throw new NasApiError(conflictCode,409);
     if(latest.get(key)===slot.token)remember(key,slot.value);
    }catch(error){
     // 强写失败不会推进控制器，之前未落盘的乐观编辑仍需使用最初的磁盘基线重试。
@@ -133,6 +133,15 @@ export function createNasDraftStorage({indexedDB=globalThis.indexedDB,legacyStor
   });
   if(background){slot.task=task;slots.set(key,slot);}
   return task;
+ }
+ // 只丢弃本窗未写入的冲突尝试，磁盘上另一窗口的记录始终保留。
+ async function discardFailedWindowEdits(){
+  await settle();
+  for(const [key,failed] of failures){
+   if(failed.error.code!=='DRAFT_OTHER_WINDOW')continue;
+   const actual=await transaction('readonly',(store,read,done)=>read(store.get(key),value=>done(value??null)));
+   remember(key,actual);failures.delete(key);failed.callback?.(key,null);
+  }
  }
  function getFresh(key){
   const token={};latest.set(key,token);
@@ -190,7 +199,7 @@ export function createNasDraftStorage({indexedDB=globalThis.indexedDB,legacyStor
    return removed;
   });
  }
- return {migrateLegacy,loadPrefix,getFresh,listFresh,compareAndSet,settle,flush,
+ return {migrateLegacy,loadPrefix,getFresh,listFresh,compareAndSet,settle,flush,discardFailedWindowEdits,
   getCached:key=>cache.get(key)??null,listCached:prefix=>prefix===loaded?new Map(cache):new Map(),
   hasPendingWrites:()=>writeCount>0,hasFailure:key=>failures.has(key),
   enqueueSet:(key,value,options)=>write(key,value,options,true),enqueueRemove:(key,options)=>write(key,null,options,true),

@@ -325,8 +325,8 @@ fn nas_native_routes_only_allow_configured_https_business_methods() {
 #[cfg(test)]
 #[test]
 fn production_nas_endpoint_and_recovery_keys_do_not_overlap_trial() {
-    let trial=nas_base("https://192.168.50.10:18443/").unwrap();
-    let formal=nas_base("https://192.168.50.10:19443/").unwrap();
+    let trial=nas_base("https://192.168.201.10:18443/").unwrap();
+    let formal=nas_base("https://192.168.201.10:19443/").unwrap();
     let wrong=nas_base("https://example.invalid:19443/").unwrap();
     assert!(!production_nas_endpoint(&trial)&&!production_nas_endpoint(&wrong)&&production_nas_endpoint(&formal));
     assert_eq!(nas_endpoint_id(&trial,None),format!("{:x}",Sha256::digest(trial.as_str().as_bytes())));
@@ -410,10 +410,14 @@ pub async fn nas_upload_request(
 #[tauri::command]
 // 独立 NAS 启动的账号入口只保留原认证动作，不装配或调用本机工作区和旧同步检查点。
 pub async fn nas_identity_request(
+    app: tauri::AppHandle,
     action: String,
     payload_json: String,
     runtime: tauri::State<'_, Arc<CloudRuntime>>,
 ) -> Result<ApiResponse, String> {
+    let _price_window = if matches!(action.as_str(),"login"|"resume"|"logout") {
+        Some(crate::price_window::prepare_close(&app).await?)
+    } else { None };
     let runtime = Arc::clone(runtime.inner());
     tauri::async_runtime::spawn_blocking(move || {
         let authenticate = || -> Result<Value,String> {
@@ -446,22 +450,55 @@ fn response(status: u16, value: Value) -> ApiResponse {
         body: value.to_string(),
     }
 }
-// 核对固定 NAS 上的现有运营身份，ERP 查询前后都检查；只读过程不持有账号锁。
-async fn verify_nas_reader(runtime: Arc<CloudRuntime>, actor: (String,String), shop: String) -> Result<(),String>{
+fn nas_workbench_operator(me: &Value, shop: Option<&str>, configuration_writes: bool) -> bool {
+    me["shops"].as_array().is_some_and(|rows| rows.iter().any(|row| {
+        let Some(id) = row["shop_id"].as_str() else { return false; };
+        if !matches!(id, "intel" | "gigabyte" | "jonsbo") || shop.is_some_and(|expected| id != expected)
+            || row["role"] != "operations" {
+            return false;
+        }
+        let capabilities = match me.get("shop_capabilities") {
+            Some(map) => &map[id],
+            None if id == "intel" => me,
+            None => return false,
+        };
+        capabilities[if configuration_writes { "configuration_writes" } else { "workspace_writes" }] == true
+    }))
+}
+
+// 原生业务命令按当前会话核验身份、目标店铺和所需权限，不信任页面自报角色。
+async fn verify_nas_operator(runtime: Arc<CloudRuntime>, actor: Option<(String,String)>, shop: Option<String>, configuration_writes: bool) -> Result<(),String>{
     tauri::async_runtime::spawn_blocking(move ||{
         let _gate=runtime.identity_gate.read().map_err(|_|"登录状态异常")?;
+        let actor=actor.or_else(||runtime.transport.nas_actor()).ok_or("请先登录工作台运营账号")?;
         let target=runtime.nas.as_ref().filter(|_|runtime.nas_main).ok_or("当前不是 NAS 工作区")?.join("/api/v1/me")
             .map_err(|_|"NAS 地址无效")?;
         let (status,me)=runtime.transport.nas_request(target,reqwest::Method::GET,None,Some(actor.clone()))
             .map_err(|_|"请核对当前 NAS 运营身份")?;
-        let capability=if let Some(map)=me.get("shop_capabilities") { &map[shop.as_str()] } else if shop=="intel" { &me } else { &Value::Null };
-        let role_ok=me["shops"].as_array().is_some_and(|rows|rows.iter().any(|row|row["shop_id"].as_str()==Some(shop.as_str())&&row["role"]=="operations"));
         if status!=200||me["uid"].as_str()!=Some(actor.1.as_str())||me["workspace_id"].as_str()!=Some(actor.0.as_str())||
-            !role_ok||capability["workspace_writes"]!=true {
-            return Err("原账号已变化或没有本店运营权限".into());
+            !nas_workbench_operator(&me,shop.as_deref(),configuration_writes) {
+            return Err("原账号已变化或没有工作台运营权限".into());
         }
         Ok(())
     }).await.map_err(|_|"NAS 身份核验异常")?
+}
+
+async fn verify_nas_reader(runtime: Arc<CloudRuntime>, actor: (String,String), shop: String) -> Result<(),String>{
+    verify_nas_operator(runtime,Some(actor),Some(shop),false).await
+}
+
+pub(crate) async fn require_erp_matching_operator(runtime: Arc<CloudRuntime>) -> Result<(),String>{
+    if runtime.nas_main {
+        verify_nas_operator(runtime,None,None,false).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn require_lite_maintenance_operator(runtime: Arc<CloudRuntime>, shop: &str) -> Result<(),String>{
+    if runtime.nas_main {
+        verify_nas_operator(runtime,None,Some(shop.to_owned()),true).await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1240,6 +1277,28 @@ fn dispatch_bound(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn nas_erp_matching_rejects_viewers_and_respects_shop_scope() {
+        let mut member = json!({
+            "shops": [{"shop_id": "intel", "role": "viewer"}],
+            "shop_capabilities": {"intel": {"workspace_writes": true}}
+        });
+        // 即使误报了写能力，浏览角色也不能进入独立的 ERP 匹配通道。
+        assert!(!nas_workbench_operator(&member, None, false));
+        assert!(!nas_workbench_operator(&member, Some("intel"), true));
+        member["shops"][0]["role"] = json!("operations");
+        assert!(nas_workbench_operator(&member, None, false));
+        assert!(nas_workbench_operator(&member, Some("intel"), false));
+        assert!(!nas_workbench_operator(&member, Some("jonsbo"), false));
+        member["shop_capabilities"]["intel"]["configuration_writes"] = json!(false);
+        assert!(!nas_workbench_operator(&member, Some("intel"), true));
+        member["shop_capabilities"]["intel"]["configuration_writes"] = json!(true);
+        assert!(nas_workbench_operator(&member, Some("intel"), true));
+        member["shop_capabilities"]["intel"]["workspace_writes"] = json!(false);
+        assert!(!nas_workbench_operator(&member, None, false));
+        assert!(nas_workbench_operator(&member, Some("intel"), true));
+    }
     // 未配置时 status 与 resume 都保持本地模式，接入动作在身份核验前被拒绝。
     // 旧版仅在外部文件存在时启用传统云接入。
     #[cfg(not(feature = "formal-nas-client"))]

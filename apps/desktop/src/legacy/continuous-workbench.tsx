@@ -9,6 +9,7 @@ const integers=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:0});
 const precise=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
 const amount=(value:unknown)=>typeof value==='number'&&Number.isFinite(value)?integers.format(value):'—';
 const normalize=(value:string)=>value.normalize('NFKC').replace(/[,，\s]/g,'');
+const specialAddonTitle='独立加购（非维护表同步的数据）：独立保存于当前配置或本链接，不会同步改动输出源维护表及其他链接；绑定配件和价格后，销售端仍可正常勾选加购。';
 type Draft={field:'price'|'rate'|'tax';index?:number;value:number}|null;
 // 数据列：0=实际型号、1=数量；2=中间的配件类型列（只参与框选，不存数据）。
 type Position={row:number;col:0|1|2};
@@ -52,14 +53,19 @@ function CommitInput({value,label,className='',fallback='',numeric=false,onCommi
   ro.observe(el);return()=>ro.disconnect();
  },[fit,displayed]);
  const Field=(fit?'textarea':'input') as 'input';
- return <Field ref={node} className={className} {...(fit?{rows:1}:{})} onInput={fit?e=>{singleLine(e.currentTarget);fitWidth(e.currentTarget);}:undefined} aria-label={label} placeholder={fallback} inputMode={numeric?'decimal':undefined} defaultValue={displayed}
+ return <Field ref={node} className={className} {...(fit?{rows:1}:{})} onInput={fit?e=>{singleLine(e.currentTarget);fitWidth(e.currentTarget);}:undefined} aria-label={label} placeholder={fallback} inputMode={numeric?'decimal':undefined} defaultValue={displayed} data-ov-input-baseline={text}
   onPointerDown={e=>{mouseSelect.current=e.currentTarget!==e.currentTarget.ownerDocument.activeElement;}}
   onMouseUp={e=>{if(mouseSelect.current){e.preventDefault();e.currentTarget.select();mouseSelect.current=false;}}}
   onFocus={e=>{cancelled.current=false;before.current=text;e.currentTarget.value=text;e.currentTarget.select();}}
   onChange={e=>{const changed=normalize(e.currentTarget.value);onDraft?.(/^\d+(?:\.\d*)?$|^\.\d+$/.test(changed)&&Number.isFinite(Number(changed))?Number(changed):null);}}
   onKeyDown={e=>{if(e.nativeEvent.isComposing||!['Enter','Escape'].includes(e.key))return;e.preventDefault();cancelled.current=e.key==='Escape';advance.current=e.key==='Enter'?(e.shiftKey?-1:1):0;e.currentTarget.blur();}}
   onBlur={async e=>{const input=e.currentTarget,next=(fit?input.value.replace(/\s*[\r\n]+\s*/g,' '):input.value).trim(),direction=advance.current;advance.current=0;onDraft?.(null);
-   const result=!cancelled.current&&next!==before.current?await onCommit(numeric?normalize(next):next):true;
+   let result:unknown=true;
+   if(!cancelled.current&&next!==before.current){
+    input.setAttribute('data-ov-commit-pending','');
+    try{result=await onCommit(numeric?normalize(next):next);}
+    finally{input.removeAttribute('data-ov-commit-pending');}
+   }
    input.value=latestDisplay.current;if(fit)fitWidth(input);
    // 等异步写入和 React 局部绘制完成后，再进入同列下一条普通配件。
    if(result!==false&&direction&&onAdvance)requestAnimationFrame(()=>onAdvance(direction));
@@ -147,7 +153,7 @@ function EditableText({value,label,placeholder,onCommit,segments}:{value:string;
   }));
  },[value,segments]);
  useLayoutEffect(()=>{if(node.current&&node.current!==node.current.ownerDocument.activeElement)updateText(node.current);},[updateText]);
- return <div ref={node} role="textbox" tabIndex={0} aria-label={label} data-placeholder={placeholder} className="ov-editable" contentEditable="plaintext-only"
+ return <div ref={node} role="textbox" tabIndex={0} aria-label={label} data-placeholder={placeholder} className="ov-editable" contentEditable="plaintext-only" data-ov-text-baseline={value.replace(/\s+/g,' ').trim()}
   onPointerDown={event=>{firstClick.current=event.currentTarget!==event.currentTarget.ownerDocument.activeElement;}}
   onMouseUp={event=>{if(firstClick.current){event.preventDefault();select(event.currentTarget);firstClick.current=false;}}}
   onFocus={event=>{original.current=value;cancel.current=false;if(segments)event.currentTarget.textContent=value;select(event.currentTarget);}}
@@ -171,6 +177,11 @@ function DisplayPart({row,c,model,addons}:{row:Row;c:Row;model:Row;addons:boolea
  const auto=hasAddon&&part.overviewAddonHidden!==true?row.addonAuto:null;
  const collapsed=auto?.mode==='collapsed',forced=auto?.mode==='forced';
  const addonVisible=addons&&!collapsed&&(hasAddon?part.overviewAddonHidden!==true:showEmpty);
+ const status=addonVisible?row.addonStatus:null;
+ const unbound=status?.kind==='unbound',special=status?.kind==='special',loss=status?.lossOver50;
+ const stateClass=loss?' ov-addon-loss':special?' ov-addon-special':unbound?' ov-addon-unbound':'';
+ const editSpecial=()=>model.editSpecialAddon(c.id,slot);
+ const shift=addonVisible?model.inlinePriceShift?.(c.id,slot):null;
  const shortReason=auto?.memory&&!auto.memoryConfirmed?'2条内存重复升级':'主板机箱不兼容';
  const reasons=[
   auto?.memory&&!auto.memoryConfirmed&&'本配置已有 2 条内存，双条升级文案已自动隐藏。',
@@ -185,17 +196,40 @@ function DisplayPart({row,c,model,addons}:{row:Row;c:Row;model:Row;addons:boolea
  </div>
  {addons&&<div className={'ov-addon-line'+(auto?' ov-addon-auto-line':'')}>
   {collapsed&&<div className="ov-addon-collapsed" title={autoTitle}>⚠ {shortReason}·自动隐藏 · {part.upgrade}</div>}
-  {addonVisible&&<div className={'ov-addon ov-addon-bracket'+(forced?' ov-addon-forced':'')} ref={editor} title={autoTitle}>{!bracketed&&<span className="ov-bracket">【</span>}<EditableText value={hasAddon?part.upgrade:''} label={slot+'加购'} placeholder="填写加购描述" segments={auto?.segments}
-    onCommit={value=>{setShowEmpty(false);model.partField(c.id,slot,false,'upgrade',value);}}/>{!bracketed&&<span className="ov-bracket">】</span>}</div>}
+  {addonVisible&&<div className={'ov-addon ov-addon-bracket'+(forced?' ov-addon-forced':'')+stateClass} ref={editor} title={status?.title||autoTitle}>
+    {loss||unbound?<button type="button" className="ov-addon-tag" onClick={editSpecial}
+      title={status.title}>{loss?`⚠ 独立亏¥${Number((status.lossCents/100).toFixed(2))}`:'⚠ 仅文案'}</button>:
+      special&&<span className="ov-addon-tag" title={status.title}>独立</span>}
+    {!bracketed&&<span className="ov-bracket">【</span>}<EditableText value={hasAddon?part.upgrade:''} label={slot+'加购'} placeholder="填写加购描述" segments={auto?.segments}
+      onCommit={value=>{setShowEmpty(false);model.partField(c.id,slot,false,'upgrade',value);}}/>{!bracketed&&<span className="ov-bracket">】</span>}
+  </div>}
   <span className="ov-addon-apply">
    {sourceAction}
+   {(part?.sourceId||part?.goodsId||part?.name)&&<button type="button" className={unbound?'ov-addon-fix-btn':'ov-addon-special-btn'} title={specialAddonTitle} onClick={editSpecial}>
+    {unbound?'补绑独立':hasAddon?'独立加购':'＋独立加购'}</button>}
    {addonVisible&&hasAddon&&<><button onClick={()=>model.upgradeScope(c.id,slot,'link')}>本链接</button><button className="ov-addon-apply-all" onClick={()=>model.upgradeScope(c.id,slot,'all')}>全局</button></>}
    {auto&&<button type="button" className={forced?'ov-addon-auto-revert':'ov-addon-auto-btn'} onClick={()=>model.toggleAutoHiddenAddon(c.id,slot,!forced)}>
     {forced?'恢复自动隐藏':collapsed?'打开隐藏':'显示全部'}</button>}
+   {!collapsed&&<button type="button" className="ov-addon-hide-btn" onClick={()=>{if(!hasAddon)setShowEmpty(v=>!v);else model.partField(c.id,slot,false,'overviewAddonHidden',addonVisible);}}>
+     {hasAddon?(addonVisible?'隐藏加购':'显示加购'):(showEmpty?'收起输入框':'添加加购')}</button>}
   </span>
-  {!collapsed&&<button onClick={()=>{if(!hasAddon)setShowEmpty(v=>!v);else model.partField(c.id,slot,false,'overviewAddonHidden',addonVisible);}}>
-    {hasAddon?(addonVisible?'隐藏加购':'显示加购'):(showEmpty?'收起输入框':'添加加购')}</button>}
+ </div>}
+ {special&&<div className="ov-addon-special-meta" data-loss={loss||undefined}>{status.summary}</div>}
+ {/* 提示只随本次内联提交显示，三种动作都使用当前配置行的草稿。 */}
+ {shift&&<div className="ov-addon-inline-shift" role="status"><span>{shift.name} · ¥{shift.previous/100} → ¥{shift.priceCents/100}</span>
+  <div>{([['single','转本套独立'],['link','转独立并同步本链接'],['dismiss','保持仅文案']] as const).map(([action,label])=>
+   <button key={action} type="button" onClick={()=>model.applyInlinePriceShift(c.id,slot,action)}>{label}</button>)}</div>
  </div>}</>;
+}
+
+function AddonAuditBar({c,model}:{c:Row;model:Row}){
+ const alerts=c.addonAlerts;
+ if(!alerts?.firstSlot)return null;
+ const {lossSlots,firstSlot,details}=alerts,hasLoss=lossSlots.length>0;
+ return <div className="ov-addon-audit-bar" data-loss={hasLoss||undefined} role="status">
+  <span><strong>⚠ 本配置加购提醒：</strong>{details}</span>
+  <button type="button" onClick={()=>model.editSpecialAddon(c.id,firstSlot)}>{hasLoss?`调整「${firstSlot}」独立价`:`补绑「${firstSlot}」`}</button>
+ </div>;
 }
 
 function HeadLine({c,model,draft,onDraft,actual,addons,view,mobile=false}:{c:Row;model:Row;draft:Draft;onDraft:(draft:Draft)=>void;actual:boolean;addons?:boolean;view?:ViewToggles;mobile?:boolean}){
@@ -390,6 +424,7 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections,vi
   {c.taxOverrides?.length>0&&<div className="ov-tax-reminder"><strong>本套单独核算价：{c.taxOverrides.length} 项</strong>
    <span>{c.taxOverrides.map((line:any)=>`${line.slot} ${line.value} / 共用 ${line.base??'待补基准'}`).join('；')}</span>
    <button type="button" onClick={()=>model.restoreTaxes(c.id)}>恢复本套共用价</button></div>}
+  <AddonAuditBar c={c} model={model}/>
   <HeadLine c={c} model={model} draft={draft} onDraft={setDraft} actual={actual} addons={addons} view={view} mobile/>
   {benefits.length>0&&<section className="addon-pack-overview"><strong>福利点</strong>
    {benefits.map((text:string,i:number)=><p key={i}>{text}</p>)}
@@ -497,11 +532,43 @@ function ConfigNotices({c}:{c:Row}){
  return <>{notes.map((note,index)=><span key={index} className={'ov-notice ov-notice-'+note.tone} title={note.text}>{note.tone==='error'?'✕ ':note.tone==='warn'?'⚠ ':''}{note.text}</span>)}</>;
 }
 
+/** 浏览版与运营版使用相同的配件、价格和利润投影，浏览版不挂载编辑器。 */
+function ViewerConfiguration({config}:{config:Row}){
+ const name=config.shortName||config.name;
+ const parts=[['展示配件',config.parts,true],['实际配件',config.actualParts,false]] as const;
+ // 复用总表计算的独立、未绑定及亏损标记，浏览版只渲染状态文本。
+ const statuses=new Map((config.rows as Row[]).map(row=>[row.part?.slot,row.addonStatus]));
+ return <section className="ov-config" data-continuous-config={config.id} aria-label={name}>
+  <h2>{name}</h2>
+  <p>到手价 {amount(config.price)} · ERP 成本 {amount(config.totals.erp)} · 含税成本 {amount(config.totals.tax)} · 核算利润 {amount(config.totals.taxProfit)}</p>
+  <p>SPU {config.spu||'—'} · SKU {config.skuId||'—'}</p>
+  {parts.map(([label,items,display])=><table key={label} className="ov-table">
+   <caption>{label}</caption>
+   <thead><tr><th scope="col">槽位</th><th scope="col">型号</th><th scope="col">数量</th><th scope="col">加购</th></tr></thead>
+   <tbody>{(items as Row[]).map((part,index)=>{
+    const status=display?statuses.get(part.slot):null;
+    const badge=status?.lossOver50?`⚠ 独立亏¥${Number((status.lossCents/100).toFixed(2))}`:
+     status?.kind==='special'?'独立':status?.kind==='unbound'?'⚠ 仅文案':null;
+    return <tr key={part.lineId||index}>
+     <th scope="row">{part.slot}</th><td>{part.displayName||part.name||'—'}</td><td>{part.qty??'—'}</td>
+     <td>{badge&&<span className="ov-addon-tag" title={status?.title}>{badge}</span>}{part.upgrade||'—'}</td>
+    </tr>;
+   })}</tbody>
+  </table>)}
+  {config.addons?.length>0&&<details><summary>加购与选配</summary><ul>
+   {(config.addons as Row[]).map((addon,index)=><li key={addon.id||index}>
+    {addon.name||addon.text||addon.title||addon.slot||'加购项'}
+   </li>)}
+  </ul></details>}
+  <ConfigNotices c={config}/>
+ </section>;
+}
+
 /** 价格展开区挂载的就是总表卡片，选择记录随该 React root 一起释放。 */
 export function ConfigurationCard({model}:{model:Row}){
  const selections=useRef(new Map<string,RowSelection>());
  const c=model.configs.find((c:Row)=>c.id===model.cardId);
- return <div className="reui-continuous">{c&&!c.loading&&<ConfigTable c={c} model={model} actual addons selections={selections.current}/>}</div>;
+ return <div className="reui-continuous">{c&&!c.loading&&(model.viewer?<ViewerConfiguration config={c}/>:<ConfigTable c={c} model={model} actual addons selections={selections.current}/>)}</div>;
 }
 
 export function ContinuousWorkbench({model}:{model:Row}){
@@ -534,11 +601,12 @@ export function ContinuousWorkbench({model}:{model:Row}){
   const target=[...node.querySelectorAll<HTMLElement>('[data-continuous-config]')].find(item=>item.dataset.continuousConfig===locateId);
   if(target){node.scrollTo({top:node.scrollTop+target.getBoundingClientRect().top-node.getBoundingClientRect().top-2,left:0});setLocateId(null);}
  },[locateId,list,virtual,virtualizer]);
- const renderConfig=(c:Row):ReactNode=>c.loading?<p role="status">正在加载 {c.name}</p>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current} view={view}/>;
+ const renderConfig=(c:Row):ReactNode=>c.loading?<p role="status">正在加载 {c.name}</p>:
+  model.viewer?<ViewerConfiguration config={c}/>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current} view={view}/>;
  const toolbarContent=<>
   <div className="ov-toolbar">
    <div className="ov-search"><input type="search" aria-label="筛选当前链接配置" placeholder="搜索当前链接配置 / 配件名称" value={query} onChange={e=>setQuery(e.currentTarget.value)}/></div>
-   <div className="ov-history" role="group" aria-label="配置总表编辑记录">
+   {!model.viewer&&<><div className="ov-history" role="group" aria-label="配置总表编辑记录">
     <button type="button" title="撤销（Ctrl / ⌘ + Z）" aria-keyshortcuts="Control+Z Meta+Z" disabled={!model.canUndo} onClick={model.undo}>撤销</button>
     <button type="button" aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z" disabled={!model.canRedo} onClick={model.redo}>重做</button>
    </div>
@@ -549,7 +617,7 @@ export function ContinuousWorkbench({model}:{model:Row}){
     <b>选区</b>按住 Shift 点格子，或按住鼠标拖动<br/>
     <b>复制粘贴</b>Ctrl+C（Mac 为 ⌘+C）复制选区；两列数据（型号＋数量）点数量格、配件格或实际配件格都能贴<br/>
     <b>撤销</b>Ctrl+Z 撤销，Ctrl+Shift+Z 重做（Mac 用 ⌘）；Esc 取消复制框
-   </span></span>
+   </span></span></>}
   </div>
  </>;
  return <div className="reui-continuous" onKeyDown={event=>{
