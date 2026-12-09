@@ -1,6 +1,6 @@
 {
   "name": "diytools-refactor",
-  "version": "0.2.68",
+  "version": "0.2.69",
   "private": true,
   "packageManager": "pnpm@11.22.0",
   "scripts": {

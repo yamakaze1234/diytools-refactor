@@ -881,11 +881,11 @@ async function sendBatchPending(){
  return batchPromise;
 }
 // 把预览确认的批量更换转换成事务请求，保持展示配件和实际 BOM 一致。
-async function applyBatchChanges(plan,message,agentOptions=null,{partHistory=null,stockShopId=null}={}){
+async function applyBatchChanges(plan,message,agentOptions=null,{partHistory=null,stockShopId=null,dependencySnapshot=null}={}){
  if(nasMain){
   validateBatchSources(plan,currentCatalog());
   validateReplacement(plan,available());
-  const outcome=await commitNasConfigs(plan.changes.map(({id,after})=>({id,action:'replace',document:after})),{title:message,partHistory});
+  const outcome=await commitNasConfigs(plan.changes.map(({id,after})=>({id,action:'replace',document:after})),{title:message,partHistory,dependencySnapshot});
   if(!outcome)throw Error('已取消批量提交。');
   return partHistory?outcome:nasApplied(outcome).map(row=>row.configuration_id);
  }
@@ -2289,8 +2289,16 @@ async function openStockCheckFull(product=null,shopId=activeShopId){
  if(inventoryView)return;
  const root=$('#inventory-check-page'),shop=shopById(shopId);
  const catalog=()=>sourcesFor(state,shop.id);
+ const refreshNasStockInputs=async()=>{
+  const workspace=nasWorkspace;
+  const [metadata,sources]=await Promise.all([workspace.refreshDependencies(),loadNasCatalog('sources')]);
+  if(nasWorkspace!==workspace||activeShopId!==shop.id)throw Error('已切换店铺，请重新检查库存。');
+  state.costSource=metadata.costSource;
+  return {sources:Object.fromEntries(sources.map(row=>[row.id,row.version])),costs:metadata.costVersions??{}};
+ };
  const load=async productId=>{
   if(!nasMain)return;
+  await refreshNasStockInputs();
   // 单链接检查只补齐该链接。价格页返回后还要刷新全店角标，保留全店详情。
   const scope=shopRateRows(shop.id).filter(c=>fromPrice||!productId||c.productId===productId);
   await loadPriceDetails(scope.map(c=>c.id));
@@ -2322,9 +2330,12 @@ async function openStockCheckFull(product=null,shopId=activeShopId){
    await activate(id);if(current()?.id===id){switchTab('parts');continuousWorkbench?.locate(id);}
   },
   apply:async plan=>{
-   await save();validateStockReplacement(plan,state.configs,state.costSource,catalog());
+   await save();
+   // ERP 成本和来源有自己的版本。校验预览与组装提交共用这次服务端读取，绕开旧的详情缓存。
+   const dependencySnapshot=nasMain?await refreshNasStockInputs():null;
+   validateStockReplacement(plan,state.configs,state.costSource,catalog());
    try{
-    await applyBatchChanges(plan,`库存检查批量替换展示与实际配件：${plan.changes.length} 套配置`,null,{stockShopId:shopId});
+    await applyBatchChanges(plan,`库存检查批量替换展示与实际配件：${plan.changes.length} 套配置`,null,{stockShopId:shopId,dependencySnapshot});
    }catch(error){
     // 仅重试本次原事务，避免网络回执丢失后生成新的批号。
     if(!nasMain&&batchPending){
@@ -2334,6 +2345,15 @@ async function openStockCheckFull(product=null,shopId=activeShopId){
       await sendBatchPending();
      };
     }else if(error.nasPlanId){
+     if(error.code==='DEPENDENCY_CONFLICT'&&error.status===409){
+      const queue=nasWorkspace.queue(),pending=await queue.read();
+      // 只有确认整次操作未写入时才释放队列；部分已保存或回执未知时保留原计划。
+      if(pending?.id===error.nasPlanId&&pending.batches.every(b=>b.status==='ready'||b.status==='rejected')){
+       await queue.clear(pending.id);
+       await refreshNasPlanButton();
+       throw Error('配件来源或成本在提交时已更新，请重新检查库存');
+      }
+     }
      error.retryStockSave=async()=>{
       const pending=await nasWorkspace.queue().read();
       if(pending?.id!==error.nasPlanId)throw Error('原批次状态已变化，请重新检查库存');
@@ -3531,9 +3551,9 @@ async function openNasPlanStatus(){
   }catch(error){toast(nasErrorText(error));}};
  }catch(error){toast(nasErrorText(error));}
 }
-async function commitNasConfigs(rows,{sourceSync=false,...options}={}){
+async function commitNasConfigs(rows,{sourceSync=false,dependencySnapshot=null,...options}={}){
  if(!rows.length)return null;
- const changes=await nasWorkspace.configurationChanges(rows,{sourceSync});
+ const changes=await nasWorkspace.configurationChanges(rows,{sourceSync,dependencySnapshot});
  if(sourceSync)for(const {id} of rows)if(nasStageFailures.has(id))throw nasStageFailures.get(id);
  return startNasPlan('configurations',changes,options);
 }

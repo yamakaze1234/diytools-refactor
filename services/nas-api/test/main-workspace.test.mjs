@@ -276,6 +276,16 @@ function dependencyFixture(){
   if(route.endsWith('/configurations/c')&&options.method==='GET')return ok({version,document,dependencies:dependencies()});
   if(route.includes('/sources/'))return ok({version:dependency,document:{sourceId:'s',addonText:'升级',addonGoodsId:'2'}});
   if(route.includes('/costs/'))return ok({version:dependency,document:{}});
+  if(route.endsWith('/workspace/configurations')&&options.method==='POST'){
+   const body=JSON.parse(options.body);writes.push(body);
+   const [change]=body.changes;
+   if(change.expected_version!==version)return reply(409,{ok:false,error:'VERSION_CONFLICT'});
+   if(['s','replacement'].some(id=>change.dependencies.sources[id]!==dependency)||
+      ['1','3'].some(id=>change.dependencies.costs[id]!==dependency))return reply(409,{ok:false,error:'DEPENDENCY_CONFLICT'});
+   document=change.document;version=String(Number(version)+1);
+   return ok({shop_id:'intel',kind:'configurations',operation_id:body.operation_id,
+    changes:[{configuration_id:'c',version,archived:false}]});
+  }
   if(route.endsWith('/configurations/c')&&options.method==='PUT'){
    const body=JSON.parse(options.body);writes.push(body);
    if(body.expected_version!==version)return reply(409,{ok:false,error:'VERSION_CONFLICT',details:{current_version:version}});
@@ -285,7 +295,10 @@ function dependencyFixture(){
   }
   throw Error(route);
  };
- return {main:()=>createNasMainWorkspace({nativeRequest,storage}),values,writes,advance:()=>{dependency='2';},document:()=>document};
+ const plans=new Map();
+ return {main:()=>createNasMainWorkspace({nativeRequest,storage,planStorage:{get:async key=>structuredClone(plans.get(key)??null),
+  put:async(key,value)=>plans.set(key,structuredClone(value))}}),values,writes,
+  advance:()=>{dependency=String(Number(dependency)+1);},document:()=>document};
 }
 
 test('工作区单套与旧持久草稿保存自动接续依赖；目录刷新不覆盖草稿',async()=>{
@@ -306,4 +319,40 @@ test('批量配置计划补齐来源跟随加购成本，既有队列仍只准�
  view.addons=[{sourceId:'s',text:'旧方案',items:[],followPolicy:'follow',followAll:true}];
  const [change]=await main.configurationChanges([{id:'c',action:'replace',document:view}]);
  assert.equal(change.dependencies.costs['2'],'1');assert.equal(change.expected_version,'1');assert.equal(t.writes.length,0);
+});
+
+test('库存批量替换使用当次核对的依赖版本，提交时再变化仍整批回滚',async()=>{
+ const t=dependencyFixture(),main=t.main(),view=await attach(main);
+ const replacement={lineId:'replacement-line',slot:'内存',sourceId:'replacement',goodsId:'3'};
+ const rows=[{id:'c',action:'replace',document:{...view,parts:[...view.parts,replacement],actualParts:[replacement]}}];
+ const queue=main.queue();
+ async function enqueue(options){
+  const changes=await main.configurationChanges(rows,options);
+  const id=crypto.randomUUID();
+  await queue.add({id,kind:'configurations',total:1,batches:[{status:'ready',body:{operation_id:crypto.randomUUID(),changes}}]});
+  return id;
+ }
+ t.advance();
+ const old=await enqueue();
+ await assert.rejects(queue.submit(),{code:'DEPENDENCY_CONFLICT'});
+ assert.equal(t.writes[0].changes[0].dependencies.costs['1'],'1');
+ assert.deepEqual(t.document().actualParts,[]);
+ await queue.clear(old);
+
+ const dependencySnapshot={sources:{s:'2',replacement:'2'},costs:{'1':'2','3':'2'}};
+ const first=await enqueue({dependencySnapshot});
+ t.advance();
+ await assert.rejects(queue.submit(),{code:'DEPENDENCY_CONFLICT'});
+ assert.equal((await queue.read()).batches[0].status,'rejected');
+ const attempted=t.writes[1].changes[0];
+ assert.equal(attempted.dependencies.sources.replacement,'2');
+ assert.equal(attempted.dependencies.costs['3'],'2');
+ assert.deepEqual(t.document().actualParts,[]);
+ await queue.clear(first);
+
+ await enqueue({dependencySnapshot:{sources:{s:'3',replacement:'3'},costs:{'1':'3','3':'3'}}});
+ assert.equal((await queue.submit()).batches[0].status,'done');
+ assert.equal(t.writes[2].changes[0].expected_version,'1');
+ assert.equal(t.document().parts.at(-1).goodsId,'3');
+ assert.equal(t.document().actualParts[0].goodsId,'3');
 });

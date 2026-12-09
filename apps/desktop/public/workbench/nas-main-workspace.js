@@ -579,9 +579,11 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   for(const [id,ctrl] of controllers)if(!drafts.has(id)&&!stageFailures?.has(id)&&ctrl.acceptObservedDependencies(versions))accepted.add(id);
   return accepted;
  }
- async function configurationChanges(rows,{sourceSync=false}={}){
+ async function configurationChanges(rows,{sourceSync=false,dependencySnapshot=null}={}){
   const existing=rows.filter(row=>(numberedBaseAction(row.action)??row.action)!=='create').map(row=>row.id);
   await Promise.all(existing.map(id=>lookup.assertEditable(id)));
+  if(dependencySnapshot)for(const kind of ['sources','costs'])
+   guard('INVALID_API_RESPONSE',obj(dependencySnapshot[kind])&&Object.values(dependencySnapshot[kind]).every(versionNumber));
   const memo=new Map();
   const resolved=[];
   for(const row of rows){
@@ -612,7 +614,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    // 仅接受本次已确认维护回执中关联来源/成本的新版本；其余依赖保持录入时版本。
    const known=row.dependencyOverrides?Object.fromEntries(['sources','costs'].map(kind=>
     [kind,{...prior[kind],...Object.fromEntries(Object.entries(row.dependencyOverrides[kind]).filter(([id])=>Object.hasOwn(prior[kind],id)))}])):prior;
-   const dependencies=await nasDependencies(owned,document,known,memo);
+   const dependencies=await nasDependencies(owned,document,known,memo,null,dependencySnapshot);
    resolved.push({id,action:requested,document,dependencies,...(action==='create'?{}:{expected_version:record.version})});
   }
   if(sourceSync){
@@ -624,6 +626,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
      throw new NasApiError('UNSAVED_DRAFT',409,{configuration_id:id});
    }
   }
+  if(dependencySnapshot)await checkLinkDrafts(existing);
   await Promise.all(existing.map(id=>lookup.assertEditable(id)));
   return resolved;
  }

@@ -35,8 +35,8 @@ const dependencyParts=document=>{
  return parts;
 };
 /** 已见依赖版本保留；只读取新引用，避免准备批处理时把已过时的版本换成新版本。 */
-export async function nasDependencies(client,document,prior={sources:{},costs:{}},memo=new Map(),alignDraftCosts=null){
- const result=clone(prior),parts=dependencyParts(document);
+export async function nasDependencies(client,document,prior={sources:{},costs:{}},memo=new Map(),alignDraftCosts=null,snapshot=null){
+ const result=snapshot?{sources:{},costs:{}}:clone(prior),parts=dependencyParts(document);
  // 跟随组的商品由来源实时展开，必须与服务端核算使用相同规则；404 来源交由保存接口判断是否有效。
  const resource=(type,id)=>{
   const key=JSON.stringify([type,id]);
@@ -55,10 +55,11 @@ export async function nasDependencies(client,document,prior={sources:{},costs:{}
  for(const [type,field] of [['sources','sourceId'],['costs','goodsId']]){
   const known=result[type];
   for(const id of new Set(parts.map(x=>x[field]).filter(Boolean)))if(!Object.hasOwn(known,id)){
-   const value=await resource(type,id);
+   // 库存批次只提交本次核对的版本。目录里尚无成本时留空，由服务端拦截随后新增的成本。
+   const version=snapshot?(Object.hasOwn(snapshot[type],id)?snapshot[type][id]:null):(await resource(type,id))?.version;
    // 原配件的归档来源可由详情提供权威版本；新选的无效来源仍交给服务端明确拒绝。
-   if(!value&&type==='sources')throw new NasApiError('INVALID_DEPENDENCY',400,{field:'sources.sourceId'});
-   if(value)Object.defineProperty(known,id,{value:value.version,writable:true,enumerable:true,configurable:true});
+   if(!version&&type==='sources')throw new NasApiError('INVALID_DEPENDENCY',400,{field:'sources.sourceId'});
+   if(version)Object.defineProperty(known,id,{value:version,writable:true,enumerable:true,configurable:true});
   }
  }
  // 新提交及明确冲突后重建的提交，共用同一批依赖版本与成本读取结果。
