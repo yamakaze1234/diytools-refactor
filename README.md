@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.67">
+  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.68">
   <img src="docs/assets/badges/platform.svg" height="26" alt="Windows x64">
   <img src="docs/assets/badges/backend.svg" height="26" alt="NAS · PostgreSQL">
   <img src="docs/assets/badges/updater.svg" height="26" alt="Ed25519 签名更新">
@@ -20,16 +20,16 @@
   <a href="#文档中心">文档中心</a>
 </p>
 
-0.2.67 在配置总表加入独立加购与亏损预警。价格与利润页优先加载首屏，支持在独立窗口编辑和定位配置，并可与轻量维护表双向同步到手价、运营费率、分期和文本 SPU/SKU。
+0.2.68 可从工作台顶部或价格与利润页打开轻量维护表同步，并同步显示本店绑定和待核对状态。三店导出表支持现有 ERP 匹配脚本，自动写入店铺和固定随单附加件，无卡配置和特殊配件的出货字段留空。
 
 ## 立即下载
 
 | 发行入口 | 适用场景 | 通道与校验 |
 | --- | --- | --- |
-| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.67/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.67.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
-| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.67/DIY-0.2.67.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
+| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.68/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.68.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
+| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.68/DIY-0.2.68.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
 | [网页轻量版说明](apps/web-lite/README.md) | Windows / macOS 浏览器使用配置总表、价格利润、输出源和主机模板 | 向管理员获取访问地址 |
-| [0.2.67 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.67) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.67) | 查看本版更新内容和附件 | 两站使用同一发行版本 |
+| [0.2.68 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.68) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.68) | 查看本版更新内容和附件 | 两站使用同一发行版本 |
 
 <details>
 <summary>首次连接 4 步</summary>

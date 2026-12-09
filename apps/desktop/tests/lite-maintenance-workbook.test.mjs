@@ -15,6 +15,11 @@ import {shopById} from '../public/workbench/shops.js';
 import {slots} from '../public/workbench/core.js';
 
 const shops=['intel','gigabyte','jonsbo'];
+const robotSettings={
+ intel:{shopId:'76',extras:['29369','131060','7031','56020','50681']},
+ gigabyte:{shopId:'32',extras:['29369','131060','7031','56020','186552','46383']},
+ jonsbo:{shopId:'33',extras:['29369','131060','7031']},
+};
 const root=fileURLToPath(new URL('../../../',import.meta.url));
 const python=process.env.DIY_LITE_PYTHON||path.join(root,'services/erp-worker/.venv/Scripts/python.exe');
 const elephant=process.env.DIY_LITE_ELEPHANT||path.join(homedir(),'Desktop/data/代码/大象计算器.py');
@@ -32,10 +37,12 @@ function fixture(shopId){
  const sources=costs.map(c=>({...c,sourceId:'src-'+c.goodsId}));
  const cpu={...sources[0],slot:'CPU',qty:1};
  const special={slot:'显卡',name:'不含显卡',goodsId:'',specialComponent:true,qty:1,tax:999,erp:999};
+ const bundledCooler={...special,slot:'散热',name:'预装水冷说明'};
+ const legacyGpu={slot:'显卡',name:'全新Intel ARC Xe核显 支持8K 60HZ视频输出',goodsId:'0',qty:1,tax:0,erp:0};
  const display={slot:'显卡',goodsId:'999999',name:'展示图专用配件',qty:1,tax:99999,erp:99999};
  const raw=[
-  [[cpu,special],799.99,4,0,1],
-  [[{...cpu,taxOverride:{goodsId:cpu.goodsId,base:600,value:490.03},qty:2},special],899.99,4.1234,0,1],
+  [[cpu,special,bundledCooler],799.99,4,0,1],
+  [[{...cpu,taxOverride:{goodsId:cpu.goodsId,base:600,value:490.03},qty:2},legacyGpu],899.99,4.1234,0,1],
   [[{...sources[1],slot:'内存',qty:'2'},{...sources[1],slot:'内存',qty:3},{...sources[2],slot:'内存',qty:1}],1155.55,0,6,2],
   [[{...sources[1],slot:'硬盘',taxOverride:{goodsId:'201',value:5.79,base:35.15},qty:2}],450.99,4.01,12,3],
   [[{...cpu,tax:'123.455',goodsId:'',erp:null}],450.95,30,24,4],
@@ -86,15 +93,36 @@ test('三店轻量表只使用实际 BOM，保留空 BOM、文本货号、排序
   assert.match(files['xl/worksheets/sheet5.xml'],/工作台 data\/lite-maintenance-backups\//);
   assert.doesNotMatch(files['xl/worksheets/sheet5.xml'],/本表同目录|_backup/);
   assert.match(files['xl/workbook.xml'],/name="成本明细"[^>]+state="hidden"/);
+  assert.match(files['xl/workbook.xml'],/name="禁止编辑"[^>]+state="hidden"/);
   assert.ok(ws.includes('topLeftCell="G3"')&&ws.includes('hidden="1" outlineLevel="1"'));
   assert.ok(ws.includes('3797123456789012001')&&ws.includes('实际 Intel CPU'));
   assert.doesNotMatch(Object.values(files).join(''),/999999<|展示图专用配件|>archived<|XLOOKUP\(|LET\(/);
+  assert.doesNotMatch(ws,/不含显卡|预装水冷说明|ARC Xe核显/);
+  assert.match(files['xl/worksheets/sheet4.xml'],/预装水冷说明/);
   assert.equal(ws.includes('>配件6_id<'),shopId==='jonsbo');
   const legacy={...data.configs[0],id:'legacy',parts:[{slot:'CPU',name:'历史配置实际配件',qty:1,tax:0,erp:0}]};
   delete legacy.actualParts;
   const legacyXml=xmlEntries(await buildLiteWorkbook({...data,configs:[legacy]}))['xl/worksheets/sheet1.xml'];
   assert.match(legacyXml,/历史配置实际配件/);
  }
+});
+
+test('机器人单元格由店铺设置生成，长 ERP 货号按文本保存，清空附加件不回退默认值',async()=>{
+ const data=fixture('intel');
+ const supplied=[{goodsId:'1012345678901234567',qty:2,name:'合成附加件'}];
+ const render=async extras=>xmlEntries(await buildLiteWorkbook({
+  ...data,settings:{...data.settings,erpShopId:'76',erpDefaultExtras:extras}
+ }))['xl/worksheets/sheet7.xml'];
+ const configured=await render(supplied);
+ assert.match(configured,/<c r="G2"[^>]*>.*?>76<\/t>/);
+ assert.match(configured,/<c r="A4"[^>]*\/>/);
+ assert.match(configured,/<c r="I6"[^>]*>.*?\{&quot;goods_id&quot;:&quot;1012345678901234567&quot;,&quot;n&quot;:2\}/);
+ assert.doesNotMatch(configured,/r="G(?:2[6-9]|3[0-5])"/);
+ assert.match(await render([]),/<c r="I6"[^>]*\/>/);
+ const invalidGpu={slot:'显卡',name:'未绑定 ERP 的 RTX 5070',goodsId:'',qty:1};
+ const legacy={...data.configs[0],actualParts:[...data.configs[0].actualParts,invalidGpu]};
+ const files=xmlEntries(await buildLiteWorkbook({...data,configs:[legacy]}));
+ assert.match(files['xl/worksheets/sheet1.xml'],/未绑定 ERP 的 RTX 5070/);
 });
 
 const unavailable=process.platform!=='win32'||!existsSync(python)||!existsSync(elephant);
@@ -188,7 +216,7 @@ test('独立 Excel 重算三店 XLSB 后逐行对账，并执行大象原版默�
     '可销':configurationStock(c,snapshot.costs).stockAvailable}};
   });
   const spec=path.join(dir,shopId+'.json');
-  await writeFile(spec,JSON.stringify({shopId,expected,slots:slots.slice(0,shopId==='jonsbo'?16:14)}));
+  await writeFile(spec,JSON.stringify({shopId,expected,robot:robotSettings[shopId],slots:slots.slice(0,shopId==='jonsbo'?16:14)}));
   const actual=JSON.parse(execFileSync(python,['-X','utf8',verify,xlsb,xlsx,spec,elephant],{encoding:'utf8',windowsHide:true}));
   assert.deepEqual(actual,{shopId,configs:live.length,formulasWithErrors:0,metrics:live.length*10,rules:5,importedIds:live.length*2});
   t.diagnostic([shopId,live.length+' 配置',actual.metrics+' 项对账','0 公式错误','5 条原版规则通过',actual.importedIds+' 个19位编号逐字一致'].join(' · '));

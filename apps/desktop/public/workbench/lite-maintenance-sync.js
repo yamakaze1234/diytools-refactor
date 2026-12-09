@@ -447,7 +447,7 @@ function backupTable(records, backups) {
  }));
 }
 
-/** 原生模态框继承当前价格页主题。操作期间冻结店铺、文件路径与所选字段，避免异步结果串店。 */
+/** 两个入口的原生模态框沿用价格页主题。操作期间冻结店铺、文件路径与所选字段，避免异步结果串店。 */
 export function createLiteMaintenanceSync(api) {
  const indicators = new Map();
  let dialog, session, tab, busy = '', error = '';
@@ -523,7 +523,8 @@ export function createLiteMaintenanceSync(api) {
   dialog = document.createElement('dialog');
   dialog.className = 'lms-dialog'; dialog.id = 'lite-maintenance-dialog';
   dialog.setAttribute('aria-labelledby','lms-title'); dialog.innerHTML = modalContent;
-  document.getElementById('price-profit-page').append(dialog);
+  // 两个入口共用弹窗；价格页隐藏时仍可从顶栏打开。
+  document.body.append(dialog);
   dialog.addEventListener('cancel', e => { if (busy) e.preventDefault(); });
   dialog.addEventListener('keydown', async e => {
    if (e.target.getAttribute('role') !== 'tab' || !['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) return;

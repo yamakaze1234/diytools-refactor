@@ -177,16 +177,31 @@ export function mountPriceProfit(root,api){
  const exportButton=$('#pp-export-price-template');
  const sheetButton=$('#pp-lite-maintenance');
  const sheetShop=()=>shop==='all'?api.activeShop():shop;
+ const sheetIndicators=[[sheetButton,sheetShop],[api.liteMaintenance?.topbarButton,api.activeShop]];
+ function setSheetIndicator(button,id,status){
+  button.dataset.lmsShop=id;
+  button.querySelector('.lms-dot').dataset.state=status;
+  button.title={conflict:'有待核对的调价差异',bound:'本店已绑定轻量维护表',unbound:'选择或新建本店轻量维护表'}[status];
+ }
  // 工具栏只读本机绑定状态；读取 Excel 与全店配置由用户在弹窗中发起。
  const sheet=readOnly?null:api.liteMaintenance&&createLiteMaintenanceSync({...api.liteMaintenance,onIndicator:(id,status)=>{
-  if(id!==sheetShop())return;
-  sheetButton.querySelector('.lms-dot').dataset.state=status;
-  sheetButton.title={conflict:'有待核对的调价差异',bound:'本店已绑定轻量维护表',unbound:'选择或新建本店轻量维护表'}[status]||'轻量维护表';
+  for(const [button,currentShop] of sheetIndicators)if(button&&id===currentShop())setSheetIndicator(button,id,status);
  }});
- sheetButton.onclick=async()=>{
-  if(waiting())return;
-  try{await flush();await sheet?.open(sheetShop(),shop==='all'?api.shops.map(s=>s.id):false);}catch(error){announce(api.errorText?.(error)||error.message);}
- };
+ function refreshSheetIndicator(id){
+  if(!sheet)return;
+  for(const [button,currentShop] of sheetIndicators){
+   if(button&&id===currentShop()&&button.dataset.lmsShop!==id)setSheetIndicator(button,id,'unbound');
+  }
+  void sheet.refreshIndicator(id);
+ }
+ async function openPriceSheet(){
+  if(!sheet||waiting()||api.liteMaintenance.isBlocked?.())return;
+  try{
+   await flush();
+   if(visible()&&!waiting()&&!api.liteMaintenance.isBlocked?.())await sheet.open(sheetShop(),shop==='all'?api.shops.map(s=>s.id):false);
+  }catch(error){announce(api.errorText?.(error)||error.message);}
+ }
+ sheetButton.onclick=openPriceSheet;
  const widthKey='diy-price-column-widths-v3';
  let widths=columns.map(c=>c[1]),resize=null,suppressSortUntil=0;
  try{const saved=JSON.parse(localStorage.getItem(widthKey));if(Array.isArray(saved)&&saved.length===columns.length&&saved.every(v=>Number.isFinite(v)&&v>=38&&v<=640))widths=saved;}catch{}
@@ -832,7 +847,7 @@ export function mountPriceProfit(root,api){
  };
  $('#pp-shop').onchange=e=>{
   if(api.switchShop){const target=e.target.value;e.target.value=shop;void api.switchShop(target);return;}
-  shop=e.target.value;product='';activeLink='';collapsed.clear();partFilters.clear();reroute();void sheet?.refreshIndicator(sheetShop());};
+  shop=e.target.value;product='';activeLink='';collapsed.clear();partFilters.clear();reroute();refreshSheetIndicator(sheetShop());};
  $('#pp-product').onchange=e=>{product=e.target.value;activeCollapsed?.delete(product);reroute();};
  $('#pp-search').oninput=()=>{searchCollapsed.clear();largeSearchCollapsed=null;reroute();};
  $('#pp-part-search').oninput=drawPartFilter;
@@ -1243,6 +1258,7 @@ export function mountPriceProfit(root,api){
   if(!api.loadDetails)return;
   const pending=waiting();
   for(const selector of ['#pp-status-filter','#pp-part-filter','#pp-batch','#pp-lite-maintenance'])$(selector).disabled=pending;
+  api.onDetailControls?.();
   for(const button of root.querySelectorAll('[data-pp-filter],[data-pp-sort]'))button.disabled=pending&&button.dataset.ppFilter!=='all';
   if(pending)$('#pp-erp-match').disabled=true;
   // 横幅汇总整个筛选范围，部分配置已到达时不展示不完整的汇总。
@@ -1347,7 +1363,7 @@ export function mountPriceProfit(root,api){
    if(config&&!config.emptyLinkDraft){range={start:{id:config.id,col:5},end:{id:config.id,col:5}};}
   }
   const opening=!visible();
-  root.hidden=false;workspace.classList.add('price-profit-active');if(opening)beginDetails();void sheet?.refreshIndicator(sheetShop());
+  root.hidden=false;workspace.classList.add('price-profit-active');if(opening)beginDetails();refreshSheetIndicator(sheetShop());
   refresh({force:true});grid.focus({preventScroll:true});
  }
  let leaving=false;
@@ -1388,7 +1404,8 @@ export function mountPriceProfit(root,api){
  }
  // 只读仍共用工具栏更新逻辑，隐藏的写按钮不保留动作回调。
  if(readOnly)for(const id of writeControls)$('#'+id).onclick=null;
- return {show,hide,visible,refresh,refreshFromWindow,hasInput,historyButtons,saveStatus,cancelDetails,detailsPending:waiting,selectedIds:()=>[...chosen],sheetBusy:()=>sheet?.busy()===true,flush,clearCaches:()=>{
+ return {show,hide,visible,refresh,refreshFromWindow,hasInput,historyButtons,saveStatus,cancelDetails,detailsPending:waiting,selectedIds:()=>[...chosen],
+  sheetBusy:()=>sheet?.busy()===true,refreshSheetIndicator,openPriceSheet,openActiveShopSheet:()=>sheet?.open(api.activeShop(),false),flush,clearCaches:()=>{
   for(const id of cards.keys())releaseCard(id);
   rowCache.clear();stockIndex.clear();acceptedRowCache.clear();linkScopeIds.clear();
   viewLinks.clear();viewTerms.clear();sourceOrder.clear();scopeIds.clear();basicIds.clear();manualCounts.clear();summaryCounts=null;

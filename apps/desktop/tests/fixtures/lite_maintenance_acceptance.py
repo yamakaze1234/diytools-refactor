@@ -46,7 +46,7 @@ def verify_style(path):
         assert main["F3"].font.color.rgb == "FF2F75B5" and main["F3"].font.bold
         assert main["G3"].font.color.rgb == "FFFF0000" and main["H3"].font.color.rgb == "FF757171"
         assert book["成本明细"].sheet_state == "hidden"
-        assert {"同步记录与使用说明", "配件成本库", "店铺参数", "加购明细"}.issubset(book.sheetnames)
+        assert {"同步记录与使用说明", "配件成本库", "店铺参数", "加购明细", "禁止编辑"}.issubset(book.sheetnames)
         columns = {c.value: c.column_letter for c in main[2]}
         for title in ("加购项数", "配件加购", "加购包"):
             group = main.column_dimensions[columns[title]]
@@ -80,6 +80,13 @@ def verify():
         with book.get_sheet(target["sheet"]) as sheet:
             rows = [[c.v for c in r] for r in sheet.rows()]
         assert target["sheet"] == ("抖音 综合表" if shop == "jonsbo" else "综合表")
+        with book.get_sheet("禁止编辑") as sheet:
+            cells = {(c.r + 1, c.c + 1): c.v for row in sheet.rows() for c in row}
+            assert cells[2, 7] == spec["robot"]["shopId"]
+            assert cells.get((4, 1)) is None
+            assert all(cells.get((r, 7)) is None for r in range(26, 36))
+            extras = json.loads("[" + cells[6, 9] + "]")
+            assert extras == [{"goods_id": goods_id, "n": 1} for goods_id in spec["robot"]["extras"]]
         header = rows[1]
         key_col = header.index("_配置键")
         configs = {r[key_col]: dict(zip(header, r)) for r in rows[2:] if r[key_col]}
@@ -109,6 +116,9 @@ def verify():
                 else:
                     assert value == expected, (shop, exp["key"], key, value, expected)
         assert configs["config-1"]["_特价差额"] == -20.04
+        for key, slot in (("config-0", "显卡"), ("config-0", "散热"), ("config-1", "显卡")):
+            assert all(configs[key][field] is None for field in (slot + "_id", slot, slot + "_数量"))
+        assert "利润" not in header and "核算利润" in header
         assert configs["config-5"]["CPU_id"] in (None, "") and configs["config-5"]["显卡_id"] in (None, "")
         assert configs["config-4"]["简称"] == "=原样文本_x0041_"
         assert configs["config-2"]["内存_数量"] == 5

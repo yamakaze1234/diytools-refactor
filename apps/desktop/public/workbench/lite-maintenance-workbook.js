@@ -3,10 +3,11 @@ import {productGroups, slots, erpUnitCost} from './core.js';
 import {restoreConfigOrder} from './config-order.js';
 import {overviewFeeRate} from './overview-table-model.js';
 import {DEFAULT_PRICING_RULE, DEFAULT_PROFIT_ALERT, normalizePricingRule, normalizeProfitAlerts, moneyCents, readInstallment} from './pricing.js';
-import {isSpecialComponent} from './special-components.js';
+import {isSpecialComponent,specialComponentNames} from './special-components.js';
 import {hasConfigCost} from './config-cost.js';
 import {sha256} from './cloud-sha256.js';
-import {shopById} from './shops.js';
+import {shopById,DEFAULT_ERP_SHOP_IDS} from './shops.js';
+import {shopErpExtras} from './erp-default-extras.js';
 import {configurationStock} from './inventory-check-data.js';
 import {makeZip} from './zip.js';
 import {createLiteMaintenanceAddonProjection} from './lite-maintenance-addons.js';
@@ -195,17 +196,23 @@ const knownQty = p => (typeof p.qty==='number'||typeof p.qty==='string'&&/^\d+$/
  Number.isInteger(Number(p.qty)) && Number(p.qty)>=1 && Number(p.qty)<=1000 ? Number(p.qty) : null;
 const bomParts = c => actualParts(c).filter(p=>isSpecialComponent(p)||p.name||p.goodsId);
 
-/** 保留全部实际行；同槽位同货号归并数量，其他货号放入空配件槽，没有空槽时增加扩展列组。 */
+/** 主表按出货配件排槽位。成本明细仍按原配件行核算。 */
 function layoutParts(config,slotNames) {
  const cells=new Map(), overflow=[],byItem=new Map();
  for(const part of bomParts(config)){
-  const gid=isSpecialComponent(part)?'':String(part.goodsId??'').replace(/^0$/,'');
+  if(isSpecialComponent(part))continue;
+  const gid=String(part.goodsId??'').replace(/^0$/,'');
+  if(part.slot==='显卡'&&!gid){
+   // 兼容还没有特殊配件标记的旧无卡文案，正常显卡缺货号时仍保留原文供核对。
+   const name=String(part.name??'').trim();
+   if(specialComponentNames.includes(name)||/^(?:无卡|无显卡|无独显|无独立显卡|核显|不含(?:独立显卡|独显|显卡)|不配显卡)(?:$|[\s，,。；;（(：:])/.test(name))continue;
+  }
   const key=JSON.stringify([part.slot,gid]),prior=byItem.get(key),qty=knownQty(part);
   if(prior && gid && qty!==null && Number.isInteger(prior.qty)){
    prior.qty+=qty;
    continue;
   }
-  const data={gid,name:part.name,qty:isSpecialComponent(part)?1:qty??part.qty};
+  const data={gid,name:part.name,qty:qty??part.qty};
   byItem.set(key,data);
   if(!cells.has(part.slot) && slotNames.includes(part.slot)) cells.set(part.slot,data);
   else overflow.push(data);
@@ -216,6 +223,16 @@ function layoutParts(config,slotNames) {
   cells.set(spare||'扩展配件'+i++,part);
  }
  return cells;
+}
+
+function matchingSettingsSheet(shopId,settings){
+ const rows=Array.from({length:6},()=>Array(9).fill(null));
+ // 旧脚本按固定单元格读取；共享维护表中的登录态及按机箱加电源线名单留空。
+ rows[1][6]=String(settings.erpShopId||DEFAULT_ERP_SHOP_IDS[shopId]);
+ // 旧脚本自行补数组括号。以字符串保留 ERP 商品编号，避免长编号在 Excel 中失真。
+ rows[5][8]=shopErpExtras(shopId,settings)
+  .map(({goodsId,qty})=>JSON.stringify({goods_id:goodsId,n:qty})).join(',')||null;
+ return sheet(rows.map((values,i)=>row(i+1,values)),[12,12,12,12,12,12,16,12,60]);
 }
 
 function buildCatalog(configs,sources,costs){
@@ -462,7 +479,8 @@ export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sou
   {name:'同步记录与使用说明',xml:sheet(tableRows(['项目','说明'],instructions),[24,100])},
   {name:'加购明细',xml:sheet(addonDetails,addonDetailColumns.map(([,width])=>width),{
    after:'<autoFilter ref="A1:'+column(addonDetailColumns.length-1)+addonDetails.length+'"/>'
-  })}
+  })},
+  {name:'禁止编辑',hidden:true,xml:matchingSettingsSheet(shopId,settings)}
  ];
  return new Uint8Array(await packageSheets(sheets).arrayBuffer());
 }

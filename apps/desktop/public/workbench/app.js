@@ -1586,7 +1586,11 @@ async function activate(id){
  }
 }
 // 切换店铺主题、设置和配件目录，统一更新对应导航信息。
-function renderShop(){observeSourceAlertShop();const shop=currentShop(),card=$('#shop-card');card.dataset.shop=shop.id;$('#shop-picker').value=shop.id;const brand=$('#shop-brand');brand.replaceChildren();if(shop.brandLogo){const logo=document.createElement('img');logo.src=globalThis.resolveWorkbenchAsset?.(shop.brandLogo.src)||shop.brandLogo.src;logo.alt=shop.brandText;logo.className='shop-brand-image';brand.append(logo);}else brand.textContent=shop.brandText;$('#shop-settings').textContent='店铺设置';$('#shop-settings').title='优惠券与默认服务承诺';document.title=`${shop.name} · DIY 配置工作台`;}
+function renderShop(){
+ observeSourceAlertShop();const shop=currentShop(),card=$('#shop-card');
+ if(card.dataset.shop!==shop.id)globalThis.workbenchPriceProfitView?.refreshSheetIndicator(shop.id);
+ card.dataset.shop=shop.id;$('#shop-picker').value=shop.id;const brand=$('#shop-brand');brand.replaceChildren();if(shop.brandLogo){const logo=document.createElement('img');logo.src=globalThis.resolveWorkbenchAsset?.(shop.brandLogo.src)||shop.brandLogo.src;logo.alt=shop.brandText;logo.className='shop-brand-image';brand.append(logo);}else brand.textContent=shop.brandText;$('#shop-settings').textContent='店铺设置';$('#shop-settings').title='优惠券与默认服务承诺';document.title=`${shop.name} · DIY 配置工作台`;
+}
 bindScrollPreview((id,productId)=>{
  if(tab!=='parts'||hostTemplateView||$('#dialog').open||nasBusy||current()?.productId!==productId)return;
  if(document.activeElement?.matches('input, textarea, select, [contenteditable="plaintext-only"]'))return;
@@ -4316,7 +4320,12 @@ function stopNasUpdateChecks(){
  stopNasUpdateWatch?.();stopNasUpdateWatch=null;
  ++nasDataTimeGeneration;clearTimeout(nasDataTimeTimer);
 }
+function syncTopbarLiteMaintenance(){
+ const price=globalThis.workbenchPriceProfitView;
+ $('#topbar-lite-maintenance').disabled=nasBusy||Boolean(price?.visible()&&price.detailsPending());
+}
 function syncNasControls(){
+ syncTopbarLiteMaintenance();
  if(!nasMain||!state)return;
  const c=current(),pending=!!c&&nasWorkspace.pending(c.id),locked=nasEditorLocked();
  const viewer=nasWorkspace.isViewer();
@@ -4595,18 +4604,19 @@ function bindNasMain(){
  $('#asset-file').onchange=null;$('#backup-file').onchange=null;
  $('#asset-button').onclick=webLite?null:()=>nasWorkspace.canManage()?openNasGallery(true):pickNasImage();
  $('#case-gallery-open').onclick=webLite?null:()=>openNasGallery();
+ const recoveryAnchor=$('#topbar-lite-maintenance')||$('#save');
  if(nasWorkspace.canPlan()){
   if($('#product-sync-open')){$('#product-sync-open').hidden=false;$('#product-sync-open').onclick=openNasStandardProduct;}
   // 保持原三列标题栏，导入放入「列表操作」。
   const importButton=document.createElement('button');importButton.id='nas-legacy-import';importButton.type='button';
   importButton.textContent='导入配置备份';importButton.onclick=openNasLegacyImport;$('.list-actions-menu .config-delete-tools').append(importButton);
   const planButton=document.createElement('button');planButton.type='button';planButton.id='nas-workspace-plan';planButton.textContent='NAS 批量操作';
-  planButton.hidden=true;planButton.onclick=async()=>{try{const upgrade=await overviewNas().pending();if(upgrade)overviewNas().showJob(upgrade);else openNasPlanStatus();}catch(error){toast(nasErrorText(error));}};$('#save').before(planButton);
+  planButton.hidden=true;planButton.onclick=async()=>{try{const upgrade=await overviewNas().pending();if(upgrade)overviewNas().showJob(upgrade);else openNasPlanStatus();}catch(error){toast(nasErrorText(error));}};recoveryAnchor.before(planButton);
   refreshNasPlanButton();
  }
  $('#save').onclick=saveAllNasConfigurations;
  const retrySave=document.createElement('button');retrySave.type='button';retrySave.id='nas-retry-save';
- retrySave.textContent='重试原提交';retrySave.hidden=true;retrySave.onclick=()=>retryNasConfiguration(current()?.id);$('#save').before(retrySave);
+ retrySave.textContent='重试原提交';retrySave.hidden=true;retrySave.onclick=()=>retryNasConfiguration(current()?.id);recoveryAnchor.before(retrySave);
  $('#workspace-sync').textContent='刷新工作台';
  $('#workspace-sync').onclick=async()=>{
   if(hostTemplateHasDrafts())return toast('请先保存主机模板或恢复到已保存版本。');
@@ -4630,7 +4640,7 @@ function bindNasMain(){
  window.addEventListener('pagehide',event=>{if(!event.persisted)stopNasUpdateChecks();});
  restoreNasDataTime();void refreshNasDataTime();
  const receipts=document.createElement('button');receipts.type='button';receipts.id='nas-catalog-receipts';receipts.textContent='查询目录回执';
- receipts.hidden=true;receipts.onclick=showNasCatalogReceipts;$('#save').before(receipts);
+ receipts.hidden=true;receipts.onclick=showNasCatalogReceipts;recoveryAnchor.before(receipts);
  const leave=$('#operator-open');leave.textContent='退出账号';
  if(independentPrice)leave.hidden=true;
  leave.onclick=async()=>{
@@ -4823,6 +4833,8 @@ function bind(){
  const compareWindow=nasMain&&!webLite&&!independentPrice?window.workbenchPriceWindow:null;
  const openComparison=compareWindow?()=>compareWindow.open(activeShopId).catch(error=>toast(String(error))):null;
  const priceReadOnly=nasMain&&!nasWorkspace.canWrite();
+ const topbarSheetButton=$('#topbar-lite-maintenance');
+ const sheetEnabled=!priceReadOnly&&!webLite&&Boolean(window.workbenchLiteMaintenance);
  const browsePriceShops=nasMain&&!webLite&&(independentPrice||nasWorkspace.isViewer());
  const priceProfitView=globalThis.workbenchPriceProfitView=mountPriceProfit($('#price-profit-page'),{
   independent:independentPrice,
@@ -4830,7 +4842,8 @@ function bind(){
   openComparison,
   loadDetails:nasMain&&!webLite?loadNasPriceRows:null,
   loadedIds:()=>loadedIds().filter(id=>nasWorkspace.priceDetailReady(id)),indexedRows:()=>lazyWorkspace.index().summaries,
-  liteMaintenance:!priceReadOnly&&!webLite&&window.workbenchLiteMaintenance?{invoke:window.workbenchLiteMaintenance,
+  onDetailControls:syncTopbarLiteMaintenance,
+  liteMaintenance:sheetEnabled?{invoke:window.workbenchLiteMaintenance,topbarButton:topbarSheetButton,isBlocked:()=>nasBusy,
    hasDrafts:sheetHasDrafts,loadSnapshot:loadSheetSnapshot,applyChanges:applySheetChanges,
    errorText:error=>nasMain&&error?.code?nasErrorText(error):String(error?.message??error)}:null,
   shops:nasMain?shops.filter(s=>browsePriceShops?nasWorkspace.shops().includes(s.id):s.id===activeShopId):shops,activeShop:()=>activeShopId,currentConfig:current,settings:id=>settingsFor(state,id),costs:()=>state.costSource||[],
@@ -4872,9 +4885,19 @@ function bind(){
   oldPriceDraft:()=>nasMain?nasWorkspace.priceDraft():[],
   discard:()=>{if(nasMain&&nasWorkspace.priceDraft().length&&confirm('放弃旧版价格利润草稿？当前配置草稿仍保留。')){nasWorkspace.priceDraft([]);syncNasControls();}},
   openDialog,closeDialog,toast,download:downloadBlob,
-  onClose:()=>{renderAll();setTimeout(()=>compactWorkspace().catch(()=>{}),0);},
+  onClose:()=>{syncTopbarLiteMaintenance();renderAll();setTimeout(()=>compactWorkspace().catch(()=>{}),0);},
   locate:independentPrice?locateFromPriceWindow:locatePriceConfig
  });
+ topbarSheetButton.hidden=!sheetEnabled;
+ if(sheetEnabled)topbarSheetButton.onclick=async()=>{
+  if(nasBusy)return;
+  if(priceProfitView.visible())return priceProfitView.openPriceSheet();
+  try{
+   // 配置页先把待写的 NAS 草稿落到本机；同步仍使用同一个价格页控制器。
+   if(nasMain)await flushConfigDrafts();
+   if(!nasBusy&&!priceProfitView.visible())await priceProfitView.openActiveShopSheet();
+  }catch(error){toast(error.message);}
+ };
  // 每次打开匹配窗口刷新本机名称索引，后台轮询只按 GoodID 查表。
  const matchingPartNames=new Map();
  function openMatchingDialog(title,html){
