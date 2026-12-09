@@ -230,7 +230,7 @@ export function openInventoryCheck(api){
   lock(true);clearRetry();
   try{
    validateStockReplacement(approved,getConfigs(),getCosts(),getCatalog());
-   await api.apply(approved);invalidate();retry=saved;
+   await api.apply(approved,{holdSales:!!$('#stock-hold-sales')?.checked});invalidate();retry=saved;
    if(await finishSaved(saved))clearRetry();else{$('#stock-retry').textContent='重试导出';$('#stock-retry').hidden=false;}
   }catch(error){
    if(error.retryStockSave){

@@ -4,8 +4,8 @@ import {Fault,requireValue} from './config.mjs';
 import {Store,authorize} from './store.mjs';
 import {CatalogStore} from './catalog-store.mjs';
 import {listSharedSources} from './shared-sources.mjs';
-import {applyLinkZone,assertSkuAvailable,currentProductDraft,guardFrozenConfigurationIds,guardFrozenArchives,legacyLinkZone,lockProduct} from './link-zone.mjs';
-import {readSalesReview,salesFreezeInstalled} from './lan-sales-snapshot.mjs';
+import {applyLinkZone,applySalesPublish,assertSkuAvailable,currentProductDraft,guardFrozenConfigurationIds,guardFrozenArchives,legacyLinkZone,lockProduct} from './link-zone.mjs';
+import {designKeys,holdPendingImageProduct,readPendingImageFreezes,readSalesReview,salesFreezeInstalled,salesPendingImageInstalled} from './lan-sales-snapshot.mjs';
 import {liveScopes,shopLock} from './shop-scope.mjs';
 import {lockGalleryAsset,sharedGalleryRows} from './shared-gallery.mjs';
 import {runNasProfit} from './profit-store.mjs';
@@ -47,10 +47,22 @@ const safeValue=(v,depth=0)=>depth<=24&&(
  (Array.isArray(v)&&v.length<=5000&&v.every(x=>safeValue(x,depth+1)))||
  (plain(v)&&Object.keys(v).length<=300&&Object.entries(v).every(([k,x])=>!['__proto__','prototype','constructor'].includes(k)&&goodText(k)&&safeValue(x,depth+1)))
 );
-const designKeys=['caseImage','fontFamily','footer','layout','modules','palette','posterDesignVersion',
- 'showUpgrades','showWarranty','textStyles','theme','themePalettes','upgradeColor','upgradeSize','upgradeWeight','productCardColor',
- 'fixedInitialFormat','freeCanvasLayouts','caseTransforms','skuExportMode','textTransforms','productTheme','posterImages',
- 'previousSquareLayout','skuTextStyles','posterFields'];
+const salesReviewValid=(settingsVersion,sourceDigest)=>(settingsVersion===null||version(settingsVersion))&&
+ typeof sourceDigest==='string'&&/^[0-9a-f]{32}$/i.test(sourceDigest);
+const holdText=(value,max)=>typeof value==='string'&&value.length<=max&&!value.includes('\u0000');
+function validateSalesHold(hold){
+ const arrayOf=(value,valid)=>Array.isArray(value)&&value.length<=5000&&value.every(valid);
+ const validFields=(value,fields)=>plain(value)&&Object.entries(value).every(([key,val])=>own(fields,key)&&fields[key](val));
+ const operations=value=>arrayOf(value,operationId);
+ const summary=value=>holdText(value,1000);
+ failure(validFields(hold,{batch_id:identity,source:value=>goodText(value,80),batch_label:value=>holdText(value,200),
+  summary,plan_id:identity,batch_operation_ids:operations,products:Array.isArray})&&
+  Array.isArray(hold.products)&&hold.products.length>0&&hold.products.length<=500,'hold_sales_products');
+ for(const item of hold.products)failure(validFields(item,{product_id:identity,summary,
+  config_short_names:value=>arrayOf(value,name=>holdText(name,256)),config_ids:value=>arrayOf(value,identity),
+  batch_operation_ids:operations})&&identity(item.product_id),'hold_sales_products.products');
+ failure(new Set(hold.products.map(row=>row.product_id)).size===hold.products.length,'hold_sales_products.product_id');
+}
 const priceAmount=overlay=>overlay?'coalesce(o.amount_cents,q.amount_cents)':'q.amount_cents';
 const summarySelect=overlay=>"c.configuration_id,c.shop_id,c.name,NULLIF(c.sku,'') AS sku_id,NULLIF(c.spu,'') AS spu,c.version::text,c.archived_at,c.fields->>'product' AS product_name,c.fields->>'version' AS config_label,coalesce(p.published,false) AS published,("+priceAmount(overlay)+")::text AS final_price_cents,CASE WHEN "+priceAmount(overlay)+" IS NOT NULL THEN 'available' WHEN q.configuration_id IS NULL THEN 'not_selected' ELSE 'unavailable' END AS quotation_status,CASE WHEN a.sha256 IS NOT NULL THEN '/images/'||a.sha256||'.'||a.extension END AS image_url";
 const summaryJoins=overlay=>"FROM intel_live.configurations c LEFT JOIN intel_live.quotations q USING(configuration_id) LEFT JOIN intel_live.publications p USING(configuration_id) LEFT JOIN intel_live.assets a ON a.legacy_uri=c.design->>'caseImage'"+
@@ -457,6 +469,7 @@ export class LiveStore extends Store{
    const [shopOverride]=this.workspaceWritable?(await db.query('SELECT settings,version::text FROM intel_live.intel_settings_overrides WHERE shop_id=$1',[shop])).rows:[];
    // 摘要与展示的目录在同一只读事务中取得，组长移回时据此核对来源与组合包。
    const review=this.workspaceWritable&&await salesFreezeInstalled(db)?await readSalesReview(db,shop):{};
+   const pendingImageFreezes=this.workspaceWritable&&await salesPendingImageInstalled(db)?await readPendingImageFreezes(db,shop,review):[];
    // 原主编辑器选图仍保存登记的 /uploads 引用，实际内容由摘要路由单独读取。
    const galleryRows=this.sharedGallery?await sharedGalleryRows(db,shop):(await db.query(`SELECT g.attrs||jsonb_build_object('id',g.gallery_id,'brand',g.brand,'model',g.model,
     'color',g.color,'edition',g.edition,'url',g.legacy_uri) AS document FROM intel_live.gallery g
@@ -464,7 +477,7 @@ export class LiveStore extends Store{
     AND g.attrs->>'deletedAt' IS NULL ORDER BY g.gallery_id`,[shop])).rows;
    const caseGallery=galleryRows.map(row=>row.document);
    return {dataVersion:3,shops:[entry.profile],shopSettings:{[shop]:shopOverride?.settings??entry.settings},sourceCatalog,costSource,caseGallery,templates:[],logs:[],
-    ...(this.workspaceWritable?{costVersions:Object.fromEntries(costs.map(row=>[row.goodsid,row.version])),settingsVersion:shopOverride?.version??null,...review,addonPacksSupported:true}:{})};
+    ...(this.workspaceWritable?{costVersions:Object.fromEntries(costs.map(row=>[row.goodsid,row.version])),settingsVersion:shopOverride?.version??null,...review,pendingImageFreezes,addonPacksSupported:true}:{})};
   });
  }
  async configurationChange(db,shop,id,action,body,op,member){
@@ -586,11 +599,11 @@ export class LiveStore extends Store{
    return receipt.result;
   });
  }
- async workspaceOperation(member,shop,kind,body,requestId,apply,{shared=false}={}){
+ async workspaceOperation(member,shop,kind,body,requestId,apply,{shared=false,action=null}={}){
   requireValue(this.workspaceWritable,'WRITES_DISABLED',405);
   failure(shop===this.shopId&&plain(body)&&operationId(body.operation_id),'operation_id');
   const op=body.operation_id.toLowerCase(),actor=[member.workspaceId,member.uid,op];
-  const hash=sha(canonical({shop,kind,...body,operation_id:op}));
+  const hash=sha(canonical({shop,kind,...body,operation_id:op,...(action?{action}:{})}));
   let changedCosts=false;
   const reply=await this.tx(shared?'shared':true,async db=>{
    await this.catalog.bind(db,member);
@@ -603,7 +616,8 @@ export class LiveStore extends Store{
    for(const table of ['save_receipts','catalog_receipts'])
     if((await db.query('SELECT 1 FROM intel_live.'+table+' WHERE workspace_id=$1 AND actor_uid=$2 AND operation_id=$3',actor)).rows.length)
      throw new Fault('OPERATION_REUSED',409);
-   const changes=await apply(db,op),result={shop_id:shop,operation_id:op,kind,changes:changes.map(row=>row.result)};
+   const applied=await apply(db,op),changes=action?applied.changes:applied;
+   const result={shop_id:shop,operation_id:op,kind,...(action?{action,results:applied.results}:{}),changes:changes.map(row=>row.result)};
    changedCosts=kind==='costs'&&changes.some(row=>!row.result.skipped);
    await db.query('INSERT INTO intel_live.workspace_receipts(workspace_id,actor_uid,operation_id,shop_id,kind,request_sha256,result) VALUES($1,$2,$3,$4,$5,$6,$7)',
     [...actor,shop,kind,hash,JSON.stringify(result)]);
@@ -630,9 +644,31 @@ export class LiveStore extends Store{
   failure((body.settingsVersion===null||version(body.settingsVersion))&&typeof body.sourceDigest==='string'&&/^[0-9a-f]{32}$/.test(body.sourceDigest),'salesReview');
   return this.workspaceOperation(member,shop,'configurations',body,requestId,(db,op)=>applyLinkZone(db,shop,body,op));
  }
+ async salesPublish(member,shop,body,requestId){
+  failure(plain(body)&&Object.keys(body).every(k=>['operation_id','settingsVersion','sourceDigest','products'].includes(k))&&
+   Array.isArray(body.products)&&body.products.length>0&&body.products.length<=500,'products');
+  failure(salesReviewValid(body.settingsVersion,body.sourceDigest),'salesReview');
+  const seen=new Set(),products=body.products.map(item=>{
+   failure(plain(item)&&Object.keys(item).every(k=>['product_id','members','settingsVersion','sourceDigest'].includes(k))&&
+    identity(item.product_id)&&!seen.has(item.product_id),'products.product_id');
+   seen.add(item.product_id);
+   const {members}=item;
+   failure(Array.isArray(members)&&members.length>0&&members.length<=5000&&members.every(row=>
+    plain(row)&&Object.keys(row).length===2&&identity(row.id)&&version(row.expected_version))&&
+    new Set(members.map(row=>row.id)).size===members.length,'products.members');
+   const settingsVersion=own(item,'settingsVersion')?item.settingsVersion:body.settingsVersion;
+   const sourceDigest=own(item,'sourceDigest')?item.sourceDigest:body.sourceDigest;
+   failure(salesReviewValid(settingsVersion,sourceDigest),'products.salesReview');
+   return {...item,settingsVersion,sourceDigest:sourceDigest.toLowerCase()};
+  });
+  return this.workspaceOperation(member,shop,'configurations',body,requestId,
+   (db,op)=>applySalesPublish(db,shop,products,op),{action:'sales_publish'});
+ }
  async workspaceBatch(member,shop,body,requestId){
-  failure(plain(body)&&Object.keys(body).every(k=>['operation_id','changes','group'].includes(k))&&Array.isArray(body.changes)&&
+  failure(plain(body)&&Object.keys(body).every(k=>['operation_id','changes','group','hold_sales_products'].includes(k))&&Array.isArray(body.changes)&&
    body.changes.length>0&&body.changes.length<=100,'changes');
+  const hold=body.hold_sales_products;
+  if(own(body,'hold_sales_products'))validateSalesHold(hold);
   const group=body.group;
   const items=body.changes.map(item=>{
    failure(plain(item),'change');
@@ -649,6 +685,16 @@ export class LiveStore extends Store{
   const numbered=items.filter(item=>item.numbering);
   if(numbered.length)failure(group&&numbered.every(item=>item.action!=='create'||item.doc.document.productId===group.product_id),'group');
   return this.workspaceOperation(member,shop,'configurations',body,requestId,async(db,op)=>{
+   if(hold){
+    if(!await salesPendingImageInstalled(db))throw new Fault('NAS_SALES_PENDING_IMAGE_NOT_INSTALLED',503);
+    const {products,...meta}=hold;
+    // 冻结与保存共用回执和事务。先截取全部涉及链接的旧稿，再执行任一配置写入。
+    for(const {product_id,summary,batch_operation_ids,...item} of [...products].sort((a,b)=>a.product_id<b.product_id?-1:1)){
+     await lockProduct(db,shop,product_id);
+     await holdPendingImageProduct(db,shop,product_id,op,{...meta,...item,summary:summary??meta.summary,
+      batch_operation_ids:[...meta.batch_operation_ids??[],...batch_operation_ids??[]]});
+    }
+   }
    if(group){
     await lockProduct(db,shop,group.product_id);
     const {rows}=await db.query(`SELECT configuration_id,spu,name,fields->'productDraft' AS draft,workspace_order AS "workspaceOrder",design->'modules' AS modules,COALESCE(fields->'installment','0'::jsonb) AS installment

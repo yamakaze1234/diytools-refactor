@@ -5,6 +5,7 @@ import {createRequire} from 'node:module';
 import {blankConfig} from '../public/workbench/core.js';
 import {normalizeWorkspaceState} from '../public/workbench/shops.js';
 import {summaryOf} from '../public/workbench/lazy-workspace.js';
+import {clickWorkbenchControl} from './review-frontend-visible-ui.mjs';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const base=process.env.REACT_TEST_URL||'http://127.0.0.1:5199';
 const output=process.env.EXPORT_REGRESSION_OUTPUT||'sandbox/regression/multi-link-export';
@@ -58,7 +59,7 @@ try{
  await page.locator('[data-product-toggle="p1"] .link-arrow').click();
  await page.locator('.config-item[data-id="c2"] input[type=checkbox]').check();
  assert.match(await page.locator('#selected-count').innerText(),/2/);
- await page.locator('#link-parts').click();
+ await clickWorkbenchControl(page,'#link-parts');
  await page.locator('#link-part-query').waitFor({timeout:5000});
  await page.locator('#link-part-scope').selectOption('selected');
  assert.match(await page.locator('#link-part-scope-summary').innerText(),/2 套配置.*2 个链接/);
@@ -121,7 +122,7 @@ try{
  }
  // 同一可见维护入口真正应用跨链接替换，再从保存结果导出，不能只验证预览。
  if(await page.locator('.preview-side.preview-expanded').count())await page.locator('#preview-expand').click();
- await page.locator('#link-parts').click();await page.locator('#link-part-scope').selectOption('selected');
+ await clickWorkbenchControl(page,'#link-parts');await page.locator('#link-part-scope').selectOption('selected');
  await page.locator('#link-part-query').fill('验收CPU');await page.locator('#link-part-match').selectOption({label:'验收CPU · 2 套配置'});
  await page.locator('#link-part-new-query').fill('2001');await page.locator('#link-part-new [data-product-id]').click();
  await page.locator('#link-part-preview').click();await page.locator('#link-part-apply').click();

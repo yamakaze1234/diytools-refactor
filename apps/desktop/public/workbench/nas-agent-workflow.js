@@ -9,11 +9,14 @@ import {inventoryLinks} from './inventory-export.js';
 import {ordinaryConfigs} from './template-library.js';
 import {previewAgentDraft,applyAgentDraft} from './agent-drafts.js';
 import {createAgentSources} from './agent-sources.js';
+import {buildSalesHold} from './nas-operation-plan.js';
 
 const fail=(code,message)=>{throw Object.assign(Error(message),{code});};
 const stale=()=>fail('REVISION_CONFLICT','NAS 配置或工作区已变化，请重新查询、预览');
 const goodVersion=value=>typeof value==='string'&&/^[1-9]\d{0,18}$/.test(value);
 const size=value=>new TextEncoder().encode(JSON.stringify(value)).length;
+const saveBody=(operation_id,changes,hold_sales_products)=>({operation_id,changes,...(hold_sales_products?{hold_sales_products}:{})});
+const batchLabels={replace:'AI 批量换件',quantity:'AI 批量改数量',displayName:'AI 批量改展示名',upgrade:'AI 批量改加购'};
 
 async function agentRevision(indexes,withCoupon=false){
  // 与管道只读查询使用同一摘要，保持 CLI 原有整数分页/导出合同。
@@ -96,16 +99,27 @@ export function createNasAgentWorkflow(api){
    return {id:change.id,action:'replace',expected_version:original.version,document:change.after,
     dependencies:await nasDependencies(client,change.after,original.dependencies,memo)};
   }));
-  if(size({operation_id:params.operationId,changes})>1024*1024)
+  const holdSales=request.holdSales!==false;
+  const batchLabel=request.batchLabel??(request.action.type==='configFields'?
+   (request.targets.some(row=>Object.hasOwn(row.changes,'price'))?'AI 批量调价':'AI 批量修改配置字段'):
+   batchLabels[request.action.type]);
+  let hold;
+  if(holdSales&&changes.length){
+   const counts=new Map();
+   for(const {productId} of proposed.changes)counts.set(productId,(counts.get(productId)??0)+1);
+   hold=buildSalesHold(changes,{batchId:params.operationId,source:'ai_batch',batchLabel,summary:`${batchLabel}（${changes.length} 套）`,
+    products:[...counts].map(([productId,count])=>({productId,summary:`${batchLabel}（${count} 套）`}))});
+  }
+  if(size(saveBody(params.operationId,changes,hold))>1024*1024)
    fail('PLAN_TOO_LARGE','单笔 NAS 修改超过 1 MiB，请缩小批次');
   // 冻结完整正文及原版本。同 operationId 回查失败后也只能显式重放原正文。
-  return {plan:{shop,revision,ids,changes},summary:{...proposed.summary,shopId:shop,revision,
+  return {plan:{shop,revision,ids,changes,...(hold?{hold_sales_products:hold}:{})},summary:{...proposed.summary,shopId:shop,revision,holdSales,batchLabel,
    configs:changes.map(change=>({id:change.id,nasVersion:change.expected_version}))}};
  }
 
  async function apply(job){
   const params=job.params;
-  const {shop,revision,ids,changes}=params.plan;
+  const {shop,revision,ids,changes,hold_sales_products}=params.plan;
   const {client,assertWritable,assertDrafts}=await api.access(shop);
   const operationId=params.operationId;
   let receipt=null;
@@ -122,7 +136,7 @@ export function createNasAgentWorkflow(api){
     snapshot:{shopId:shop,revision,configIds:ids}};
    // 查已有回执不产生写入；只有确实需要发送新正文时才再向宿主核对这一领取标识。
    await api.native('preflight',{id:job.id,shopId:shop});
-   receipt=verifiedReceipt(await client.workspaceWrite('configurations',{operation_id:operationId,changes}),shop,operationId,changes);
+   receipt=verifiedReceipt(await client.workspaceWrite('configurations',saveBody(operationId,changes,hold_sales_products)),shop,operationId,changes);
   }
   // 正式回执已经确认，刷新失败不能把一次成功写入谎报为可再次保存。
   let savedRevision=null,uiRefreshed=false;

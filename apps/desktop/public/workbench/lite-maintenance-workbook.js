@@ -394,7 +394,7 @@ function mainExtras(count,term,status,total){
 }
 
 /** 根据单店已保存的成本投影生成独立 XLSX；传入的 pending 只覆盖尚待处理的 Excel 原始单元格。 */
-export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sources=[],addonSources=sources,documents,mode='local',deployment,pending=new Map(),direction='工作台 → 表格',summary='同步已保存配置'}){
+export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sources=[],addonSources=sources,documents,publishedAddons,mode='local',deployment,pending=new Map(),direction='工作台 → 表格',summary='同步已保存配置'}){
  if(!['intel','gigabyte','jonsbo'].includes(shopId))throw Error('请选择单个店铺。');
  if(mode==='nas'&&!deployment)throw Error('缺少 NAS 部署标识，请重新读取工作台。');
  const live=restoreConfigOrder(configs.filter(c=>(c.shopId||'intel')===shopId&&!c.archived&&!c.deletedAt));
@@ -441,7 +441,7 @@ export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sou
     '平台':cpu?(/AMD|锐龙|RYZEN/i.test(cpu)?'AMD':'INTEL'):'',
     '简称':c.shortName||c.name,'_配置键':base.key,'_链接键':base.link,'_版本':base.version,'_基线摘要':raw};
    // 加购与销售接口按已保存原文投影，不读取 Excel 待同步单元格或工作台派生的展示文案。
-   const saved=documents?.get(c.id)??c,additions=projectAddons(saved);
+   const saved=documents?.get(c.id)??c,additions=publishedAddons?.get(c.id)??projectAddons(saved);
    appendAddonDetails(addonDetails,saved,additions,addonStyles);
    const values=[...left.map(k=>main[k]),...[...allSlots].flatMap(s=>{const p=actual.get(s);return [p?.gid||null,p?.name,p?.qty];}),...right.map(k=>main[k]),...addonMainCells(additions),...meta.map(k=>main[k])];
    rows.push(row(n,values,dataStyles,19.5));

@@ -1,7 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import {Fault} from './config.mjs';
 import {shopLock} from './shop-scope.mjs';
-import {clearFreeze,freezeProduct,readSalesReview,salesFreezeInstalled,validateThaw} from './lan-sales-snapshot.mjs';
+import {clearFreeze,freezeProduct,isPendingImageFreeze,readSalesReview,salesFreezeInstalled,salesPendingImageInstalled,validateThaw} from './lan-sales-snapshot.mjs';
 
 export async function lockProduct(db,shop,product){
  await shopLock(db,shop,814519,'product:'+product);
@@ -93,10 +93,67 @@ export async function applyLinkZone(db,shop,body,op,{legacy=false}={}){
   await validateThaw(db,shop,product);
  }
  if(action==='delete')await db.query('SELECT intel_live.withdraw_publication(id) FROM unnest($1::text[]) AS member(id)',[members.map(m=>m.id)]);
- if(action!=='freeze')await clearFreeze(db,shop,product);
+ // 图片待同步快照跨草稿区保留，只有显式发布或整链删除才会释放。
+ if(action==='delete'||action==='thaw'&&!(await salesPendingImageInstalled(db)&&await isPendingImageFreeze(db,shop,product)))
+  await clearFreeze(db,shop,product);
  const versions=new Map(changed.map(row=>[row.configuration_id,row.version]));
  return members.map(({id,expected_version})=>({id,action:action==='delete'?'archive':'replace',previousVersion:expected_version,
   result:{configuration_id:id,shop_id:shop,operation_id:op,version:versions.get(id),archived:action==='delete'}}));
+}
+
+async function publishProduct(db,shop,item,review){
+ const product=item.product_id;
+ await lockProduct(db,shop,product);
+ if(!await isPendingImageFreeze(db,shop,product))
+  return {status:'failed',code:'NOT_FOUND',message:'该链接当前不在待同步清单中'};
+ const {rows}=await db.query(`SELECT configuration_id,version::text,name,workbench_price_cents,fields->>'shortName' AS short_name,
+  fields->'productDraft'='true'::jsonb AS draft FROM intel_live.configurations
+  WHERE shop_id=$1 AND product_id=$2 AND archived_at IS NULL ORDER BY workspace_order,configuration_id FOR UPDATE`,[shop,product]);
+ if(rows.some(row=>row.draft===true))
+  return {status:'failed',code:'LINK_IN_DRAFT',message:'该链接仍在草稿区，请先移回链接区再同步至销售端'};
+ const expected=new Map(item.members.map(row=>[row.id,row.expected_version])),currentIds=new Set();
+ const addedIds=[],changedMembers=[];
+ for(const row of rows){
+  const id=row.configuration_id;
+  currentIds.add(id);
+  if(!expected.has(id))addedIds.push(id);
+  else if(row.version!==expected.get(id))changedMembers.push({id,name:row.name,shortName:row.short_name??'',
+   expectedVersion:expected.get(id),currentVersion:row.version,
+   currentPrice:row.workbench_price_cents===null?null:Number(row.workbench_price_cents)/100});
+ }
+ const removedIds=item.members.filter(row=>!currentIds.has(row.id)).map(row=>row.id);
+ if(addedIds.length||removedIds.length||changedMembers.length)
+  return {status:'version_conflict',code:'VERSION_CONFLICT',message:'整链版本已变化，请重新核对后再同步',
+   details:{changedMembers,addedIds,removedIds}};
+ if(item.settingsVersion!==review.settingsVersion||item.sourceDigest!==review.sourceDigest)
+  return {status:'version_conflict',code:'DEPENDENCY_CONFLICT',message:'关联配件来源或店铺加购包已更新，请重新核对后再同步',
+   details:{field:'salesReview',currentSettingsVersion:review.settingsVersion,currentSourceDigest:review.sourceDigest}};
+ try{
+  await checkThawedSkus(db,shop,product);
+  await validateThaw(db,shop,product);
+ }catch(error){
+  if(!(error instanceof Fault))throw error;
+  return {status:'failed',code:error.code,details:error.details??null};
+ }
+ await clearFreeze(db,shop,product);
+ return {status:'published',members:rows.map(row=>({id:row.configuration_id,version:row.version}))};
+}
+
+export async function applySalesPublish(db,shop,products,op){
+ if(!await salesPendingImageInstalled(db))throw new Fault('NAS_SALES_PENDING_IMAGE_NOT_INSTALLED',503);
+ const review=await readSalesReview(db,shop),results=[],changes=[];
+ // 逐链使用保存点。业务校验失败保留该链冻结，其余已核对的链接继续发布。
+ for(const [index,item] of products.entries()){
+  const savepoint='sales_publish_'+index;
+  await db.query('SAVEPOINT '+savepoint);
+  const result=await publishProduct(db,shop,item,review);
+  if(result.status!=='published')await db.query('ROLLBACK TO SAVEPOINT '+savepoint);
+  await db.query('RELEASE SAVEPOINT '+savepoint);
+  results.push({product_id:item.product_id,...result});
+  for(const {id,version} of result.members??[])changes.push({id,action:'sales_publish',previousVersion:version,
+   result:{configuration_id:id,shop_id:shop,operation_id:op,version,archived:false}});
+ }
+ return {results,changes};
 }
 
 // 旧客户端只会发送整组 replace。用已经保存的原文比较，拒绝夹带其他业务键值的移动。

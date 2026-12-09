@@ -1,5 +1,6 @@
+import {salesHoldControl} from './pending-image-bar.js';
 /** 库存工作台固定框架，列表、任务编辑区和底栏分别更新。 */
-export function inventoryShell({esc,shop,product,fromPrice},threshold){
+export function inventoryShell({esc,shop,product,fromPrice,holdSales},threshold){
  return `<header class="stock-header">
   <div class="stock-heading"><button id="stock-back" class="wb-btn">← 返回${fromPrice?'价格与利润':'配置总表'}</button>
    <h1 id="stock-title">检查商品库存</h1><span class="shop-tag">${esc(shop.name)}</span>
@@ -47,6 +48,7 @@ export function inventoryShell({esc,shop,product,fromPrice},threshold){
     <select class="wb-input" id="stock-export-scope" aria-label="导出范围"><option value="changed">仅本次变动配置</option><option value="all">所选链接全部配置</option></select>
     <select class="wb-input" id="stock-sku-mode" aria-label="SKU 图样式"><option value="padded">详情图补白至 1:1</option><option value="dedicated">缩略图（专用 SKU 排版）</option></select></div>
     <div id="stock-folder-controls" class="export-path-row" hidden><output id="stock-folder-path" class="export-path-text"></output><button id="stock-pick-folder" class="wb-btn wb-btn-sm" type="button">选择文件夹…</button><button id="stock-clear-folder" class="wb-link" type="button" hidden>清空</button></div>
+    ${holdSales?salesHoldControl('stock-hold-sales'):''}
     <div class="stock-save"><button class="wb-btn" id="stock-preview" disabled>预览全部任务</button><button class="wb-btn wb-btn-primary wb-cut" id="stock-apply" disabled>应用全部并保存</button></div>
     <button class="wb-btn" id="stock-retry" hidden>重试</button><p id="stock-message" role="status" aria-live="polite"></p></footer></aside></div>`;
 }

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.69">
+  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.70">
   <img src="docs/assets/badges/platform.svg" height="26" alt="Windows x64">
   <img src="docs/assets/badges/backend.svg" height="26" alt="NAS · PostgreSQL">
   <img src="docs/assets/badges/updater.svg" height="26" alt="Ed25519 签名更新">
@@ -20,16 +20,16 @@
   <a href="#文档中心">文档中心</a>
 </p>
 
-0.2.69 修复库存检查批量替换配件时的依赖版本冲突。提交前重新核对库存、成本和配件来源，核对通过后一起保存展示配件和实际配置。
+0.2.70 更新批量修改配件与导图，支持搜索替换、实时价差、四种调价方式和按链接预览。传图期间可为销售端保留旧配置，上传后按链接分批同步。轻量维护表同步已发布到销售端的配置。
 
 ## 立即下载
 
 | 发行入口 | 适用场景 | 通道与校验 |
 | --- | --- | --- |
-| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.69/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.69.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
-| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.69/DIY-0.2.69.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
+| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.70/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.70.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
+| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.70/DIY-0.2.70.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
 | [网页轻量版说明](apps/web-lite/README.md) | Windows / macOS 浏览器使用配置总表、价格利润、输出源和主机模板 | 向管理员获取访问地址 |
-| [0.2.69 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.69) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.69) | 查看本版更新内容和附件 | 两站使用同一发行版本 |
+| [0.2.70 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.70) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.70) | 查看本版更新内容和附件 | 两站使用同一发行版本 |
 
 <details>
 <summary>首次连接 4 步</summary>

@@ -5,6 +5,7 @@ import {replaceSourcePart} from './source.js';
 import {applyReplacement,batchDraftHint,findPartUsage,replacementPlan,validateReplacement} from './global-batch.js';
 import {mountProductSearch} from './product-search.js';
 import {validateBatchSources} from './batch-save.js';
+import {salesHoldControl} from './pending-image-bar.js';
 
 /** 批量应用以预览时的本机草稿为基线，有在途回执时整批保留。 */
 export function applyNasPartDraft(plan,{workspace,busy,configs,catalog,checkpoint,remember,changed}){
@@ -123,13 +124,13 @@ export function createLinkPartsExportSession(api){
  const cancelled=()=>new DOMException('图片导出已取消','AbortError');
  return {
   scope:()=>savedScope,
-  async save(plan){
+  async save(plan,options){
    if(closed)throw cancelled();
    if(saving||exportController)throw Error('请等待当前操作完成');
    if(!plan.changes.length)return null;
    saving=true;let saved=false;
    try{
-    const result=await api.apply(plan);saved=true;
+    const result=await (options?api.apply(plan,options):api.apply(plan));saved=true;
     if(closed)return null;
     savedScope=null;
     savedScope=linkPartsExportScope(plan,result?.configs||api.getConfigs());
@@ -168,8 +169,20 @@ export function openLinkParts(api){
  api.render?.({product,draftFirst:api.draftFirst,draftHint:batchDraftHint});
  const root=document.querySelector('#link-part-status'),dialog=root.closest('dialog'),$=s=>dialog.querySelector(s);
  let plan=null,busy=false,phase='',serial=0;const rules=[];
- const controller=new AbortController(),session=createLinkPartsExportSession({...api,apply:async approved=>{const result=await apply(approved);if(!active())session.close();return result;}});
+ const controller=new AbortController(),session=createLinkPartsExportSession({...api,apply:async(approved,options)=>{
+  const result=await (options?api.saveBatch(approved,options):apply(approved));if(!active())session.close();return result;
+ }});
  const active=()=>dialog.open&&!controller.signal.aborted&&root.isConnected&&$('#link-part-status')===root;
+ if(api.saveBatch){
+  $('#link-part-apply').closest('.link-part-preview-bar').insertAdjacentHTML('beforebegin',salesHoldControl('link-part-hold'));
+  $('#link-part-apply').insertAdjacentHTML('afterend','<button id="link-part-save" type="button" class="primary" disabled></button>');
+  const label=()=>$('#link-part-save').textContent='应用并保存到服务端'+($('#link-part-hold').checked?' → 进入任务清单':'');
+  $('#link-part-hold').onchange=label;label();
+ }
+ const enableApply=value=>{
+  $('#link-part-apply').disabled=!value;
+  if(api.saveBatch)$('#link-part-save').disabled=!value;
+ };
  if(api.draftFirst&&!api.render){
   dialog.querySelector('#link-part-scope').closest('label').insertAdjacentHTML('beforebegin',`<p class="hint">${batchDraftHint}</p>`);
   $('#link-part-export').textContent='按当前草稿导出图片';
@@ -182,7 +195,7 @@ export function openLinkParts(api){
  const scope=()=>({parts:$('#link-part-display').checked,actualParts:$('#link-part-actual').checked});
  const configs=()=>{const selected=$('#link-part-scope').value==='selected'?new Set(api.getSelectedIds?.()||[]):null;return getConfigs().filter(c=>!c.deletedAt&&(selected?selected.has(c.id):c.productId===product.id));};
  const scopeSummary=()=>{const rows=configs();$('#link-part-scope-summary').textContent=rows.length?`范围内 ${rows.length} 套配置 · ${new Set(rows.map(c=>c.productId)).size} 个链接`:'尚未勾选配置，请先在左侧勾选';$('#link-part-apply').textContent=api.draftFirst?'应用到本机草稿':$('#link-part-scope').value==='selected'?'应用到勾选配置':'应用到本链接';};
- const invalidate=()=>{api.release?.($('#link-part-diff'));plan=null;$('#link-part-apply').disabled=true;$('#link-part-diff').innerHTML='<p class="hint">任务已变化，请重新预览全部修改。</p>';$('#link-part-status').textContent='';};
+ const invalidate=()=>{api.release?.($('#link-part-diff'));plan=null;enableApply(false);$('#link-part-diff').innerHTML='<p class="hint">任务已变化，请重新预览全部修改。</p>';$('#link-part-status').textContent='';};
  const renumber=()=>rules.forEach((rule,i)=>{rule.root.querySelector('[data-rule-title]').textContent=`任务 ${i+1}`;});
  const addRule=(mode='replace')=>{
   invalidate();const n=serial++,suffix=n?`-${n+1}`:'',id=name=>`link-part-${name}${suffix}`;
@@ -230,17 +243,17 @@ export function openLinkParts(api){
   if(api.loadScope){lock(true);await loadScope();if(!active())return;}
   const targets=configs();plan=linkPartsBatchPlan(targets,{scope:scope(),rules:rules.map(r=>r.read())});
   plan.scopeIds=targets.map(c=>c.id).sort();plan.scopeType=$('#link-part-scope').value;
-  renderOverview();$('#link-part-status').textContent=`将修改 ${plan.changes.length} 套配置，${plan.scope.parts?'维护表加购描述写入逐项升级说明，人工加购保留。':'仅更新实际配置。'}`;$('#link-part-apply').disabled=!plan.changes.length;
+  renderOverview();$('#link-part-status').textContent=`将修改 ${plan.changes.length} 套配置，${plan.scope.parts?'维护表加购描述写入逐项升级说明，人工加购保留。':'仅更新实际配置。'}`;enableApply(plan.changes.length);
   $('#link-part-diff').scrollIntoView({block:'start'});
  }catch(e){if(active()){invalidate();status(api.errorText?.(e)||e.message);}}
- finally{if(active()&&busy){const canApply=!!plan?.changes.length;lock(false);$('#link-part-apply').disabled=!canApply;}}};
+ finally{if(active()&&busy){const canApply=!!plan?.changes.length;lock(false);enableApply(canApply);}}};
  let lockedControls=[];
  const lock=value=>{
   busy=value;
   if(value){lockedControls=[...dialog.querySelectorAll('input,select,button')].map(el=>({el,disabled:el.disabled}));lockedControls.forEach(({el})=>el.disabled=true);}
   else{lockedControls.forEach(({el,disabled})=>{if(active()&&el.isConnected)el.disabled=disabled;});lockedControls=[];}
  };
- const appliedLabel=api.draftFirst?'已应用到本机草稿':'已保存';
+ let appliedLabel=api.draftFirst?'已应用到本机草稿':'已保存';
  const showSavedScope=()=>{
   const saved=session.scope();if(!saved||!active())return;
   $('#link-part-export-panel').classList.remove('hidden');
@@ -251,21 +264,24 @@ export function openLinkParts(api){
  };
  $('#link-part-export-scope').onchange=showSavedScope;
  $('#link-part-export-kind').onchange=showSavedScope;
- $('#link-part-apply').onclick=async()=>{
+ async function execute(server){
   if(!plan||busy||!active())return;const approved=plan;lock(true);phase='saving';
   try{
-   status(`正在${api.draftFirst?'暂存':'应用并保存'} ${approved.changes.length} 套配置…`);
+   status(`正在${api.draftFirst&&!server?'暂存':'应用并保存'} ${approved.changes.length} 套配置…`);
    await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
    if(!active())return;
    if(JSON.stringify(configs().map(c=>c.id).sort())!==JSON.stringify(approved.scopeIds))throw Error('勾选范围已变化，请重新预览');
    validateReplacement({...approved,changes:approved.overview},configs());
    for(const replacement of approved.replacements){const row=getCatalog().find(r=>r.sourceId===replacement.sourceId);if(JSON.stringify(row)!==JSON.stringify(replacement))throw Error('配件资料已变化，请重新预览');}
-   await session.save(approved);plan=null;
+   appliedLabel=server?'已保存到服务端':api.draftFirst?'已应用到本机草稿':'已保存';
+   await session.save(approved,server?{holdSales:$('#link-part-hold').checked}:undefined);plan=null;
    if(!active())return;
    toast(appliedLabel);if(api.exportImages)showSavedScope();status(`${appliedLabel} · ${approved.changes.length} 套配置。${api.exportImages?'请选择导出范围和图片类型。也可':''}继续调整任务并重新预览。`);
   }catch(error){if(active()){invalidate();const message=api.errorText?.(error)||error.message;if(error.saved){$('#link-part-export-panel').classList.add('hidden');status(appliedLabel+'，导出范围未准备完成：'+message);}else status(message);}}
-  finally{phase='';lock(false);if(active()&&!plan)$('#link-part-apply').disabled=true;}
- };
+  finally{phase='';lock(false);if(active()&&!plan)enableApply(false);}
+ }
+ $('#link-part-apply').onclick=()=>execute(false);
+ $('#link-part-save')?.addEventListener('click',()=>execute(true));
  $('#link-part-export').onclick=async()=>{
   if(busy||!session.scope()||!active())return;
   const kind=$('#link-part-export-kind').value,range=$('#link-part-export-scope').value;lock(true);phase='exporting';

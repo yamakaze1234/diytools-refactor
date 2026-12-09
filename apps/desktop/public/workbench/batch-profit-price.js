@@ -3,6 +3,7 @@ import {nasErrorText} from './nas-main-workspace.js';
 import {totals} from './core.js';
 import {pricing} from './pricing.js';
 import {overviewTableTotals} from './overview-table-model.js';
+import {salesHoldControl} from './pending-image-bar.js';
 
 // 与总表同口径：核算利润 = 到手价 − 核算成本 − 分期费；ERP 利润 = 到手价 × 98% − ERP 总价（不扣分期）。
 export function snap99(value){const n=Math.round(Number(value)),hundred=Math.floor(n/100),tens=Math.floor(n/10)%10;return tens>=5?hundred*100+99:Math.max(99,(hundred-1)*100+99);}
@@ -22,7 +23,7 @@ function targetArrival(config,raw,quote,kind,target){
 }
 const fmt=n=>n==null||!Number.isFinite(n)?'—':Math.round(n).toLocaleString('zh-CN');
 
-export function openBatchProfitPrice({openDialog,esc,toast,settings,scopes,loadAll,apply}){
+export function openBatchProfitPrice({openDialog,esc,toast,settings,scopes,loadAll,apply,saveBatch}){
  const readyScopes=loadAll?scopes.filter(s=>s.key!=='all'):scopes;
  const defaultScope=(readyScopes.find(s=>s.count&&s.preferred)||readyScopes.find(s=>s.count))?.key;
  openDialog('批量按利润定价',`<p class="hint">按目标利润反推到手价，一次应用到所选范围。口径同配置总表：核算利润扣分期费，ERP 利润不扣分期。应用后可按 Ctrl+Z 或「撤销」恢复。</p>
@@ -37,10 +38,14 @@ export function openBatchProfitPrice({openDialog,esc,toast,settings,scopes,loadA
  <p id="bpp-progress" class="hint" role="status" hidden></p><button type="button" id="bpp-retry" hidden>重试载入</button>
  <div class="bpp-preview"><table><thead><tr><th>链接</th><th>配置</th><th>现到手价</th><th>新到手价</th><th>变化</th><th>核算利润</th><th>ERP 利润</th></tr></thead><tbody id="bpp-rows"></tbody></table></div>
  <div class="actions" id="bpp-pages" hidden><button type="button" id="bpp-prev">上一页</button><span id="bpp-page"></span><button type="button" id="bpp-next">下一页</button></div>
+ ${saveBatch?salesHoldControl('bpp-hold-sales'):''}
  <div class="actions"><button id="bpp-apply" class="primary" disabled>应用到所选范围</button></div>`);
  const dialog=document.querySelector('#dialog'),$=s=>dialog.querySelector(s),val=name=>$('input[name="'+name+'"]:checked')?.value;
  const input=$('#bpp-target'),applyButton=$('#bpp-apply'),summary=$('#bpp-summary'),progress=$('#bpp-progress'),retry=$('#bpp-retry');
  const table=$('#bpp-rows'),pages=$('#bpp-pages'),pageSize=100,costs=new WeakMap(),settingsAtOpen=settings();
+ const keepSales=()=>!!$('#bpp-hold-sales')?.checked;
+ const updateAction=()=>applyButton.textContent=keepSales()?'应用并保存到服务端 → 进入任务清单':'应用到所选范围';
+ $('#bpp-hold-sales')?.addEventListener('change',updateAction);updateAction();
  const isOpen=()=>dialog.open&&applyButton.isConnected;
  let plan=[],preview=[],page=0,timer,loading=null,loaded=!loadAll,loadError=null,applying=false;
  function drawPage(){
@@ -86,7 +91,7 @@ export function openBatchProfitPrice({openDialog,esc,toast,settings,scopes,loadA
    // 保持模式保留各配置原设定；显式开关对同链接其他配置生效。
    plan.push({id:c.id,installment:trial.installment,price99:trial.overviewPrice99,installmentMode:inst,price99Mode:n99,price});
    const after=overviewTableTotals(trial,base.raw,quote,{price});
-   preview.push({c,price,after,related});
+   preview.push({c,price,after,related,baseline:{price:c.price,installment:c.installment,overviewPrice99:c.overviewPrice99,nasVersion:c.nasVersion}});
    if(Number(c.price)!==price)priceChanges++;
   }
   configs.forEach(c=>add(c));
@@ -120,7 +125,12 @@ export function openBatchProfitPrice({openDialog,esc,toast,settings,scopes,loadA
   if(applyButton.disabled||applying)return;
   const kind=val('bpp-kind')==='tax'?'核算':'ERP',target=input.value.trim(),count=plan.length;
   applying=true;applyButton.disabled=true;
-  try{await apply(plan,`批量按${kind}利润 ${target} 定价`);toast(`已按${kind}利润 ${target} 调整 ${count} 套配置，可撤销`);}
+  const hold=keepSales(),message=`批量按${kind}利润 ${target} 定价`;
+  try{
+   if(hold)await saveBatch(plan,message,new Map(preview.map(row=>[row.c.id,row.baseline])));
+   else await apply(plan,message);
+   toast(`已按${kind}利润 ${target} 调整 ${count} 套配置${hold?'并保存到服务端':'，可撤销'}`);
+  }
   catch(error){toast(nasErrorText(error));}
   finally{applying=false;build();}
  };

@@ -117,6 +117,26 @@ fn five_backup_rotations_keep_three_and_leave_unrelated_files() {
         })
         .unwrap();
     }
+    // 回收站拒绝旧备份时仍登记成功的同步，下一轮可重新尝试清理。
+    let extra = Backup {
+        name: format!("test.lite-{}.xlsb", uuid::Uuid::new_v4()),
+        digest: history.backups[2].digest.clone(),
+        time: "2".into(),
+        direction: "pull".into(),
+        summary: "当前无法轮换".into(),
+    };
+    let extra_path = dir.join(&extra.name);
+    fs::copy(dir.join(&history.backups[2].name), &extra_path).unwrap();
+    history.backups.push(extra);
+    trim_backups(&rt.folder, &target, history, |_| Err("测试回收站拒绝".into())).unwrap();
+    assert_eq!(history.backups.len(), 4);
+    assert!(extra_path.is_file());
+    assert!(history.backup_warning.as_deref().unwrap().contains("文件仍保留"));
+    trim_backups(&rt.folder, &target, history, |p| {
+        fs::rename(p, root.path().join(p.file_name().unwrap())).map_err(file_error)
+    })
+    .unwrap();
+    assert!(history.backup_warning.is_none());
     rt.save(&bindings).unwrap();
     let records = rt.status("intel").unwrap()["backups"]
         .as_array()

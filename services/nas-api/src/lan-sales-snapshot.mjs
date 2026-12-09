@@ -16,6 +16,10 @@ import {isSpecialComponent,isSpecialPresetId} from '../../../apps/desktop/public
 export const salesShops=Object.freeze({
  intel:'英特尔官方旗舰店',gigabyte:'技嘉旗舰店',jonsbo:'乔思伯官方旗舰店',
 });
+export const designKeys=['caseImage','fontFamily','footer','layout','modules','palette','posterDesignVersion',
+ 'showUpgrades','showWarranty','textStyles','theme','themePalettes','upgradeColor','upgradeSize','upgradeWeight','productCardColor',
+ 'fixedInitialFormat','freeCanvasLayouts','caseTransforms','skuExportMode','textTransforms','productTheme','posterImages',
+ 'previousSquareLayout','skuTextStyles','posterFields'];
 export const skuCode=value=>typeof value==='string'&&/^[1-9]\d{0,19}$/.test(value)?value:null;
 const str=value=>typeof value==='string'?value.trim():'';
 const qty=value=>Number.isSafeInteger(value)&&value>0?value:null;
@@ -356,6 +360,13 @@ export async function salesFreezeInstalled(db){
  return row.installed;
 }
 
+export async function salesPendingImageInstalled(db){
+ const {rows:[row]}=await db.query(`SELECT EXISTS(SELECT FROM pg_attribute
+  WHERE attrelid=to_regclass('intel_live.sales_link_freezes') AND attname='freeze_kind'
+  AND attnum>0 AND NOT attisdropped) AS installed`);
+ return row?.installed===true;
+}
+
 export async function readSalesReview(db,shop){
  const {rows:[row]}=await db.query('SELECT o.version::text AS version,'+sourceDigestSql+' AS sources '+shopSettings,[shop]);
  requireValue(row,'SERVICE_UNAVAILABLE',503);
@@ -372,20 +383,41 @@ async function readSources(db,shop){
 async function checkedProduct(db,shop,productId){
  // 资格按配置主表独立判定，左连接让缺文档的一套也会报错，避免确认后只剩部分 SKU。
  const {rows}=await db.query('SELECT '+liveColumns+eligibleRows+' AND c.product_id=$2 ORDER BY c.workspace_order,c.configuration_id',[shop,productId]);
+ if(!rows.length)return {rows,configs:[]};
  const {rows:[settings]}=await db.query("SELECT COALESCE(o.settings,s.settings)->'addonPacks' AS packs "+shopSettings,[shop]);
  requireValue(settings,'SERVICE_UNAVAILABLE',503);
  const sources=await readSources(db,shop),packs=Array.isArray(settings.packs)?settings.packs:[];
  const configs=projectShop(shop,rows,sources,packs,true);
- return {configs,sortKeys:Object.fromEntries(rows.map(row=>[row.configuration_id,String(row.workspace_order)]))};
+ return {rows,configs};
 }
 
 export async function freezeProduct(db,shop,productId,operationId){
- const {configs,sortKeys}=await checkedProduct(db,shop,productId);
- if(!configs.length)return;
+ const {rows}=await db.query('SELECT 1 FROM intel_live.sales_link_freezes WHERE shop_id=$1 AND product_id=$2',[shop,productId]);
+ if(rows.length)return;
+ const checked=await checkedProduct(db,shop,productId);
+ if(checked.configs.length)
+  await insertFreeze(db,shop,productId,operationId,checked,await salesPendingImageInstalled(db)?{kind:'draft_link',meta:{}}:null);
+}
+
+export async function isPendingImageFreeze(db,shop,productId){
+ const {rows}=await db.query(`SELECT 1 FROM intel_live.sales_link_freezes
+  WHERE shop_id=$1 AND product_id=$2 AND freeze_kind='pending_image'`,[shop,productId]);
+ return rows.length>0;
+}
+
+function frozenConfigsForProduct(rows){
+ return rows.map(({document,version})=>({
+  ...Object.fromEntries(Object.entries(document).filter(([key])=>!designKeys.includes(key))),nasVersion:version,
+ }));
+}
+
+async function insertFreeze(db,shop,productId,operationId,{configs,rows},extra){
  // 原始公开 JSON 保留嵌套键序。排序键单独保留 PostgreSQL numeric 原精度。
- const content=JSON.stringify(configs);
- await db.query('INSERT INTO intel_live.sales_link_freezes(shop_id,product_id,operation_id,content_text,content_sha256,sort_keys) '+
-  'VALUES ($1,$2,$3,$4,$5,$6)',[shop,productId,operationId,content,sha(content),JSON.stringify(sortKeys)]);
+ const content=JSON.stringify(configs),sortKeys=Object.fromEntries(rows.map(row=>[row.configuration_id,String(row.workspace_order)]));
+ const columns=extra?',freeze_kind,frozen_meta,frozen_configs':'',params=extra?',$7,$8,$9':'';
+ await db.query('INSERT INTO intel_live.sales_link_freezes(shop_id,product_id,operation_id,content_text,content_sha256,sort_keys'+columns+') '+
+  'VALUES ($1,$2,$3,$4,$5,$6'+params+')',[shop,productId,operationId,content,sha(content),JSON.stringify(sortKeys),
+   ...(extra?[extra.kind,JSON.stringify(extra.meta),JSON.stringify(frozenConfigsForProduct(rows))]:[])]);
  const pairs=configs.filter(c=>c.sku_id!==null).map(c=>({spu:c.spu,sku_id:c.sku_id}));
  if(!pairs.length)return;
  try{
@@ -395,6 +427,66 @@ export async function freezeProduct(db,shop,productId,operationId){
   if(error.code==='23505')throw new Fault('SKU_ALREADY_USED',409,{product_id:productId});
   throw error;
  }
+}
+
+const union=(...lists)=>[...new Set(lists.flat())];
+function mergePendingMeta(previous,operationId,{batch_id,source,batch_label,summary,plan_id,config_short_names=[],config_ids=[],batch_operation_ids=[]}){
+ const updated_at=new Date().toISOString();
+ const batch={batch_id:batch_id??plan_id??operationId,source,batch_label,summary,plan_id};
+ const batches=[...(previous.batches??[])];
+ const index=batches.findIndex(row=>row.batch_id===batch.batch_id&&row.plan_id===plan_id);
+ if(index===-1)batches.push({...batch,first_seen_at:updated_at});
+ const first=Object.fromEntries(Object.entries(batch).filter(([,value])=>value!==undefined));
+ return {...first,...previous,...(summary===undefined?{}:{summary}),...(batch_label===undefined?{}:{batch_label}),
+  config_short_names:union(previous.config_short_names??[],config_short_names),
+  config_ids:union(previous.config_ids??[],config_ids),
+  batches,sources:union(previous.sources??[],source?[source]:[]),
+  batch_operation_ids:union(previous.batch_operation_ids??[],batch_operation_ids.map(id=>id.toLowerCase()),[operationId]),
+  // 与该批配置写入同事务提交，换窗口或换运营账号也能确认这批已经落库。
+  confirmed_batch_operation_ids:union(previous.confirmed_batch_operation_ids??[],[operationId]),updated_at};
+}
+
+export async function holdPendingImageProduct(db,shop,productId,operationId,metaPatch){
+ const {rows:[freeze]}=await db.query('SELECT freeze_kind,frozen_meta FROM intel_live.sales_link_freezes WHERE shop_id=$1 AND product_id=$2',
+  [shop,productId]);
+ if(freeze){
+  if(freeze.freeze_kind!=='pending_image')return {skipped:true};
+  const meta=mergePendingMeta(freeze.frozen_meta,operationId,metaPatch);
+  await db.query('UPDATE intel_live.sales_link_freezes SET frozen_meta=$3 WHERE shop_id=$1 AND product_id=$2',
+   [shop,productId,JSON.stringify(meta)]);
+  return {skipped:false};
+ }
+ const checked=await checkedProduct(db,shop,productId);
+ if(!checked.configs.length)return {skipped:true};
+ await insertFreeze(db,shop,productId,operationId,checked,{kind:'pending_image',meta:mergePendingMeta({},operationId,metaPatch)});
+ return {skipped:false};
+}
+
+export async function readPendingImageFreezes(db,shop,review){
+ const {rows:freezes}=await db.query(`SELECT product_id,frozen_at,operation_id,frozen_meta,frozen_configs,content_text
+  FROM intel_live.sales_link_freezes WHERE shop_id=$1 AND freeze_kind='pending_image' ORDER BY frozen_at,product_id`,[shop]);
+ if(!freezes.length)return [];
+ const {rows}=await db.query(`SELECT c.product_id,c.configuration_id AS id,c.name,c.spu,c.fields->>'product' AS product,
+  c.fields->>'shortName' AS "shortName",c.sku AS "skuId",c.workbench_price_cents/100.0 AS price,
+  c.version::text,c.workspace_order AS "workspaceOrder",c.fields->'productDraft'='true'::jsonb AS draft
+  FROM intel_live.configurations c JOIN intel_live.sales_link_freezes f USING(shop_id,product_id)
+  WHERE c.shop_id=$1 AND f.freeze_kind='pending_image' AND c.archived_at IS NULL ORDER BY c.workspace_order,c.configuration_id`,[shop]);
+ const byProduct=new Map();
+ for(const row of rows){
+  if(!byProduct.has(row.product_id))byProduct.set(row.product_id,[]);
+  byProduct.get(row.product_id).push(row);
+ }
+ return freezes.map(({product_id:productId,frozen_at,operation_id:operationId,frozen_meta:frozenMeta,frozen_configs:frozenConfigs,content_text})=>{
+  const current=byProduct.get(productId)??[];
+  const label=key=>current.find(row=>str(row[key]))?.[key]??frozenConfigs.find(row=>str(row[key]))?.[key]??'';
+  return {productId,spu:label('spu'),productName:label('product'),inDraft:current.some(row=>row.draft===true),
+   frozenAt:new Date(frozen_at).toISOString(),operationId,frozenMeta,frozenConfigs,...review,
+   // 已发布快照的加购保持当时生效的文案、商品和组合包，不能按当前输出源重新展开。
+   frozenAddons:JSON.parse(content_text).map(({configuration_id,addons,addon_packs})=>({id:configuration_id,addons,addon_packs})),
+   members:current.map(({id,name,shortName,skuId,price,version,workspaceOrder})=>({
+    id,name,shortName:shortName??'',skuId,price:price===null?null:Number(price),version,workspaceOrder:Number(workspaceOrder),
+   }))};
+ });
 }
 
 export async function validateThaw(db,shop,productId){

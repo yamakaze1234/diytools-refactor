@@ -184,6 +184,37 @@ fn config_fields_protocol_validates_prices_skus_and_guards() {
 }
 
 #[test]
+fn changes_preview_accepts_sales_hold_fields_for_every_action() {
+    let config_target = json!({"configId":"c1","expected":{"spu":"123","shortName":"配置1","price":100},"changes":{"price":99.99}});
+    let part_target = json!({"configId":"c1","partIndex":0});
+    // 五类变更共用经 UTF-16 计数的标签校验，也接受明确关闭冻结。
+    for (action, target) in [
+        (json!({"type":"configFields"}), &config_target),
+        (json!({"type":"replace","sourceId":"src"}), &part_target),
+        (json!({"type":"quantity","quantity":2}), &part_target),
+        (json!({"type":"displayName","value":"新名称"}), &part_target),
+        (json!({"type":"upgrade","value":"+100 元"}), &part_target),
+    ] {
+        let mut params = json!({"operationId":operation(),"request":{
+            "shopId":"intel","action":action,"targets":[target],"holdSales":true,"batchLabel":"🚀".repeat(100)
+        }});
+        assert!(validate("changes.preview", &params).is_ok());
+        params["request"]["holdSales"] = json!(false);
+        assert!(validate("changes.preview", &params).is_ok());
+        for value in [Value::Null, json!("true"), json!(1), json!([])] {
+            let mut invalid = params.clone();
+            invalid["request"]["holdSales"] = value;
+            assert_eq!(validate("changes.preview", &invalid).unwrap_err().code, "INVALID_PARAMS");
+        }
+        for value in [Value::Null, json!(false), json!(""), json!(" \t"), json!("🚀".repeat(101))] {
+            let mut invalid = params.clone();
+            invalid["request"]["batchLabel"] = value;
+            assert_eq!(validate("changes.preview", &invalid).unwrap_err().code, "INVALID_PARAMS");
+        }
+    }
+}
+
+#[test]
 fn config_fields_protocol_checks_fee_rate_and_requires_its_baseline() {
     let mut params = json!({"operationId":operation(),"request":{"shopId":"intel","action":{"type":"configFields"},
         "targets":[{"configId":"c1","expected":{"spu":"123","shortName":"配置1","overviewFeeRate":null},"changes":{"overviewFeeRate":4}}]}});

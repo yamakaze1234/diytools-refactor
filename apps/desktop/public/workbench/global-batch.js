@@ -3,13 +3,15 @@ import {captureBatchRevert,batchRevertPlan} from './batch-revert.js';
 import {imageFolderName,imageConfigFilename} from './image-export-order.js';
 /** 跨链接批量配件维护：查询使用范围、预览替换及文案调整，并导出修改后的图片。 */
 import {markSourceFieldManual} from './source-follow.js';
-import {mountProductSearch} from './product-search.js';
+import {destroyProductSearch,mountProductSearch} from './product-search.js';
 import {clone,productGroups} from './core.js';
 import {actualParts} from './actual-parts.js';
 import {replaceBothParts} from './replace-both-parts.js';
 import {mergeTaskPlans,mountBatchTasks} from './batch-task-plans.js';
 import {startImageExportTask} from './image-export-tasks.js';
 import {nasErrorText} from './nas-main-workspace.js';
+import {parseArrival} from './price-profit-model.js';
+import {salesHoldControl} from './pending-image-bar.js';
 // 所有批量弹窗统一使用中文 NAS 文案，旧异常的 message 也兼容。
 const batchError=(api,error)=>api.errorText?.(error)||nasErrorText(error,api.getConfigs?.()??[]);
 export const batchDraftHint='先应用到本机草稿，可继续编辑或按 Ctrl+Z 撤销。完成后点击顶部「保存到服务端」。';
@@ -36,11 +38,53 @@ export function findPartUsage(configs,query,descriptionQuery='',slot='',showAll=
 const selectedPart=(part,partKeys,slot='')=>(Array.isArray(partKeys)?partKeys:[partKeys]).includes(key(part))&&(!slot||part.slot===slot);
 const inUsageScope=(config,part,occurrences)=>!occurrences||occurrences.some(item=>item.configId===config.id&&item.slot===part.slot);
 export function usageGroups(configs,partKey,descriptionQuery='',occurrences=null,slot=''){return productGroups(configs.filter(c=>!c.deletedAt)).map(g=>({...g,matches:g.configs.filter(c=>c.parts.some(p=>selectedPart(p,partKey,slot)&&matchesUpgrade(p,descriptionQuery)&&inUsageScope(c,p,occurrences)))})).filter(g=>g.matches.length);}
+const number=value=>value==null||typeof value==='string'&&!value.trim()||!Number.isFinite(Number(value))?null:Number(value);
+const partPrice=(part,field)=>field==='tax'?number(part?.taxOverride?.value??part?.tax):
+ part?.erpUnknown||part?.erpMissing?null:number(part?.erp);
+function priceDifference(before,after,field){
+ const a=partPrice(before,field),b=partPrice(after,field);
+ return a===null||b===null?null:Math.round((b-a)*100)/100;
+}
+const priceModes={none:'不改价',fixed:'固定加减价',tax:'按核算价差',erp:'按 ERP 价差'};
+
+/** 差价来自命中槽位的实际配件。固定金额每条任务对每套命中配置只计算一次。 */
+function replacementPrice(before,after,slots,pricing){
+ const mode=pricing?.mode??'none';
+ if(!Object.hasOwn(priceModes,mode))throw Error('请选择有效的同步改价方式');
+ const old=new Map(actualParts(before).map(part=>[part.slot,part]));
+ const next=new Map(actualParts(after).map(part=>[part.slot,part]));
+ const comparisons=slots.map(slot=>({slot,erp:priceDifference(old.get(slot),next.get(slot),'erp'),tax:priceDifference(old.get(slot),next.get(slot),'tax')}));
+ if(mode==='none')return {comparisons,amounts:[]};
+ const fixed=number(pricing.amount);
+ if(mode==='fixed'&&fixed===null)throw Error('请输入固定加减金额');
+ const amounts=mode==='fixed'?[{slots,delta:fixed}]:comparisons.map(row=>({slots:[row.slot],delta:row[mode]}));
+ if(amounts.some(row=>row.delta===null)&&number(before.price)!==null)throw Error(`${before.name||before.id} 的${mode==='tax'?'核算价':'ERP 价'}不完整，请核对配件或选择不改价`);
+ return {mode,comparisons,amounts};
+}
+function applyReplacementPrice(change,amounts){
+ if(!amounts.length)return;
+ const value=number(change.before.price);
+ if(value===null){change.priceSkipped=true;return;}
+ const delta=amounts.reduce((total,row)=>total+row.delta,0);
+ if(delta)change.after.price=parseArrival(Math.round(value+delta));
+}
 /** 按所选链接及出现位置生成替换计划，预览阶段不修改原配置。 */
-export function replacementPlan(configs,partKey,productIds,replacement,qty,occurrences=null){
+export function replacementPlan(configs,partKey,productIds,replacement,qty,occurrences=null,pricing=null){
  if(!replacement||replacement.deletedAt)throw Error('请选择新的配件');if(qty!==null&&(!Number.isInteger(qty)||qty<1))throw Error('数量必须是正整数，留空则保留原数量');
  const groups=usageGroups(configs,partKey,'',occurrences).filter(g=>productIds.includes(g.id)),changes=[];
- for(const g of groups)for(const c of g.matches){const after=clone(c);for(let i=0;i<after.parts.length;i++)if(key(after.parts[i])===partKey&&inUsageScope(c,after.parts[i],occurrences)){replaceBothParts(after,after.parts[i].slot,replacement,qty);}if(JSON.stringify(c)!==JSON.stringify(after))changes.push({id:c.id,productId:g.id,name:c.name,product:g.name,before:clone(c),after});}
+ for(const g of groups)for(const c of g.matches){
+  const after=clone(c),slots=[];
+  for(let i=0;i<after.parts.length;i++)if(key(after.parts[i])===partKey&&inUsageScope(c,after.parts[i],occurrences)){
+   slots.push(after.parts[i].slot);replaceBothParts(after,after.parts[i].slot,replacement,qty);
+  }
+  const change={id:c.id,productId:g.id,name:c.name,product:g.name,before:clone(c),after};
+  if(pricing){
+   const detail=replacementPrice(c,after,[...new Set(slots)],pricing);
+   change.comparisons=detail.comparisons;change.priceAmounts=detail.amounts;change.priceMode=detail.mode;
+   applyReplacementPrice(change,detail.amounts);
+  }
+  if(JSON.stringify(c)!==JSON.stringify(after))changes.push(change);
+ }
  return {changes,productIds:groups.map(g=>g.id),replacement:clone(replacement),partKey};
 }
 export function replacementTasksPlan(configs,tasks){
@@ -49,18 +93,38 @@ export function replacementTasksPlan(configs,tasks){
   try{
    if(!task.partKey)throw Error('请选择原配件');
    if(!task.productIds.length)throw Error('请至少选择一个链接');
-   const plan=replacementPlan(configs,task.partKey,task.productIds,task.replacement,task.qty,task.occurrences);
+   const plan=replacementPlan(configs,task.partKey,task.productIds,task.replacement,task.qty,task.occurrences,task.pricing);
    if(!plan.productIds.length)throw Error('当前范围没有匹配配置，请重新选择');
    // “保留原数量”也是明确目标，不能被另一任务的数量覆盖，即使它本身没有差异。
    for(const group of usageGroups(configs,task.partKey,'',task.occurrences).filter(g=>task.productIds.includes(g.id)))for(const config of group.matches)for(const part of config.parts.filter(p=>key(p)===task.partKey&&inUsageScope(config,p,task.occurrences))){
-    const target=JSON.stringify([config.id,part.slot]),signature=JSON.stringify([task.replacement,task.qty??part.qty,task.qty??actualParts(config).find(p=>p.slot===part.slot)?.qty??part.qty]),previous=claims.get(target);
+    const mode=task.pricing?.mode??'none';
+    const target=JSON.stringify([config.id,part.slot]),signature=JSON.stringify([task.replacement,task.qty??part.qty,task.qty??actualParts(config).find(p=>p.slot===part.slot)?.qty??part.qty,mode,mode==='fixed'?number(task.pricing.amount):null]),previous=claims.get(target);
     if(previous&&previous.signature!==signature)throw Error(`与任务 ${previous.index+1} 冲突：${group.name} / ${config.name} / ${part.slot}，请统一替换配件和数量`);
     claims.set(target,{index,signature});
    }
    return plan;
   }catch(error){throw Error(`任务 ${index+1}：${error.message}`);}
  });
- return {...mergeTaskPlans(plans),replacements:plans.map(p=>p.replacement)};
+ if(!tasks.some(task=>task.pricing))return {...mergeTaskPlans(plans),replacements:plans.map(p=>p.replacement)};
+ const details=new Map();
+ const partsOnly=plans.map(plan=>({...plan,changes:plan.changes.map(change=>{
+  if(!details.has(change.id))details.set(change.id,{change,slots:new Map(),amounts:new Map()});
+  const detail=details.get(change.id);
+  for(const row of change.comparisons??[])detail.slots.set(row.slot,row);
+  for(const row of change.priceAmounts??[])detail.amounts.set(JSON.stringify([change.priceMode,[...row.slots].sort()]),row);
+  const after={...change.after};
+  if(Object.hasOwn(change.before,'price'))after.price=change.before.price;else delete after.price;
+  return {...change,after};
+ })}));
+ const merged=mergeTaskPlans(partsOnly),byId=new Map(merged.changes.map(change=>[change.id,change]));
+ for(const [id,{change,slots,amounts}] of details){
+  const row=byId.get(id)??{...change,after:clone(change.before)};
+  delete row.priceAmounts;delete row.priceMode;delete row.priceSkipped;
+  row.comparisons=[...slots.values()];
+  applyReplacementPrice(row,[...amounts.values()]);
+  byId.set(id,row);
+ }
+ return {...merged,changes:[...byId.values()].filter(row=>JSON.stringify(row.before)!==JSON.stringify(row.after)),replacements:plans.map(p=>p.replacement)};
 }
 /** 应用前核验计划中的旧配件仍与当前配置一致。 */
 export function validateReplacement(plan,configs){
@@ -99,13 +163,13 @@ export function upgradeDescriptionTasksPlan(configs,tasks,field='upgrade'){
   if(!task.partKeys?.length)throw Error(`${label}：请选择原配件`);
   if(!task.productIds?.length)throw Error(`${label}：请选择影响的链接`);
   const configIds=task.configIds?new Set(task.configIds):null;
-  const groups=usageGroups(configIds?configs.filter(c=>configIds.has(c.id)):configs,task.partKeys,task.descriptionQuery||'',null,task.slot||'').filter(g=>task.productIds.includes(g.id));
+  const groups=usageGroups(configIds?configs.filter(c=>configIds.has(c.id)):configs,task.partKeys,task.descriptionQuery||'',task.occurrences??null,task.slot||'').filter(g=>task.productIds.includes(g.id));
   if(!groups.length)throw Error(`${label}：当前范围没有匹配配置，请重新选择配件或链接`);
   for(const group of groups)for(const config of group.matches){
    if(!changes.has(config.id))changes.set(config.id,{id:config.id,productId:group.id,product:group.name,name:config.name,before:clone(config),after:clone(config)});
    const change=changes.get(config.id);
    for(const [partIndex,part] of config.parts.entries()){
-    if(!selectedPart(part,task.partKeys,task.slot||'')||!matchesUpgrade(part,task.descriptionQuery||''))continue;
+    if(!selectedPart(part,task.partKeys,task.slot||'')||!matchesUpgrade(part,task.descriptionQuery||'')||!inUsageScope(config,part,task.occurrences))continue;
     const target=JSON.stringify([config.id,partIndex]),previous=targets.get(target);
     if(previous&&previous.description!==task.description)throw Error(`${previous.label} 与 ${label} 的修改内容冲突：${group.name} / ${config.name} / ${part.slot}，请保留一种修改内容`);
     targets.set(target,{label,description:task.description});
@@ -132,13 +196,25 @@ export function openUpgradeDescriptionBatch(api){
  let selectedParts=new Set(),plan=null,busy=false,exportIds=null,changedConfigIds=null,undoRecords=null,draftSnapshots=null;
  let tasks=[{partKeys:[],productIds:[],description:'',query:'',descriptionQuery:'',slot:'',scope:'link',names:[]}],taskIndex=0;
  const root=$('#upgrade-batch-status'),dialog=root.closest('dialog'),status=text=>{if(root.isConnected)root.textContent=text;};dialog.classList.add('global-batch-dialog');
+ dialog.querySelector('#dialog-body')?.insertAdjacentHTML('afterbegin',batchTextWarning('upgrade-batch',Boolean(api.openSources)));
+ $('#upgrade-batch-source-maintain')?.addEventListener('click',()=>api.openSources());
+ if(api.saveBatch){
+  $('#upgrade-batch-apply').parentElement.insertAdjacentHTML('beforebegin',salesHoldControl('upgrade-batch-hold'));
+  $('#upgrade-batch-apply').insertAdjacentHTML('afterend','<button id="upgrade-batch-save" type="button" class="primary" disabled></button>');
+  const label=()=>$('#upgrade-batch-save').textContent='应用并保存到服务端'+($('#upgrade-batch-hold').checked?' → 进入任务清单':'');
+  $('#upgrade-batch-hold').onchange=label;label();
+ }
+ const enableApply=value=>{
+  $('#upgrade-batch-apply').disabled=!value;
+  if(api.saveBatch)$('#upgrade-batch-save').disabled=!value;
+ };
  const changedLinks=plan=>[...new Set(plan.changes.map(change=>change.productId))];
  let lockedControls=[];
  const lock=value=>{busy=value;if(value){lockedControls=[...dialog.querySelectorAll('input,textarea,select,button')].map(el=>({el,disabled:el.disabled}));lockedControls.forEach(({el})=>el.disabled=true);}else{lockedControls.forEach(({el,disabled})=>{if(el.isConnected)el.disabled=disabled;});lockedControls=[];}};
  const controller=new AbortController();dialog.addEventListener('cancel',event=>{if(busy)event.preventDefault();},{signal:controller.signal});dialog.addEventListener('close',()=>{controller.abort();dialog.classList.remove('global-batch-dialog');},{once:true,signal:controller.signal});
  const exportOptions=ids=>({configIds:$('#upgrade-batch-export-scope').value==='changed'?ids:null,skuMode:$('#upgrade-batch-sku-mode').value});
  const exportImages=()=>exportBatchImages(api,exportIds,status,{...exportOptions(changedConfigIds),snapshots:draftSnapshots});
- const invalidate=()=>{plan=null;$('#upgrade-batch-apply').disabled=true;$('#upgrade-batch-diff').textContent='';};
+ const invalidate=()=>{plan=null;enableApply(false);$('#upgrade-batch-diff').textContent='';};
  const updateAll=()=>{const rows=[...dialog.querySelectorAll('[data-upgrade-link]')],count=rows.filter(el=>el.checked).length;$('#upgrade-batch-all').checked=rows.length>0&&count===rows.length;$('#upgrade-batch-all').indeterminate=count>0&&count<rows.length;invalidate();};
  $('#upgrade-batch-all').onchange=()=>{dialog.querySelectorAll('[data-upgrade-link]').forEach(el=>el.checked=$('#upgrade-batch-all').checked);updateAll();};
  const slot=()=>isName?'':$('#upgrade-batch-slot').value;
@@ -209,16 +285,29 @@ export function openUpgradeDescriptionBatch(api){
   $('#upgrade-batch-diff-details').open=true;
   captureTask();plan=upgradeDescriptionTasksPlan(api.getConfigs(),tasks.map(task=>({...task,configIds:getConfigs(task.scope).map(c=>c.id)})),isName?'displayName':'upgrade');
   $('#upgrade-batch-diff').textContent=plan.changes.map(change=>{const lines=change.before.parts.flatMap((part,index)=>{const after=change.after.parts[index];return isName?(part.displayName||part.name)!==(after.displayName||after.name)?[`${part.slot}：${part.displayName||part.name} → ${after.displayName||after.name}`]:[]:part.upgrade!==after.upgrade?[`${part.slot} · ${part.name}：${part.upgrade||'（空）'} → ${after.upgrade||'（空）'}`]:[];});return `${change.product} / ${change.name}\n${lines.join('\n')}`;}).join('\n\n');
-  $('#upgrade-batch-apply').disabled=!plan.changes.length;
+  enableApply(plan.changes.length);
   const count=!api.webLite&&$('#upgrade-batch-export').checked?exportEntries(api.getConfigs(),changedLinks(plan),'both',exportOptions(plan.changes.map(c=>c.id))).length:0;
   status(`${tasks.length} 条任务，将修改 ${plan.changes.length} 套配置${count?`，导出 ${changedLinks(plan).length} 个链接，共 ${count} 张图片`:''}`);
  }catch(e){invalidate();status(batchError(api,e));}};
- $('#upgrade-batch-apply').onclick=async()=>{
-  if(!plan||busy)return;const approved=plan,auto=!api.webLite&&$('#upgrade-batch-export').checked;let saved=false;
-  try{if(auto)exportEntries(api.getConfigs(),changedLinks(approved),'both',exportOptions(approved.changes.map(c=>c.id)));validateReplacement(approved,api.getConfigs());lock(true);status(`正在${api.draftFirst?'暂存':'保存'} ${approved.changes.length} 套配置…`);const result=await apply(approved);saved=true;draftSnapshots=api.draftFirst?result.configs:null;exportIds=changedLinks(approved);changedConfigIds=approved.changes.map(c=>c.id);undoRecords=captureBatchRevert(approved,api.getConfigs());$('#upgrade-batch-undo').classList.remove('hidden');$('#upgrade-batch-undo').textContent='一键还原本次修改';plan=null;$('#upgrade-batch-retry').classList.remove('hidden');if(auto){lock(false);await exportImages();}else status(`${appliedLabel}${api.draftFirst?' ·':''} ${approved.changes.length} 套配置，可继续修改、单次还原或导出图片。`);}
-  catch(e){status((saved?appliedLabel+'，导出未完成：':'修改未完成：')+batchError(api,e));}
+ async function execute(server){
+  if(!plan||busy)return;
+  const approved=plan,auto=!api.webLite&&$('#upgrade-batch-export').checked,holdSales=!!$('#upgrade-batch-hold')?.checked;
+  const label=server?'已保存到服务端':appliedLabel;let saved=false;
+  try{
+   if(auto)exportEntries(api.getConfigs(),changedLinks(approved),'both',exportOptions(approved.changes.map(c=>c.id)));
+   validateReplacement(approved,api.getConfigs());lock(true);
+   status(`正在${api.draftFirst&&!server?'暂存':'保存'} ${approved.changes.length} 套配置…`);
+   const result=await (server?api.saveBatch(approved,{holdSales,summary:tasks.map(task=>`${task.names.join('、')} → ${task.description||'清空'}`).join('；')}):apply(approved));
+   saved=true;draftSnapshots=api.draftFirst?result.configs:null;exportIds=changedLinks(approved);changedConfigIds=approved.changes.map(c=>c.id);
+   undoRecords=server?null:captureBatchRevert(approved,api.getConfigs());$('#upgrade-batch-undo').classList.toggle('hidden',!undoRecords);
+   $('#upgrade-batch-undo').textContent='一键还原本次修改';plan=null;$('#upgrade-batch-retry').classList.remove('hidden');
+   if(auto){lock(false);await exportImages();}else status(`${label}${api.draftFirst?' ·':''} ${approved.changes.length} 套配置，可继续修改或导出图片。`);
+  }
+  catch(e){status((saved?label+'，导出未完成：':'修改未完成：')+batchError(api,e));}
   finally{lock(false);if(root.isConnected){invalidate();$('#upgrade-batch-undo').disabled=!undoRecords;}}
- };
+ }
+ $('#upgrade-batch-apply').onclick=()=>execute(false);
+ $('#upgrade-batch-save')?.addEventListener('click',()=>execute(true));
  $('#upgrade-batch-undo').onclick=async()=>{
   if(busy||!undoRecords)return;
   try{lock(true);const reversal=batchRevertPlan(undoRecords,api.getConfigs());if(reversal.changes.length)await apply(reversal);undoRecords=null;status(api.draftFirst?'已还原到本机草稿。':'已还原本次批量修改并保存，可继续修改或导出图片。');$('#upgrade-batch-undo').textContent='本次修改已还原';}
@@ -264,80 +353,266 @@ export function exportEntries(configs,productIds,imageKind='both',{configIds=nul
  }return entries;
 }
 
-/** 串接范围选择、差异预览、应用保存和导出入口。 */
+/** 先固定预览、再核验来源和配置。保存和导图分别确认，补导不重复提交。 */
 export function openGlobalBatch(api){
- const {openDialog,esc,toast,getConfigs,getCatalog,apply}=api,appliedLabel=api.draftFirst?'已应用到本机草稿':'已保存';
+ const {openDialog,esc,toast,getConfigs,getCatalog,apply}=api;
  const slots=[...new Set(getConfigs().flatMap(c=>(c.parts||[]).map(p=>p.slot)).filter(Boolean))];
- openDialog(api.webLite?'批量修改配件与加购':'批量修改配件与导图',`<div class="global-entry-bar"><p class="hint">按配件汇总当前店铺。选择配件后，每条任务勾选要修改的链接，统一预览后应用。</p><button id="global-addons">只修改加购描述</button></div><section id="global-tasks"></section><div class="global-search-bar"><input id="global-query" type="search" placeholder="搜索配件名称、ERP ID、链接或 SPU" aria-label="查找原配件"><select id="global-slot" aria-label="按配件部位筛选"><option value="">全部配件部位</option>${slots.map(slot=>`<option>${esc(slot)}</option>`).join('')}</select></div><div id="global-candidates" class="global-usage-list"></div><div id="global-work" class="hidden"><div class="global-entry-bar"><strong id="global-original"></strong><button id="global-back">返回配件汇总</button></div><details id="global-link-details" open><summary>选择影响的链接 <span id="global-summary"></span></summary><label class="global-all"><input id="global-all" type="checkbox" checked> 全选关联链接</label><div id="global-links" class="global-list"></div></details><div id="global-product-search"></div><label class="field">统一数量（留空保留原数量）<input id="global-qty" type="number" min="1" step="1" placeholder="保留原数量"></label></div><div class="global-batch-footer">${api.draftFirst?`<p class="hint">${batchDraftHint}</p>`:''}<label class="global-export"><input id="global-export" type="checkbox"> ${api.draftFirst?'应用后按本次草稿导出图片':'保存后导出配置清单图和 SKU 图'}</label><label class="field">导出范围<select id="global-export-scope"><option value="all">所选链接全部配置</option><option value="changed">仅本次有变动的配置</option></select></label><label class="field">SKU 图样式<select id="global-sku-mode"><option value="saved" selected>按配置样式（默认详情图补白）</option><option value="dedicated">缩略图（专用 SKU 排版）</option><option value="padded">详情图补白至 1:1</option></select></label><p class="hint">展示配件与实际配置的对应槽位同步替换。${api.webLite?'':'图片按链接及类型分文件夹；桌面版保存到文件夹，网页版下载 ZIP。'}</p><div class="actions"><button id="global-preview">预览全部任务</button><button id="global-apply" class="primary" disabled>${api.draftFirst?'应用到本机草稿':'应用全部修改'}</button></div><details id="global-diff-details"><summary>查看修改明细</summary><div id="global-diff" class="hint"></div></details></div><p id="global-status" role="status" class="hint"></p><button id="global-retry" class="hidden">${api.draftFirst?'按本次草稿导出链接图片':'导出刚修改的链接图片'}</button><button id="global-undo" class="hidden">一键还原本次修改</button>`);
- const $=selector=>document.querySelector(selector),root=$('#global-status'),dialog=root.closest('dialog');dialog.classList.add('global-batch-dialog');
- let partKey='',groups=[],plan=null,busy=false,exportIds=null,changedConfigIds=null,undoRecords=null,occurrences=null,draftSnapshots=null;
- const controller=new AbortController();dialog.addEventListener('cancel',event=>{if(busy)event.preventDefault();},{signal:controller.signal});dialog.addEventListener('close',()=>{controller.abort();dialog.classList.remove('global-batch-dialog');},{once:true,signal:controller.signal});
+ const money=value=>value===null?'待补':new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2}).format(value);
+ const delta=value=>value===null?'待补':`${value>0?'+':''}${money(value)} 元`;
+ openDialog('批量修改配件与导图',`
+ <div class="gb-intro"><b class="gb-shop">${esc(api.shopName||'本店')}</b><span>展示配件与实际 BOM 同步替换${api.saveBatch?' · 批量保存按 100 套 / 1 MiB 分批':''}</span>
+ <button type="button" id="global-addons">特例：只改加购 / 展示名称</button></div>
+ <section id="global-tasks" aria-label="替换任务"></section>
+ <div class="gb-grid">
+  <div class="gb-left">
+   <strong>① 选择要替换的原配件</strong>
+   <div class="gb-row"><input id="global-query" type="search" placeholder="搜索型号 / ERP ID / 链接 / SPU" aria-label="查找原配件">
+   <select id="global-slot" aria-label="按配件部位筛选"><option value="">全部部位</option>${slots.map(slot=>`<option>${esc(slot)}</option>`).join('')}</select></div>
+   <div id="global-candidates" class="gb-list" aria-label="原配件列表"></div>
+   <div class="gb-section">
+    <div class="gb-row gb-wrap"><strong>② 勾选影响的链接 <span id="global-summary"></span></strong>
+     <select id="global-zone" aria-label="链接分区"><option value="all">全部分区</option><option value="live">仅链接区（在售）</option><option value="draft">仅草稿区</option></select>
+     <label><input id="global-all" type="checkbox"> 全选</label></div>
+    <input id="global-link-q" type="search" placeholder="筛选链接名称或 SPU" aria-label="筛选受影响链接">
+    <div id="global-links" class="gb-list"></div>
+   </div>
+  </div>
+  <div class="gb-right">
+   <div id="global-replace-mode">
+    <strong>③ 搜索并选择替换后的新配件</strong>
+    <div class="gb-row gb-picker">
+     <div id="global-product-search"><input id="global-new-query" type="search" autocomplete="off" placeholder="输入型号、品牌或 ERP ID" aria-label="选择新配件"></div>
+     <button type="button" id="global-new-clear">清空</button>
+    </div>
+    <div id="global-compare" class="gb-card"></div>
+    <div class="gb-card">
+     <div class="gb-row gb-wrap"><strong>④ 数量与同步调价</strong><label class="gb-qty">统一数量 <input id="global-qty" type="number" min="1" step="1" placeholder="保留原数量"></label></div>
+     <div class="gb-modes" role="group" aria-label="同步调价策略">${Object.entries(priceModes).map(([id,label])=>`<button type="button" data-global-price="${id}">${label}</button>`).join('')}
+     <label id="global-fixed-wrap" hidden><input id="global-fixed" type="number" step="0.01" aria-label="固定加减金额"> 元</label></div>
+     <small id="global-price-hint"></small>
+    </div>
+   </div>
+   <div id="global-text-mode" class="gb-card" hidden>
+    ${batchTextWarning('global',Boolean(api.openSources),true)}
+    <div class="gb-modes" role="group" aria-label="手工覆写类型"><button type="button" data-global-text-mode="upgrade">手工改加购描述</button>
+    <button type="button" data-global-text-mode="displayName">手工改展示名称</button></div>
+    <div id="global-text-current"></div><textarea id="global-text" rows="2" aria-label="新文案"></textarea>
+    <button type="button" id="global-text-clear">清空（清除/恢复原名）</button>
+   </div>
+   <div class="gb-card">
+    <label><input id="global-export" type="checkbox" ${api.webLite?'disabled':''}> 保存后按链接导出配置图与 SKU 图（单纯导图仍沿用现有导出流程）</label>
+    <div class="gb-row gb-wrap"><select id="global-export-scope" aria-label="导出范围"><option value="all">所有配置</option><option value="changed">仅变动配置</option></select>
+    <select id="global-sku-mode" aria-label="图片样式"><option value="saved">按配置链接样式</option><option value="dedicated">专用 SKU 排版</option><option value="padded">详情图补白 1:1</option></select></div>
+    ${api.saveBatch?salesHoldControl('global-hold'):''}
+   </div>
+   <div class="gb-preview"><div><strong>修改明细预览</strong><span>按链接展示</span></div><div id="global-diff">选好配件和链接后可预览。</div></div>
+  </div>
+ </div>
+ <div class="gb-foot"><span id="global-foot-summary"></span><div>
+ <button type="button" id="global-preview">预览全部任务</button>
+ <button type="button" id="global-apply" class="${api.saveBatch?'':'primary'}" disabled>${api.draftFirst?'仅应用到本机草稿':'应用并保存'}</button>
+ ${api.saveBatch?'<button type="button" class="primary" id="global-save" disabled></button>':''}</div></div>
+ <p id="global-status" role="status" class="hint"></p>
+ <div class="gb-actions"><button type="button" id="global-retry" class="hidden">导出刚修改的链接图片</button>
+ <button type="button" id="global-undo" class="hidden">一键还原本次修改</button></div>`);
+ const $=selector=>document.querySelector(selector),root=$('#global-status'),dialog=root.closest('dialog');
+ dialog.classList.add('global-batch-dialog','gb-redesign');
+ let original=null,groups=[],productIds=new Set(),picker,plan=null,busy=false,mode='replace',priceMode='none',texts={upgrade:'',displayName:''};
+ let exportIds=null,changedConfigIds=null,undoRecords=null,draftSnapshots=null,appliedLabel='';
+ const controller=new AbortController(),signal=controller.signal;
+ dialog.addEventListener('cancel',event=>{if(busy)event.preventDefault();},{signal});
+ dialog.addEventListener('close',()=>{controller.abort();destroyProductSearch(pickerRoot);dialog.classList.remove('global-batch-dialog','gb-redesign');},{once:true,signal});
+ const pickerRoot=$('#global-product-search'),newInput=$('#global-new-query');
  const status=message=>{if(root.isConnected)root.textContent=message;};
- const invalidate=()=>{plan=null;$('#global-apply').disabled=true;$('#global-diff').textContent='';};
+ const hold=()=>!!$('#global-hold')?.checked;
+ const blank=()=>({original:null,productIds:[],selectedProducts:[],replacement:null,qty:'',query:'',slot:'',zone:'all',linkQuery:'',pricing:{mode:'none',amount:''},texts:{upgrade:'',displayName:''}});
+ const capture=()=>({original,partKey:original?.key,occurrences:original?.occurrences,productIds:chosen().map(row=>row.id),selectedProducts:[...productIds],replacement:picker?.row()||null,
+  qty:$('#global-qty').value===''?null:Number($('#global-qty').value),query:$('#global-query').value,slot:$('#global-slot').value,zone:$('#global-zone').value,
+  linkQuery:$('#global-link-q').value,pricing:{mode:priceMode,amount:$('#global-fixed').value},texts});
  const exportOptions=ids=>({configIds:$('#global-export-scope').value==='changed'?ids:null,skuMode:$('#global-sku-mode').value});
- const picked=()=>[...dialog.querySelectorAll('[data-global-link]:checked')].map(el=>el.value);
- const updateSummary=()=>{const chosen=groups.filter(group=>picked().includes(group.id));$('#global-summary').textContent=`${chosen.length} 个链接 · ${chosen.reduce((n,g)=>n+g.matches.length,0)} 套命中配置`;$('#global-all').checked=chosen.length===groups.length;$('#global-all').indeterminate=chosen.length>0&&chosen.length<groups.length;invalidate();};
- const selectPart=row=>{
-  replacementPicker=mountPicker();$('#global-qty').value='';partKey=row.key;occurrences=row.occurrences;groups=usageGroups(getConfigs(),partKey,'',occurrences);$('#global-candidates').classList.add('hidden');$('#global-work').classList.remove('hidden');$('#global-original').textContent=row.name;
-  $('#global-links').innerHTML=groups.map(g=>`<label><input type="checkbox" data-global-link value="${esc(g.id)}" checked><span><strong>${esc(g.name)}</strong><small>SPU ${esc(g.spu||'未填写')} · ${g.matches.length}/${g.configs.length} 套命中</small><details><summary>查看配置</summary>${g.matches.map(c=>`<small>${esc(c.shortName||c.name)}</small>`).join('')}</details></span></label>`).join('');
-  dialog.querySelectorAll('[data-global-link]').forEach(el=>el.onchange=updateSummary);updateSummary();status(api.draftFirst?'选择替换配件，核对预览后应用到本机草稿。':'选择替换配件，核对预览后应用；保存成功后可继续操作。');
+ const isDraft=row=>row.configs.some(c=>c.productDraft===true||c.emptyLinkDraft===true);
+ const inZone=(row,zone)=>zone==='all'||(zone==='draft')===isDraft(row);
+ const chosen=()=>groups.filter(row=>productIds.has(row.id)&&inZone(row,$('#global-zone').value));
+ const summary=()=>{
+  const links=chosen(),hit=new Set(links.flatMap(g=>g.matches.map(c=>c.id))).size;
+  $('#global-summary').textContent=`（已选 ${links.length} 链 · ${hit} 套）`;
+  const currentMode=mode==='replace'?'批量换件':mode==='upgrade'?'手工改加购描述':'手工改展示名称';
+  $('#global-foot-summary').textContent=`${currentMode} · ${plan?new Set(plan.changes.map(row=>row.productId)).size:links.length} 个链接 · ${plan?.changes.length??hit} 套配置${api.saveBatch?(hold()?' · 服务端确认后进入任务清单':' · 保存后更新销售端'):''}`;
+  if(api.saveBatch)$('#global-save').textContent='应用并保存到服务端'+(hold()?' → 进入任务清单':'');
  };
- const listParts=()=>{
-  partKey='';occurrences=null;$('#global-links').innerHTML='';invalidate();$('#global-work').classList.add('hidden');$('#global-candidates').classList.remove('hidden');
-  const rows=partUsageSummary(getConfigs(),$('#global-query').value,$('#global-slot').value);
-  $('#global-candidates').innerHTML=`<div class="global-usage-head"><span>配件 / ERP ID</span><span>部位</span><span>链接</span><span>配置</span></div>`+rows.slice(0,100).map((row,i)=>`<button type="button" class="global-usage-row" data-global-part="${i}"><span><strong>${esc(row.name)}</strong><small>ERP ID ${esc(row.goodsId||'未绑定')}</small></span><span>${esc(row.slots.join('、'))}</span><span>${row.linkCount}</span><span>${row.count}</span></button>`).join('');
-  dialog.querySelectorAll('[data-global-part]').forEach(button=>button.onclick=()=>selectPart(rows[Number(button.dataset.globalPart)]));status(rows.length?`共 ${rows.length} 种配件${rows.length>100?'，显示前 100 项，请搜索缩小范围':''}，点击一行选择影响的链接。`:'没有匹配配件');
+ const previewButtons=value=>{
+  $('#global-apply').disabled=!value;
+  if(api.saveBatch)$('#global-save').disabled=!value;
  };
- $('#global-query').oninput=listParts;$('#global-slot').onchange=listParts;$('#global-back').onclick=listParts;
- $('#global-addons').onclick=()=>{dialog.classList.remove('global-batch-dialog');api.openUpgrades();};
- $('#global-all').onchange=event=>{dialog.querySelectorAll('[data-global-link]').forEach(el=>el.checked=event.target.checked);updateSummary();};
- const mountPicker=(selected='')=>mountProductSearch($('#global-product-search'),{getRows:getCatalog,getCosts:api.getCosts,showStock:false,idKey:'sourceId',selected,label:'查找新配件',inputId:'global-new-query',describe:row=>'ERP ID '+row.goodsId+' · 核算 '+(row.tax??'待补'),onChange:invalidate});
- let replacementPicker=mountPicker();
- const tasks=mountBatchTasks({root:$('#global-tasks'),prefix:'global',esc,invalidate,isBusy:()=>busy,
-  blank:()=>({partKey:'',productIds:[],replacement:null,qty:null,occurrences:null,query:'',slot:'',name:''}),
-  capture:()=>({partKey,productIds:picked(),replacement:replacementPicker.row()||null,qty:$('#global-qty').value===''?null:Number($('#global-qty').value),occurrences,query:$('#global-query').value,slot:$('#global-slot').value,name:$('#global-original').textContent}),
-  describe:task=>task.partKey?`${task.name} → ${task.replacement?.name||'请选择新配件'} · ${task.productIds.length} 个链接`:'选择原配件与替换配件',
+ const invalidate=()=>{
+  if(!root.isConnected)return;
+  plan=null;previewButtons(false);$('#global-diff').textContent='选好配件和链接后可预览。';summary();
+ };
+ const updateParts=()=>{
+  const configs=getConfigs(),rows=partUsageSummary(configs,$('#global-query').value,$('#global-slot').value).slice(0,100);
+  const byId=new Map(configs.map(c=>[c.id,c]));
+  $('#global-candidates').innerHTML=rows.map((row,i)=>{
+   const part=byId.get(row.occurrences[0].configId)?.parts.find(p=>key(p)===row.key);
+   return `<button type="button" class="gb-item" data-global-part="${i}" aria-pressed="${row.key===original?.key}"><span><b>${esc(row.name)}</b>
+   <small>${esc(row.slots.join('、'))} · ERP ID ${esc(row.goodsId||'未绑定')} · 核算 ¥${money(partPrice(part,'tax'))}</small></span><span class="gb-tag">${row.linkCount} 链</span></button>`;
+  }).join('')||'<p class="hint">没有匹配配件。</p>';
+  for(const button of dialog.querySelectorAll('[data-global-part]'))button.onclick=()=>selectPart(rows[Number(button.dataset.globalPart)]);
+ };
+ const updateLinks=()=>{
+  const search=$('#global-link-q').value.trim().toLowerCase(),zone=$('#global-zone').value;
+  const visible=groups.filter(row=>inZone(row,zone)&&[row.name,row.spu].join(' ').toLowerCase().includes(search));
+  const all=$('#global-all'),count=visible.filter(row=>productIds.has(row.id)).length;
+  all.disabled=!visible.length;all.checked=!!count&&count===visible.length;all.indeterminate=!!count&&count<visible.length;
+  all.onchange=()=>{for(const row of visible)all.checked?productIds.add(row.id):productIds.delete(row.id);selectionChanged();};
+  $('#global-links').innerHTML=visible.map(row=>`<label class="gb-item"><input type="checkbox" data-global-link value="${esc(row.id)}" ${productIds.has(row.id)?'checked':''}>
+  <span><b title="${esc(row.name)}">${esc(row.name)}</b><small>SPU ${esc(row.spu||'未填写')} · ${row.matches.length}/${row.configs.length} 套</small></span>
+  <span class="gb-tag ${isDraft(row)?'':'gb-live'}">${isDraft(row)?'草稿区':'链接区'}</span></label>`).join('')||'<p class="hint">当前筛选无链接。</p>';
+  for(const el of dialog.querySelectorAll('[data-global-link]'))el.onchange=()=>{el.checked?productIds.add(el.value):productIds.delete(el.value);selectionChanged();};
+  summary();
+ };
+ const oldPart=()=>{const c=groups[0]?.matches[0];return c&&(actualParts(c).find(p=>p.slot===original?.occurrences[0].slot)??c.parts.find(p=>key(p)===original?.key));};
+ let costRows,costById;
+ const costs=()=>{
+  const rows=api.getCosts?.()??[];
+  if(rows!==costRows){costRows=rows;costById=Map.groupBy(rows,row=>row.goodsId);}
+  return costById;
+ };
+ const stock=row=>costs().get(row?.goodsId)?.[0]?.stockAvailable??row?.stockAvailable??'待补';
+ const updateRight=()=>{
+  const old=oldPart(),next=picker?.row(),erp=priceDifference(old,next,'erp'),tax=priceDifference(old,next,'tax');
+  const partInfo=(title,name,part)=>`<div><span>${title}</span> <b>${esc(name||'待选')}</b> <small>ERP ¥${money(partPrice(part,'erp'))} / 核算 ¥${money(partPrice(part,'tax'))}${title==='新'?` · 可销库存 ${esc(stock(next))}`:''}</small></div>`;
+  $('#global-compare').innerHTML=partInfo('原',old?.name,old)+partInfo('新',next?.name,next)+
+   `<div class="gb-modes"><span class="gb-tag gb-live">ERP 价差 ${delta(erp)}</span><span class="gb-tag gb-tax">核算价差 ${delta(tax)}</span></div>`;
+  $('#global-fixed-wrap').hidden=priceMode!=='fixed';
+  for(const el of dialog.querySelectorAll('[data-global-price]'))el.setAttribute('aria-pressed',el.dataset.globalPrice===priceMode);
+  $('#global-price-hint').textContent=priceMode==='none'?'保持到手价。':`${priceModes[priceMode]} · 整数元取整，空价跳过。`;
+  $('#global-replace-mode').hidden=mode!=='replace';$('#global-text-mode').hidden=mode==='replace';
+  $('#global-addons').textContent=mode==='replace'?'特例：只改加购 / 展示名称':'返回批量换配件';
+  for(const el of dialog.querySelectorAll('[data-global-text-mode]'))el.setAttribute('aria-pressed',el.dataset.globalTextMode===mode);
+  if(mode!=='replace'){
+   const display=groups[0]?.matches[0]?.parts.find(p=>key(p)===original?.key);
+   const current=mode==='upgrade'?display?.upgrade:display?.displayName||display?.name;
+   $('#global-text-current').textContent=`当前配件 ${original?.name||'待选'} · ${current||'无文案'}`;
+   $('#global-text').placeholder=mode==='upgrade'?'留空清除原加购描述':'留空恢复原配件名称';
+   if(document.activeElement!==$('#global-text'))$('#global-text').value=texts[mode];
+  }
+  summary();
+ };
+ function mountPicker(selected=''){
+  newInput.value=getCatalog().find(row=>row.sourceId===selected)?.name||'';
+  return mountProductSearch(pickerRoot,{getRows:getCatalog,getCosts:costs,inputElement:newInput,dropdown:true,inlineSelection:true,
+   preserveSelection:true,showEmpty:true,slot:original?.slots[0],idKey:'sourceId',selected,label:'选择新配件',
+   describe:row=>`${row.category||row.slot||'配件'} · ERP ID ${row.goodsId||'未绑定'} · ERP ¥${money(partPrice(row,'erp'))} · 核算 ¥${money(partPrice(row,'tax'))} · 可销 ${stock(row)}`,
+   showStock:false,onChange:()=>{invalidate();updateRight();tasks.refresh();}});
+ }
+ function recalcGroups(){
+  groups=original?usageGroups(getConfigs(),original.key,'',original.occurrences):[];
+ }
+ function selectPart(row){
+  if(original?.key===row.key&&JSON.stringify(original.occurrences)===JSON.stringify(row.occurrences))return;
+  original=row;recalcGroups();
+  const zone=groups.some(g=>!isDraft(g))?'live':groups.some(isDraft)?'draft':'all';$('#global-zone').value=zone;$('#global-link-q').value='';
+  productIds=new Set(groups.filter(g=>inZone(g,zone)).map(g=>g.id));
+  picker=mountPicker();updateParts();selectionChanged();
+ }
+ function selectionChanged(){updateLinks();invalidate();updateRight();tasks.refresh();}
+ const tasks=mountBatchTasks({root:$('#global-tasks'),prefix:'global',esc,invalidate,isBusy:()=>busy,blank,capture,compact:true,addLabel:'＋ 添加替换任务',
+  describe:task=>task.original?`${task.original.name} → ${task.replacement?.name||'待选'} · ${task.productIds.length} 链`:'待选配件',
   restore:task=>{
-   $('#global-query').value=task.query;$('#global-slot').value=task.slot;listParts();
-   replacementPicker=mountPicker(task.replacement?.sourceId||'');$('#global-qty').value=task.qty??'';
-   if(task.partKey){selectPart({key:task.partKey,occurrences:task.occurrences,name:task.name});replacementPicker=mountPicker(task.replacement?.sourceId||'');$('#global-qty').value=task.qty??'';dialog.querySelectorAll('[data-global-link]').forEach(el=>el.checked=task.productIds.includes(el.value));updateSummary();}
+   original=task.original;productIds=new Set(task.selectedProducts);texts=task.texts;priceMode=task.pricing.mode;
+   $('#global-query').value=task.query;$('#global-slot').value=task.slot;$('#global-zone').value=task.zone;$('#global-link-q').value=task.linkQuery;
+   $('#global-qty').value=task.qty??'';$('#global-fixed').value=task.pricing.amount;
+   recalcGroups();picker=mountPicker(task.replacement?.sourceId||'');updateParts();updateLinks();updateRight();
   }
  });
- $('#global-qty').oninput=invalidate;
- for(const id of ['global-qty','global-export','global-export-scope','global-sku-mode'])$('#'+id).onchange=invalidate;
+ const setMode=value=>{mode=value;invalidate();updateRight();};
+ $('#global-addons').onclick=()=>setMode(mode==='replace'?'upgrade':'replace');
+ $('#global-back-replace').onclick=()=>setMode('replace');
+ if(api.openSources)$('#global-source-maintain').onclick=api.openSources;
+ for(const el of dialog.querySelectorAll('[data-global-text-mode]'))el.onclick=()=>setMode(el.dataset.globalTextMode);
+ $('#global-text').oninput=event=>{texts={...texts,[mode]:event.target.value};invalidate();};
+ $('#global-text-clear').onclick=()=>{texts={...texts,[mode]:''};invalidate();updateRight();};
+ $('#global-new-clear').onclick=()=>{picker.clear();newInput.focus();};
+ $('#global-query').oninput=updateParts;$('#global-slot').onchange=updateParts;
+ $('#global-link-q').oninput=updateLinks;$('#global-zone').onchange=selectionChanged;
+ $('#global-qty').oninput=invalidate;$('#global-fixed').oninput=invalidate;
+ $('#global-hold')?.addEventListener('change',summary);
+ for(const el of dialog.querySelectorAll('[data-global-price]'))el.onclick=()=>{priceMode=el.dataset.globalPrice;invalidate();updateRight();};
+ for(const id of ['global-export','global-export-scope','global-sku-mode'])$('#'+id).onchange=invalidate;
+ const byLink=approved=>{
+  const links=new Map();
+  for(const change of approved.changes){
+   if(!links.has(change.productId))links.set(change.productId,[]);
+   links.get(change.productId).push(change);
+  }
+  return [...links.values()].map(rows=>`<details open><summary>${esc(rows[0].product)} · ${rows.length} 套</summary>${rows.map(row=>`
+   <div class="gb-diff-row"><strong>${esc(row.before.shortName||row.name)}</strong>
+   ${mode==='replace'?esc(replacementDiff({changes:[row]}).split('\n').slice(1).filter(line=>!line.startsWith('到手价')).join('\n')):
+    esc(row.before.parts.flatMap((before,i)=>{const after=row.after.parts[i];return before[mode]!==after[mode]?[`${before.slot} · ${before[mode]||'（空）'} → ${after[mode]||(mode==='displayName'?after.name:'（清除）')}`]:[];}).join('\n'))}
+   ${row.priceSkipped?'<small>到手价为空，跳过调价</small>':row.before.price!==row.after.price?`<b class="gb-price-change">到手价 ${esc(row.before.price)} → ${esc(row.after.price)} 元</b>`:''}</div>`).join('')}</details>`).join('');
+ };
  $('#global-preview').onclick=()=>{try{
-  plan=replacementTasksPlan(getConfigs(),tasks.snapshot());
-  if(!api.webLite&&$('#global-export').checked)exportEntries(getConfigs(),plan.productIds,'both',exportOptions(plan.changes.map(c=>c.id)));
-  $('#global-diff').textContent=replacementDiff(plan);$('#global-diff-details').open=true;$('#global-apply').disabled=!plan.changes.length;status(`${plan.taskCount} 条任务，将修改 ${plan.changes.length} 套配置${$('#global-export').checked?`，导出 ${exportEntries(getConfigs(),plan.productIds,'both',exportOptions(plan.changes.map(c=>c.id))).length} 张图片`:''}。请核对明细后应用。`);
+  const rows=tasks.snapshot(),configs=getConfigs();
+  plan=mode==='replace'?replacementTasksPlan(configs,rows):upgradeDescriptionTasksPlan(configs,rows.map(row=>({
+   ...row,partKeys:row.partKey?[row.partKey]:[],slot:'',configIds:row.occurrences?.map(item=>item.configId),description:row.texts[mode],
+  })),mode);
+  const images=$('#global-export').checked?exportEntries(configs,plan.productIds,'both',exportOptions(plan.changes.map(c=>c.id))).length:0;
+  $('#global-diff').innerHTML=byLink(plan)||'配置已是所选内容。';previewButtons(plan.changes.length);
+  summary();status(`${plan.taskCount} 条任务，将修改 ${plan.changes.length} 套配置${images?`，导出 ${images} 张图片`:''}。请核对明细后应用。`);
  }catch(error){invalidate();status(batchError(api,error));}};
  const exportImages=()=>exportBatchImages(api,exportIds,status,{...exportOptions(changedConfigIds),snapshots:draftSnapshots});
  let lockedControls=[];
- const lock=value=>{busy=value;if(value){lockedControls=[...dialog.querySelectorAll('input,select,button')].map(el=>({el,disabled:el.disabled}));lockedControls.forEach(({el})=>el.disabled=true);}else{lockedControls.forEach(({el,disabled})=>{if(el.isConnected)el.disabled=disabled;});lockedControls=[];}};
- $('#global-apply').onclick=async()=>{
-  if(busy||!plan)return;const approved=plan,auto=!api.webLite&&$('#global-export').checked;let saved=false;
-  try{
-   for(const row of approved.replacements)if(JSON.stringify(getCatalog().find(r=>r.sourceId===row.sourceId))!==JSON.stringify(row))throw Error('新配件资料已变化，请重新预览');
-   if(auto)exportEntries(getConfigs(),approved.productIds,'both',exportOptions(approved.changes.map(c=>c.id)));validateReplacement(approved,getConfigs());lock(true);status(`正在${api.draftFirst?'暂存':'保存'} ${approved.changes.length} 套配置…`);
-   const result=await apply(approved);saved=true;draftSnapshots=api.draftFirst?result.configs:null;tasks.reset();exportIds=approved.productIds;changedConfigIds=approved.changes.map(c=>c.id);
-   undoRecords=captureBatchRevert(approved,getConfigs());
-   $('#global-undo').classList.toggle('hidden',!undoRecords);$('#global-undo').textContent='一键还原本次修改';plan=null;$('#global-retry').classList.remove('hidden');
-   if(auto){lock(false);await exportImages();}else status(api.draftFirst?`${appliedLabel} · ${approved.changes.length} 套配置。可以继续修改或导出图片。`:`已统一修改并保存 ${approved.changes.length} 套配置。可以继续修改，或导出刚修改的链接图片。`);
-  }catch(error){const message=batchError(api,error);status((saved?appliedLabel+'，导出未完成：':'修改未完成：')+message);toast(message);}
-  finally{lock(false);if(root.isConnected){plan=null;$('#global-apply').disabled=true;$('#global-undo').disabled=!undoRecords;}}
+ const lock=value=>{
+  busy=value;
+  if(value){lockedControls=[...dialog.querySelectorAll('input,textarea,select,button')].map(el=>({el,disabled:el.disabled}));lockedControls.forEach(({el})=>el.disabled=true);}
+  else{lockedControls.forEach(({el,disabled})=>{if(el.isConnected)el.disabled=disabled;});lockedControls=[];}
  };
- // 还原也走同一事务保存和基线校验；成功后消耗此批次的还原机会。
+ async function execute(server){
+  if(busy||!plan)return;
+  const approved=plan,auto=$('#global-export').checked,keep=hold();let saved=false;
+  try{
+   for(const row of approved.replacements??[])if(JSON.stringify(getCatalog().find(r=>r.sourceId===row.sourceId))!==JSON.stringify(row))throw Error('新配件资料已变化，请重新预览');
+   if(auto)exportEntries(getConfigs(),approved.productIds,'both',exportOptions(approved.changes.map(c=>c.id)));
+   validateReplacement(approved,getConfigs());lock(true);
+   status(`正在${api.draftFirst&&!server?'暂存':'保存'} ${approved.changes.length} 套配置…`);
+   const result=await (server?api.saveBatch(approved,{holdSales:keep,mode,summary:tasks.snapshot().map(task=>
+    mode==='replace'?`${task.original.name} → ${task.replacement.name} · ${priceModes[task.pricing.mode]}${task.pricing.mode==='fixed'?` ${task.pricing.amount} 元`:''}`:
+     `${task.original.name} → ${task.texts[mode]||'清空'}`).join('；')}):apply(approved));
+   saved=true;draftSnapshots=api.draftFirst?result.configs:null;exportIds=approved.productIds;changedConfigIds=approved.changes.map(c=>c.id);
+   undoRecords=server?null:captureBatchRevert(approved,getConfigs());
+   $('#global-undo').classList.toggle('hidden',!undoRecords);$('#global-undo').textContent='一键还原本次修改';$('#global-retry').classList.remove('hidden');
+   $('#global-retry').textContent=api.draftFirst&&!server?'按本次草稿导出链接图片':'导出刚修改的链接图片';
+   appliedLabel=server?'已保存到服务端':api.draftFirst?'已应用到本机草稿':'已统一修改并保存';
+   lock(false);tasks.reset();
+   if(auto)await exportImages();
+   else status(`${appliedLabel} ${approved.changes.length} 套配置${server&&keep?' · 待同步任务可在顶部清单处理':''}。`);
+  }catch(error){const message=batchError(api,error);status((saved?appliedLabel+'，导出未完成：':'修改未完成：')+message);toast?.(message);}
+  finally{lock(false);if(root.isConnected){plan=null;previewButtons(false);$('#global-undo').disabled=!undoRecords;}}
+ }
+ $('#global-apply').onclick=()=>execute(false);
+ $('#global-save')?.addEventListener('click',()=>execute(true));
  $('#global-undo').onclick=async()=>{
   if(busy||!undoRecords)return;
   try{
-   lock(true);
-   const reversal=batchRevertPlan(undoRecords,getConfigs());if(reversal.changes.length)await apply(reversal);
-   undoRecords=null;plan=null;status(api.draftFirst?'已还原到本机草稿。':'已还原本次批量修改并保存，可重新选择配件或导出图片。');$('#global-undo').textContent='本次修改已还原';
-  }
-  catch(error){const message=batchError(api,error);status('还原未完成：'+message);toast(message);}
-  finally{lock(false);if(root.isConnected){$('#global-undo').disabled=!undoRecords;invalidate();}}
+   lock(true);const reversal=batchRevertPlan(undoRecords,getConfigs());if(reversal.changes.length)await apply(reversal);
+   undoRecords=null;invalidate();status(api.draftFirst?'已还原到本机草稿。':'已还原本次批量修改并保存。');
+   $('#global-undo').textContent='本次修改已还原';
+  }catch(error){status('还原未完成：'+batchError(api,error));}
+  finally{lock(false);if(root.isConnected){$('#global-undo').disabled=!undoRecords;previewButtons(false);}}
  };
- $('#global-retry').onclick=async()=>{if(busy||!exportIds)return;try{await exportImages();}catch(error){status(appliedLabel+'，导出未完成：'+batchError(api,error));}finally{lock(false);if(root.isConnected)invalidate();}};
- listParts();
+ $('#global-retry').onclick=async()=>{
+  if(busy||!exportIds)return;
+  try{lock(true);await exportImages();}
+  catch(error){status(appliedLabel+'，导出未完成：'+batchError(api,error));}
+  finally{lock(false);}
+ };
+ picker=mountPicker();updateParts();updateLinks();updateRight();
+}
+
+function batchTextWarning(prefix,withSource,withBack=false){
+ return `<div class="batch-text-warning" role="note"><strong>仅局部手工覆写、会脱离输出源跟随；全店统一修改请改输出源</strong>
+  ${withSource?`<button type="button" id="${prefix}-source-maintain">去输出源维护</button>`:''}
+  ${withBack?`<button type="button" id="${prefix}-back-replace">返回批量换配件</button>`:''}</div>`;
 }
 
 /** 提交独立快照任务，业务弹窗只订阅文字进度；关闭后任务中心继续保留。 */

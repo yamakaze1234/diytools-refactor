@@ -5,7 +5,7 @@ import {createNasDetailCache} from './nas-detail-cache.js';
 import {effectiveNasAddons} from './addon-data.js';
 import {applyNasRenumber,validateRenumberFields} from './nas-renumber-receipt.js';
 import {createNasCatalogController} from './nas-catalog-controller.js';
-import {createNasOperationQueue,nasPlanStorage} from './nas-operation-plan.js';
+import {createNasOperationQueue,nasPlanStorage,verifyCrossBatchReceipt} from './nas-operation-plan.js';
 import {syncPosterAddonText} from './batch-content.js';
 import {isPosterExtraRow} from './config-extras.js';
 import {visibleNasCosts} from './nas-cost-overlay.js';
@@ -224,6 +224,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   saveCatalog:(...args)=>call(()=>client.saveCatalog(...args)),
   catalogReceipt:(...args)=>call(()=>client.catalogReceipt(...args)),
   workspaceWrite:(...args)=>call(()=>client.workspaceWrite(...args)),
+  salesPublish:body=>call(()=>client.salesPublish(body)),
   workspaceReceipt:(...args)=>call(()=>client.workspaceReceipt(...args)),
   uploadImage:(...args)=>call(()=>client.uploadImage(...args))
  };
@@ -406,7 +407,9 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    const document=ctrl?.baseVersion()===row.nasVersion&&validDetail({document:base},row.id)?base:(await savedDetail(row,ctx,{strictSnapshot:true})).document;
    configs[i]={...document,nasVersion:row.nasVersion};
   });await ctx.finish();}finally{await ctx.stop();}
-  const [latest,catalog]=await Promise.all([call(()=>client.workspaceIndex()),call(()=>client.workspaceCatalog())]);
+  // 目录先读，索引再验证正文版本，避免恰逢另一批挂起或提交而拼接两个时点的写表数据。
+  const catalog=await call(()=>client.workspaceCatalog());
+  const latest=await call(()=>client.workspaceIndex());
   guard('VERSION_CONFLICT',latest.revision===head.revision);
   guard('INVALID_API_RESPONSE',catalog.shopSettings?.[shopId]&&Array.isArray(catalog.sourceCatalog)&&Array.isArray(catalog.costSource));
   return {...catalog,configs,revision:head.revision,deployment:ready().deployment_id};
@@ -630,6 +633,27 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   await Promise.all(existing.map(id=>lookup.assertEditable(id)));
   return resolved;
  }
+ async function draftBatchChanges(rows){
+  await lookup.flush();
+  const changes=[],draftDocuments={},memo=new Map();
+  for(const {id,version} of rows){
+   await lookup.assertEditable(id);
+   const ctrl=controller(id),record=ctrl.read()??await ctrl.resume(id);
+   guard('UNSAVED_DRAFT',record?.version===version&&!record.pending&&record.document?.shopId===shopId);
+   const original=record.document;
+   const document=ensureNasPartLineIds(dup(original),record.base);
+   const dependencies=await nasDependencies(owned,document,record.dependencies,memo,alignDraftCosts);
+   changes.push({id,action:'replace',document,dependencies,expected_version:version});
+   draftDocuments[id]=original;
+  }
+  return {changes,draftDocuments};
+ }
+ async function acceptBatchDrafts(plan){
+  if(!plan.draftDocuments)return;
+  for(const batch of plan.batches.filter(batch=>batch.status==='done')){
+   for(const change of batch.body.changes)await lookup.acceptBatchDraft(change,plan.draftDocuments[change.id]);
+  }
+ }
  async function archived(){
   const result=[];
   for(let offset=0;;offset+=100){
@@ -737,8 +761,9 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   agentAccess,agentIndexes,agentActor:()=>closed||!member?null:[member.workspace_id,member.uid],
   shop:()=>shopId,shops:()=>[...availableShops],isViewer:()=>capability?.viewer===true,
   serverVersion,serverDataTime,isCommitting:()=>client.isCommitting?.()===true,serverDisplayScope:()=>JSON.stringify([endpoint,identity]),
+  deploymentId:()=>ready().deployment_id,
   editorAddons,configurationVersion:id=>controllers.get(id)?.baseVersion(),
-  configurationChanges,checkLinkDrafts,archived,canMergePriceDraft,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),
+  configurationChanges,draftBatchChanges,acceptBatchDrafts,checkLinkDrafts,archived,canMergePriceDraft,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),
   async readErp(kind,goodsIds=[],connection,targetShop=shopId,requireSyncSnapshot=false){
    return call(async()=>{
     // Agent 可针对另一家已授权店铺建源，原生桥按实际目标店与当前账号再验权。
@@ -759,6 +784,10 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   sourceReferenceSnapshot:()=>call(()=>client.sourceReferenceSnapshot()),
   costSyncSnapshot:()=>call(()=>client.costSyncSnapshot()),
   costVersion:id=>meta?.costVersions?.[id]??null,settingsVersion:()=>meta?.settingsVersion??null,
+  pendingImageFreezes:(summaryOnly=false)=>dup(summaryOnly?
+   (meta?.pendingImageFreezes??[]).map(({frozenConfigs,frozenAddons,...row})=>row):meta?.pendingImageFreezes??[]),
+  salesReviewBasis:()=>({settingsVersion:meta?.settingsVersion??null,sourceDigest:meta?.sourceDigest??null}),
+  salesPublish:owned.salesPublish,verifyCrossBatchReceipt:operationIds=>verifyCrossBatchReceipt(owned,operationIds,shopId),
   supportsAddonPacks:()=>meta?.addonPacksSupported===true,
   priceDraft,
   quotation:id=>call(()=>client.quotation(id)),activity:()=>call(()=>client.activity()),activityPage:query=>call(()=>client.activityPage(query)),
@@ -805,6 +834,10 @@ export const nasErrorText=(error,configs=[])=>{
  NAS_PROFIT_NOT_INSTALLED:'服务器尚未启用利润检测历史。',
  NAS_PRICE_HISTORY_NOT_INSTALLED:'服务器尚未启用价格变化记录。',
  NAS_SOURCE_CREATION_NOT_INSTALLED:'NAS 尚未安装新建配件核算价迁移（033），请在安装后重试。',
+ NAS_SALES_PENDING_IMAGE_NOT_INSTALLED:'NAS 尚未安装待同步图片迁移（038），请在安装后重试。',
+ LINK_IN_DRAFT:'该链接仍在草稿区，请先移回链接区再同步至销售端。',
+ CROSS_BATCH_UNCONFIRMED:'该链接还有批次未确认，请先核对原操作回执。',
+ INVALID_SALES_HOLD:'找不到待同步配置所属的链接，请刷新后重试。',
  NAS_ERP_ADOPTION_NOT_INSTALLED:'服务器尚未启用从 ERP 新建输出源。',
  ERP_SOURCE_ARCHIVED:'本店同货号的输出源已归档，请先到输出源维护恢复。',
  DEPENDENCY_CONFLICT:'关联配件来源或成本已更新，草稿已保留。',SAVE_STATUS_UNKNOWN:'尚未确认服务器是否保存，请查询提交结果。',

@@ -6,6 +6,7 @@ import {slots} from './core.js';
 import {shopById} from './shops.js';
 import {mountAutomaticSourceChanges} from './source-auto-follow-view.js';
 import {exportOptionsHtml,readExportOptions,exportSourceImages} from './source-sync-export.js';
+import {salesHoldControl} from './pending-image-bar.js';
 export {openSavedAddonDecision} from './source-saved-addon-dialog.js';
 
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -55,7 +56,7 @@ function groupHtml(group,index,ignored,expanded){
  <div class="sd-members" ${expanded?'':'hidden'}>${items.map(item=>memberHtml(item,ignored)).join('')}</div></article>`;
 }
 
-function reviewHtml(shop,webLite){
+function reviewHtml(shop,webLite,holdSales){
  return `<header class="sd-header"><div><strong>待确认差异</strong><span class="sd-badge sd-cat">${esc(shopById(shop).shortName)}</span><small>所有修改均不强制替换人工特殊文案；已处理 / 已忽略记录满 7 天自动清理。</small></div><button type="button" data-close aria-label="关闭">✕</button></header>
  <section class="sd-toolbar"><div class="sd-tabbar"><div data-diff-tabs>${tabs.map(([id,label,tone])=>`<button type="button" data-diff-tab="${id}" aria-pressed="${id==='all'}"><span>${label}</span><span class="sd-badge sd-${tone}" data-count="${id}">0</span></button>`).join('')}</div><small data-diff-summary></small></div>
  <div class="sd-filters"><input type="search" data-review-search aria-label="搜索差异" placeholder="搜索链接、配置、配件或加购文案…"><select data-review-link aria-label="链接"><option value="">全部链接</option></select><select data-review-slot aria-label="配件类别"><option value="">全部配件</option></select>
@@ -65,6 +66,7 @@ function reviewHtml(shop,webLite){
  <footer class="sd-footer"><div class="sd-export-row"><div class="sd-footer-settings">
  <label><input type="checkbox" data-review-export${webLite?'':' checked'}>导出图片</label><div class="sd-footer-options">${exportOptionsHtml()}</div></div>
  <div class="sd-footnote"><small role="status" data-source-sync-message></small><button type="button" id="source-export-retry" hidden>重新导出</button><button type="button" id="source-undo" hidden>还原本次修改（一次）</button></div></div>
+ ${holdSales?salesHoldControl('review-hold-sales'):''}
  <div class="sd-actions"><strong data-review-selected>已选 0 项</strong><div class="sd-action-buttons"><button id="source-keep-all" type="button" disabled>标记已处理 / 忽略本次</button><button id="diff-export-only-btn" type="button" disabled>仅导出所选配置图片</button><button id="source-apply" type="button" class="sd-primary" disabled>${webLite?'采用新内容':'采用新内容并导出图片'}</button></div></div></footer>`;
 }
 
@@ -102,7 +104,7 @@ export function mountSourceSync(root,api){
   }};
  }
  root.classList.add('sd-modal','sd-review');
- root.innerHTML=reviewHtml(api.shopId(),api.webLite);
+ root.innerHTML=reviewHtml(api.shopId(),api.webLite,api.holdSales);
  $('[data-close]').onclick=()=>{if(!busy)dialog.close?.();};
  function invalidate(){
   generation++;clearTimeout(expiryTimer);preview=null;groups=[];items=[];filtered=[];visible=[];page=0;selected.clear();
@@ -225,7 +227,7 @@ export function mountSourceSync(root,api){
    const approved=sourceFollowPlan(preview.changes.map(c=>c.before),preview.sources,preview.fields,preview.shopId,{keys,action});
    if(!approved.changes.length)return;
    const options=readExportOptions(root),auto=!api.webLite&&action==='update'&&$('[data-review-export]').checked&&options.layouts.length;
-   lock(true);await api.apply(approved);saved=true;
+   lock(true);await api.apply(approved,{holdSales:action==='update'&&!!$('#review-hold-sales')?.checked});saved=true;
    undo=captureBatchRevert(approved,api.getConfigs());$('#source-undo').hidden=false;
    // 保留上次更新范围。重新导出使用最新渲染内容，不重新提交同步计划。
    lastExport=action==='update'?{shop:approved.shopId,changes:approved.changes.map(c=>({id:c.id,before:{shopId:approved.shopId,productId:c.before.productId,product:c.product,spu:c.before.spu}}))}:null;

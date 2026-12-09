@@ -83,6 +83,7 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
  await db.exec(await readFile(new URL('../sql/032-recycle-retention.sql',import.meta.url),'utf8'));
  // 在本机验收库安装与正式三店相同的冻结表、索引和授权。
  await db.exec(await readFile(new URL('../sql/036-sales-link-freeze.sql',import.meta.url),'utf8'));
+ await db.exec(await readFile(new URL('../sql/038-sales-pending-image.sql',import.meta.url),'utf8'));
  let pending = Promise.resolve();
  // PGlite 验收库只使用一个连接，真实 PostgreSQL 使用各店池及各自运行角色。
  const underRole = task => {

@@ -14,7 +14,7 @@ export function productSearchDocument(row,cost,description=''){
  const names=[...new Set([row.name,row.erpName,cost?.name,cost?.erpName].map(normalize).filter(Boolean))];
  const primarySearchText=names.join(' ');
  return {names,primarySearchText,category:inventoryCategory(row,cost),goodsKey:normalize(row.goodsId),
-  searchText:[primarySearchText,normalize(row.goodsId),normalize(row.description),normalize(description)].join(' ')};
+  searchText:[primarySearchText,normalize(row.goodsId),normalize(row.brand),normalize(cost?.brand),normalize(row.description),normalize(description)].join(' ')};
 }
 
 function productQuery(text,slot){
@@ -50,7 +50,7 @@ export function rankProductMatches(rows,text,slot,limit=50){
  return sortedRows(matches,limit);
 }
 /** 绑定搜索框和候选列表；商品与成本由读取回调提供，选中结果交给 onChange。 */
-export function mountProductSearch(root,{getRows,getCosts,showStock=!!getCosts,slot,idKey='goodsId',selected='',label='选择商品',placeholder='输入商品名称或 ERP ID',inputId,inputElement,describe=r=>r.goodsId?'ERP ID '+r.goodsId:'',onChange=()=>{},showEmpty=false,emptySelection='尚未选择商品',deferred=false,stableRows=false,compact=false,inlineSelection=false,preserveSelection=false,renderCompactSelection}){
+export function mountProductSearch(root,{getRows,getCosts,showStock=!!getCosts,slot,idKey='goodsId',selected='',label='选择商品',placeholder='输入商品名称或 ERP ID',inputId,inputElement,describe=r=>r.goodsId?'ERP ID '+r.goodsId:'',onChange=()=>{},showEmpty=false,emptySelection='尚未选择商品',deferred=false,stableRows=false,compact=false,inlineSelection=false,preserveSelection=false,renderCompactSelection,dropdown=false}){
  destroyProductSearch(root);
  let value=String(selected||''),searching=compact?!selected:!inputElement,revision=0,timer,frame,pendingKey='',cachedRows,documents=new WeakMap();
  const initialText=inputElement?.value||'';
@@ -117,8 +117,10 @@ export function mountProductSearch(root,{getRows,getCosts,showStock=!!getCosts,s
   if(preserveSelection)queueMicrotask(()=>{if(root.isConnected&&!root.contains(document.activeElement))restore();});
   else restore();
  };
- if(inputElement)input.onfocus=()=>input.select();
+ if(inputElement)input.onfocus=()=>{input.select();if(dropdown){searching=true;paint();}};
  if(inputElement||preserveSelection)root.addEventListener('focusout',focusOut);
+ const outside=event=>{if(searching&&!root.contains(event.target))focusOut(event);};
+ if(dropdown)document.addEventListener('pointerdown',outside);
  function cancelSearch(event){
   event.preventDefault();input.value=restoreText();searching=false;paint();
  }
@@ -127,6 +129,7 @@ export function mountProductSearch(root,{getRows,getCosts,showStock=!!getCosts,s
  results.onkeydown=e=>{if(e.key==='Escape'&&preserveSelection){cancelSearch(e);(picked.querySelector('button')??input).focus();return;}if(!['ArrowDown','ArrowUp'].includes(e.key))return;const buttons=[...results.querySelectorAll('button')],i=buttons.indexOf(document.activeElement);e.preventDefault();buttons[Math.max(0,Math.min(buttons.length-1,i+(e.key==='ArrowDown'?1:-1)))]?.focus();};
  const api={value:()=>value,row:selectedRow,query:()=>input.value,clear:()=>{value='';input.value='';searching=true;paint();onChange(null);},refresh:()=>{documents=new WeakMap();paint();},destroy:()=>{
   cancel();input.removeEventListener('compositionend',compositionEnd);root.removeEventListener('focusout',focusOut);
+  if(dropdown)document.removeEventListener('pointerdown',outside);
   input.oninput=null;input.onfocus=null;input.onkeydown=null;results.onclick=null;results.onkeydown=null;
   picked.remove();results.remove();count.remove();searchMounts.delete(root);
  }};

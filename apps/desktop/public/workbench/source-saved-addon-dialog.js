@@ -1,4 +1,5 @@
 import {exportOptionsHtml,readExportOptions,exportSourceImages} from './source-sync-export.js';
+import {salesHoldControl} from './pending-image-bar.js';
 const esc=value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 
 /** 仅对刚刚保存的本店输出源作一次决策，自动保护人工名称和加购。 */
@@ -16,6 +17,7 @@ export function openSavedAddonDecision(api){
  <section class="sd-manual-card"><div><b>人工特殊文案（自动保护）</b><strong id="prompt-manual-cnt">${plan.manualConfigCount} 套</strong></div><small title="涉及 ${plan.manualLinkCount} 个链接">不会强制替换，留待「待确认差异」人工确认。</small></section></div>
  <div class="sd-saved-export"><label class="sd-export-intro"><input id="prompt-export-toggle" type="checkbox"${api.webLite?'':' checked'}><span><b>更新后同时导出对应配置的配置图与 SKU 图</b><small>若不勾选，更新后可在顶栏「本次变动」随时补导这批配置的图片；若点左下角「暂不更新」，则会留在「待确认差异」中稍后处理或导图。</small></span></label>
  <div id="prompt-export-options">${exportOptionsHtml({prompt:true,count:plan.followConfigCount})}</div></div>
+ ${api.holdSales?salesHoldControl('prompt-hold-sales'):''}
  <p data-prompt-status role="status" hidden></p></section>
  <footer class="sd-saved-footer"><button id="btn-defer-update" type="button">暂不更新，留待确认差异</button><button id="btn-update-now" type="button" class="sd-primary"></button></footer>`;
  const $=selector=>dialog.querySelector(selector);
@@ -42,7 +44,7 @@ export function openSavedAddonDecision(api){
   try{
    // 即使上游误传了人工项，也拒绝整批提交，避免把未确认内容写进配置。
    if(plan.changes.some(c=>c.details.some(d=>d.kind!=='follow'||!plan.fields.includes(d.field)||!['name','upgrade'].includes(d.field)||d.ignored)))throw Error('计划含需人工确认的差异，请重新查看待确认差异。');
-   await api.apply(plan);updated=true;
+   await api.apply(plan,{holdSales:!!$('#prompt-hold-sales')?.checked});updated=true;
    // 收到保存成功回执即登记补导，即使后续刷新角标失败也可找到这一批。
    if(!withExport)api.onUpdatedWithoutExport?.(plan.changes);
    await api.onChanged?.();

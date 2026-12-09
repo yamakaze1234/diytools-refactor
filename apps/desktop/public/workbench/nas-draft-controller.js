@@ -410,6 +410,17 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   const commit=persistConfirmedMetadata(name,saved,next);
   return commit?commit.then(accept):accept();
  }
+ // 批量回执仅消费与提交时内容完全一致的持久草稿，其他窗口的新改动继续保留。
+ async function acceptBatchDraft(change,original){
+  if(!owner||viewer)return;
+  const name=prefix()+JSON.stringify(change.id);
+  const matches=text=>{
+   const value=JSON.parse(text||'null');
+   return !!value&&!isForeign(value)&&!value.pending&&value.version===change.expected_version&&same(value.document,original);
+  };
+  if(draftStorage)await draftStorage.discardIf(name,matches);
+  else if(matches(storage.getItem(name)))storage.removeItem(name);
+ }
  // 明确同步输出源时只接续本次预览核实的来源依赖；配置版本、其它成本和本机输入保持原样。
  function acceptSourceVersions(versions){
   if(!record||record.pending||working)return false;
@@ -431,5 +442,5 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   // 只替换当前窗口的依赖映射，保留配置原文和其他窗口的持久草稿。
   record={...record,dependencies};return true;
  }
- return {verify,open,openVerified,assertEditable,snapshotDrafts,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,hasEdits,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies};
+ return {verify,open,openVerified,assertEditable,snapshotDrafts,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,hasEdits,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies,acceptBatchDraft};
 }

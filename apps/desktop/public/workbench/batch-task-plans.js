@@ -50,9 +50,10 @@ export function mergeTaskPlans(plans){
 }
 
 /** 任务切换仅保存弹窗草稿，不调用业务保存。 */
-export function mountBatchTasks({root,prefix,esc,capture,restore,blank,describe,invalidate,allowDeleteLast=false,isBusy=()=>false}){
+export function mountBatchTasks({root,prefix,esc,capture,restore,blank,describe,invalidate,allowDeleteLast=false,isBusy=()=>false,addLabel='＋ 添加修改任务',compact=false}){
  let tasks=[blank()],index=0;
- root.innerHTML=`<div class="actions"><strong>修改任务</strong><button type="button" id="${prefix}-add-task">＋ 添加修改任务</button></div><p class="hint">每条任务分别选择配件和链接，切换保留已填内容，最后统一预览与保存。</p><div id="${prefix}-task-list"></div>`;
+ root.innerHTML=compact?`<div id="${prefix}-task-list"></div><button type="button" id="${prefix}-add-task">${addLabel}</button>`:
+  `<div class="actions"><strong>修改任务</strong><button type="button" id="${prefix}-add-task">${addLabel}</button></div><p class="hint">每条任务分别选择配件和链接，切换保留已填内容，最后统一预览与保存。</p><div id="${prefix}-task-list"></div>`;
  const save=()=>{tasks[index]=capture();};
  function render(){
   root.querySelector(`#${prefix}-task-list`).innerHTML=tasks.map((task,i)=>`<div class="upgrade-task"><button type="button" data-${prefix}-task="${i}" aria-pressed="${i===index}"><strong>任务 ${i+1}${i===index?' · 编辑中':''}</strong><small>${esc(describe(task))}</small></button><button type="button" data-${prefix}-task-delete="${i}" aria-label="删除任务 ${i+1}" ${tasks.length===1&&!allowDeleteLast?'disabled':''}>×</button></div>`).join('');

@@ -26,6 +26,7 @@ function rowsFromWorkbook(bytes) {
   }
   if (row._配置键) records.push({row:index,key:row._配置键,link:row._链接键,version:row._版本,baseline:row._基线摘要,
    name:row.简称,price:row.到手价,overviewFeeRate:row.运营费率,installment:row.分期,feeIsPercent:true,
+   cpu:row.CPU,cpuId:row.CPU_id,
    spu:row.SPU??row._归档SPU??'',sku:row.SKU??'',spuIsText:row.SPU==null||typeof row.SPU==='string',skuIsText:row.SKU==null||typeof row.SKU==='string'});
  }
  return records;
@@ -48,7 +49,8 @@ function fixture(configs, mode='nas') {
  const status = () => ({shop:'intel',path,exists:true,lastSync:null,backupDir:null,backups:[]});
  const api = {
   hasDrafts:async () => model.drafts,
-  loadSnapshot:async () => structuredClone({shopId:'intel',configs:model.configs,mode,deployment:model.deployment,settings:model.settings,sources:[],costs:[]}),
+  loadSnapshot:async () => structuredClone({shopId:'intel',configs:model.configs,mode,deployment:model.deployment,settings:model.settings,sources:[],costs:[],
+   pendingImageFreezes:model.pendingImageFreezes}),
   invoke:async (cmd,args) => {
    assert.equal(args.shop,'intel');
    model.actions.push(cmd.replace('lite_maintenance_',''));
@@ -79,6 +81,37 @@ function fixture(configs, mode='nas') {
  };
  return {model,session:createLiteSession(api,'intel')};
 }
+
+test('销售发布、普通拉表和调价写回后刷新共用绑定，余下 22 条按旧 BOM 和旧价输出',async()=>{
+ const before=Array.from({length:30},(_,i)=>config('config-'+i,{productId:'link-'+i,price:7099,spu:'300'+i,skuId:'400'+i}));
+ const {model,session}=fixture(before);
+ model.configs=before.map(c=>({...c,nasVersion:2,price:7199,actualParts:[{...c.actualParts[0],goodsId:'201',name:'新版 CPU'}]}));
+ model.pendingImageFreezes=before.slice(8).map(c=>({productId:c.productId,frozenConfigs:[c]}));
+ const verify=(price=7199)=>{
+  assert.equal(model.sheet.rows.length,30);
+  for(const [i,row] of model.sheet.rows.entries()){
+   assert.equal(row.price,i===0?price:i<8?7199:7099);
+   assert.equal(row.cpuId,i<8?'201':'101');
+   assert.equal(row.cpu,i<8?'新版 CPU':'合成 CPU');
+   assert.equal(String(row.version),i===0&&price!==7199?'3':i<8?'2':'1');
+  }
+ };
+ const receipt={deployment:model.deployment,productIds:before.slice(0,8).map(c=>c.productId)};
+ model.sheet.rows[0].price=7000;
+ await assert.rejects(session.publishSales(receipt),{code:'LITE_UNSAVED_EDITS'});
+ assert.equal(model.publications.length,0);
+ model.sheet.rows[0].price=7099;
+ await session.publishSales(receipt);verify();
+ await session.pull();verify();
+ model.sheet.rows[0].price=7299;model.sheet.rows[8].price=9999;
+ await session.diff();
+ assert.deepEqual(session.preview().changes.map(row=>row.status),['ready','conflict']);
+ await session.push();
+ verify(7299);
+ assert.equal(model.configs[8].price,7199);
+ assert.match(session.state.message,/原输入保留在备份/);
+ assert.deepEqual(model.publications.map(row=>row.expectedPath),['TEST.xlsb','TEST.xlsb','TEST.xlsb']);
+});
 
 test('编号默认不勾选，长文本去单引号并保留前导零；数字、公式及非数字不会写回',async()=>{
  const {model,session}=fixture([config('a',{spu:'00001',skuId:'00002'})]),r=model.sheet.rows[0];

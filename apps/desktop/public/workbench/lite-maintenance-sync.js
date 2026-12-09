@@ -3,6 +3,7 @@ import {readOverviewFeeRate} from './overview-table-model.js';
 import {readInstallment} from './pricing.js';
 import {shops as workbenchShops} from './shops.js';
 import {buildLiteWorkbook, decodeLiteBaseline, liteConfigVersion, liteProductKey, liteSavedFields} from './lite-maintenance-workbook.js';
+import {litePublishedSnapshot,pendingSalesProductIds} from './lite-maintenance-published.js';
 
 const labels = Object.freeze({price:'到手价', overviewFeeRate:'运营费率', installment:'分期',spu:'SPU',skuId:'SKU'});
 const fields = Object.keys(labels);
@@ -107,7 +108,7 @@ async function reviewInput(sheet, snapshot, edits) {
  for (const id of new Set([...edits.map(edit => edit.id),...sheet.rows.filter(row=>changedLinks.has(row.link)).map(row=>row.key)])) {
   if (configs.has(id)) versions.set(id, String(await liteConfigVersion(configs.get(id), snapshot.mode)));
  }
- return {sheet,snapshot,configs,versions,edits,identities,sheetLinks};
+ return {sheet,snapshot,configs,versions,edits,identities,sheetLinks,pendingProducts:pendingSalesProductIds(snapshot.pendingImageFreezes)};
 }
 
 function conflictReason(edit, input) {
@@ -115,6 +116,7 @@ function conflictReason(edit, input) {
  if (!config) return '工作台配置已归档或不存在';
  if ((config.shopId || 'intel') !== input.snapshot.shopId || liteProductKey(config) !== edit.baseline.link) return '配置所属链接或店铺已变化';
  if (String(edit.baseline.version) !== input.versions.get(edit.id)) return '工作台已保存新版本，请先核对';
+ if (input.pendingProducts?.has(config.productId)) return '链接待同步至销售端，请核对工作台中的最新配置';
  if (liteSavedFields(config)[edit.field] !== edit.before) return '工作台已保存字段与该表基线不一致';
  return '';
 }
@@ -289,9 +291,9 @@ export function createLiteSession(api, shop) {
   state.input = await reviewInput(sheet, snapshot, edits);
   state.rejected.clear();
  }
- async function publish(snapshot, fingerprint, direction, summary, path, pending) {
-  const bytes = await buildLiteWorkbook({...snapshot, pending, direction, summary});
-  await requireSaved();
+ async function publish(snapshot, fingerprint, direction, summary, path, pending, savedOnly=false) {
+  const bytes = await buildLiteWorkbook({...litePublishedSnapshot(snapshot), pending, direction, summary});
+  if(!savedOnly)await requireSaved();
   state.status = await invoke('publish', {expectedPath:path, expectedFingerprint:fingerprint, bytesBase64:workbookBase64(bytes), direction, summary});
  }
  function clear() {
@@ -309,6 +311,23 @@ export function createLiteSession(api, shop) {
    const {path} = await status();
    clear();
    await load(await read(path));
+  },
+  async publishSales(receipt) {
+   // 只读服务端已保存版本，允许为已发布链接补写，不要求处理其余链接草稿。
+   const {path,exists}=await status();
+   if(!path)throw Object.assign(Error('请先绑定本店轻量维护表路径。'),{code:'LITE_PATH_REQUIRED'});
+   const sheet=exists?await read(path):null;
+   const snapshot=await api.loadSnapshot(shop);
+   if(receipt.deployment!==snapshot.deployment)throw Error('当前部署已变化，请回到原工作区补写轻量维护表。');
+   if(sheet){
+    checkDeployment(sheet,snapshot);
+    const edits=liteSheetEdits(sheet,shop);
+    if(edits.length)throw Object.assign(Error(`表内有 ${edits.length} 项改价或编号尚未写回。请先在轻量维护表同步中处理，再补写。`),
+     {code:'LITE_UNSAVED_EDITS'});
+   }
+   const summary=`销售端同步 · 已确认 ${receipt.productIds.length} 条链接`;
+   await publish(snapshot,sheet?.fingerprint??null,directions.pull,summary,path,undefined,true);
+   return state.status;
   },
   async pull(force=false) {
    await requireSaved();
@@ -363,15 +382,20 @@ export function createLiteSession(api, shop) {
     const latest = await api.loadSnapshot(shop);
     checkDeployment(sheet,latest);
     const pending = retainedEdits(fresh, patchMap, result, latest);
+    const frozenProducts=pendingSalesProductIds(latest.pendingImageFreezes);
+    const frozenRows=new Set(latest.pendingImageFreezes?.flatMap(row=>row.frozenConfigs?.map(c=>c.id)??[]));
+    // 挂起链接继续输出原已发布价格；误填内容留在旧表备份，写回冲突仍保留在预览。
+    const frozenEdits=edits.filter(edit=>frozenRows.has(edit.id)||frozenProducts.has(edit.baseline.link));
+    for(const edit of frozenEdits)pending.delete(edit.id);
     const summary = '写回 ' + result.applied.length + ' 套配置、' + count + ' 项调价';
     await publish(latest, sheet.fingerprint, directions.push, summary, path, pending);
     // 未选择、冲突、非法项需要从刚发布的表格回读；全部结清时直接结束预览。
     state.input = null;
-    if (pending.size) {
+    if (pending.size||frozenEdits.length) {
      const refreshed = await read(path);
-     state.input = await reviewInput(refreshed, latest, liteSheetEdits(refreshed, shop));
+     state.input = await reviewInput(refreshed, latest, [...liteSheetEdits(refreshed, shop),...frozenEdits]);
     }
-    state.message = summary + '，已刷新本机表格。';
+    state.message = summary + '，已刷新本机表格。'+(frozenEdits.length?'待同步链接的表内改动已跳过，原输入保留在备份中。':'');
    } catch (error) {
     state.input = null;
     throw Error('工作台已写回 ' + count + ' 项，刷新本机维护表时遇到问题。' + (api.errorText?.(error) || error?.message || String(error)));
@@ -465,10 +489,11 @@ export function createLiteMaintenanceSync(api) {
   find('[data-last-sync]').textContent = '上次同步：' + timeText(status?.lastSync);
   find('[data-backup-count]').textContent = '自动备份：保留最近 3 次（当前 ' + backups.length + ' 份）';
   const notice = find('.lms-banner');
-  notice.hidden = !guard && !error && !message;
+  notice.hidden = !guard && !error && !message && !status?.backupWarning;
   notice.classList.toggle('is-error', !!error);
   notice.classList.toggle('is-success', !!message && !error && !guard);
-  find('.lms-message').textContent = error || (guard ? '表内有 ' + guard.count + ' 项本地调价尚未写回。继续覆盖将以工作台配置替换这些修改。' : message);
+  find('.lms-message').textContent = error || (guard ? '表内有 ' + guard.count + ' 项本地调价尚未写回。继续覆盖将以工作台配置替换这些修改。' :
+   [message,status?.backupWarning].filter(Boolean).join(' '));
   find('.lms-banner-actions').innerHTML = guard ? button('diff','先看调价差异') + button('force','备份并强制覆盖') : '';
   find('#lms-tab-history').textContent = '自动备份记录 (' + backups.length + '/3)';
   for (const el of dialog.querySelectorAll('[role="tab"]')) {

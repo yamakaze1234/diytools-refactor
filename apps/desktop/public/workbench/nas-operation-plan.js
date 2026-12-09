@@ -1,5 +1,5 @@
 /** 跨批操作按原工作区、服务和账号持久保存；重试仅重放选中的原批次。 */
-import {NasApiError,receiptNotFound,receiptLookupError,originalVersionRejected,migrationNotInstalled} from './nas-api-client.js';
+import {NasApiError,nasShopIds,receiptNotFound,receiptLookupError,originalVersionRejected,migrationNotInstalled} from './nas-api-client.js';
 import {applyNasRenumber} from './nas-renumber-receipt.js';
 const known=new Set(['INVALID_REQUEST','INVALID_CONTENT_TYPE','PAYLOAD_TOO_LARGE','VALIDATION_FAILED','PRODUCT_MEMBERS_CHANGED',
  'LINK_ZONE_REQUIRED','LINK_DELETE_REQUIRED','SALES_PROJECTION_INVALID','SALES_PROJECTION_EMPTY','DEPENDENCY_CONFLICT','INVALID_DEPENDENCY','VERSION_CONFLICT','QUOTATION_REVIEW_REQUIRED','CONFIGURATION_EXISTS',
@@ -18,24 +18,134 @@ export function acknowledgeNasPriceDraft(plan,drafts,equal=Object.is){
   return Object.keys(fields).length?[{...row,fields,expected_version:confirmed.version}]:[];
  });
 }
-export function buildNasOperationPlan(kind,changes,{group=null,title='',uuid=()=>crypto.randomUUID()}={}){
+// 完整文档自带链接身份；归档等轻量变更可以由调用方传入配置与链接的对应关系。
+function holdChanges(changes,{products=[]},group){
+ const name=value=>typeof value==='string'?value.trim():'';
+ const hints=new Map(products.flatMap(product=>(product.configIds??[]).map((id,index)=>
+  [id,{productId:product.productId,shortName:product.configShortNames?.[index]}])));
+ const groupIds=new Set(group?.configuration_ids);
+ return new Map(changes.map(change=>{
+  const doc=change.document,hint=hints.get(change.id);
+  const productId=doc?.productId??hint?.productId??(groupIds.has(change.id)?group.product_id:null);
+  if(!productId)throw new NasApiError('INVALID_SALES_HOLD');
+  const shortName=name(hint?.shortName)||name(doc?.shortNameAuto===true?doc?.name:doc?.shortName)||name(doc?.name);
+  return [change.id,{productId,shortName:shortName?.replaceAll('\u0000','').slice(0,256).toWellFormed()}];
+ }));
+}
+
+const definedFields=fields=>Object.fromEntries(Object.entries(fields).filter(([,value])=>value!==undefined));
+function holdBody(changes,hold,byId,productBatchOps,planId){
+ const products=new Map(),summaries=new Map((hold.products??[]).map(row=>[row.productId,row.summary]));
+ for(const {id} of changes){
+  const {productId,shortName}=byId.get(id);
+  if(!products.has(productId))products.set(productId,{product_id:productId,config_ids:[],config_short_names:new Set()});
+  const row=products.get(productId);
+  row.config_ids.push(id);
+  if(shortName)row.config_short_names.add(shortName);
+ }
+ return {...definedFields({batch_id:hold.batchId,source:hold.source,batch_label:hold.batchLabel,summary:hold.summary,plan_id:planId}),
+  products:[...products.values()].map(row=>({...row,config_short_names:[...row.config_short_names],
+   ...definedFields({summary:summaries.get(row.product_id)??hold.summary,batch_operation_ids:productBatchOps?.get(row.product_id)})}))};
+}
+
+export function buildSalesHold(changes,hold){
+ return holdBody(changes,hold,holdChanges(changes,hold));
+}
+
+export function buildNasOperationPlan(kind,changes,{group=null,title='',holdSales=null,uuid=()=>crypto.randomUUID()}={}){
  if(!changes.length)throw new NasApiError('NO_CHANGES');
- const batches=[],id=uuid();
- let items=[];
- const body=(changes,operation_id)=>({operation_id,changes,...(group?{group}:{})});
- const placeholder='0'.repeat(36);
- let bytes=size(body([],placeholder));
+ const id=uuid(),body=(changes,operation_id)=>({operation_id,changes,...(group?{group}:{})});
+ const hold=kind==='configurations'&&holdSales&&typeof holdSales==='object'?{...holdSales,batchId:holdSales.batchId??id}:null;
+ const byId=hold?holdChanges(changes,hold,group):null;
+ const itemBytes=new Map(changes.map(item=>[item,size(item)]));
+ let batches=[],operationId=uuid(),items=[],bytes=size(body([],operationId));
  for(const item of changes){
-  const count=size(item);
-  if(size(body([item],placeholder))>maxBody)throw new NasApiError('PLAN_ITEM_TOO_LARGE');
-  if(items.length===100||bytes+count+1>maxBody){
-   batches.push({status:'ready',body:body(items,uuid())});items=[];bytes=size(body([],placeholder));
+  const count=itemBytes.get(item);
+  if(items.length&&(items.length===100||bytes+count+1>maxBody)){
+   batches.push({status:'ready',body:body(items,operationId)});
+   operationId=uuid();items=[];bytes=size(body([],operationId));
   }
+  if(bytes+count>maxBody)throw new NasApiError('PLAN_ITEM_TOO_LARGE');
   bytes+=count+(items.length?1:0);items.push(item);
  }
- if(items.length)batches.push({status:'ready',body:body(items,uuid())});
+ batches.push({status:'ready',body:body(items,operationId)});
  if(group&&batches.length!==1)throw new NasApiError('GROUP_PLAN_TOO_LARGE');
- return {id,kind,title,batches,total:changes.length};
+ const plan={id,kind,title,batches,total:changes.length};
+ if(!hold)return plan;
+ // 后续拆批会为前面的同链接批次增加操作号。每一轮重新计算，直到所有最终正文均满足上限。
+ for(;;){
+  const productBatchOps=new Map();
+  for(const {body:{changes,operation_id}} of batches){
+   for(const productId of new Set(changes.map(row=>byId.get(row.id).productId))){
+    if(!productBatchOps.has(productId))productBatchOps.set(productId,[]);
+    productBatchOps.get(productId).push(operation_id);
+   }
+  }
+  let split=false;
+  const next=[];
+  for(const batch of batches){
+   const {changes,operation_id}=batch.body;
+   const withHold=items=>({...body(items,operation_id),hold_sales_products:holdBody(items,hold,byId,productBatchOps,id)});
+   const full=withHold(changes);
+   if(size(full)<=maxBody){next.push({...batch,body:full});continue;}
+   if(changes.length===1)throw new NasApiError('PLAN_ITEM_TOO_LARGE');
+   if(group)throw new NasApiError('GROUP_PLAN_TOO_LARGE');
+   // 附带元数据后的 JSON 大小随前缀增长，可二分查找本批容纳的最多配置数。
+   let low=1,high=changes.length-1;
+   if(size(withHold(changes.slice(0,1)))>maxBody)throw new NasApiError('PLAN_ITEM_TOO_LARGE');
+   while(low<high){
+    const middle=Math.ceil((low+high)/2);
+    if(size(withHold(changes.slice(0,middle)))<=maxBody)low=middle;
+    else high=middle-1;
+   }
+   split=true;
+   next.push({...batch,body:body(changes.slice(0,low),operation_id)},
+    {status:'ready',body:body(changes.slice(low),uuid())});
+  }
+  batches=next;
+  if(!split)return {...plan,batches,holdSales:{batchId:hold.batchId,source:hold.source,batchLabel:hold.batchLabel,
+   productBatches:Object.fromEntries(productBatchOps)}};
+ }
+}
+
+// 冻结元数据列出应确认的全部批次，只有已落库标记、本机已核验状态或原号回执才算确认。
+export function pendingCrossBatchProducts(plan,pendingFreezes,confirmedOperationIds=[]){
+ const confirmed=new Set(confirmedOperationIds),byProduct=new Map();
+ const add=(productId,ids)=>{
+  if(!byProduct.has(productId))byProduct.set(productId,new Set());
+  for(const id of ids)byProduct.get(productId).add(id);
+ };
+ for(const batch of plan?.batches??[])if(batch.status==='done')confirmed.add(batch.body.operation_id);
+ for(const [id,operations] of Object.entries(plan?.holdSales?.productBatches??{}))
+  if(operations.length>1)add(id,operations);
+ for(const row of pendingFreezes??[]){
+  const meta=row.frozenMeta;
+  add(row.productId,meta?.batch_operation_ids??[]);
+  if(row.operationId)confirmed.add(row.operationId);
+  for(const id of meta?.confirmed_batch_operation_ids??[])confirmed.add(id);
+ }
+ const locked=new Map();
+ for(const [id,operations] of byProduct){
+  const pendingOperationIds=[...operations].filter(op=>!confirmed.has(op));
+  if(pendingOperationIds.length)locked.set(id,{reason:'CROSS_BATCH_UNCONFIRMED',pendingOperationIds});
+ }
+ return locked;
+}
+
+export async function verifyCrossBatchReceipt(client,operationIds,shopId){
+ const confirmed=new Set();
+ for(const id of new Set(operationIds)){
+  let receipt;
+  try{receipt=await client.workspaceReceipt(id);}
+  catch(error){if(receiptNotFound(error))continue;throw error;}
+  if(receipt?.kind!=='configurations'||receipt.action||receipt.operation_id!==id||
+   !nasShopIds.includes(receipt.shop_id)||shopId&&receipt.shop_id!==shopId||
+   !Array.isArray(receipt.changes)||!receipt.changes.length||receipt.changes.some(row=>
+    row?.operation_id!==id||row.shop_id!==receipt.shop_id||typeof row.configuration_id!=='string'||!/^[1-9]\d{0,18}$/.test(row.version??'')))
+   throw new NasApiError('SAVE_STATUS_UNKNOWN');
+  confirmed.add(id);
+ }
+ return confirmed;
 }
 /** 整链切换只记录已复核版本和位置，用原操作号恢复，成员不按百条拆批。 */
 export function buildNasLinkPlan(productId,action,members,{sourceDigest,settingsVersion},title,uuid=()=>crypto.randomUUID()){

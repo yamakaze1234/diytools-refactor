@@ -58,6 +58,8 @@ struct History {
     #[serde(default)]
     records: Vec<Value>,
     pending: Option<Pending>,
+    #[serde(default)]
+    backup_warning: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -409,6 +411,7 @@ impl Runtime {
         let mut backups = Vec::new();
         let mut records = Vec::new();
         let mut last_sync = None;
+        let mut backup_warning = None;
         if let Some(path) = &path {
             if let Some(history) = bindings.histories.get_mut(path) {
                 // 程序在替换后退出时，用已写入的摘要恢复同步时间及备份历史。
@@ -419,6 +422,7 @@ impl Runtime {
             }
             if let Some(history) = bindings.histories.get(path) {
                 last_sync = history.last_sync.clone();
+                backup_warning = history.backup_warning.clone();
                 records = history.records.clone();
                 for backup in &history.backups {
                     let file = existing_backup(&self.folder, path, backup)?;
@@ -434,7 +438,8 @@ impl Runtime {
         }
         Ok(
             json!({"shop":shop,"path":path,"exists":path.as_deref().is_some_and(Path::is_file),
-            "backupDir":self.folder.join(BACKUP_FOLDER),"lastSync":last_sync,"backups":backups,"records":records}),
+            "backupDir":self.folder.join(BACKUP_FOLDER),"lastSync":last_sync,"backups":backups,"records":records,
+            "backupWarning":backup_warning}),
         )
     }
 }
@@ -447,6 +452,7 @@ fn trim_backups(
 ) -> Result<()> {
     // 仅登记过的 UUID 文件参与轮换；同名文件若已被用户替换也予以保留。
     let mut kept = Vec::new();
+    let mut warning = None;
     for backup in &history.backups {
         let file = existing_backup(folder, path, backup)?;
         if !plain_metadata(&file)?.is_some_and(|m| m.is_file()) {
@@ -455,10 +461,15 @@ fn trim_backups(
         if kept.len() < 3 {
             kept.push(backup.clone());
         } else if digest(&file)? == backup.digest {
-            recycle(&file).map_err(|e| format!("旧备份无法移入回收站，已保留：{e}"))?;
+            if let Err(error) = recycle(&file) {
+                // 备份轮换失败时保留旧备份和登记，下一次可重试；已确认替换的工作簿仍可使用。
+                warning = Some(format!("有旧备份无法移入回收站，文件仍保留（{error}）。"));
+                kept.push(backup.clone());
+            }
         }
     }
     history.backups = kept;
+    history.backup_warning = warning;
     Ok(())
 }
 

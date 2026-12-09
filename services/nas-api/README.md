@@ -254,4 +254,6 @@ ERP 商品类别上线顺序：
 
 数据库先安装 `sql/036-sales-link-freeze.sql`，再更新 NAS API 及使用轻量操作的工作台。工作台从 `workspace-catalog` 取得 `sourceDigest` 和 `settingsVersion`，将复核过的配置版本随 `POST /api/v1/operations/workspace/link-zone?shop_id=...` 提交。操作为 `freeze`、`thaw` 或 `delete`，超时按原操作号通过工作区回执查询。旧版工作台支持原有大小限制内的整组移动；显式删除冻结链接和超过旧批量上限的移动需要新版工作台。回退 API 前核对三店仍有内容的 `sales_link_freezes`，保留能读取冻结记录的服务，否则旧 API 会令这些链接从销售快照消失。
 
+图片待同步需要先安装 `sql/038-sales-pending-image.sql`。三店运营可随批量保存冻结在售快照，从 `workspace-catalog` 读取 `pendingImageFreezes`，再用 `POST /api/v1/operations/workspace/sales-publish?shop_id=...` 逐链接确认。版本或依赖变化的链接继续保留冻结。回退至 0.2.67 前须确认三店均无 `pending_image` 记录，避免旧服务按原冻结逻辑处理这些链接。
+
 三店回归使用隔离 SQL 和测试 TLS 证书，运行 `node test/sales-link-freeze.integration.mjs <合成SQL目录> <key> <cert> <CA>`。发布前按销售机实际解压上限核验最新三店整包。

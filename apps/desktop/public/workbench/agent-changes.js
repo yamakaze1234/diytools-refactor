@@ -31,8 +31,18 @@ function same(a,b){
  const x=Object.keys(a).sort(),y=Object.keys(b).sort();
  return x.length===y.length&&x.every((key,i)=>key===y[i]&&same(a[key],b[key]));
 }
+function requestFields(request){
+ object(request,['shopId','targets','action','holdSales','batchLabel'],'请求');text(request.shopId,'shopId');
+ if(Object.hasOwn(request,'holdSales')&&typeof request.holdSales!=='boolean')fail('holdSales 必须为布尔值');
+ if(Object.hasOwn(request,'batchLabel')){
+  text(request.batchLabel,'batchLabel',{max:200});
+  if(request.batchLabel.includes('\u0000'))fail('batchLabel 包含无效字符');
+ }
+}
+// 预览摘要保留用户的显式选择，NAS 模式的默认值由 NAS 工作流补齐。
+const salesSummary=({holdSales,batchLabel})=>({holdSales,batchLabel});
 function requestInput(request){
- object(request,['shopId','targets','action'],'请求');text(request.shopId,'shopId');
+ requestFields(request);
  if(!Array.isArray(request.targets)||request.targets.length<1||request.targets.length>64)fail('每次必须选择 1 至 64 个目标');
  const seen=new Set();
  for(const target of request.targets){
@@ -116,12 +126,12 @@ export function buildAgentPlan(state,request){
   }
   if(!same(before,after))changes.push({id:before.id,productId:before.productId,name:before.name,product:before.product,before:copy(before),after,targets:copy(targets)});
  }
- return transportPlan({baseRevision:state.revision,shopId:request.shopId,request:copy(request),changes,sources:source?[copy(source.effective)]:[],sourceBaselines:source?[copy(source.baseline)]:[],baselines,summary:{action:action.type,targetCount:request.targets.length,configCount:groups.size,changedConfigCount:changes.length}});
+ return transportPlan({baseRevision:state.revision,shopId:request.shopId,request:copy(request),changes,sources:source?[copy(source.effective)]:[],sourceBaselines:source?[copy(source.baseline)]:[],baselines,summary:{action:action.type,targetCount:request.targets.length,configCount:groups.size,changedConfigCount:changes.length,...salesSummary(request)}});
 }
 
 /** 定点维护到手价、SKU 和运营费率；保留其余配置字段。 */
 function buildConfigFieldsPlan(state,request){
- object(request,['shopId','targets','action'],'请求');text(request.shopId,'shopId');
+ requestFields(request);
  object(request.action,['type'],'操作');
  if(!Array.isArray(request.targets)||!request.targets.length||request.targets.length>64)fail('每次必须选择 1 至 64 个目标');
  if(!state||!Number.isSafeInteger(state.revision)||state.revision<0||!Array.isArray(state.configs))fail('工作区版本或配置无效');
@@ -156,7 +166,7 @@ function buildConfigFieldsPlan(state,request){
   const matches=state.configs.map(c=>replacements.get(c.id)||c).filter(c=>!c.deletedAt&&(c.shopId||'intel')===request.shopId&&c.spu===after.spu&&c.skuId===after.skuId);
   if(matches.length!==1)fail('同店铺 SPU 下 SKU 重复');
  }
- return transportPlan({baseRevision:state.revision,shopId:request.shopId,request:copy(request),changes,sources:[],sourceBaselines:[],baselines,summary:{action:'configFields',targetCount:seen.size,configCount:seen.size,changedConfigCount:changes.length}});
+ return transportPlan({baseRevision:state.revision,shopId:request.shopId,request:copy(request),changes,sources:[],sourceBaselines:[],baselines,summary:{action:'configFields',targetCount:seen.size,configCount:seen.size,changedConfigCount:changes.length,...salesSummary(request)}});
 }
 
 /** 保存前拒绝版本、界面配置、输出源或预览计划本身的任何变化。 */

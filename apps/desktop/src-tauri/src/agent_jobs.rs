@@ -1139,10 +1139,21 @@ fn validate(method: &str, params: &Value) -> Result<()> {
             let request = &params["request"];
             fields(
                 request,
-                &["shopId", "targets", "action"],
+                &["shopId", "targets", "action", "holdSales", "batchLabel"],
                 &["shopId", "targets", "action"],
             )?;
             text(request, "shopId")?;
+            // 可选的销售冻结参数对所有变更类型生效，与 JS 预览使用同一 UTF-16 长度口径。
+            if request.get("holdSales").is_some_and(|value| !value.is_boolean()) {
+                return Err(error("INVALID_PARAMS", "holdSales 必须为布尔值"));
+            }
+            if request.get("batchLabel").is_some_and(|value| {
+                !value.as_str().is_some_and(|s| {
+                    !s.trim().is_empty() && !s.contains('\0') && s.encode_utf16().count() <= 200
+                })
+            }) {
+                return Err(error("INVALID_PARAMS", "batchLabel 必须为 200 字以内的非空字符串"));
+            }
             let targets = request["targets"]
                 .as_array()
                 .filter(|a| !a.is_empty() && a.len() <= 10000)

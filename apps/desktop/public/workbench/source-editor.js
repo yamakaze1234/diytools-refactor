@@ -70,7 +70,8 @@ export function openSourceEditor(liveApi){
   const close=document.createElement('button');close.type='button';close.className='source-changes-close';close.textContent='×';close.setAttribute('aria-label','关闭');
   const host=document.createElement('section');modal.append(close,host);document.body.append(modal);
   const sync=mountSourceSync(host,{getRows:api.getReviewRows??api.getRows,getConfigs:api.getConfigs,getDraftStates:api.getDraftStates,shopId:api.shopId,isEdited:()=>pending.size>0||!!draft&&isEdited(),
-   flush:api.flush,saveSkuMode:api.saveSkuMode,apply:api.applySync,validateImage:api.validateImage,download:api.download,message,view,deferRefresh:true,
+   flush:api.flush,saveSkuMode:api.saveSkuMode,apply:api.applySync,holdSales:api.holdSales,webLite:api.webLite,
+   validateImage:api.validateImage,download:api.download,message,view,deferRefresh:true,
    prepareExport:api.prepareExport,onChanged:()=>api.refreshAlerts?.({complete:true})});
   close.onclick=()=>{if(!sync.isBusy())modal.close();};
   const entry={modal,sync,open:async()=>{if(busy)return;modal.showModal();if(view==='pending')await sync.refresh();}};changeWindows.push(entry);return entry;

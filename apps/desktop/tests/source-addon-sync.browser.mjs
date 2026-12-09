@@ -210,7 +210,8 @@ async function verify(scenario){
   if(scenario==='tax'){
    await badge(0);
    await theme('dark');
-   assert.deepEqual(await colors(sheet.locator('[data-diff-badge]')),['rgb(46, 48, 53)','rgb(86, 90, 99)','rgb(182, 188, 198)']);
+   // 无差异角标沿用 Endfield 深色中性色，取现行主题规则的计算值。
+   assert.deepEqual(await colors(sheet.locator('[data-diff-badge]')),['rgb(46, 46, 46)','rgb(63, 63, 63)','rgb(163, 163, 163)']);
    await theme('light');
    await sheet.locator('[data-sheet-action=differences]').click();
    await review.locator('[data-diff-tab=all]').waitFor();
