@@ -635,17 +635,29 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  }
  async function draftBatchChanges(rows){
   await lookup.flush();
-  const changes=[],draftDocuments={},memo=new Map();
-  for(const {id,version} of rows){
-   await lookup.assertEditable(id);
-   const ctrl=controller(id),record=ctrl.read()??await ctrl.resume(id);
-   guard('UNSAVED_DRAFT',record?.version===version&&!record.pending&&record.document?.shopId===shopId);
-   const original=record.document;
-   const document=ensureNasPartLineIds(dup(original),record.base);
-   const dependencies=await nasDependencies(owned,document,record.dependencies,memo,alignDraftCosts);
-   changes.push({id,action:'replace',document,dependencies,expected_version:version});
-   draftDocuments[id]=original;
-  }
+  const changes=new Array(rows.length),draftDocuments={},memo=new Map(),ctx=readContext(()=>true);
+  try{
+   // 来源和成本会独立改版。每套重新读取服务端详情，只在配置仍是草稿基线时采用最新依赖。
+   await drain(rows.keys(),ctx,null,async index=>{
+    const {id,version}=rows[index];
+    await lookup.assertEditable(id);
+    const ctrl=controller(id),record=ctrl.read()??await ctrl.resume(id);
+    guard('UNSAVED_DRAFT',record?.version===version&&!record.pending&&record.document?.shopId===shopId);
+    const current=await owned.detail(id);
+    ctx.check();
+    guard('INVALID_API_RESPONSE',validDetail(current,id)&&versionNumber(current.version)&&
+     ['sources','costs'].every(kind=>obj(current.dependencies?.[kind])&&Object.values(current.dependencies[kind]).every(versionNumber)));
+    if(current.version!==version)
+     throw new NasApiError('VERSION_CONFLICT',409,{configuration_id:id,current_version:current.version});
+    const original=record.document;
+    const document=ensureNasPartLineIds(dup(original),record.base);
+    const dependencies=await nasDependencies(owned,document,current.dependencies,memo,alignDraftCosts);
+    changes[index]={id,action:'replace',document,dependencies,expected_version:version};
+    draftDocuments[id]=original;
+   });
+   await Promise.all(rows.map(({id})=>lookup.assertEditable(id)));
+   await ctx.finish();
+  }finally{await ctx.stop();}
   return {changes,draftDocuments};
  }
  async function acceptBatchDrafts(plan){

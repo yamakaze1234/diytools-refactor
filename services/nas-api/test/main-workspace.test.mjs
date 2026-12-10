@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createNasMainWorkspace,projectNasEdits,submitNasDraftSet} from '../../../apps/desktop/public/workbench/nas-main-workspace.js';
 import {NasApiError} from '../../../apps/desktop/public/workbench/nas-api-client.js';
+import {buildNasOperationPlan} from '../../../apps/desktop/public/workbench/nas-operation-plan.js';
 import {applyStructuredUpgrade,upgradeAddonDefinition} from '../../../apps/desktop/public/workbench/upgrade-addon-sync.js';
 import {withCurrentSharedSource} from '../../../apps/desktop/public/workbench/shared-source-fields.js';
 import {effectiveNasAddons,detachAddonFollow} from '../../../apps/desktop/public/workbench/addon-data.js';
@@ -280,8 +281,9 @@ function dependencyFixture(){
    const body=JSON.parse(options.body);writes.push(body);
    const [change]=body.changes;
    if(change.expected_version!==version)return reply(409,{ok:false,error:'VERSION_CONFLICT'});
-   if(['s','replacement'].some(id=>change.dependencies.sources[id]!==dependency)||
-      ['1','3'].some(id=>change.dependencies.costs[id]!==dependency))return reply(409,{ok:false,error:'DEPENDENCY_CONFLICT'});
+   const parts=[...change.document.parts,...change.document.actualParts];
+   if(parts.some(part=>change.dependencies.sources[part.sourceId]!==dependency||
+      change.dependencies.costs[part.goodsId]!==dependency))return reply(409,{ok:false,error:'DEPENDENCY_CONFLICT'});
    document=change.document;version=String(Number(version)+1);
    return ok({shop_id:'intel',kind:'configurations',operation_id:body.operation_id,
     changes:[{configuration_id:'c',version,archived:false}]});
@@ -298,7 +300,8 @@ function dependencyFixture(){
  const plans=new Map();
  return {main:()=>createNasMainWorkspace({nativeRequest,storage,planStorage:{get:async key=>structuredClone(plans.get(key)??null),
   put:async(key,value)=>plans.set(key,structuredClone(value))}}),values,writes,
-  advance:()=>{dependency=String(Number(dependency)+1);},document:()=>document};
+  advance:()=>{dependency=String(Number(dependency)+1);},
+  changeName:name=>{document={...document,name};version=String(Number(version)+1);},document:()=>document};
 }
 
 test('工作区单套与旧持久草稿保存自动接续依赖；目录刷新不覆盖草稿',async()=>{
@@ -319,6 +322,36 @@ test('批量配置计划补齐来源跟随加购成本，既有队列仍只准�
  view.addons=[{sourceId:'s',text:'旧方案',items:[],followPolicy:'follow',followAll:true}];
  const [change]=await main.configurationChanges([{id:'c',action:'replace',document:view}]);
  assert.equal(change.dependencies.costs['2'],'1');assert.equal(change.expected_version,'1');assert.equal(t.writes.length,0);
+});
+
+test('重新打开后批量回存旧草稿，保存原编辑并使用最新来源和成本版本',async()=>{
+ const t=dependencyFixture(),first=t.main(),view=await attach(first);
+ view.name='待保存文案';first.stage(view);const stored=[...t.values];t.advance();
+
+ const reopened=t.main();await reopened.initialize();
+ const {changes,draftDocuments}=await reopened.draftBatchChanges(reopened.drafts());
+ assert.deepEqual(changes[0].dependencies,{sources:{s:'2'},costs:{'1':'2','2':'2'}});
+ assert.equal(changes[0].expected_version,'1');
+ assert.deepEqual([...t.values],stored);
+ const queue=reopened.queue(),plan=buildNasOperationPlan('configurations',changes);
+ plan.draftDocuments=draftDocuments;
+ await queue.add(plan);
+ await reopened.acceptBatchDrafts(await queue.submit());
+ assert.equal(t.document().name,'待保存文案');
+ assert.equal(t.values.size,0);
+});
+
+test('批量回存遇到服务端配置版本变化时保留本机草稿并停止提交',async()=>{
+ const t=dependencyFixture(),main=t.main(),view=await attach(main);
+ view.name='我的草稿';main.stage(view);const stored=[...t.values];
+ t.advance();t.changeName('服务端新文案');
+
+ await assert.rejects(main.draftBatchChanges(main.drafts()),error=>
+  error.code==='VERSION_CONFLICT'&&error.details.current_version==='2'&&error.details.configuration_id==='c');
+ assert.equal(t.document().name,'服务端新文案');
+ assert.equal(t.writes.length,0);
+ assert.deepEqual([...t.values],stored);
+ assert.equal(await main.queue().read(),null);
 });
 
 test('库存批量替换使用当次核对的依赖版本，提交时再变化仍整批回滚',async()=>{
