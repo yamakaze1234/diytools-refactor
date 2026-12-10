@@ -38,3 +38,48 @@ test('三店真实 HTTP：旧草稿、成本/来源更新、跟随新增加购�
   }
  }finally{await api.close();}
 });
+
+test('三店事务校验被换掉的旧件、缺失的新成本、候选变化和独立服务承诺',async()=>{
+ const api=await startSourceAcceptance({fixture,root:join(fixture,'observed-integration-uploads'),authenticate:async()=>({uid:fixtureActor,workspaceId:fixtureWorkspace})});
+ try{
+  for(const shopId of ['intel','gigabyte','jonsbo']){
+   const ns=shopId+'_live',id='fixture-overlap';
+   const client=createNasApiClient({shopId,nativeRequest:(path,options)=>fetch(api.url+path,{...options,headers:{...options.headers,'x-workbench-deployment':fixtureDeployment}})});
+   client.bindIdentity(fixtureWorkspace,fixtureActor);
+   const initial=await client.detail(id),catalog=await client.workspaceCatalog(),oldCost=catalog.costVersions['100001'];
+   assert.equal(catalog.sourceVersions['fixture-local'],initial.dependencies.sources['fixture-local']);
+   const newPart={lineId:'new',name:'隔离候选',slot:'CPU',goodsId:'99002101',qty:1};
+   const document={...initial.document,parts:[newPart],actualParts:[newPart],addons:[]};
+   const empty={sources:{},costs:{}};
+   const submit=(observed,dependencies=empty)=>client.workspaceWrite('configurations',{operation_id:crypto.randomUUID(),
+    changes:[{id,action:'replace',document,expected_version:initial.version,dependencies,observed}]});
+   const changed=()=>client.detail(id).then(row=>assert.equal(row.version,initial.version));
+   await api.db.query(`UPDATE ${ns}.costs SET version=version+1 WHERE goodsid='100001'`);
+   await assert.rejects(submit({costs:{'100001':oldCost}}),error=>error.code==='DEPENDENCY_CONFLICT'&&error.details.resource_id==='100001');
+   await changed();
+   await api.db.query(`INSERT INTO ${ns}.costs(goodsid,owner_shop,shared,erp,tax,attrs) VALUES('99002101',$1,false,NULL,NULL,'{}')`,[shopId]);
+   await assert.rejects(submit({costs:{'99002101':null}}),{code:'DEPENDENCY_CONFLICT'});
+   await changed();
+   await api.db.query(`INSERT INTO ${ns}.sources(source_id,owner_shop,shared,goodsid,name,attrs)
+    VALUES('new-candidate',$1,false,'99002101','隔离候选','{}')`,[shopId]);
+   const latest=await client.workspaceCatalog();
+   await assert.rejects(submit({candidates:{'99002101':{}}},{sources:{},costs:{'99002101':latest.costVersions['99002101']}}),{code:'DEPENDENCY_CONFLICT'});
+   await changed();
+   await api.db.query(`UPDATE ${ns}.sources SET attrs=attrs||'{"deletedAt":"2026-12-01"}',version=version+1 WHERE source_id='fixture-local'`);
+   assert.equal((await client.workspaceCatalog()).sourceArchives['fixture-local'],true);
+   const originalService='官方直营 | 直播装机 | 顺丰包邮 | 保价双十一';
+   await api.db.query(`UPDATE ${ns}.configurations SET design=design||jsonb_build_object('modules',$2::jsonb) WHERE configuration_id=$1`,
+    [id,JSON.stringify([{type:'service',text:originalService,visible:false},{type:'service',text:'手工服务'},{type:'parts',visible:true}])]);
+   const serviceBody={operation_id:crypto.randomUUID(),changes:[{id,action:'service',expected_version:initial.version,
+    previous_service:'官方直营 | 直播装机 | 顺丰包邮 | 保价双11',service:'本店新承诺'}]};
+   const result=await client.workspaceWrite('configurations',serviceBody);
+   const updated=await client.detail(id);
+   assert.deepEqual(updated.document.parts,initial.document.parts);
+   assert.deepEqual(updated.document.actualParts,initial.document.actualParts);
+   assert.deepEqual(updated.document.modules,[{type:'service',text:'本店新承诺',visible:false},{type:'service',text:'手工服务'},{type:'parts',visible:true}]);
+   assert.deepEqual(await client.workspaceWrite('configurations',serviceBody),result);
+   await assert.rejects(client.workspaceWrite('configurations',{...serviceBody,operation_id:crypto.randomUUID(),
+    changes:[{...serviceBody.changes[0],expected_version:updated.version,document}]}),{code:'VALIDATION_FAILED'});
+  }
+ }finally{await api.close();}
+});

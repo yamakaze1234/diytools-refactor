@@ -281,14 +281,23 @@ export function openUpgradeDescriptionBatch(api){
  $('#upgrade-batch-export').onchange=invalidate;
  $('#upgrade-batch-export-scope').onchange=invalidate;
  $('#upgrade-batch-sku-mode').onchange=invalidate;
- $('#upgrade-batch-preview').onclick=()=>{try{
+ $('#upgrade-batch-preview').onclick=async()=>{if(busy)return;try{
+  if(api.refreshPreview){
+   invalidate();lock(true);status('正在读取本店最新配件与配置…');
+   await api.refreshPreview();
+   if(!root.isConnected||!dialog.open)return;
+   lock(false);
+  }
   $('#upgrade-batch-diff-details').open=true;
   captureTask();plan=upgradeDescriptionTasksPlan(api.getConfigs(),tasks.map(task=>({...task,configIds:getConfigs(task.scope).map(c=>c.id)})),isName?'displayName':'upgrade');
+  // 预览正文、配置版本与配件读集来自同一次加载，直存时按原版本提交。
+  if(api.capturePreview)plan.nasPreview=api.capturePreview(plan.changes.map(row=>row.before));
   $('#upgrade-batch-diff').textContent=plan.changes.map(change=>{const lines=change.before.parts.flatMap((part,index)=>{const after=change.after.parts[index];return isName?(part.displayName||part.name)!==(after.displayName||after.name)?[`${part.slot}：${part.displayName||part.name} → ${after.displayName||after.name}`]:[]:part.upgrade!==after.upgrade?[`${part.slot} · ${part.name}：${part.upgrade||'（空）'} → ${after.upgrade||'（空）'}`]:[];});return `${change.product} / ${change.name}\n${lines.join('\n')}`;}).join('\n\n');
   enableApply(plan.changes.length);
   const count=!api.webLite&&$('#upgrade-batch-export').checked?exportEntries(api.getConfigs(),changedLinks(plan),'both',exportOptions(plan.changes.map(c=>c.id))).length:0;
   status(`${tasks.length} 条任务，将修改 ${plan.changes.length} 套配置${count?`，导出 ${changedLinks(plan).length} 个链接，共 ${count} 张图片`:''}`);
- }catch(e){invalidate();status(batchError(api,e));}};
+ }catch(e){if(root.isConnected){lock(false);invalidate();status(batchError(api,e));}}
+ finally{if(busy)lock(false);}};
  async function execute(server){
   if(!plan||busy)return;
   const approved=plan,auto=!api.webLite&&$('#upgrade-batch-export').checked,holdSales=!!$('#upgrade-batch-hold')?.checked;
@@ -556,6 +565,7 @@ export function openGlobalBatch(api){
   plan=mode==='replace'?replacementTasksPlan(configs,rows):upgradeDescriptionTasksPlan(configs,rows.map(row=>({
    ...row,partKeys:row.partKey?[row.partKey]:[],slot:'',configIds:row.occurrences?.map(item=>item.configId),description:row.texts[mode],
   })),mode);
+  if(api.capturePreview)plan.nasPreview=api.capturePreview(plan.changes.map(row=>row.before));
   const images=$('#global-export').checked?exportEntries(configs,plan.productIds,'both',exportOptions(plan.changes.map(c=>c.id))).length:0;
   $('#global-diff').innerHTML=byLink(plan)||'配置已是所选内容。';previewButtons(plan.changes.length);
   summary();status(`${plan.taskCount} 条任务，将修改 ${plan.changes.length} 套配置${images?`，导出 ${images} 张图片`:''}。请核对明细后应用。`);

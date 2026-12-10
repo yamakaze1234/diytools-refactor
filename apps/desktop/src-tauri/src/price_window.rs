@@ -144,6 +144,18 @@ pub struct WorkbenchUpdate {
     shared: bool,
     kind: String,
     ids: Vec<String>,
+    // 旧窗口消息可以只带 ID，接收窗随后读取权威详情。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<[String; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<ConfigurationUpdate>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigurationUpdate {
+    configuration_id: String,
+    version: String,
 }
 
 #[tauri::command]
@@ -154,6 +166,18 @@ pub fn broadcast_workbench_updated(
 ) -> Result<(), String> {
     if !valid_shop(&update.shop) || !valid_id(&update.kind) || update.ids.len() > 4096
         || !update.ids.iter().all(|id| valid_id(id))
+        || update
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.iter().all(|id| valid_id(id)))
+        || update.versions.len() > 4096
+        || !update.versions.iter().all(|row| {
+            valid_id(&row.configuration_id)
+                && row.version.len() <= 19
+                && !row.version.starts_with('0')
+                && !row.version.is_empty()
+                && row.version.bytes().all(|byte| byte.is_ascii_digit())
+        })
     {
         return Err("工作台变更摘要无效".into());
     }
@@ -223,6 +247,19 @@ pub async fn close_price_profit_window(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn data_update_keeps_old_message_and_round_trips_configuration_versions() {
+        let legacy = serde_json::json!({"shop":"intel","shared":false,"kind":"configurations","ids":["配置1"]});
+        let decoded: WorkbenchUpdate = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+
+        let mut confirmed = legacy;
+        confirmed["scope"] = serde_json::json!(["endpoint", "workspace", "operator"]);
+        confirmed["versions"] = serde_json::json!([{"configuration_id":"配置1","version":"9007199254740993"}]);
+        let decoded: WorkbenchUpdate = serde_json::from_value(confirmed.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), confirmed);
+    }
+
     #[test]
     fn price_window_has_editor_commands_and_no_identity_or_system_management() {
         let cap: serde_json::Value =

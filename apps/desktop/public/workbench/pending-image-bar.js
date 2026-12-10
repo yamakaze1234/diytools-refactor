@@ -32,7 +32,7 @@ const selectable=row=>!row.done&&!row.inDraft&&!row.locked&&row.members?.length&
 const canDismiss=state=>!state.busy&&!state.pending.size&&!state.receipt&&!state.attempt&&
  (state.complete||state.done.size>0);
 
-function conflictText(result,row){
+function conflictText(result,row,errorText){
  const {changedMembers=[],addedIds=[],removedIds=[]}=result.details??{};
  const prices=new Map(row.members.map(member=>[member.id,member.price]));
  const detail=changedMembers.map(member=>{
@@ -43,12 +43,12 @@ function conflictText(result,row){
  if(addedIds.length)detail.push(`新增 ${addedIds.length} 套`);
  if(removedIds.length)detail.push(`移除 ${removedIds.length} 套`);
  return detail.length?`整链版本已变化：${detail.join('、')}，请重新核对后再同步`:
-  result.message||result.code||'销售端发布失败，请重新核对。';
+  errorText?.(result)||result.message||'该链接仍待同步，销售端未能确认更新。请刷新后核对链接再重试。';
 }
 
 function publishProduct(row){
  return {
-  product_id:row.productId,settingsVersion:row.settingsVersion,sourceDigest:row.sourceDigest,
+  product_id:row.productId,settingsVersion:row.linkSourceDigest?null:row.settingsVersion,sourceDigest:row.linkSourceDigest??row.sourceDigest,
   members:row.members.map(member=>({id:member.id,expected_version:member.version})),
  };
 }
@@ -98,7 +98,15 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
   state.locks=pendingCrossBatchProducts(plan,rows,state.confirmed);
   state.pending=new Map(rows.map(row=>[row.productId,{...row,locked:state.locks.get(row.productId)}]));
   for(const id of state.pending.keys())state.done.delete(id);
-  for(const id of state.checked.keys())if(!selectable(state.pending.get(id)??{}))state.checked.delete(id);
+  for(const [id,selected] of state.checked){
+   const row=state.pending.get(id);
+   if(!selectable(row??{})){state.checked.delete(id);continue;}
+   const previous=publishProduct(selected),current=publishProduct(row);
+   if(JSON.stringify(previous.members)!==JSON.stringify(current.members))
+    state.issues.set(id,{status:'version_conflict',text:'本链接成员或配置版本已变化。勾选仍保留，请重新核对该链接再同步。'});
+   else if(previous.sourceDigest!==current.sourceDigest||previous.settingsVersion!==current.settingsVersion)
+    state.issues.set(id,{status:'version_conflict',text:'本链接复核使用的来源或加购包已变化。勾选仍保留，请重新核对该链接再同步。'});
+  }
   if(rows.length&&state.complete){state.complete=false;state.message='';state.tone='';}
  }
  function rows(){
@@ -153,7 +161,7 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
    state.checked.delete(id);
    if(receipt.status==='published'){
     state.pending.delete(id);state.issues.delete(id);state.done.set(id,{...row,done:true});published.push(id);
-   }else state.issues.set(id,{status:receipt.status,text:conflictText(receipt,row)});
+   }else state.issues.set(id,{status:receipt.status,text:conflictText(receipt,row,api.errorText)});
   }
   if(published.length&&api.publishSheet)saveReceipt([...new Set([...(state.receipt?.productIds??[]),...published])]);
   saveAttempt(null);
@@ -199,7 +207,8 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
    const text=api.errorText?.(error)||error.message;
    message(state.receipt?`${salesSheetPending}。${text}`:text,'error');
    // 明确拒绝没有写入，允许复核并用新操作提交。未知回执仍保留原请求。
-   if(state.attempt&&error.status>=400&&error.status<500&&error.status!==408){
+   if(state.attempt&&['VALIDATION_FAILED','INVALID_REQUEST','PAYLOAD_TOO_LARGE','DEPENDENCY_CONFLICT','VERSION_CONFLICT'].includes(error.code)&&
+    error.status>=400&&error.status<500){
     for(const row of state.attempt.entries)state.checked.delete(row.productId);
     saveAttempt(null);
    }

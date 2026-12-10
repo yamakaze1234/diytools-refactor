@@ -4,10 +4,11 @@ export const cardDisplayColor=color=>color;
 let closeMenu=null;
 export function closeLinkCardMenu(){closeMenu?.();}
 /** 生成链接标题区域，外部文本使用传入的转义函数处理。 */
-export function linkCardHeading(group,{expanded,editing,esc}){
+export function linkCardHeading(group,{expanded,editing,esc,filtered=false}){
  const raw=String(group.name||''),spu=String(group.spu||'').trim();
  const name=spu&&raw.trimEnd().endsWith(spu)?raw.trimEnd().slice(0,-spu.length).trim()||raw:raw;
- return `<div class="product-select-row compact-link-card"><input type="checkbox" data-group-select="${esc(group.id)}" aria-label="全选链接 ${esc(raw)}"><button class="product-toggle" data-product-toggle="${esc(group.id)}" aria-expanded="${expanded}"><span class="link-arrow" title="${expanded?'收起配置':'展开配置'}">▸</span><span class="link-card-text"><span class="link-card-title"><strong title="${esc(raw)}">${esc(name)}</strong><small>${group.configs.length} 套</small></span><span class="link-card-spu" title="SPU ${esc(spu||'未填写')}">${spu?esc(spu):'未填写 SPU'}</span><span class="link-card-meta"><span class="link-category-chip" title="${esc(group.category||'未分类')}">${esc(group.category||'未分类')}</span>${editing?'<span class="link-editing">编辑中</span>':''}</span></span></button><button class="link-card-more" data-link-menu="${esc(group.id)}" aria-label="${esc(name)}的链接操作" aria-expanded="false" title="链接操作">⋯</button></div>`;
+ const count=filtered?`${group.configs.length}/${group.total}`:`${group.configs.length}`;
+ return `<div class="product-select-row compact-link-card"><input type="checkbox" data-group-select="${esc(group.id)}" aria-label="全选链接 ${esc(raw)}"><button class="product-toggle" data-product-toggle="${esc(group.id)}" aria-expanded="${expanded}"><span class="link-arrow" title="${expanded?'收起配置':'展开配置'}">▸</span><span class="link-card-text"><span class="link-card-title"><strong title="${esc(raw)}">${esc(name)}</strong><small>${count} 套</small></span><span class="link-card-spu" title="SPU ${esc(spu||'未填写')}">${spu?esc(spu):'未填写 SPU'}</span><span class="link-card-meta"><span class="link-category-chip" title="${esc(group.category||'未分类')}">${esc(group.category||'未分类')}</span>${editing?'<span class="link-editing">编辑中</span>':''}</span></span></button><button class="link-card-more" data-link-menu="${esc(group.id)}" aria-label="${esc(name)}的链接操作" aria-expanded="false" title="链接操作">⋯</button></div>`;
 }
 /** 将卡片菜单动作委托给宿主回调，保持数据修改入口集中。 */
 export function bindLinkCardMenus(container,{groups,esc,onEdit,onCategory,onColor,onDelete,onDraft,onDuplicate}){

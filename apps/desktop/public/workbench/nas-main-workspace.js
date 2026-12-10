@@ -1,7 +1,7 @@
 /** 将原主编辑器数据接到 NAS。保留原业务文档，显示兼容值不自动变成保存内容。 */
 import {createNasApiClient,NasApiError,nasShopIds,nasOperationsCapability,nasWorkbenchCapability} from './nas-api-client.js';
-import {createNasDraftController,ensureNasPartLineIds,nasDependencies} from './nas-draft-controller.js';
-import {createNasDetailCache} from './nas-detail-cache.js';
+import {createNasDraftController,dependencyParts,ensureNasPartLineIds,nasDependencies} from './nas-draft-controller.js';
+import {createNasDetailCache,nasVersionNumber as versionNumber,newerNasVersion as newer} from './nas-detail-cache.js';
 import {effectiveNasAddons} from './addon-data.js';
 import {applyNasRenumber,validateRenumberFields} from './nas-renumber-receipt.js';
 import {createNasCatalogController} from './nas-catalog-controller.js';
@@ -10,6 +10,9 @@ import {syncPosterAddonText} from './batch-content.js';
 import {isPosterExtraRow} from './config-extras.js';
 import {visibleNasCosts} from './nas-cost-overlay.js';
 import {isSpecialComponent} from './special-components.js';
+import {actualParts} from './actual-parts.js';
+import {totals} from './core.js';
+import {targetArrival} from './profit-target-price.js';
 import {restoreConfigNumbering,numberedBaseAction} from './config-order.js';
 const dup=value=>structuredClone(value);
 const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
@@ -86,9 +89,17 @@ export function projectNasEdits(raw,visible,edited){
  }
  return dup(edited);
 }
-const guard=(data,condition)=>{if(!condition)throw new NasApiError(data,503);};
+const guard=(data,condition,details)=>{if(!condition)throw new NasApiError(data,503,details);};
 export const nasMainMode=search=>new URLSearchParams(search).get('workspace')==='nas';
-const versionNumber=value=>typeof value==='string'&&/^[1-9]\d{0,18}$/.test(value);
+const latestVersion=(...versions)=>versions.reduce((latest,value)=>newer(value,latest)?value:latest,null);
+// 单套及旧批量回执可直接带配置 ID；目录资源的通用 id/version 不是配置版本。
+function configurationVersions(rows,shop){
+ const versions=new Map();
+ for(const {configuration_id:id,version,shop_id} of rows.filter(obj)){
+  if(typeof id==='string'&&id&&(!shop_id||shop_id===shop)&&newer(version,versions.get(id)))versions.set(id,version);
+ }
+ return versions;
+}
 export function nasTimeStamp(value){
  if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value))return null;
  const time=Date.parse(value);return Number.isFinite(time)?new Date(time).toISOString():null;
@@ -96,7 +107,7 @@ export function nasTimeStamp(value){
 
 // 每套独立确认。只读核验旧回执优先；有结果未知或全局失败时不再发送新正文。
 const independentSaveRejections=new Set(['VERSION_CONFLICT','DEPENDENCY_CONFLICT','VALIDATION_FAILED',
- 'INVALID_DEPENDENCY','NOT_FOUND','QUOTATION_REVIEW_REQUIRED','SKU_ALREADY_USED','PAYLOAD_TOO_LARGE']);
+ 'INVALID_DEPENDENCY','NOT_FOUND','QUOTATION_REVIEW_REQUIRED','SKU_ALREADY_USED','PAYLOAD_TOO_LARGE','PRICE_PREVIEW_STALE']);
 export async function submitNasDraftSet(rows,{submit,isPending,onProgress=()=>{}}){
  const ordered=[...rows.filter(row=>row.pending),...rows.filter(row=>!row.pending)];
  const results=[];let stopped=false;
@@ -122,17 +133,33 @@ export async function submitNasDraftSet(rows,{submit,isPending,onProgress=()=>{}
 export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,editorWindow=null,onDraftStorageError=null,onSaved,webLite=false,detailCache=webLite?null:createNasDetailCache(),createClient=createNasApiClient,planStorage=nasPlanStorage(),requestedShop=null}){
  let member=null,endpoint=null,catalogScope=null,identity=null,lookup=null,index=null,meta=null,closed=false,begin=null,catalogController=null;
  let queue=null,shopId=null,availableShops=[],capability=null;
- let client=createClient({nativeRequest,onSaved});
- let costById=new Map(),sourceById=new Map(),indexById=new Map(),refreshSequence=0;
+ let client=createClient({nativeRequest,onSaved:recordSave});
+ let costById=new Map(),sourceById=new Map(),indexById=new Map(),refreshSequence=0,indexRefresh=null;
  const observedVersions=new Map();
- let cachedIds=null;
- const newer=(a,b)=>versionNumber(a)&&(!versionNumber(b)||BigInt(a)>BigInt(b));
+ let cachedIds=null,cacheFence,catalogGeneration=0;
  function observeVersion(id,version){
-  if(newer(version,indexById.get(id)?.nasVersion)&&newer(version,observedVersions.get(id)))observedVersions.set(id,version);
+  if(newer(version,observedVersions.get(id)))observedVersions.set(id,version);
  }
  const cacheScope=()=>[catalogScope,member.workspace_id,member.uid,shopId];
+ const knownVersion=id=>latestVersion(indexById.get(id)?.nasVersion,observedVersions.get(id));
+ async function recordSave(receipt){
+  if(!closed&&member&&receipt.shop_id===shopId){
+   const changes=Array.isArray(receipt.changes)?receipt.changes.filter(obj):[];
+   const rows=[receipt,...changes.map(row=>receipt.kind==='configurations'?{...row,configuration_id:row.configuration_id??row.id}:row),
+    ...[receipt,...changes].flatMap(row=>Array.isArray(row.reordered)?row.reordered:[])];
+   const versions=configurationVersions(rows,shopId);
+   for(const [id,version] of versions)observeVersion(id,version);
+   // 提示写盘失败也继续广播；开始编辑时仍向 NAS 查验完整详情。
+   if(versions.size)try{await detailCache?.confirmVersions?.(cacheScope(),versions);}catch{}
+   onSaved?.(receipt,{scope:cacheScope().slice(0,3),versions:Array.from(versions,([configuration_id,version])=>({configuration_id,version}))});
+  }
+ }
+ function receiveConfigurationVersions(update){
+  if(closed||!member||update.shop!==shopId||!equal(update.scope,cacheScope().slice(0,3))||!Array.isArray(update.versions))return;
+  for(const [id,version] of configurationVersions(update.versions,shopId))observeVersion(id,version);
+ }
  // 保存只校准业务上已有修改的草稿正文。价格与依赖版本配对，旧回执重放不走此路径。
- async function alignDraftCosts(document,versions,readCost){
+ async function alignDraftCosts(document,versions,readCost,profitReview){
   const ids=new Set([...document.parts,...document.actualParts].filter(part=>part.goodsId&&!isSpecialComponent(part)).map(part=>part.goodsId));
   const costs=new Map();
   for(const id of ids){
@@ -141,12 +168,50 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    if(cached&&meta?.costVersions?.[id]===versions[id])costs.set(id,cached);
    else{
     const resource=await readCost(id);
+    if(profitReview&&resource?.version!==versions[id])throw new NasApiError('PRICE_PREVIEW_STALE',409,{configuration_id:document.id});
     if(resource)costs.set(id,resource.document);
    }
   }
+  if(profitReview){
+   // 利润定价草稿可在重启后继续保存。以本次读取的实际 BOM 成本复算，涨跌导致到手价变化时保留草稿并要求复核。
+   const priced=visibleNasCosts({...document,parts:[],actualParts:actualParts(document).map(part=>({...part}))},costs);
+   if(targetArrival(priced,totals(priced),profitReview,profitReview.kind,profitReview.target)!==document.price)
+    throw new NasApiError('PRICE_PREVIEW_STALE',409,{configuration_id:document.id});
+  }
   visibleNasCosts(document,costs,{erpOnly:true});
  }
- function adoptCatalog(catalog){
+ function dependenciesCurrent(detail,catalog){
+  if(!obj(detail.dependencies?.sources)||!obj(detail.dependencies?.costs))return false;
+  const parts=dependencyParts(detail.document);
+  if(Array.isArray(detail.effective_addons))parts.push(...dependencyParts({parts:[],actualParts:[],
+   addons:detail.effective_addons.filter(row=>row.available).map(row=>row.addon)}));
+  // 已存在的签名还含有实时加购展开后的货号。缺项只有在已加载完整目录后才有意义。
+  for(const [kind,field] of [['sources','sourceId'],['costs','goodsId']]){
+   const versions=catalog[kind==='sources'?'sourceVersions':'costVersions'];
+   if(!obj(versions))continue;
+   const observed=detail.dependencies[kind];
+   const refs=new Set([...Object.keys(observed),...parts.map(part=>part[field]).filter(Boolean)]);
+   for(const id of refs){
+    if(own(versions,id)!==own(observed,id)||versions[id]!==observed[id])return false;
+    if(kind==='sources'&&own(observed,id)&&obj(catalog.sourceArchives)&&
+     Boolean(catalog.sourceArchives[id])!==Boolean(detail.source_archives?.[id]))return false;
+   }
+  }
+  return true;
+ }
+ async function adoptCatalog(catalog,{ticket,current=()=>true,head}={}){
+  const generation=++catalogGeneration;
+  const signature=JSON.stringify([catalog.costVersions,catalog.sourceVersions,catalog.sourceArchives]);
+  const versions=head?new Map(head.summaries.map(row=>[row.id,row.nasVersion])):null;
+  const fence=await detailCache?.reconcile?.(cacheScope(),signature,(detail,id)=>{
+   if(!validDetail(detail,id))return false;
+   const version=versions?.get(id);
+   // 滞后目录可以淘汰低版本，但不能用旧配置或旧依赖否定另一窗口已落盘的新版本。
+   return versions?.has(id)&&versionNumber(version)&&newer(detail.version,version)||
+    (!versions||version===detail.version)&&dependenciesCurrent(detail,catalog);
+  },current,ticket,head?.revision).catch(()=>undefined);
+  if(!current()||generation!==catalogGeneration||fence===null)throw new DOMException('目录读取已被刷新','AbortError');
+  cacheFence=fence;
   meta={...catalog,dataVersion:3};
   costById=new Map(catalog.costSource.map(row=>[row.goodsId,row]));
   sourceById=new Map(catalog.sourceCatalog.map(row=>[row.sourceId,row]));
@@ -177,7 +242,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    capability=nasWorkbenchCapability(me,shopId);
    if(editorWindow==='price-profit'&&capability.configuration_writes===true&&!draftStorage)
     throw new NasApiError('DRAFT_STORAGE_UNAVAILABLE');
-   if(shopId!=='intel')client=createClient({nativeRequest,shopId,onSaved});
+   if(shopId!=='intel')client=createClient({nativeRequest,shopId,onSaved:recordSave});
    // 保留原英特尔的持久草稿键；新店采用各自键，重叠 ID 不会串店。
    catalogScope=settings.endpoint_id;
    endpoint=settings.endpoint_id+':main'+(shopId==='intel'?'':':'+shopId);
@@ -235,29 +300,40 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  const validDetail=(detail,id)=>detail&&!detail.archived&&detail.document?.id===id&&detail.document?.shopId===shopId&&
   ['parts','actualParts','addons'].every(key=>Array.isArray(detail.document[key]));
  // 旧 NAS 摘要没有版本时只能向服务器读。缓存失败等同未命中，不改变网络鉴权和版本校验。
- async function savedDetail(row,ctx,{strictSnapshot=false}={}){
+ async function savedDetail(row,ctx,{strictSnapshot=false,verifyClean=false}={}){
   const cachedVersion=versionNumber(row.nasVersion),scope=cacheScope();
-  const cached=cachedVersion&&(!cachedIds||cachedIds.has(row.id))&&!newer(observedVersions.get(row.id),row.nasVersion)&&detailCache?
-   await detailCache.get(scope,row.id).catch(()=>null):null;
+  const cached=!verifyClean&&cachedVersion&&(!cachedIds||cachedIds.has(row.id))&&!newer(observedVersions.get(row.id),row.nasVersion)&&detailCache?
+   await detailCache.get(scope,row.id,cacheFence).catch(()=>null):null;
   ctx.check();
-  if(!newer(observedVersions.get(row.id),row.nasVersion)&&cached?.version===row.nasVersion&&validDetail(cached,row.id)&&obj(cached.dependencies)){
+  if(!newer(observedVersions.get(row.id),row.nasVersion)&&cached?.version===row.nasVersion&&validDetail(cached,row.id)&&dependenciesCurrent(cached,meta)){
    // 来源可独立于配置版本更新。显示沿用与服务端相同的展开规则，提交依赖保留原版本锁。
-   if(cached.document.addons.some(addon=>addon.followPolicy==='follow'))
-    return {...cached,effective_addons:effectiveNasAddons(cached.document.addons,sourceById)};
+   if(!meta.sourceVersions&&cached.document.addons.some(addon=>addon.followPolicy==='follow'))
+    return {...cached,effective_addons:effectiveNasAddons(cached.document.addons,sourceById,cached.document.parts)};
    return cached;
   }
-  let detail;
-  try{detail=await owned.detail(row.id);}
-  catch(error){
-   if(error.status===401||error.status===403)closed=true;
-   throw error;
+  let detail,fence=ctx.fence,floor=latestVersion(row.nasVersion,observedVersions.get(row.id)),reloaded=false;
+  for(let attempt=0;;attempt++){
+   try{detail=await owned.detail(row.id);}
+   catch(error){
+    if(error.status===401||error.status===403)closed=true;
+    throw error;
+   }
+   ctx.check();guard('INVALID_API_RESPONSE',validDetail(detail,row.id));
+   const latest=await detailCache?.currentDetailVersion?.(scope,row.id).catch(()=>null);
+   ctx.check();
+   floor=latestVersion(floor,cachedVersion||verifyClean||reloaded?latest?.version:latest?.confirmed,observedVersions.get(row.id));
+   if((!latest||latest.fence===fence)&&!newer(floor,detail.version))break;
+   // 其他窗口已经读取了新目录或版本。重新向 NAS 取正文，旧响应不进入控制器或回调。
+   if(strictSnapshot||attempt>=2)throw new NasApiError('VERSION_CONFLICT',409,{configuration_id:row.id,current_version:floor});
+   fence=latest?.fence;reloaded=true;
   }
-  ctx.check();guard('INVALID_API_RESPONSE',validDetail(detail,row.id));
   // 当前索引尚未刷新时，保存/编号回执已经证明旧版本失效。需向服务器核实新原文，不能按旧索引写缓存。
   const observed=observedVersions.get(row.id);
-  if(strictSnapshot||cachedVersion&&!newer(observed,row.nasVersion))guard('VERSION_CONFLICT',detail.version===row.nasVersion);
-  if(newer(observed,detail.version))throw new NasApiError('VERSION_CONFLICT',409);
-  if(cachedVersion&&detail.version===row.nasVersion)ctx.queue(row.id,detail);
+  const newerStored=cachedVersion&&newer(floor,row.nasVersion);
+  if(strictSnapshot||!verifyClean&&cachedVersion&&!reloaded&&!newer(observed,row.nasVersion)&&!newerStored)
+   guard('VERSION_CONFLICT',detail.version===row.nasVersion,{configuration_id:row.id});
+  if(verifyClean||reloaded||newerStored)observeVersion(row.id,detail.version);
+  if(!reloaded&&cachedVersion&&detail.version===row.nasVersion&&dependenciesCurrent(detail,meta))ctx.queue(row.id,detail);
   ctx.check();return detail;
  }
  // 工人完成一个就领取下一个。展开链接或搜索输入会在下一次领取时改变待选顺序。
@@ -288,19 +364,19 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   await Promise.all(Array.from({length:Math.min(6,remaining.size)},()=>run()));
  }
  function readContext(current){
-  const epoch=detailCache?.epoch(),scope=cacheScope(),writes=new Set();
+  const epoch=detailCache?.epoch(),scope=cacheScope(),writes=new Set(),generation=catalogGeneration,fence=cacheFence;
   let stopped=false,batch=[];
-  const valid=()=>!stopped&&!closed&&current()&&detailCache?.epoch()===epoch;
+  const valid=()=>!stopped&&!closed&&current()&&detailCache?.epoch()===epoch&&generation===catalogGeneration;
   function check(){validate();if(!valid())throw new DOMException('详情加载已取消','AbortError');}
   function flush(){
    if(!batch.length)return;
    const entries=batch;batch=[];
-   const done=detailCache.putMany(scope,entries,epoch,valid).then(saved=>{
+   const done=detailCache.putMany(scope,entries,epoch,valid,fence).then(saved=>{
     if(saved&&valid())for(const [id] of entries)cachedIds?.add(id);
    }).catch(()=>{}).finally(()=>writes.delete(done));
    writes.add(done);
   }
-  return {check,queue(id,detail){
+  return {check,fence,queue(id,detail){
    if(!detailCache)return;
    batch.push([id,detail]);
    // 同一事务落多套原文，不占用正在接续 NAS 请求的工人。
@@ -323,7 +399,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    await ctx.finish();
   }finally{await ctx.stop();}
  }
- async function loadPriceDetails(ids,{revision,signal,onRow,priority}={}){
+ async function loadPriceDetails(ids,{revision,signal,onRow,priority,verifyClean=false}={}){
   ready();
   const head=index;
   guard('INVALID_API_RESPONSE',head&&revision===head.revision&&Array.isArray(ids)&&ids.every(id=>indexById.has(id)));
@@ -335,9 +411,17 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    await drain(ids,ctx,priority,async id=>{
     const row=indexById.get(id);
     async function openRow(){
-     const text=await draftText(id);ctx.check();
+     const ctrl=controller(id),old=editors.get(id);
+     if(verifyClean&&ctrl.hasEdits())return {raw:ctrl.read().document,replace:false};
+     if(verifyClean==='observed'&&old?.visible){
+      const hint=await detailCache?.currentDetailVersion?.(cacheScope(),id).catch(()=>null);
+      ctx.check();
+      if(!newer(latestVersion(serverVersion(id),hint?.version),ctrl.baseVersion()))return {raw:ctrl.baseRef(),replace:false};
+     }
+     // 批次快照优化浏览，主动编辑按配置重读原字节，落盘时仍用原 CAS。
+     const text=verifyClean&&!capability.viewer?await lookup.draftText(id):await draftText(id);ctx.check();
      let remote;
-     try{remote=await savedDetail(row,ctx);}
+     try{remote=await savedDetail(row,ctx,{verifyClean});}
      catch(error){
       if(error.status===401||error.status===403)throw error;
       ctx.check();
@@ -345,20 +429,21 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
       if(!text||!['NETWORK_OR_RESPONSE_ERROR','REQUEST_TIMEOUT','NOT_FOUND'].includes(error.code))throw error;
      }
      ctx.check();
-     const ctrl=controller(id),old=editors.get(id);
      if(old?.visible){
       if(ctrl.hasEdits()){
        old.remoteVersion=remote?.version??old.remoteVersion;
        return {raw:ctrl.read().document,replace:false};
       }
-      if(!text&&remote&&ctrl.baseVersion()===remote.version&&equal(ctrl.baseRef(),remote.document))
+      if(!text&&remote&&ctrl.baseVersion()===remote.version&&equal(ctrl.baseRef(),remote.document)&&
+       equal(old.dependencies,remote.dependencies)&&equal(old.sourceArchives,remote.source_archives))
        return {raw:dup(remote.document),replace:false};
      }
      const {record}=ctrl.openVerified(id,verified,text,remote);
      const document=record?.document;
      guard('INVALID_API_RESPONSE',validDetail({document},id));
      const effective=remote&&(remote.document===document||equal(remote.document,document))?remote.effective_addons:null;
-     editors.set(id,{raw:dup(document),visible:null,remoteVersion:remote?.version??null,effective});
+     editors.set(id,{raw:dup(document),visible:null,remoteVersion:remote?.version??null,effective,
+      dependencies:remote?.dependencies,sourceArchives:remote?.source_archives});
      return {raw:dup(document),replace:!!old?.visible};
     }
     // 同套请求串行化；旧批次取消后可由新批次立即重读，保存也会等待已领取的详情。
@@ -373,27 +458,43 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  }
  async function refresh(){
   const generation=++refreshSequence;
-  await initialize();
-  const [head,catalog]=await Promise.all([call(()=>client.workspaceIndex()),call(()=>client.workspaceCatalog())]);
-  guard('INVALID_API_RESPONSE',typeof head?.revision==='string'&&Array.isArray(head.summaries)&&
-    head.summaries.every(c=>c?.shopId===shopId&&typeof c.id==='string'&&Array.isArray(c.parts))&&
-    new Set(head.summaries.map(row=>row.id)).size===head.summaries.length&&catalog?.shopSettings?.[shopId]&&
-    Array.isArray(catalog?.sourceCatalog)&&Array.isArray(catalog?.costSource));
-  if(generation!==refreshSequence)throw new DOMException('索引读取已被刷新','AbortError');
-  index=head;indexById=new Map(head.summaries.map(row=>[row.id,row]));adoptCatalog(catalog);
-  for(const [id,version] of observedVersions)if(!indexById.has(id)||!newer(version,indexById.get(id).nasVersion))observedVersions.delete(id);
-  const retained=await detailCache?.prune(cacheScope(),new Set(indexById.keys()),()=>!closed&&index===head).catch(()=>null);
-  validate();
-  if(generation!==refreshSequence||index!==head)throw new DOMException('索引读取已被刷新','AbortError');
-  cachedIds=retained??null;
-  return {...head,metadata:meta};
+  indexRefresh?.abort();
+  const controller=new AbortController();
+  indexRefresh=controller;
+  try{
+   await initialize();
+   const ticket=await detailCache?.beginCatalogRead?.(cacheScope()).catch(()=>undefined);
+   controller.signal.throwIfAborted();
+   const [head,catalog]=await Promise.all([call(()=>client.workspaceIndex({signal:controller.signal})),call(()=>client.workspaceCatalog())]);
+   guard('INVALID_API_RESPONSE',typeof head?.revision==='string'&&Array.isArray(head.summaries)&&
+     head.summaries.every(c=>c?.shopId===shopId&&typeof c.id==='string'&&Array.isArray(c.parts))&&
+     new Set(head.summaries.map(row=>row.id)).size===head.summaries.length,{field:'workspaceIndex'});
+   guard('INVALID_API_RESPONSE',catalog?.shopSettings?.[shopId]&&Array.isArray(catalog.sourceCatalog)&&Array.isArray(catalog.costSource),
+    {field:'workspaceCatalog'});
+   controller.signal.throwIfAborted();
+   await adoptCatalog(catalog,{ticket,head,current:()=>!closed&&generation===refreshSequence});
+   controller.signal.throwIfAborted();
+   index=head;indexById=new Map(head.summaries.map(row=>[row.id,row]));
+   const retained=await detailCache?.prune(cacheScope(),new Set(indexById.keys()),()=>!closed&&index===head,cacheFence).catch(()=>null);
+   validate();
+   if(generation!==refreshSequence||index!==head)throw new DOMException('索引读取已被刷新','AbortError');
+   cachedIds=retained??null;
+   return {...head,metadata:meta};
+  }finally{
+   // 目录读取失败或退出时，停止请求尚未读取的索引页。
+   controller.abort();
+   if(indexRefresh===controller)indexRefresh=null;
+  }
  }
  // 依赖自动刷新后只重读目录；不重开详情、不覆盖其它配置的显示态和持久草稿。
- async function refreshDependencies(){
+ async function refreshDependencies({adopt=true}={}){
   ready();
+  const ticket=adopt?await detailCache?.beginCatalogRead?.(cacheScope()).catch(()=>undefined):undefined;
   const catalog=await call(()=>client.workspaceCatalog());
-  guard('INVALID_API_RESPONSE',catalog?.shopSettings?.[shopId]&&Array.isArray(catalog.sourceCatalog)&&Array.isArray(catalog.costSource));
-  adoptCatalog(catalog);return dup(meta);
+  guard('INVALID_API_RESPONSE',catalog?.shopSettings?.[shopId]&&Array.isArray(catalog.sourceCatalog)&&Array.isArray(catalog.costSource),
+   {field:'workspaceCatalog'});
+  if(adopt)await adoptCatalog(catalog,{ticket,current:()=>!closed});
+  return dup({...catalog,dataVersion:3});
  }
  // 按服务器目录顺序读取已保存正文。缓存只在版本吻合时复用，不从正在编辑的 document 取值。
  async function maintenanceSnapshot(){
@@ -449,13 +550,13 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   }
   return projectNasEdits(raw,visible,business);
  }
- function stage(config){
+ function stage(config,profitReview=undefined){
   ready();
   if(capability.viewer)throw new NasApiError('WRITES_DISABLED',405);
   const row=editors.get(config.id),ctrl=controllers.get(config.id);
   if(!row?.visible||!ctrl||config.shopId!==shopId)throw new NasApiError('INVALID_DRAFT');
   const proposed=projectConfig(row,config);
-  if(ctrl.needsRetry()||!equal(proposed,ctrl.read().document))ctrl.edit(proposed);
+  if(ctrl.needsRetry()||profitReview!==undefined||!equal(proposed,ctrl.read().document))ctrl.edit(proposed,profitReview);
   // 后续批量文案编辑以先前已暂存的配件加购为基线，撤销也走同一份原文投影。
   if(!equal(row.visible.addons,config.addons)){
    row.raw.addons=dup(proposed.addons);
@@ -467,11 +568,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  const pending=id=>pendingState(id)===true;
  function serverVersion(id){
   // 配置原文里的 version 是业务版号，草稿基线也可能落后；显示值只取服务端观测。
-  const details=editors.get(id)?.remoteVersion;
-  const summary=index?.summaries.find(row=>row.id===id)?.nasVersion;
-  if(!versionNumber(details))return versionNumber(summary)?summary:null;
-  if(!versionNumber(summary))return details;
-  return BigInt(details)>=BigInt(summary)?details:summary;
+  return latestVersion(editors.get(id)?.remoteVersion,knownVersion(id));
  }
  async function serverDataTime({includeActivity=false}={}){
   if(capability?.viewer)return {updatedAt:nasTimeStamp(index?.updatedAt),firstImport:true,...(includeActivity?{activity:[]}:{})};
@@ -484,8 +581,8 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   return {updatedAt,firstImport:Boolean(updatedAt&&firstImport),...(includeActivity?{activity}:{})};
  }
  function conflict(id){
-  const row=editors.get(id),rec=controllers.get(id)?.read();
-  return Boolean(row?.remoteVersion&&rec&&row.remoteVersion!==rec.version);
+  const ctrl=controllers.get(id);
+  return !!ctrl&&newer(serverVersion(id),ctrl.baseVersion());
  }
  async function submitDraft(id,{config=null,retry=false}={}){
   ready();
@@ -501,7 +598,11 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    (!config||matches(config))&&(!retry||current.pending)&&
    (!current.pending||current.pending.action==='replace'&&matches(current.pending.body?.document)&&
     typeof current.pending.body.operation_id==='string'&&current.pending.body.expected_version===current.version));
-  if(!current.pending&&config)current=stage(config);
+  if(!current.pending){
+   const latest=serverVersion(id);
+   if(newer(latest,current.version))throw versionConflict(id,current.version,latest);
+   if(config)current=stage(config);
+  }
   const submittedVisible=config&&dup(config);
   let result;
   try{result=current.pending?await (retry?ctrl.retry():ctrl.receipt()):await ctrl.save();}
@@ -520,26 +621,32 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  }
  const submit=(config,{retry=false}={})=>submitDraft(config.id,{config,retry});
  async function compare(id){
-  const ctrl=controllers.get(id);
-  if(!ctrl)throw new NasApiError('INVALID_DRAFT');
-  const result=await ctrl.compare();
-  observeVersion(id,result.remote.version);
-  if(editors.has(id))editors.get(id).remoteVersion=result.remote.version;
-  return result;
+  const ctrl=controller(id);
+  if(!ctrl.read())await ctrl.resume(id);
+  for(let attempt=0;;attempt++){
+   const result=await ctrl.compare();
+   const hint=await detailCache?.currentDetailVersion?.(cacheScope(),id).catch(()=>null);
+   const latest=latestVersion(serverVersion(id),hint?.confirmed);
+   if(!newer(latest,result.remote.version)){
+    observeVersion(id,result.remote.version);
+    if(editors.has(id))editors.get(id).remoteVersion=result.remote.version;
+    return result;
+   }
+   if(attempt>=2)throw versionConflict(id,ctrl.baseVersion(),latest);
+  }
  }
- function useServer(id){
+ async function useServer(id){
   const ctrl=controllers.get(id);if(!ctrl)throw new NasApiError('INVALID_DRAFT');
-  const rec=ctrl.abandonForRemote();
+  // 只有仍匹配比较时所用原字节的草稿才能放弃，落盘确认后才交还服务端正文。
+  const rec=await ctrl.abandonForRemote({immediate:true});
   editors.set(id,{raw:dup(rec.document),visible:null,remoteVersion:rec.version});
   return dup(rec.document);
  }
  const drafts=()=>lookup?.drafts().filter(row=>!row.foreign)||[];
  function sourceDraftStates(){
   // 未打开的配置没有编辑器状态，也要用刚刷新的服务端索引比对草稿版本。
-  const versions=new Map(index?.summaries.map(row=>[row.id,row.nasVersion]));
   return new Map(drafts().map(row=>{
-   const observed=versions.get(row.id);
-   const staleRemote=conflict(row.id)||(versionNumber(row.version)&&versionNumber(observed)&&BigInt(observed)>BigInt(row.version));
+   const staleRemote=newer(serverVersion(row.id),row.version);
    return [row.id,{pending:row.pending,staleRemote}];
   }));
  }
@@ -551,7 +658,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   });
  }
  const release=id=>{if(!openings.has(id)){editors.delete(id);controllers.delete(id);}};
- const close=()=>{closed=true;editors.clear();controllers.clear();openings.clear();};
+ const close=()=>{closed=true;indexRefresh?.abort();editors.clear();controllers.clear();openings.clear();};
  function documentFor(config){
   const row=editors.get(config.id);
   if(!row?.visible)throw new NasApiError('INVALID_DRAFT');
@@ -582,11 +689,100 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   for(const [id,ctrl] of controllers)if(!drafts.has(id)&&!stageFailures?.has(id)&&ctrl.acceptObservedDependencies(versions))accepted.add(id);
   return accepted;
  }
- async function configurationChanges(rows,{sourceSync=false,dependencySnapshot=null}={}){
+ async function currentSaveDetail(id,version){
+  if(!versionNumber(version))throw new NasApiError('VERSION_CONFLICT',409,{configuration_id:id});
+  const current=await owned.detail(id);
+  guard('INVALID_API_RESPONSE',validDetail(current,id)&&versionNumber(current.version)&&
+   ['sources','costs'].every(kind=>obj(current.dependencies?.[kind])&&Object.values(current.dependencies[kind]).every(versionNumber)));
+  if(current.version!==version)
+   throw versionConflict(id,version,current.version);
+  return current;
+ }
+ function versionConflict(id,version,current){
+  observeVersion(id,current);
+  return new NasApiError('VERSION_CONFLICT',409,{configuration_id:id,expected_version:version,current_version:current});
+ }
+ async function preflightDraftVersions(rows,ctx){
+  const details=new Map(),errors=new Map();
+  await drain(rows.keys(),ctx,null,async position=>{
+   const {id,version}=rows[position];
+   if(!versionNumber(version))return;
+   try{
+    const detail=await owned.detail(id);
+    guard('INVALID_API_RESPONSE',validDetail(detail,id)&&versionNumber(detail.version));
+    const persisted=await detailCache?.currentDetailVersion?.(cacheScope(),id).catch(()=>null);
+    const latest=latestVersion(detail.version,serverVersion(id),persisted?.version);
+    if(latest!==version)throw versionConflict(id,version,latest);
+    details.set(id,detail);
+   }catch(error){errors.set(id,error);}
+  });
+  const conflicts=rows.flatMap(row=>errors.get(row.id)?.code==='VERSION_CONFLICT'?[{...row,error:errors.get(row.id)}]:[]);
+  if(conflicts.length){
+   const error=new NasApiError('VERSION_CONFLICT',409,conflicts[0].error.details);
+   error.draftVersionConflicts=conflicts;
+   throw error;
+  }
+  if(errors.size)throw errors.values().next().value;
+  return details;
+ }
+ async function checkDraftVersions(rows){
+  const ctx=readContext(()=>true);
+  try{await preflightDraftVersions(rows,ctx);ctx.check();}finally{await ctx.stop();}
+ }
+ function dependencyBasis(catalog=meta){
+  if(!obj(catalog?.sourceVersions)||!obj(catalog?.costVersions))return null;
+  return {sources:catalog.sourceVersions,costs:catalog.costVersions,sourceRows:new Map(catalog.sourceCatalog.map(row=>[row.sourceId,row])),
+   candidates:Map.groupBy(Object.entries(catalog.sourceGoods??{}),([,goods])=>goods),settings:catalog.settingsVersion??null};
+ }
+ function advanceDependencyBasis(basis,confirmed){
+  if(!basis)return null;
+  const latest=dependencyBasis(),sourceRows=new Map(basis.sourceRows),candidates=new Map(basis.candidates);
+  // 自己刚保存的来源可以接续原预览。其它来源的近况不能替代预览观察值。
+  for(const [id,version] of Object.entries(confirmed.sources)){
+   if(latest?.sources[id]!==version)continue;
+   const row=latest.sourceRows.get(id);
+   if(row)sourceRows.set(id,row);else sourceRows.delete(id);
+   for(const [goods,entries] of candidates)if(entries.some(([source])=>source===id))
+    candidates.set(goods,entries.filter(([source])=>source!==id));
+   for(const [goods,entries] of latest.candidates)if(entries.some(([source])=>source===id))
+    candidates.set(goods,[...candidates.get(goods)??[],[id,goods]]);
+  }
+  return {...basis,sources:{...basis.sources,...confirmed.sources},costs:{...basis.costs,...confirmed.costs},sourceRows,candidates};
+ }
+ function observeDependencies(basis,docs,{sources=true,costs=true,candidates=false,goodsIds=[],sourceIds=[],configurations,settings=false}={}){
+  if(!basis)return undefined;
+  const goods=new Set(goodsIds),refs=new Set(sourceIds);
+  const observeAddons=addons=>{
+   for(const addon of addons??[]){
+    if(addon?.goodsId)goods.add(addon.goodsId);
+    if(addon?.sourceId)refs.add(addon.sourceId);
+    if(addon)for(const key of ['items','choices','variants'])if(Array.isArray(addon[key]))observeAddons(addon[key]);
+   }
+  };
+  for(const document of docs.filter(Boolean)){
+   const addons=effectiveNasAddons(document.addons??[],basis.sourceRows,document.parts??[]).filter(row=>row.available).map(row=>row.addon);
+   observeAddons([...document.addons??[],...addons]);
+   const parts=dependencyParts({parts:document.parts??[],actualParts:document.actualParts??[],addons:[...document.addons??[],...addons]});
+   for(const part of parts){
+    if(part.goodsId)goods.add(part.goodsId);
+    if(part.sourceId)refs.add(part.sourceId);
+   }
+  }
+  const versions=(ids,known)=>Object.fromEntries([...ids].filter(Boolean).map(id=>[id,own(known,id)?known[id]:null]));
+  return {...(sources?{sources:versions(refs,basis.sources)}:{}),...(costs?{costs:versions(goods,basis.costs)}:{}),
+   ...(candidates?{candidates:Object.fromEntries([...goods].filter(Boolean).map(id=>[id,Object.fromEntries(
+    (basis.candidates.get(id)??[]).map(([source])=>[source,basis.sources[source]]))]))}:{}),
+   ...(configurations?{configurations:Object.fromEntries(configurations)}:{}),...(settings?{settings:basis.settings}:{})};
+ }
+ async function configurationChanges(rows,{sourceSync=false,dependencySnapshot=null,refreshCosts=false}={}){
   const existing=rows.filter(row=>(numberedBaseAction(row.action)??row.action)!=='create').map(row=>row.id);
   await Promise.all(existing.map(id=>lookup.assertEditable(id)));
   if(dependencySnapshot)for(const kind of ['sources','costs'])
    guard('INVALID_API_RESPONSE',obj(dependencySnapshot[kind])&&Object.values(dependencySnapshot[kind]).every(versionNumber));
+  // 非金额操作共用一份成本版本目录，整店更新服务文案时不必逐套读取详情。
+  const latest=refreshCosts?await call(()=>client.workspaceCatalog()):null;
+  const costs=latest?.costVersions??null;
+  if(refreshCosts)guard('INVALID_API_RESPONSE',obj(costs)&&Object.values(costs).every(versionNumber));
   const memo=new Map();
   const resolved=[];
   for(const row of rows){
@@ -597,12 +793,15 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
     if(action==='archive'&&record?.pending)throw new NasApiError('ARCHIVE_SAVE_PENDING');
     if(!record)throw new NasApiError('CONFIG_DETAIL_REQUIRED',409,{configuration_id:id});
     if(action==='replace'&&(record.pending||!equal(record.base,record.document)))throw new NasApiError('UNSAVED_DRAFT',409,{configuration_id:id});
-    if(row.expected_version!=null&&record.version!==row.expected_version)throw new NasApiError('VERSION_CONFLICT',409);
+    if(row.expected_version!=null&&record.version!==row.expected_version)throw new NasApiError('VERSION_CONFLICT',409,{configuration_id:id});
    }
    if(action==='restore'||action==='archive'||action==='purge'){
     resolved.push({id,action:requested,expected_version:row.expected_version||record?.version});continue;
    }
-   const document=action==='create'?dup(row.document):documentFor(row.document);
+   if(action==='service'){
+    resolved.push({id,action,expected_version:row.expected_version,service:row.service,previous_service:row.previous_service});continue;
+   }
+   const document=action==='create'||row.rawDocument?dup(row.document):documentFor(row.document);
    guard('INVALID_DRAFT',document?.shopId===shopId);
    // 历史回放使用原始文档中的编号叶值，避免总表投影或图片显示默认值盖掉原样式。
    if(action==='replace'&&row.numberingFields)restoreConfigNumbering(document,row.numberingFields);
@@ -617,8 +816,13 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    // 仅接受本次已确认维护回执中关联来源/成本的新版本；其余依赖保持录入时版本。
    const known=row.dependencyOverrides?Object.fromEntries(['sources','costs'].map(kind=>
     [kind,{...prior[kind],...Object.fromEntries(Object.entries(row.dependencyOverrides[kind]).filter(([id])=>Object.hasOwn(prior[kind],id)))}])):prior;
-   const dependencies=await nasDependencies(owned,document,known,memo,null,dependencySnapshot);
-   resolved.push({id,action:requested,document,dependencies,...(action==='create'?{}:{expected_version:record.version})});
+   // 新目录可以接续来源和成本版本，预览使用的旧依赖由 observed 单独校验。
+   // 旧目录没有完整来源版本时，沿用原来源锁，只接续可核对的成本版本。
+   const current=costs?{...known,costs:Object.fromEntries(Object.keys(known.costs).filter(id=>own(costs,id)).map(id=>[id,costs[id]]))}:known;
+   const basis=dependencySnapshot??dependencyBasis(latest);
+   const dependencies=await nasDependencies(owned,document,current,memo,null,basis);
+   resolved.push({id,action:requested,document,dependencies,...(row.observed?{observed:row.observed}:{}),
+    ...(action==='create'?{}:{expected_version:record.version})});
   }
   if(sourceSync){
    // 读取依赖期间也可能产生新草稿或开始保存；入队前按实际命中的配置再检查一次。
@@ -629,29 +833,49 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
      throw new NasApiError('UNSAVED_DRAFT',409,{configuration_id:id});
    }
   }
-  if(dependencySnapshot)await checkLinkDrafts(existing);
+  if(dependencySnapshot||refreshCosts||rows.some(row=>row.action==='service'))await checkLinkDrafts(existing);
   await Promise.all(existing.map(id=>lookup.assertEditable(id)));
   return resolved;
+ }
+ async function savedFieldChanges(rows,{costVersions=null}={}){
+  const ids=rows.map(row=>row.id),changes=new Array(rows.length),ctx=readContext(()=>true);
+  try{
+   await checkLinkDrafts(ids);
+   if(costVersions)guard('INVALID_API_RESPONSE',obj(costVersions)&&Object.values(costVersions).every(versionNumber));
+   // 平台 ID 和其他独立字段直接合入服务端保存原文，并采用同一详情返回的当前配件依赖。
+   await drain(rows.keys(),ctx,null,async i=>{
+    const {id,fields,expected_version}=rows[i];
+    const current=await currentSaveDetail(id,expected_version);
+    ctx.check();
+    // 调价预览使用的实际 BOM 成本和提交正文必须来自相同版本，避免在两次读取间换用新金额。
+    if(costVersions&&actualParts(current.document).some(part=>part.goodsId&&!isSpecialComponent(part)&&
+     current.dependencies.costs[part.goodsId]!==costVersions[part.goodsId]))
+     throw new NasApiError('PRICE_PREVIEW_STALE',409,{configuration_id:id});
+    changes[i]={id,action:'replace',expected_version,dependencies:current.dependencies,document:{...current.document,...fields}};
+   });
+   await checkLinkDrafts(ids);
+   await ctx.finish();
+   return changes;
+  }finally{await ctx.stop();}
  }
  async function draftBatchChanges(rows){
   await lookup.flush();
   const changes=new Array(rows.length),draftDocuments={},memo=new Map(),ctx=readContext(()=>true);
   try{
+   const currentDetails=await preflightDraftVersions(rows,ctx);
    // 来源和成本会独立改版。每套重新读取服务端详情，只在配置仍是草稿基线时采用最新依赖。
    await drain(rows.keys(),ctx,null,async index=>{
     const {id,version}=rows[index];
     await lookup.assertEditable(id);
     const ctrl=controller(id),record=ctrl.read()??await ctrl.resume(id);
     guard('UNSAVED_DRAFT',record?.version===version&&!record.pending&&record.document?.shopId===shopId);
-    const current=await owned.detail(id);
+    const current=currentDetails.get(id);
+    guard('INVALID_API_RESPONSE',current&&['sources','costs'].every(kind=>obj(current.dependencies?.[kind])&&Object.values(current.dependencies[kind]).every(versionNumber)));
     ctx.check();
-    guard('INVALID_API_RESPONSE',validDetail(current,id)&&versionNumber(current.version)&&
-     ['sources','costs'].every(kind=>obj(current.dependencies?.[kind])&&Object.values(current.dependencies[kind]).every(versionNumber)));
-    if(current.version!==version)
-     throw new NasApiError('VERSION_CONFLICT',409,{configuration_id:id,current_version:current.version});
     const original=record.document;
     const document=ensureNasPartLineIds(dup(original),record.base);
-    const dependencies=await nasDependencies(owned,document,current.dependencies,memo,alignDraftCosts);
+    const dependencies=await nasDependencies(owned,document,current.dependencies,memo,
+     (doc,versions,readCost)=>alignDraftCosts(doc,versions,readCost,record.profitReview));
     changes[index]={id,action:'replace',document,dependencies,expected_version:version};
     draftDocuments[id]=original;
    });
@@ -755,12 +979,17 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    return accepted;
   });
  }
- return {initialize,request,refreshDependencies,attach,applyPresentation,stage,pending,pendingState,conflict,submit,submitDraft,compare,useServer,drafts,sourceDraftStates,discardLocalDrafts,release,close,documentFor,acceptRenumber,
+ return {initialize,request,refreshDependencies,attach,applyPresentation,stage,pending,pendingState,conflict,submit,submitDraft,compare,useServer,drafts,sourceDraftStates,discardLocalDrafts,release,close,documentFor,acceptRenumber,checkDraftVersions,receiveConfigurationVersions,
   loadSavedPriceDetails,loadPriceDetails,priceDetailReady(id){
-   const ctrl=controllers.get(id),v=indexById.get(id)?.nasVersion;
+   const ctrl=controllers.get(id);
    return !!(!closed&&editors.get(id)?.visible&&ctrl&&
-    (ctrl.hasEdits()||versionNumber(v)&&ctrl.baseVersion()===v&&!newer(observedVersions.get(id),v)));
+    (ctrl.hasEdits()||versionNumber(ctrl.baseVersion())&&!newer(knownVersion(id),ctrl.baseVersion())));
   },clearDetailCache:()=>{ready();return detailCache?.clear(cacheScope());},
+  staleDetails(){
+   return [...editors].filter(([id,row])=>!controllers.get(id)?.hasEdits()&&
+    (!indexById.has(id)||newer(knownVersion(id),controllers.get(id)?.baseVersion())||
+     !dependenciesCurrent({document:row.raw,dependencies:row.dependencies,source_archives:row.sourceArchives},meta))).map(([id])=>id);
+  },
   assertEditable:ids=>Promise.all(ids.map(id=>lookup.assertEditable(id))),
   maintenanceSnapshot,maintenanceDetail:id=>owned.detail(id),maintenanceDrafts:sourceSyncDraftIds,
   settleDrafts:()=>draftStorage?.settle()??Promise.resolve(),
@@ -775,14 +1004,15 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   serverVersion,serverDataTime,isCommitting:()=>client.isCommitting?.()===true,serverDisplayScope:()=>JSON.stringify([endpoint,identity]),
   deploymentId:()=>ready().deployment_id,
   editorAddons,configurationVersion:id=>controllers.get(id)?.baseVersion(),
-  configurationChanges,draftBatchChanges,acceptBatchDrafts,checkLinkDrafts,archived,canMergePriceDraft,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),
+  configurationChanges,dependencyBasis,advanceDependencyBasis,observeDependencies,savedFieldChanges,draftBatchChanges,acceptBatchDrafts,checkLinkDrafts,archived,canMergePriceDraft,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),
   async readErp(kind,goodsIds=[],connection,targetShop=shopId,requireSyncSnapshot=false){
    return call(async()=>{
     // Agent 可针对另一家已授权店铺建源，原生桥按实际目标店与当前账号再验权。
     if(targetShop!==shopId)await agentAccess(targetShop);
     const r=await nativeRequest('/erp-read',{method:'POST',headers:{'Content-Type':'application/json','x-workbench-nas-owner':encodeURIComponent(identity)},
      body:JSON.stringify({kind,goodsIds,shopId:targetShop,...(connection?{connection}:{}),...(requireSyncSnapshot?{requireSyncSnapshot}:{})})});
-    const data=await r.json();if(!r.ok||!data.ok)throw Object.assign(Error(data.error||'ERP 只读查询失败'),{code:data.error});
+    const data=await r.json().catch(()=>{throw new NasApiError('INVALID_API_RESPONSE',r.status,{field:kind});});
+    if(!r.ok||!data?.ok)throw new NasApiError(data?.error||'INVALID_API_RESPONSE',r.status,data?.details??{field:kind});
     return data;
    });
   },
@@ -819,7 +1049,55 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   canWrite:()=>!closed&&Boolean(capability?.configuration_writes===true)};
 }
 
-export const nasErrorText=(error,configs=[])=>{
+export const nasErrorText=(error,configs=[],{draft=false,subject='',loading=false,
+ confirmed=error?.nasPlanProgress?.confirmed,total=error?.nasPlanProgress?.total,pendingDrafts}={})=>{
+ const raw=typeof error==='string'?error:error?.message??'';
+ const literal=raw.trim().replace(/^Error:\s*/,'');
+ const code=error?.code??(/^[A-Z][A-Z0-9_]+$/.test(literal)?literal:null);
+ const details=error?.details??{};
+ const id=details.configuration_id,resource=details.resource_id;
+ const name=configs.find(row=>row.id===id)?.name??id;
+ const object=name?`配置「${name}」`:details.product_id?`链接「${details.product_id}」`:subject||'本次操作';
+ const progress=error?.nasPlanProgress;
+ const rejected=progress?.rejected&&!progress.unknown;
+ const item=progress?.kind==='costs'?'成本项目':'配置';
+ const state=total!==undefined?`${rejected&&confirmed===0?`本次没有${item}保存成功。`:''}已确认 ${confirmed??0} / ${total} 项。`:
+  draft?'本机草稿已保留。':loading?'当前工作台未完成载入。':'';
+ const field=details.field;
+ const detail=resource?`（${resource}）`:'';
+ if(code==='RESPONSE_TOO_LARGE'){
+  // 来源引用使用独立上限，优先显示原生返回的实际预算。
+  const limit=Number.isSafeInteger(details.limitBytes)&&details.limitBytes>0?details.limitBytes/(1024*1024):64;
+  return `${object}：NAS 返回的数据超过单次读取上限（${limit} MiB），本次数据未载入。${state}请联系工作台管理员检查店铺资料量，处理后刷新重试。`;
+ }
+ const endPlan='原计划仍留在本机。请打开顶栏「NAS 批量操作」核对原回执并结束原计划，再刷新、重新预览和提交。';
+ if(code==='NAS_PLAN_CLEANUP_FAILED'){
+  const pending=typeof pendingDrafts==='number'?`本次 ${pendingDrafts} 项草稿待保存。`:
+   progress?.rejected?`原计划有 ${total-confirmed} 项未保存。`:`原计划有 ${total-confirmed} 项待保存。`;
+  return `原批量计划记录删除失败。原计划已确认 ${confirmed} / ${total} 项保存。${pending}原计划仍留在本机，请打开顶栏「NAS 批量操作」核对原回执或结束原计划。`;
+ }
+ const reasons={
+  DEPENDENCY_CONFLICT:[({costs:'预览使用的配件成本已变化',sources:'预览使用的配件来源资料已变化',
+   candidates:'同货号的配件来源候选已变化',settings:'预览使用的店铺设置已变化',salesReview:'销售复核使用的来源或本链接加购包已变化'})[field]??'预览使用的配件资料已变化','请刷新相关资料并重新预览，再提交。'],
+  VERSION_CONFLICT:[field==='coverage'?'符合批量改价条件的配置范围已变化':'已保存版本发生变化','请刷新并核对服务端版本，再提交。'],
+  PRICE_PREVIEW_STALE:['配件成本已更新','请按原目标利润重新预览并核对到手价，再保存。'],
+  WORKSPACE_PLAN_PENDING:['当前店铺已有一项未结束的批量计划','请打开顶栏「NAS 批量操作」核对原回执或结束原计划。'],
+  NAS_PLAN_STORAGE_UNAVAILABLE:['本机批量计划的读取或写入失败','请在顶栏「NAS 批量操作」核对原计划及确认数，再决定是否继续。'],
+  SAVE_STATUS_UNKNOWN:['服务器是否保存尚未确认','请在保存结果或顶栏「NAS 批量操作」按原编号查询回执。'],
+  INVALID_DEPENDENCY:['关联配件或加购来源已归档、缺失或不可用','请刷新输出源，选择有效来源后重新预览。'],
+  WORKSPACE_INDEX_CHANGED:['读取期间店铺配置索引发生变化','请刷新工作台，重新载入整份配置索引。'],
+  INVALID_API_RESPONSE:[field==='workspaceCatalog'?'NAS 返回的目录资料不完整':field==='workspaceIndex'?'NAS 返回的配置目录不完整':
+   'NAS 返回的配置、目录或回执不完整',loading?'请刷新工作台后重新载入。':'请刷新后重新读取。提交过的操作请先查原回执。'],
+  SKU_ALREADY_USED:['当前 SPU 下的 SKU 已被在用配置或冻结链接占用','请在商品链接中核对 SPU 和 SKU 的对应关系，再保存。'],
+  QUOTATION_REVIEW_REQUIRED:['配置使用已核对的维护表报价，平台码变更需要重新核价','请按新 SPU 和 SKU 核对维护表价格后再保存。'],
+  PAYLOAD_TOO_LARGE:['提交内容超出 NAS 大小上限','请缩小操作范围或精简该配置的图片资料后重试。'],
+  NOT_FOUND:['NAS 上找不到对应配置或资料，可能已被移动或归档','请刷新列表并检查回收站，再重新选择。'],
+ };
+ if(reasons[code]){
+  const [reason,next]=reasons[code];
+  const action=rejected&&error.nasPlanId&&!error.nasPlanCleared?endPlan:next;
+  return `${object}${detail}：${reason}。${state}${action}`;
+ }
  if(error?.code==='DRAFT_STORAGE_UNAVAILABLE'&&error.details?.quota)return '本机磁盘或草稿空间不足，草稿未能写入，请保留窗口并清理磁盘空间后重试。';
  // 批量入口可能接到旧版仅含 message 的异常，同样映射中文并补充可定位的配置名。
  if(error?.code==='UNSAVED_DRAFT'||/\bUNSAVED_DRAFT\b/.test(error?.message??'')){
@@ -831,17 +1109,15 @@ export const nasErrorText=(error,configs=[])=>{
   const id=error.details?.configuration_id,config=configs.find(row=>row.id===id);
   return '销售配置校验未通过，请复核'+(id?'「'+(config?.name||id)+'」':'整条链接')+'后重试。';
  }
- const field=error?.details?.field;
  if(error?.code==='VALIDATION_FAILED'&&typeof field==='string'&&/^[A-Za-z][A-Za-z0-9._/]{0,119}$/.test(field))
   return '配置内容未通过校验（'+field+'）。';
  return ({
  ERP_WORKER_OUTDATED:'请将桌面工作台和 ERP 组件更新后，再重新读取 ERP 同步预览。',
  DRAFT_OTHER_WINDOW:'该配置正在另一窗口编辑，请先在原窗口保存，再刷新此窗口。',
- MEMBER_CHANGED:'账号已切换。请重新登录；原账号草稿仍保留在本机。',UNAUTHENTICATED:'请重新登录工作台账号，草稿仍保留。',
+ MEMBER_CHANGED:'当前操作使用的账号已切换，请使用对应账号重新登录。',UNAUTHENTICATED:'工作台的登录状态已失效，请重新登录后再操作。',
  FORBIDDEN:'此账号没有执行当前工作台操作的权限。',NAS_NOT_CONFIGURED:'请检查 NAS 工作区的可信 HTTPS 地址。',
  NAS_FEATURE_UNAVAILABLE:'此功能暂未接入 NAS 工作区。',WRITES_DISABLED:'当前 NAS 接口只读。',
- NAS_DEPLOYMENT_MISMATCH:'NAS 部署标识不匹配，请使用对应的独立工作台。原草稿仍保留。',
- VERSION_CONFLICT:'服务器版本已更新，草稿已保留。请比较服务器版本后再处理。',
+ NAS_DEPLOYMENT_MISMATCH:'当前 NAS 部署与本机工作区标识不同，请使用对应的工作台重新连接。',
  PROFIT_RESULT_STALE:'配置、成本或更新的检测结果已变化，请重新检测后重设基准。',
  NAS_PROFIT_NOT_INSTALLED:'服务器尚未启用利润检测历史。',
  NAS_PRICE_HISTORY_NOT_INSTALLED:'服务器尚未启用价格变化记录。',
@@ -852,14 +1128,11 @@ export const nasErrorText=(error,configs=[])=>{
  INVALID_SALES_HOLD:'找不到待同步配置所属的链接，请刷新后重试。',
  NAS_ERP_ADOPTION_NOT_INSTALLED:'服务器尚未启用从 ERP 新建输出源。',
  ERP_SOURCE_ARCHIVED:'本店同货号的输出源已归档，请先到输出源维护恢复。',
- DEPENDENCY_CONFLICT:'关联配件来源或成本已更新，草稿已保留。',SAVE_STATUS_UNKNOWN:'尚未确认服务器是否保存，请查询提交结果。',
  RECEIPT_NOT_FOUND:'暂未查到回执。请求可能仍在途中；可以稍后查询，或使用原编号重试。',
  NO_CHANGES:'当前配置没有需要提交的修改。',INVALID_DRAFT:'这份本机草稿无法按原版本提交，请保留后核对。',
- NOT_FOUND:'服务器上找不到这套配置或关联资料，草稿已保留。',PAYLOAD_TOO_LARGE:'这套配置超出服务端的提交大小上限，草稿已保留。',
  DRAFT_STORAGE_UNAVAILABLE:'本机草稿未能写入，请保留窗口并重试。',
- REQUEST_TIMEOUT:'连接 NAS 超时，本机草稿仍保留。',NETWORK_OR_RESPONSE_ERROR:'暂时无法连接 NAS，本机草稿仍保留。',
- QUOTATION_REVIEW_REQUIRED:'修改已有维护表报价的 SPU 或 SKU 前，请先重新核价。',
- INVALID_DEPENDENCY:'选择的配件来源不可用。',VALIDATION_FAILED:'请检查要保存的配置内容。',
+ REQUEST_TIMEOUT:'连接 NAS 超时，请检查连接后查询原回执或重试读取。',NETWORK_OR_RESPONSE_ERROR:'暂时无法连接 NAS，请检查连接后重试。',
+ VALIDATION_FAILED:'请检查要保存的配置内容。',
  CATALOG_SHARED_READ_ONLY:'此资料为共享或其他店铺所有，当前账号只能查看。',
  SHARED_SOURCE_VALUE_REQUIRED:'该字段还没有三店共用值。请先维护共用值。',
  SHARED_SOURCE_EDITOR_REQUIRED:'请使用新版输出源维护窗口。',
@@ -880,11 +1153,9 @@ export const nasErrorText=(error,configs=[])=>{
  LINK_ZONE_REQUIRED:'链接区域需要通过整条链接的移动菜单修改，请刷新后重新操作。',
  LINK_DELETE_REQUIRED:'这条链接仍保留销售快照。要撤下整条链接，请使用链接菜单中的“删除链接”。',
  PRODUCT_MEMBERS_CHANGED:'商品链接的配置范围已变化，请刷新后重新核对。',
- WORKSPACE_PLAN_PENDING:'先处理上一项 NAS 批量操作，再建立新计划。',
  PLAN_ITEM_TOO_LARGE:'存在单项数据超过 1 MiB 的安全提交上限，请缩小该项后重试。',
  GROUP_PLAN_TOO_LARGE:'商品链接超出单笔原子变更上限，请缩小操作范围。',
- SKU_ALREADY_USED:'同一 SPU 下该 SKU 已有在用配置，请核对准确对应关系。',
  QUOTATION_NOT_AVAILABLE:'未确认维护表到手价，或缺少准确的 SPU/SKU。未发布给销售。',
  QUOTATION_IDENTITY_MISMATCH:'维护表行的 SPU / SKU 和当前配置不一致。',
- })[error?.code]||error?.message||'操作未完成。';
+ })[code]||(raw&&(!code||literal!==code)?raw:`${object}未完成，NAS 未返回可读原因。请刷新后重试或查询原回执。${state}`);
 };

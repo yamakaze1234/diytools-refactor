@@ -37,6 +37,28 @@ function fixture(count=2,{
  return {source,connect};
 }
 
+test('待同步刷新保留勾选与原操作号，只提示该链接实际复核摘要变化',async()=>{
+ const {source,connect}=fixture();
+ const digest=c=>'link-v1:'+c.repeat(64);
+ source.freezes=source.freezes.map((row,i)=>({...row,linkSourceDigest:digest(i?'b':'a')}));
+ const controller=connect();
+ controller.select(['link-0','link-1'],true);
+ source.freezes=source.freezes.map((row,i)=>({...row,settingsVersion:'2',sourceDigest:'cd'.repeat(16),linkSourceDigest:digest(i?'b':'c')}));
+ controller.update(source.freezes,source.plan);
+ assert.deepEqual(controller.rows().map(row=>[row.productId,row.checked,!!row.issue]),[
+  ['link-0',true,true],['link-1',true,false],
+ ]);
+ source.publishError=Object.assign(Error('连接超时，请核对原回执'),{code:'REQUEST_TIMEOUT',status:504});
+ await controller.sync();
+ const original=source.calls[0];
+ assert.deepEqual(original.products.map(row=>[row.settingsVersion,row.sourceDigest]),[[null,digest('a')],[null,digest('b')]]);
+ controller.update(source.freezes,source.plan);
+ assert.equal(controller.state.attempt.body.operation_id,original.operation_id);
+ source.publishError=null;
+ await controller.sync();
+ assert.deepEqual(source.calls[1],original);
+});
+
 test('Excel 占用后回执跨刷新保留，单店绑定补写且不会再次发布',async()=>{
  const {source,connect}=fixture();
  const controller=connect();controller.select(['link-0','link-1'],true);

@@ -214,6 +214,7 @@ export class CatalogStore {
   }
   const hash=sha(canonical({shop,kind,id,action,body:{...body,operation_id:op},asset:writeImage?{digest:image.digest,mime:image.mime}:null}));
   let changedCost=false;
+  // 三店来源投影沿用固定店铺锁顺序，单店配置读集和销售复核在写事务内可读到一致的一代来源。
   const reply=await this.tx(sharedEdit?'shared':true,async db=>{
    await this.bind(db,member);
    await shopLock(db,shop,814517,JSON.stringify([member.workspaceId,member.uid,op]));

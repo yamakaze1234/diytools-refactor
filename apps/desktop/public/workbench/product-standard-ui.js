@@ -28,6 +28,7 @@ export function openStandardProduct(api){
   if(!payload||!alive())return;
   try{
    plan=planStandardProduct(payload,api.state(),p,{erpShopId:shopId(),slots:slotChoices,configs:configChoices,prices});
+   if(api.capturePreview)plan.nasPreview=api.capturePreview(p.configs);
    const needs=plan.needs.length;
    $('#standard-preview').innerHTML=`<hr><h3>确认商品变更</h3><p>${esc(plan.data.店铺||'ERP 店铺')}（${esc(plan.data.店铺ID)}） · SPU ${esc(plan.data.SPU编码)}<br>${esc(plan.data.SPU名称||'')} · 更新 ${plan.updated} 套，新增 ${plan.added} 套</p>
    <label><input id="standard-prices" type="checkbox" ${prices?'checked':''}> 同时更新价格：到手价 = SKU 价格 − 本店优惠券 ¥${esc(api.state().shopSettings[p.shopId].coupon)}</label>
@@ -44,7 +45,7 @@ export function openStandardProduct(api){
    document.querySelectorAll('[data-standard-config]').forEach(el=>el.onchange=()=>{configChoices[el.dataset.standardConfig]=el.value;preview(prices);});
    if($('#standard-reset-configs'))$('#standard-reset-configs').onclick=()=>{configChoices={};preview(prices);};
    if($('#standard-reset-slots'))$('#standard-reset-slots').onclick=()=>{slotChoices={};preview(prices);};
-   $('#standard-apply').onclick=async()=>{try{$('#standard-apply').disabled=true;await api.apply(plan,p);if(alive())api.closeDialog();toast(`商品已更新：${plan.updated} 套更新，${plan.added} 套新增`);}catch(e){message(e.message);if(alive())$('#standard-apply').disabled=false;}};
+   $('#standard-apply').onclick=async()=>{try{$('#standard-apply').disabled=true;await api.apply(plan,p);if(alive())api.closeDialog();toast(`商品已更新：${plan.updated} 套更新，${plan.added} 套新增`);}catch(e){message(api.errorText?.(e)??e.message);if(alive())$('#standard-apply').disabled=false;}};
    message(needs?'补齐配件位置后即可确认。':'请核对下方内容，确认后更新工作台。');
   }catch(e){plan=null;$('#standard-preview').innerHTML='';message(e.message);}
  }

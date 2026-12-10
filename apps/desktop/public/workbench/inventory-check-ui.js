@@ -14,7 +14,7 @@ export function openInventoryCheck(api){
  const {root,esc,getConfigs:getAllConfigs,getCosts,shop,product,download,getCatalog}=api;
  const $=selector=>root.querySelector(selector);
  const readOnly=api.readOnly===true;
- let single=!!api.single,threshold=savedInventoryThreshold(),report,plan,retry,busy=false,visible=[],folder=null;
+ let single=!!api.single,threshold=savedInventoryThreshold(),report,plan,retry,busy=false,visible=[],folder=null,retainedPlan=false;
  const history=readOnly?null:stockHistory(shop.id);
  const filters={status:'issues',category:'',group:'status'},expanded=new Set();
  const getConfigs=()=>single?inventoryLinks(getAllConfigs(),shop.id).find(g=>g.id===product?.id)?.configs||[]:getAllConfigs();
@@ -25,6 +25,7 @@ export function openInventoryCheck(api){
   $('.stock-side').hidden=true;
  }
  const message=text=>$('#stock-message').textContent=text;
+ const errorText=error=>api.errorText?.(error)??error?.message??String(error);
  const invalidate=()=>{plan=null;$('#stock-apply').disabled=true;$('#stock-diff').replaceChildren();};
  const layouts=()=>[...root.querySelectorAll('[data-stock-layout]:checked')].map(el=>el.dataset.stockLayout);
  const showFolder=()=>{
@@ -40,12 +41,13 @@ export function openInventoryCheck(api){
  $('#stock-pick-folder').onclick=async()=>{
   lock(true);
   try{const opened=await pickExportParent();if(opened&&!opened.cancelled){const prior=folder;folder=opened;await prior?.finish();showFolder();}}
-  catch(error){message(error.message);}finally{lock(false);}
+  catch(error){message(errorText(error));}finally{lock(false);}
  };
- $('#stock-clear-folder').onclick=async()=>{try{await releaseFolder();}catch(error){message(error.message);}finally{showFolder();}};
+ $('#stock-clear-folder').onclick=async()=>{try{await releaseFolder();}catch(error){message(errorText(error));}finally{showFolder();}};
  showFolder();
  const lock=value=>{busy=value;root.inert=value;$('#stock-scan').disabled=value;};
  const clearRetry=()=>{
+  retainedPlan=false;
   const previous=retry;retry=null;$('#stock-retry').hidden=true;
   void previous?.native?.finish().catch(()=>{});
  };
@@ -93,7 +95,7 @@ export function openInventoryCheck(api){
   const record=history?.read().find(row=>row.id===id);if(!record||!api.rematch||busy)return;
   lock(true);
   try{await api.rematch({configIds:record.configs.map(c=>c.id),shopId:shop.id,sourceLabel:'来自替换记录 '+stockTime(Date.parse(record.savedAt))});}
-  catch(error){api.toast?.(error.message);}
+  catch(error){api.toast?.(errorText(error));}
   finally{lock(false);}
  };
  drawHistory();
@@ -118,7 +120,7 @@ export function openInventoryCheck(api){
    lock(true);await api.load(single?product?.id:null);
    showSnapshot();clearRetry();try{localStorage.setItem('diy-stock-threshold',String(threshold));}catch{}
    message(readOnly?'库存检查完成。':'检查完成。点击中间配件的「展示和实际一起替换」即可开始。');
-  }catch(error){message(error.message);}finally{lock(false);}
+  }catch(error){message(errorText(error));}finally{lock(false);}
  }
  function resetReport(){
   report=null;expanded.clear();tasks.reset(threshold);clearRetry();drawReport();
@@ -156,10 +158,11 @@ export function openInventoryCheck(api){
  $('#stock-back').onclick=()=>api.back();
  $('#stock-preview').onclick=()=>{try{
   plan=stockReplacementTasksPlan(getConfigs(),getCosts(),getCatalog(),report,tasks.drafts);
+  if(api.capturePreview)plan.nasPreview=api.capturePreview(plan.changes.map(row=>row.before));
   $('#stock-diff').innerHTML=`<pre>${esc(replacementDiff(plan))}</pre>`;
   $('#stock-apply').disabled=!plan.changes.length;
   message(`${plan.taskCount} 条任务，将修改 ${plan.productIds.length} 个链接、${plan.changes.length} 套配置。`+(plan.skippedPrices?' '+plan.skippedPrices+' 套售价为空，跳过调价。':''));
- }catch(error){invalidate();message(error.message);}};
+ }catch(error){invalidate();message(errorText(error));}};
  async function exportImages(saved){
   const configs=inventoryLinks(getConfigs(),shop.id).filter(g=>saved.productIds.includes(g.id)).flatMap(g=>g.configs);
   const entries=sourceImageEntries(configs,saved.exportScope==='changed'?saved.changedIds:null,saved.skuMode,saved.layouts,{nested:true});
@@ -186,7 +189,7 @@ export function openInventoryCheck(api){
     const file={name:entry.name,bytes:new Uint8Array(await blob.arrayBuffer())};
     if(native){const receipt=await native.append(file);if(!receipt.ok||!receipt.files?.length)throw Error(receipt.error||'未收到图片保存回执');saved.exported.set(entry.name,receipt.files.at(-1));}
     else files.push(file);
-   }catch(error){failures.push({name:entry.name,error:error.message});}
+   }catch(error){failures.push({name:entry.name,error:errorText(error)});}
   }
   const success=native?[...saved.exported.values()]:files.map(file=>file.name);
   const summary={createdAt:new Date().toISOString(),expected:entries.length,success,failures};
@@ -212,7 +215,7 @@ export function openInventoryCheck(api){
    if(!saved.recorded){history.save(saved.record);saved.recorded=true;}
    if(fields)history.update(saved.record.id,fields);
    drawHistory();
-  }catch(error){api.toast?.('配置已保存，任务记录无法写入本机：'+error.message);}
+  }catch(error){api.toast?.('配置已保存，任务记录无法写入本机：'+errorText(error));}
  }
  async function finishSaved(saved){
   updateHistory(saved);
@@ -234,15 +237,21 @@ export function openInventoryCheck(api){
    if(await finishSaved(saved))clearRetry();else{$('#stock-retry').textContent='重试导出';$('#stock-retry').hidden=false;}
   }catch(error){
    if(error.retryStockSave){
-    invalidate();retry={...saved,save:error.retryStockSave};message('保存待确认：'+error.message);$('#stock-retry').textContent='重试原保存并导出';
-   }else if(retry){message('修改已保存，刷新或导出未完成：'+error.message);$('#stock-retry').textContent='重试刷新与导出';}
-   else{message('保存未完成：'+error.message+'。请重新预览后重试。');invalidate();$('#stock-retry').textContent='重新预览';}
+    invalidate();retry={...saved,save:error.retryStockSave};message(api.errorText?errorText(error):'保存待确认：'+errorText(error));$('#stock-retry').textContent='重试原保存并导出';
+   }else if(error.nasPlanId&&(error.nasPlanProgress?.rejected||error.code==='NAS_PLAN_CLEANUP_FAILED')){
+    invalidate();retainedPlan=true;
+    // 已经确认的配置按原结果记历史，后续只允许核对计划或接续导出。
+    if(error.nasPlanProgress?.confirmed===saved.count){updateHistory(saved);retry=saved;}
+    message(errorText(error));$('#stock-retry').textContent=retry?'重试刷新与导出':'查看原计划';
+   }else if(retry){message('修改已保存，刷新或导出未完成：'+errorText(error));$('#stock-retry').textContent='重试刷新与导出';}
+   else{message(api.errorText?errorText(error):'保存未完成：'+errorText(error)+'。请重新预览后重试。');invalidate();$('#stock-retry').textContent='重新预览';}
    $('#stock-retry').hidden=false;
   }finally{lock(false);}
  }
  $('#stock-apply').onclick=apply;
  $('#stock-retry').onclick=async()=>{
   if(busy)return;
+  if(retainedPlan&&!retry){await api.openPlan?.();return;}
   if(!retry){$('#stock-preview').click();return;}
   lock(true);
   try{
@@ -250,7 +259,7 @@ export function openInventoryCheck(api){
    if(retry.save){await retry.save();delete retry.save;}
    if(await finishSaved(retry))clearRetry();
   }catch(error){
-   message((retry.save?'保存待确认：':'修改已保存，刷新或导出未完成：')+error.message);
+   message(retry.save?(api.errorText?errorText(error):'保存待确认：'+errorText(error)):'修改已保存，刷新或导出未完成：'+errorText(error));
    if(!retry.save)$('#stock-retry').textContent='重试刷新与导出';
   }finally{lock(false);}
  };

@@ -242,6 +242,7 @@ export function openLinkParts(api){
  $('#link-part-preview').onclick=async()=>{if(busy)return;try{
   if(api.loadScope){lock(true);await loadScope();if(!active())return;}
   const targets=configs();plan=linkPartsBatchPlan(targets,{scope:scope(),rules:rules.map(r=>r.read())});
+  if(api.capturePreview)plan.nasPreview=api.capturePreview(targets);
   plan.scopeIds=targets.map(c=>c.id).sort();plan.scopeType=$('#link-part-scope').value;
   renderOverview();$('#link-part-status').textContent=`将修改 ${plan.changes.length} 套配置，${plan.scope.parts?'维护表加购描述写入逐项升级说明，人工加购保留。':'仅更新实际配置。'}`;enableApply(plan.changes.length);
   $('#link-part-diff').scrollIntoView({block:'start'});

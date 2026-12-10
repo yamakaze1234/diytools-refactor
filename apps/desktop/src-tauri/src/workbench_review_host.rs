@@ -3,6 +3,28 @@
 use crate::workbench_store;
 use std::io::{BufRead, Write};
 
+#[cfg(feature = "nas-acceptance")]
+fn nas_index_probe(review: &std::path::Path, input: &serde_json::Value) -> Result<workbench_store::ApiResponse,String> {
+    use crate::cloud_native::{nas_base, nas_route};
+    use crate::cloud_transport::{CloudTransport, NasRequestError};
+
+    // 只允许访问合成回环 HTTPS 的索引。复用原生路由白名单、成员绑定、部署校验与响应上限。
+    let base=input["base"].as_str().and_then(nas_base)
+        .filter(|url|url.host_str()==Some("127.0.0.1")).ok_or("需要回环 HTTPS 验收地址")?;
+    let (method,url)=nas_route(&base,"GET",input["route"].as_str().unwrap_or(""))
+        .filter(|(_,url)|url.path()=="/api/v1/operations/workspace-index").ok_or("探针只允许读取 NAS 索引")?;
+    let ca=review.join("test-cert.pem").canonicalize().map_err(|e|e.to_string())?;
+    if !ca.starts_with(review.canonicalize().map_err(|e|e.to_string())?) {return Err("验收证书不在隔离目录".into());}
+    let pem=std::fs::read(ca).map_err(|e|e.to_string())?;
+    let token=input["token"].as_str().ok_or("缺少合成令牌")?;
+    let transport=CloudTransport::acceptance(base.as_str(),token)?.with_nas_ca(&pem)?
+        .with_nas_deployment("intel-production-acceptance".into())?;
+    let expected=serde_json::from_value(input["expectedActor"].clone()).map_err(|_|"验收成员格式无效")?;
+    let (status,body)=transport.nas_request(url,method,None,expected)
+        .unwrap_or_else(NasRequestError::into_response);
+    Ok(workbench_store::ApiResponse {status,body:body.to_string()})
+}
+
 // 逐行处理测试请求并输出对应回执，用于隔离验证真实存储而无需桌面操作。
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../sandbox");
@@ -45,6 +67,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Development-only local checkpoint probe; no transport, member login or
         // network. The directory gate above prevents using a production store.
         let result = match input["probe"].as_str() {
+            #[cfg(feature = "nas-acceptance")]
+            Some("nas-index") => nas_index_probe(&review, &input),
             Some("lite-maintenance") => maintenance.review(input["command"].as_str().unwrap_or(""), &input["args"], &review.join("workbooks"))
                 .map(|value| workbench_store::ApiResponse {status:200, body:value.to_string()}),
             Some("version-hashes") => {

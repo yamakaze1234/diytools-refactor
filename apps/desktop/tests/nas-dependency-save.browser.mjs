@@ -15,12 +15,18 @@ try{
  await api.db.exec(`INSERT INTO intel_live.configurations(configuration_id,shop_id,product_id,name,sku,spu,workspace_order,workbench_price_cents,fields,design)
   SELECT 'dependency-other',shop_id,product_id,'对照配置','','',workspace_order+1,workbench_price_cents,fields,design FROM intel_live.configurations WHERE configuration_id='fixture-overlap';
  INSERT INTO intel_live.parts(configuration_id,part_kind,position,line_id,slot,goodsid,name,qty,source_id,attrs)
-  SELECT 'dependency-other',part_kind,position,line_id,slot,goodsid,name,qty,source_id,attrs FROM intel_live.parts WHERE configuration_id='fixture-overlap';`);
+  SELECT 'dependency-other',part_kind,position,line_id,slot,goodsid,name,qty,source_id,attrs FROM intel_live.parts WHERE configuration_id='fixture-overlap';
+ INSERT INTO intel_live.products(shop_id,product_id) VALUES('intel','template-link');
+ INSERT INTO intel_live.configurations(configuration_id,shop_id,product_id,name,sku,spu,workspace_order,fields,design)
+  SELECT 'template-config',shop_id,'template-link','配置1','','',workspace_order+2,
+   fields||'{"product":"隔离模板","productCategory":"主机模板"}',design FROM intel_live.configurations WHERE configuration_id='fixture-overlap';
+ INSERT INTO intel_live.parts(configuration_id,part_kind,position,line_id,slot,goodsid,name,qty,source_id,attrs)
+  SELECT 'template-config',part_kind,position,line_id,slot,goodsid,name,qty,source_id,attrs FROM intel_live.parts WHERE configuration_id='fixture-overlap';`);
  const send=(path,options)=>fetch(api.url+path,{...options,headers:{...options?.headers,'x-workbench-deployment':fixtureDeployment}});
  const client=createNasApiClient({nativeRequest:send,shopId:'intel'});client.bindIdentity(fixtureWorkspace,fixtureActor);
  browser=await chromium.launch({channel:'msedge',headless:true});
  const page=await browser.newPage({viewport:{width:1700,height:1040},bypassCSP:true});page.setDefaultTimeout(15000);
- const errors=[],saves=[],dialogs=[];let holdCompare=null;
+ const errors=[],saves=[],dialogs=[];let holdCompare=null,malformedCatalog=false,erpFailure=false;
  page.on('pageerror',error=>errors.push(error.stack));page.on('dialog',dialog=>dialog.accept());
  const html=(await readFile(new URL('../public/workbench/index.html',import.meta.url),'utf8')).replace('<script type="module" src="./bootstrap.js"></script>',`<script type="module">
  import R from '/@react-refresh';R.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>t=>t;window.__vite_plugin_react_preamble_installed__=true;
@@ -30,12 +36,33 @@ try{
  await page.route('**/workbench/dependency-fixture?*',route=>route.fulfill({contentType:'text/html',body:html}));
  await page.route('**/workbench/app.js',route=>route.fulfill({contentType:'text/javascript',body:source+`
  window.dependencyProbe={activate,active:()=>current()?.id,stage(id,name){const c=state.configs.find(row=>row.id===id);c.name=name;changed('隔离文案编辑',[id]);renderAll();},drafts:()=>nasWorkspace.drafts(),document:id=>state.configs.find(row=>row.id===id),part(id,name){const c=state.configs.find(row=>row.id===id);c.actualParts[0].name=name;changed('隔离配件编辑',[id]);renderAll();},close:closeDialog};
+ window.dependencyBatchProbe={
+  preview(id){
+   const before=structuredClone(dependencyProbe.document(id)),after=structuredClone(before);
+   delete after.actualParts[0].sourceId;
+   Object.assign(after.actualParts[0],{goodsId:'99006600',name:'隔离替换实际配件'});
+   this.plan={changes:[{id,before,after}],nasPreview:captureNasPreview([before])};
+  },
+  async save(source){try{await savePartBatch(this.plan,source,'隔离换件');return null;}
+   catch(error){return {code:error.code,text:nasErrorText(error,listConfigs()),cleared:error.nasPlanCleared};}},
+  queue:()=>nasWorkspace.queue().read(),undo:()=>stepHistory(history,redoHistory,'撤销原批次'),redo:()=>stepHistory(redoHistory,history,'重做原批次'),
+  async cost(){await activate('fixture-overlap');switchTab('costs');},
+  async naming(){await activate('fixture-overlap');selected=new Set(['fixture-overlap']);await openNameFormatsFull();},
+  service:()=>openShopSettingsFull(),standard:()=>openNasStandardProduct(),
+  source:()=>openNasSources({storeOnly:true}),template:()=>openHostTemplate('group','template-link'),
+  renameTemplate:()=>renameHostTemplate('group','template-link','保存后的隔离模板'),
+ };
  const dependencyShowModal=HTMLDialogElement.prototype.showModal;HTMLDialogElement.prototype.showModal=function(){window.dependencyDialogTitles??=[];window.dependencyDialogTitles.push(document.querySelector('#dialog-title')?.textContent);return dependencyShowModal.call(this);};
  `}));
  await page.route('**/api/**',async route=>{
   const request=route.request(),url=new URL(request.url()),path=url.pathname.replace(/^\/api\/native-nas/,'');
   if(path==='/settings')return route.fulfill({json:{configured:true,main_editor:true,endpoint_id:'dependency-isolated',deployment_id:fixtureDeployment}});
-  if(path==='/erp-read')return route.fulfill({json:{ok:true,saved:false,settings:{path:''}}});
+  if(path==='/erp-read'){
+   if(erpFailure&&request.method()==='POST'&&request.postDataJSON()?.kind==='erp-catalog')
+    return route.fulfill({status:409,json:{ok:false,error:'DEPENDENCY_CONFLICT',details:{field:'costs',resource_id:'100001'}}});
+   return route.fulfill({json:{ok:true,saved:false,settings:{path:''}}});
+  }
+  if(malformedCatalog&&path.endsWith('/workspace-catalog'))return route.fulfill({json:{ok:true,data:{sourceCatalog:[]}}});
   if(!path.startsWith('/api/v1/'))return route.fulfill({json:{}});
   if(path.endsWith('/configurations/fixture-overlap')&&request.method()==='GET'&&holdCompare)await holdCompare;
   const response=await send(path+url.search,{method:request.method(),headers:request.headers(),body:request.postData()??undefined});
@@ -68,7 +95,126 @@ try{
  await page.screenshot({path:join(out,'version-conflict.png')});
  await page.locator('#nas-use-server').click();await page.waitForFunction(()=>dependencyProbe.drafts().length===0);
  assert.equal(await page.evaluate(()=>dependencyProbe.document('fixture-overlap').name),'B 已保存的版本');assert.equal(await page.locator('#dialog[open]').count(),0);
+ const oldPart=(await client.detail('fixture-overlap')).document.actualParts[0].goodsId;
+ await page.evaluate(()=>dependencyBatchProbe.preview('fixture-overlap'));
+ await api.db.exec("UPDATE intel_live.costs SET version=version+1,erp=erp+1,tax=432.2 WHERE goodsid='100001'");
+ const rejected=await page.evaluate(()=>dependencyBatchProbe.save('global_batch'));
+ assert.equal(rejected.code,'DEPENDENCY_CONFLICT');
+ assert.equal(rejected.cleared,true);
+ assert.match(rejected.text,/配件成本.*刷新.*重新预览/);
+ assert.doesNotMatch(rejected.text,/草稿已保留/);
+ assert.equal(await page.evaluate(()=>dependencyBatchProbe.queue()),null);
+ assert.equal((await client.detail('fixture-overlap')).document.actualParts[0].goodsId,oldPart);
+ // 只收到目录变化标记时也重载干净配置；再从刷新后的输入预览换件并核对还原入口。
+ await page.evaluate(()=>window.workbenchReceivePriceUpdate({shop:'intel',kind:'configurations',catalog:true,ids:[]}));
+ await page.waitForFunction(()=>dependencyProbe.document('fixture-overlap')?.actualParts[0].tax===432.2);
+ await page.evaluate(()=>dependencyBatchProbe.preview('fixture-overlap'));
+ assert.equal(await page.evaluate(()=>dependencyBatchProbe.save('link_parts')),null);
+ assert.equal((await client.detail('fixture-overlap')).document.actualParts[0].goodsId,'99006600');
+ await page.evaluate(()=>dependencyBatchProbe.undo());
+ assert.equal((await client.detail('fixture-overlap')).document.actualParts[0].goodsId,oldPart);
+ await page.evaluate(()=>dependencyBatchProbe.redo());
+ assert.equal((await client.detail('fixture-overlap')).document.actualParts[0].goodsId,'99006600');
+
+ const costPreview=async()=>{
+  await page.evaluate(()=>dependencyBatchProbe.cost());
+  await page.locator('#batch-config-cost').click();
+  await page.locator('#batch-cost-scope').selectOption('link');
+  await page.locator('#batch-cost-query').fill('99006600');
+  await page.locator('#batch-cost-match').selectOption('id:99006600');
+  await page.locator('#batch-cost-price').fill('123.45');
+  await page.locator('#batch-cost-preview').click();
+ };
+ await costPreview();
+ await api.db.exec("INSERT INTO intel_live.costs(goodsid,owner_shop,shared,erp,tax,attrs) VALUES('99006600','intel',false,NULL,NULL,'{}')");
+ await page.locator('#batch-cost-apply').click();
+ await page.getByText(/配件成本已变化.*重新预览/).first().waitFor();
+ assert.equal(await page.evaluate(()=>dependencyBatchProbe.queue()),null);
+ await page.evaluate(()=>dependencyProbe.close());
+ await costPreview();
+ await page.locator('#batch-cost-apply').click();
+ await page.getByText('批量修改价格已保存',{exact:true}).waitFor();
+ assert.equal((await client.detail('fixture-overlap')).document.actualParts[0].taxOverride.value,123.45);
+ await page.evaluate(()=>dependencyProbe.close());
+ await page.evaluate(()=>dependencyBatchProbe.source());
+ await page.locator('[data-sheet-action="link-costs"]').click();
+ await page.locator('.source-cost-link summary').click();
+ await api.db.exec("UPDATE intel_live.costs SET version=version+1,tax=234.56,attrs=attrs||'{\"nasTaxOverride\":true}' WHERE goodsid='99006600'");
+ await page.locator('[data-update-link-cost="fixture-overlap"]').click();
+ await page.getByText(/已更新 1 套配置、1 项核算价/).waitFor();
+ const restoredCost=(await client.detail('fixture-overlap')).document.actualParts[0];
+ assert.equal(restoredCost.tax,234.56);
+ assert.ok(restoredCost.taxOverride==null);
+ await page.evaluate(()=>dependencyProbe.close());
+ await page.locator('[data-sheet-action="back"]').click();
+
+ await page.evaluate(()=>dependencyBatchProbe.naming());
+ await page.locator('[data-batch-name-manual]').check();
+ await page.locator('[data-batch-name-preview]').click();
+ await api.db.exec("UPDATE intel_live.costs SET version=version+1 WHERE goodsid='100001'");
+ await page.locator('#batch-name-format-apply').click();
+ await page.locator('#dialog[open]').waitFor({state:'hidden'});
+ assert.equal((await client.detail('fixture-overlap')).document.shortNameAuto,true);
+
+ await page.evaluate(()=>dependencyBatchProbe.service());
+ await page.locator('[data-shop-tab="base"]').click();
+ await page.locator('#shop-service-text').fill('新增合成服务承诺');
+ await page.locator('#shop-service-existing').check();
+ await page.locator('#service-save').click();
+ await page.locator('#dialog[open]').waitFor({state:'hidden'});
+ assert.equal((await client.detail('fixture-overlap')).document.modules.find(row=>row.type==='service').text,'新增合成服务承诺');
+
+ await page.evaluate(()=>dependencyBatchProbe.standard());
+ const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#standard-export').click()]);
+ const input=JSON.parse(await readFile(await download.path(),'utf8'));
+ input.SKU['12345'].SKU名称='标准 JSON 简称';
+ await page.locator('#standard-json').fill(JSON.stringify(input));
+ await page.locator('#standard-import').click();
+ await page.locator('#standard-apply').click();
+ await page.locator('#dialog[open]').waitFor({state:'hidden'});
+ assert.equal((await client.detail('fixture-overlap')).document.shortName,'标准 JSON 简称');
+ await page.evaluate(()=>{dependencyBatchProbe.template();});
+ await page.locator('#host-template-save').waitFor();
+ await page.evaluate(()=>dependencyBatchProbe.renameTemplate());
+ await api.db.exec("UPDATE intel_live.sources SET version=version+1 WHERE source_id='fixture-local'");
+ await page.locator('#host-template-save').click();
+ await page.locator('.host-template-state[data-dirty="false"]').waitFor();
+ assert.equal((await client.detail('template-config')).document.product,'保存后的隔离模板');
+
+ // 启动、独立价格窗和输出源工作表保留错误的对象、真实状态与后续操作。
+ malformedCatalog=true;
+ await page.reload();
+ const startup=page.locator('#editor');
+ await startup.locator('[role="alert"]').waitFor();
+ assert.match(await startup.innerText(),/当前店铺的 NAS 工作台.*当前工作台未完成载入.*重新载入/s);
+ assert.doesNotMatch(await startup.innerText(),/INVALID_API_RESPONSE/);
+ malformedCatalog=false;
+ await page.goto(base+'/workbench/dependency-fixture?workspace=nas&window=price-profit');
+ await page.waitForFunction(()=>window.workbenchReady);
+ await page.evaluate(async()=>{
+  const {NasApiError}=await import('/workbench/nas-api-client.js');
+  window.workbenchPriceCloseCheck=async()=>{throw new NasApiError('VERSION_CONFLICT',409,{configuration_id:'fixture-overlap',resource_id:'100001'});};
+ });
+ await page.locator('#shop-picker').evaluate(picker=>{
+  picker.value=[...picker.options].find(option=>option.value!==picker.value).value;
+  picker.dispatchEvent(new Event('change',{bubbles:true}));
+ });
+ await page.locator('#pp-window-notice').waitFor();
+ assert.match(await page.locator('#pp-window-notice').innerText(),/配置「.+」.*100001.*核对服务端版本/);
+ assert.equal(await page.locator('#shop-picker').inputValue(),'intel');
+ await page.goto(base+'/workbench/dependency-fixture?workspace=nas');
+ await page.waitForFunction(()=>window.workbenchReady);
+ erpFailure=true;
+ await page.evaluate(()=>dependencyBatchProbe.source());
+ await page.locator('#source-sheet-erp').fill('100001');
+ const sheetError=page.locator('#source-sheet-options').getByText(/预览使用的配件成本已变化/);
+ await sheetError.waitFor();
+ assert.match(await sheetError.innerText(),/100001.*刷新相关资料并重新预览/);
+ assert.doesNotMatch(await sheetError.innerText(),/DEPENDENCY_CONFLICT/);
  assert.deepEqual(errors,[]);
- const result={passed:true,realHttp:true,dependencyRefreshWithoutDialog:true,versionConflictDialog:true,backgroundFocusChangedTarget:true,partConflictDetails:true,refreshedDisplayedCost:true,abandonCorrectDraft:true,errors,saves:saves.map(row=>row.status)};
+ const result={passed:true,realHttp:true,dependencyRefreshWithoutDialog:true,versionConflictDialog:true,backgroundFocusChangedTarget:true,partConflictDetails:true,refreshedDisplayedCost:true,abandonCorrectDraft:true,
+  removedPartDependency:true,clearedRejectedQueue:true,catalogEventRefresh:true,linkPartUndoRedo:true,configCostMissingVersion:true,
+  nameFormatWithNewCost:true,serviceDefaultOnly:true,standardProduct:true,sharedLinkCost:true,hostTemplate:true,
+  localizedStartup:true,localizedPriceShopSwitch:true,localizedSourceSheet:true,errors,saves:saves.map(row=>row.status)};
  await writeFile(join(out,'browser-result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));
 }finally{await browser?.close();await api.close();}

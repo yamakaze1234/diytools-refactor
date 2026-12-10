@@ -23,7 +23,7 @@ const fixture=path.join(directory,'fixture'),service=path.join(root,'services/na
 const toolDir=path.join(root,'services/erp-worker/.venv/Scripts');
 const python=process.env.PYTHON_FOR_TESTS||path.join(toolDir,'python.exe');
 const serviceErrors=[],pageErrors=[],calls=[],sheetCalls=[];
-let api,host,server,browser,page,stopHost,excelLock;
+let api,host,server,browser,page,stopHost,excelLock,bumpCostOnSubmit;
 const waiting=[];
 const deploy=fixtureDeployment,spu=i=>String(37192840000+i),pid=i=>'round2-link-'+String(i).padStart(3,'0'),cid=i=>'round2-config-'+i;
 const old={sourceId:'round2-cpu-old',goodsId:'908101',name:'Round2 原处理器',slot:'CPU',qty:1,tax:200,erp:180};
@@ -202,6 +202,10 @@ try{
   if(command==='nas_native_request'){
    if(args.route==='/settings')return {status:200,body:JSON.stringify({configured:true,main_editor:true,endpoint_id:'round2-isolated',deployment_id:deploy})};
    if(args.route.startsWith('/api/v1/')){
+    if(bumpCostOnSubmit&&args.method==='POST'&&args.route.includes('/workspace/configurations')){
+     const goodsId=bumpCostOnSubmit;bumpCostOnSubmit=null;
+     await api.db.query('UPDATE intel_live.costs SET version=version+1,erp=erp+1 WHERE goodsid=$1',[goodsId]);
+    }
     const response=await fetch(api.url+args.route,{method:args.method,body:args.body??undefined,
      headers:{'Content-Type':'application/json','x-workbench-deployment':deploy}});
     calls.push({route:args.route,body:args.body&&JSON.parse(args.body),status:response.status});
@@ -421,9 +425,30 @@ try{
  await dialog.locator('[data-upgrade-part]').check();
  assert.ok(await dialog.locator('#upgrade-batch-hold').isChecked());
  await dialog.locator('#upgrade-batch-text').fill('测试独立加购描述');
+ await dialog.locator('#upgrade-batch-preview').click();
+ await waitText('#upgrade-batch-diff','测试独立加购描述');
+ bumpCostOnSubmit=next.goodsId;
+ await dialog.locator('#upgrade-batch-save').click();
+ await waitText('#upgrade-batch-status','预览使用的配件成本已变化');
+ assert.equal(calls.filter(row=>row.body&&row.route.includes('/workspace/configurations')).at(-1).status,409);
+ assert.notEqual((await detail(cid(3))).document.parts[0].upgrade,'测试独立加购描述');
  await dialog.locator('#upgrade-batch-preview').click();await dialog.locator('#upgrade-batch-save').click();
  await waitText('#upgrade-batch-status','已保存到服务端');
  await expectHold(pid(3),'text_override');await closeMain();
+
+ await clickWorkbenchControl(page,'#link-display-names');
+ await dialog.locator('#upgrade-batch-query').fill(next.goodsId);
+ await dialog.locator('[data-upgrade-part]').check();
+ await dialog.locator('#upgrade-batch-text').fill('隔离展示名称');
+ await dialog.locator('#upgrade-batch-preview').click();
+ await waitText('#upgrade-batch-diff','隔离展示名称');
+ bumpCostOnSubmit=next.goodsId;
+ await dialog.locator('#upgrade-batch-save').click();
+ await waitText('#upgrade-batch-status','预览使用的配件成本已变化');
+ assert.equal(calls.filter(row=>row.body&&row.route.includes('/workspace/configurations')).at(-1).status,409);
+ assert.notEqual((await detail(cid(3))).document.parts[0].displayName,'隔离展示名称');
+ await closeMain();
+ console.log('批量加购描述与展示名称的预览后成本变更均拦截，数据库未改写');
 
  await locate(4);
  await opens('#product-stock-check');
@@ -434,6 +459,45 @@ try{
  await stock.locator('#stock-new-query').fill(third.goodsId);
  await stock.locator(`#stock-picker [data-product-id="${third.sourceId}"]`).click();
  assert.ok(await stock.locator('#stock-hold-sales').isChecked());
+ await stock.locator('#stock-preview').click();
+ await page.evaluate(()=>{
+  const remove=IDBObjectStore.prototype.delete;
+  window.stockPlanDeleteAttempts=0;
+  IDBObjectStore.prototype.delete=function(...args){
+   if(this.name==='plans'&&++window.stockPlanDeleteAttempts===1){
+    this.transaction.abort();
+    throw new DOMException('模拟库存换件首次结束计划落盘失败','AbortError');
+   }
+   return remove.apply(this,args);
+  };
+ });
+ bumpCostOnSubmit=next.goodsId;
+ await stock.locator('#stock-apply').click();
+ await waitText('#stock-message','预览使用的配件成本已变化');
+ const stockText=await stock.locator('#stock-message').innerText();
+ assert.match(stockText,/908102.*本次没有配置保存成功.*0 \/ 1.*核对原回执并结束原计划/);
+ assert.doesNotMatch(stockText,/DEPENDENCY_CONFLICT|草稿已保留|保存待确认/);
+ const rejectedStock=calls.filter(row=>row.body&&row.route.includes('/workspace/configurations')).at(-1);
+ const stockQueue=await page.evaluate(async()=>{
+  const {nasPlanStorage}=await import('/workbench/nas-operation-plan.js');
+  return {attempts:window.stockPlanDeleteAttempts,plan:await nasPlanStorage().get(
+   JSON.stringify(['round2-isolated:main','workbench-main','fixture_existing01']))};
+ });
+ assert.equal(stockQueue.attempts,1);
+ assert.equal(rejectedStock.status,409);
+ assert.equal(stockQueue.plan.batches[0].body.operation_id,rejectedStock.body.operation_id);
+ assert.equal((await detail(cid(4))).document.actualParts[0].goodsId,next.goodsId);
+ await page.locator('#nas-workspace-plan').click();
+ await dialog.locator('#nas-plan-clear').click();
+ console.log('库存换件 409 界面中文和首次结束计划落盘失败保留原操作号通过');
+ // 按页面提示结束原计划，刷新后重新选择库存任务并预览当前版本。
+ await page.reload();await page.waitForFunction(()=>window.workbenchReady);await locate(4);
+ await opens('#product-stock-check');
+ await waitText('#stock-message','检查完成');
+ await stock.locator('.stock-issue').filter({hasText:next.name}).locator('[data-stock-edit]').click();
+ await stock.locator('#stock-select-all').click();
+ await stock.locator('#stock-new-query').fill(third.goodsId);
+ await stock.locator(`#stock-picker [data-product-id="${third.sourceId}"]`).click();
  await stock.locator('#stock-preview').click();await stock.locator('#stock-apply').click();
  await waitText('#stock-message','已保存 1 套配置');
  const stockHold=await expectHold(pid(4),'inventory_replace');
@@ -518,6 +582,7 @@ try{
  await page.reload();await page.waitForFunction(()=>window.workbenchReady);
  await action('toggle').click();
  await filter().fill('更换处理器与到手价');
+ await page.waitForFunction(()=>document.querySelectorAll('#pending-image-bar [data-pending-row]').length===128);
  assert.equal(await ico().locator('[data-pending-row]').count(),128);
  assert.equal(await check(226).isDisabled(),true);
  assert.equal(await row(226).locator('.pib-tag').textContent(),'草稿区');

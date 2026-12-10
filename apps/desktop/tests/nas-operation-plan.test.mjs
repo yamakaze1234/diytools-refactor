@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createNasApiClient,NasApiError} from '../public/workbench/nas-api-client.js';
 import {buildNasOperationPlan,createNasOperationQueue,pendingCrossBatchProducts,verifyCrossBatchReceipt} from '../public/workbench/nas-operation-plan.js';
+import {nasErrorText} from '../public/workbench/nas-main-workspace.js';
 
 const maxBody=1024*1024;
 const size=value=>Buffer.byteLength(JSON.stringify(value));
@@ -9,6 +10,111 @@ const change=(i,productId='link')=>({id:'cfg-'+i,action:'replace',expected_versi
  document:{productId,shortName:'配置'+i}});
 const readableReceipt=(operation_id,changes,shop_id='intel')=>({operation_id,shop_id,kind:'configurations',
  changes:changes.map(({id})=>({configuration_id:id,operation_id,shop_id,version:'2',archived:false}))});
+
+test('只在锁内清理同一计划持久化的零确认依赖冲突，部分成功和未知回执保留',async()=>{
+ const rejected=new NasApiError('DEPENDENCY_CONFLICT',409,{field:'costs',resource_id:'009'});
+ for(const scenario of ['first','later','unknown','lost-receipt','disk-error','retry','old-rejected','wrong-id']){
+  let value,locked=false,sends=0,failStorage=false;
+  const plan=buildNasOperationPlan('configurations',Array.from({length:101},(_,i)=>change(i)));
+  const storage={get:()=>structuredClone(value),put:(key,row)=>{
+   assert.equal(locked,true);
+   if(failStorage&&row?.batches.some(batch=>batch.status==='rejected'))throw Error('disk-error');
+   value=structuredClone(row);
+  }};
+  const client={
+   workspaceReceipt:async()=>{throw scenario==='lost-receipt'?new NasApiError('REQUEST_TIMEOUT',504):new NasApiError('NOT_FOUND',404);},
+   workspaceWrite:async(kind,body)=>{
+    sends++;
+    if(scenario==='later'&&sends===1)return readableReceipt(body.operation_id,body.changes);
+    if(['unknown','lost-receipt'].includes(scenario)||scenario==='retry'&&sends===1)throw new NasApiError('REQUEST_TIMEOUT',504);
+    throw rejected;
+   },
+  };
+  const lock={async request(key,run){assert.equal(locked,false);locked=true;try{return await run();}finally{locked=false;}}};
+  const queue=()=>createNasOperationQueue({client,storage,key:'round',lock});
+  const a=queue();
+  if(scenario==='old-rejected')Object.assign(plan.batches[0],{status:'rejected',error:{code:rejected.code,details:rejected.details}});
+  await a.add(plan);
+  failStorage=scenario==='disk-error';
+  if(scenario!=='old-rejected')await assert.rejects(a.submit());
+  const reopened=queue();
+  if(['retry','lost-receipt'].includes(scenario))await assert.rejects(reopened.retry(plan.id));
+  const safe=['first','retry','old-rejected'].includes(scenario);
+  assert.equal(await reopened.clearDependencyConflict(scenario==='wrong-id'?'another-plan':plan.id),safe,scenario);
+  if(safe)assert.equal(await reopened.read(),null);
+  else{
+   const current=await reopened.read();
+   assert.equal(current.id,plan.id);
+   assert.equal(current.batches[0].body.operation_id,plan.batches[0].body.operation_id);
+   assert.equal(current.batches[0].status,scenario==='later'?'done':scenario==='wrong-id'?'rejected':'unknown');
+  }
+ }
+});
+
+test('已拒绝的 409 和 404 保留原计划，删除失败区分已确认配置和待保存草稿',async()=>{
+ for(const rejection of [null,new NasApiError('VERSION_CONFLICT',409),new NasApiError('NOT_FOUND',404),new NasApiError('DEPENDENCY_CONFLICT',409)]){
+  let data,sends=0,fail=true;
+  const queue=createNasOperationQueue({key:'test',storage:{get:()=>structuredClone(data),put:(key,value)=>{
+   if(fail&&value===null)throw Error('模拟删除事务回滚');
+   data=structuredClone(value);
+  }},client:{workspaceWrite:async(kind,body)=>{
+   sends++;
+   if(rejection)throw rejection;
+   return readableReceipt(body.operation_id,body.changes);
+  }}});
+  const original=await queue.add(buildNasOperationPlan('configurations',[change(1)]));
+  if(rejection)await assert.rejects(queue.submit(),rejection);else await queue.submit();
+  if(rejection&&rejection.status!==409)assert.equal(await queue.clearDependencyConflict(original.id),false);
+  const end=rejection?.code==='DEPENDENCY_CONFLICT'?queue.clearDependencyConflict(original.id):queue.clear(original.id);
+  await assert.rejects(end,error=>{
+   assert.equal(error.code,'NAS_PLAN_CLEANUP_FAILED');
+   assert.equal(error.nasPlanId,original.id);
+   assert.equal(error.nasPlanProgress.confirmed,rejection?0:1);
+   for(const pendingDrafts of [1,31])assert.match(nasErrorText(error,[],{pendingDrafts}),new RegExp(`本次 ${pendingDrafts} 项草稿待保存.*NAS 批量操作`));
+   if(rejection)assert.match(nasErrorText(Object.assign(rejection,{nasPlanId:original.id,nasPlanProgress:error.nasPlanProgress})),/0 \/ 1.*核对原回执并结束原计划.*重新预览和提交/);
+   else assert.match(nasErrorText(error),/1 \/ 1.*0 项待保存.*NAS 批量操作/);
+   return true;
+  });
+  assert.equal((await queue.read()).batches[0].body.operation_id,original.batches[0].body.operation_id);
+  await assert.rejects(queue.add(buildNasOperationPlan('configurations',[change(2)])),{code:'WORKSPACE_PLAN_PENDING'});
+  fail=false;
+  await queue.clear(original.id);
+  assert.equal(sends,1);
+  assert.equal(await queue.read(),null);
+ }
+});
+
+test('典型 NAS 错误显示中文原因、目标状态和操作方向，只有确有草稿才提示保留',()=>{
+ const reasons={DEPENDENCY_CONFLICT:/配件成本/,VERSION_CONFLICT:/已保存版本/,PRICE_PREVIEW_STALE:/目标利润/,
+  WORKSPACE_PLAN_PENDING:/未结束的批量计划/,SAVE_STATUS_UNKNOWN:/查询回执/,INVALID_DEPENDENCY:/来源已归档/,
+  INVALID_API_RESPONSE:/返回的配置/,SKU_ALREADY_USED:/已被在用配置/,QUOTATION_REVIEW_REQUIRED:/维护表报价/,
+  PAYLOAD_TOO_LARGE:/大小上限/,NOT_FOUND:/找不到对应配置/};
+ for(const [code,reason] of Object.entries(reasons)){
+  const error=new NasApiError(code,409,{configuration_id:'cfg-1',field:'costs'});
+  const text=nasErrorText(error,[{id:'cfg-1',name:'配置一'}],{total:102,confirmed:100});
+  assert.match(text,/配置「配置一」.*已确认 100 \/ 102 项。请/);
+  assert.match(text,reason);
+  assert.doesNotMatch(text,/草稿已保留|[A-Z]{3,}_[A-Z_]+/);
+ }
+ const source=new NasApiError('DEPENDENCY_CONFLICT',409,{field:'sources',resource_id:'source-4'});
+ assert.match(nasErrorText(source,[],{draft:true}),/source-4.*配件来源.*本机草稿已保留。请/);
+});
+
+test('NAS 大目录保留超限错误和字节预算，并提示载入影响与处理步骤',async()=>{
+ const details={limitBytes:64*1024*1024};
+ const client=createNasApiClient({shopId:'jonsbo',nativeRequest:async route=>{
+  assert.equal(route,'/api/v1/operations/workspace-catalog?shop_id=jonsbo');
+  return new Response(JSON.stringify({ok:false,error:'RESPONSE_TOO_LARGE',details}),{status:503});
+ }});
+ await assert.rejects(client.workspaceCatalog(),error=>{
+  assert.deepEqual({code:error.code,status:error.status,details:error.details},{code:'RESPONSE_TOO_LARGE',status:503,details});
+  const text=nasErrorText(error,[],{loading:true});
+  assert.match(text,/超过单次读取上限（64 MiB）.*当前工作台未完成载入.*联系工作台管理员.*刷新重试/);
+  assert.doesNotMatch(text,/RESPONSE_TOO_LARGE/);
+  return true;
+ });
+ assert.match(nasErrorText(new NasApiError('RESPONSE_TOO_LARGE',503,{limitBytes:16*1024*1024})),/16 MiB/);
+});
 
 test('计划最多每批 100 套，只发送当批的配置，并给每条商品带齐它涉及的原操作号',()=>{
  const changes=Array.from({length:102},(_,i)=>change(i,i===99?'single':'link'));

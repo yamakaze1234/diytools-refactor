@@ -167,7 +167,7 @@ impl CloudRuntime {
             .ok_or_else(|| AgentError::new("INVALID_PARAMS", "NAS 查询路径无效"))?;
         let (status, body) = self.transport.nas_request(url, method,
             source_usage.map(|value| ("application/json".into(), value.to_string().into_bytes())), Some(actor.clone()))
-            .map_err(|(_, code)| AgentError::new(code, "NAS 查询失败"))?;
+            .map_err(|error| AgentError::new(error.code, "NAS 查询失败"))?;
         if status == 200 && body["ok"] == true {
             return Ok(body);
         }
@@ -259,7 +259,7 @@ pub fn run_nas_tls_probe()->Option<i32>{
     Some(result.unwrap_or(1))
 }
 
-fn nas_route(base: &reqwest::Url, method: &str, route: &str) -> Option<(reqwest::Method, reqwest::Url)> {
+pub(crate) fn nas_route(base: &reqwest::Url, method: &str, route: &str) -> Option<(reqwest::Method, reqwest::Url)> {
     if route.len() > 4096 || route.contains(['\\', '#']) ||
         !route.starts_with("/api/v1/") || route.bytes().any(|x| x.is_ascii_control()) {
         return None;
@@ -367,7 +367,10 @@ pub async fn nas_native_request(
         };
         match runtime.transport.nas_request(url, method, body.map(|s|("application/json".into(),s.into_bytes())), expected_actor) {
             Ok((status, value)) => response(status, value),
-            Err((status, code)) => response(status, json!({"ok":false,"error":code})),
+            Err(error) => {
+                let (status, value) = error.into_response();
+                response(status, value)
+            }
         }
     }).await.map_err(|_| "NAS 原生请求异常".into())
 }
@@ -406,7 +409,10 @@ pub async fn nas_upload_request(
         if bytes.is_empty()||bytes.len()>LIMIT {return response(400,json!({"ok":false,"error":"INVALID_IMAGE"}));}
         match runtime.transport.nas_request(url,reqwest::Method::POST,Some((mime,bytes)),Some(expected_actor)){
             Ok((status,value))=>response(status,value),
-            Err((status,code))=>response(status,json!({"ok":false,"error":code})),
+            Err(error)=>{
+                let (status,value)=error.into_response();
+                response(status,value)
+            },
         }
     }).await.map_err(|_|"NAS 图片请求异常".into())
 }

@@ -8,6 +8,7 @@ import {authorize} from './store.mjs';
 import {operationId} from './live-store.mjs';
 import {readImageUpload} from './images.mjs';
 import {sendSalesBytes} from './lan-sales-snapshot.mjs';
+import {workspaceIndexPage} from './workspace-index-page.mjs';
 
 const identifier=raw=>{
  let value;try{value=decodeURIComponent(raw);}catch{throw new Fault('INVALID_REQUEST',400);}
@@ -150,7 +151,9 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    const isUpload=catalogRoute?.[1]==='assets'&&!catalogRoute[2]&&method==='POST';
    const activityPage=live&&!sales&&url.pathname==='/api/v1/operations/workspace/activity';
    const exportSnapshot=live&&!sales&&url.pathname==='/api/v1/operations/workspace-export-snapshot';
-   const allowed=exportSnapshot?['shop_id','include','include_deleted']:activityPage?['shop_id','page','page_size','from','to','actor','kind']:catalogRoute?['shop_id',...(isUpload?['operation_id']:[])]:live&&!sales?['shop_id','limit','offset','search','archived']:['shop_id','limit','offset','search'];
+   const indexRead=live&&!sales&&url.pathname==='/api/v1/operations/workspace-index';
+   const allowed=exportSnapshot?['shop_id','include','include_deleted']:activityPage?['shop_id','page','page_size','from','to','actor','kind']:catalogRoute?['shop_id',...(isUpload?['operation_id']:[])]:live&&!sales?
+    ['shop_id','limit','offset','search','archived',...(indexRead?['index_format','index_offset','index_snapshot']:[])]:['shop_id','limit','offset','search'];
    for(const key of url.searchParams.keys())requireValue(allowed.includes(key)&&url.searchParams.getAll(key).length===1);
    if(exportSnapshot){
     requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
@@ -240,8 +243,15 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    }
    if(live&&!sales&&['/api/v1/operations/workspace-index','/api/v1/operations/workspace-catalog'].includes(url.pathname)){
     requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
-    const data=url.pathname.endsWith('-index')?await store.workspaceIndex(shop):await store.workspaceCatalog(shop);
-    return send(200,{ok:true,data});
+    if(!indexRead)return send(200,{ok:true,data:await store.workspaceCatalog(shop)});
+    const format=url.searchParams.get('index_format'),snapshot=url.searchParams.get('index_snapshot'),cursor=url.searchParams.get('index_offset');
+    if(format===null){
+     requireValue(snapshot===null&&cursor===null);
+     return send(200,{ok:true,data:await store.workspaceIndex(shop)});
+    }
+    requireValue(format==='page-v1'&&(snapshot===null&&cursor===null||/^[a-f0-9]{64}$/.test(snapshot??'')&&/^[1-9]\d{0,7}$/.test(cursor??'')));
+    const index=await store.workspaceIndex(shop,{includeActualGoodsIds:true});
+    return send(200,{ok:true,data:workspaceIndexPage(index,{shop,member,offset:Number(cursor??0),snapshot,requestId})});
    }
    const operationResource=live&&!sales&&/^\/api\/v1\/operations\/(save-receipts|sources|costs|templates|gallery)\/([^/]+)$/.exec(url.pathname);
    if(operationResource){

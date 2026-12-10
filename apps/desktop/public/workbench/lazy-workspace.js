@@ -1,5 +1,6 @@
 /** 按需配置加载：启动持有摘要索引，详情按 ID 获取；已编辑配置可固定在缓存中。 */
 import {restoreConfigOrder} from './config-order.js';
+import {collectActualGoodsIds} from './sidebar-search.js';
 
 const partialStates=new WeakSet();
 const loadedRecords=new WeakSet();
@@ -65,5 +66,6 @@ export function createLazyWorkspace({request,limit=16}){
 export function summaryOf(config){
  const row={};for(const key of ['id','shopId','shop','productId','product','productUrl','spu','productCategory','productCardColor','name','version','shortName','skuId','installment','pricingRule','deletedAt','workspaceOrder','emptyLinkDraft','productDraft','overviewPrice99','overviewAccessoryLimit','price','updatedAt','isTemplate','templateId'])if(Object.hasOwn(config,key))row[key]=config[key];
  row.parts=(config.parts||[]).map(({slot,name,qty,goodsId})=>({slot,name,qty,goodsId}));
+ row.actualGoodsIds=collectActualGoodsIds(config);
  if(config.wpsImport?.lineStart!=null)row.wpsImport={lineStart:config.wpsImport.lineStart};return row;
 }

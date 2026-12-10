@@ -7,10 +7,10 @@ import {numberedImageEntries,imageArchiveName} from '../../public/workbench/imag
 import {exportEntries} from '../../public/workbench/global-batch.js';
 
 const source=readFileSync(new URL('../../public/workbench/app.js',import.meta.url),'utf8');
-const body=source.slice(source.indexOf('async function batchExportFull(){'),source.indexOf('// 使用完整配置和本机成本数据执行利润检查。'));
+const body=source.slice(source.indexOf('async function batchExportFull('),source.indexOf('// 使用完整配置和本机成本数据执行利润检查。'));
 const configs=()=>['light','dark'].map((theme,i)=>({id:String(i),name:`配置${i+1}`,productId:'link',product:'测试链接',shopId:'intel',spu:'123',theme,layout:'long',skuMode:i?'padded':'dedicated',palette:{bg:i?'#111111':'#ffffff'}}));
 const run=context=>vm.runInNewContext('var nasMain=false;\n'+body+'\nbatchExportFull()',{
- withAddonPackText:config=>config,addonPackDrafts:new Map(),...context
+ withAddonPackText:config=>config,addonPackDrafts:new Map(),sidebarChosen:context.chosen,...context
 });
 
 // 模拟保存等待期间继续编辑或切店，导出必须使用点击时的内容和店铺。

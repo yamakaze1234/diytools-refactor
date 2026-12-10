@@ -31,7 +31,9 @@ export function batchConfigCostPlan(configs,partKey,value){
   }
   if(rows.some(r=>r.id===before.id))changes.push({id:before.id,name:before.name,product:before.product,before:structuredClone(before),after});
  }
- return {changes,rows,scopeIds:configs.filter(c=>!c.deletedAt).map(c=>c.id).sort()};
+ const scope=configs.filter(c=>!c.deletedAt);
+ return {changes,rows,partKey,scopeIds:scope.map(c=>c.id).sort(),
+  matchedIds:scope.filter(c=>actualParts(c).some(part=>!isSpecialComponent(part)&&key(part)===partKey)).map(c=>c.id).sort()};
 }
 
 /** 绑定成本输入、目标选择和计划确认。 */
@@ -46,7 +48,10 @@ export function openBatchConfigCost(api){
  $('#batch-cost-scope').onchange=refresh;$('#batch-cost-query').oninput=refresh;
  $('#batch-cost-match').onchange=invalidate;$('#batch-cost-price').oninput=invalidate;
  $('#batch-cost-preview').onclick=()=>{try{
-  plan=batchConfigCostPlan(targets(),$('#batch-cost-match').value,$('#batch-cost-price').value);
+  const scope=targets();
+  plan=batchConfigCostPlan(scope,$('#batch-cost-match').value,$('#batch-cost-price').value);
+  plan.scopeMode=$('#batch-cost-scope').value;
+  if(api.capturePreview)plan.nasPreview=api.capturePreview(scope);
   $('#batch-cost-status').textContent=`将修改 ${plan.changes.length} 套配置、${plan.rows.length} 行配件单价`;
   $('#batch-cost-diff').innerHTML=`<table class="cost-table"><thead><tr><th>链接 / 配置</th><th>配件 / ID</th><th>原单价</th><th>新单价</th><th>数量</th></tr></thead><tbody>${plan.rows.map(r=>`<tr><td>${esc(r.product)} / ${esc(r.name)}</td><td>${esc(r.slot)} · ${esc(r.part)}<br>${esc(r.goodsId)}</td><td>${r.before==null?'待填':'¥'+esc(r.before)}</td><td>¥${r.after}</td><td>${r.qty}</td></tr>`).join('')}</tbody></table>`;
   $('#batch-cost-apply').disabled=!plan.changes.length;
@@ -57,6 +62,6 @@ export function openBatchConfigCost(api){
   validateReplacement(plan,targets());const count=plan.changes.length;
   $('#batch-cost-status').textContent='正在保存…';await api.apply(plan);
   invalidate();$('#batch-cost-status').textContent=`已保存 ${count} 套配置的单独核算价`;api.toast('批量修改价格已保存');
- }catch(e){invalidate();$('#batch-cost-status').textContent=e.message;}finally{busy=false;controls.forEach(([el,disabled])=>{if(el.isConnected)el.disabled=disabled;});if(!plan)$('#batch-cost-apply').disabled=true;}};
+ }catch(e){invalidate();$('#batch-cost-status').textContent=api.errorText?.(e)??e.message;}finally{busy=false;controls.forEach(([el,disabled])=>{if(el.isConnected)el.disabled=disabled;});if(!plan)$('#batch-cost-apply').disabled=true;}};
  refresh();
 }

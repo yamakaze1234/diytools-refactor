@@ -1,7 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import {Fault} from './config.mjs';
 import {shopLock} from './shop-scope.mjs';
-import {clearFreeze,freezeProduct,isPendingImageFreeze,readSalesReview,salesFreezeInstalled,salesPendingImageInstalled,validateThaw} from './lan-sales-snapshot.mjs';
+import {clearFreeze,freezeProduct,isLinkSalesReview,isPendingImageFreeze,readLinkSalesReviews,readSalesReview,salesFreezeInstalled,salesPendingImageInstalled,validateThaw} from './lan-sales-snapshot.mjs';
 
 export async function lockProduct(db,shop,product){
  await shopLock(db,shop,814519,'product:'+product);
@@ -74,9 +74,10 @@ export async function applyLinkZone(db,shop,body,op,{legacy=false}={}){
  if(action!=='delete'&&rows.every(row=>(row.draft===true)===(action==='freeze')))
   throw new Fault('LINK_ZONE_REQUIRED',409,{product_id:product});
  if(!legacy&&action==='thaw'){
-  const review=await readSalesReview(db,shop);
+  const review=isLinkSalesReview(body.sourceDigest)?{settingsVersion:null,sourceDigest:(await readLinkSalesReviews(db,shop,[product])).reviews.get(product)}:
+   await readSalesReview(db,shop);
   if(review.settingsVersion!==body.settingsVersion||review.sourceDigest!==body.sourceDigest)
-   throw new Fault('DEPENDENCY_CONFLICT',409,{field:'salesReview'});
+   throw new Fault('DEPENDENCY_CONFLICT',409,{field:'salesReview',product_id:product});
  }
  if(action==='freeze')await freezeProduct(db,shop,product,op);
  // 轻量更新只触碰区域、排序或归档标记；配置原文和大尺寸设计数据不会随请求重传。
@@ -101,7 +102,7 @@ export async function applyLinkZone(db,shop,body,op,{legacy=false}={}){
   result:{configuration_id:id,shop_id:shop,operation_id:op,version:versions.get(id),archived:action==='delete'}}));
 }
 
-async function publishProduct(db,shop,item,review){
+async function publishProduct(db,shop,item,review,validatePublished){
  const product=item.product_id;
  await lockProduct(db,shop,product);
  if(!await isPendingImageFreeze(db,shop,product))
@@ -126,11 +127,12 @@ async function publishProduct(db,shop,item,review){
   return {status:'version_conflict',code:'VERSION_CONFLICT',message:'整链版本已变化，请重新核对后再同步',
    details:{changedMembers,addedIds,removedIds}};
  if(item.settingsVersion!==review.settingsVersion||item.sourceDigest!==review.sourceDigest)
-  return {status:'version_conflict',code:'DEPENDENCY_CONFLICT',message:'关联配件来源或店铺加购包已更新，请重新核对后再同步',
-   details:{field:'salesReview',currentSettingsVersion:review.settingsVersion,currentSourceDigest:review.sourceDigest}};
+  return {status:'version_conflict',code:'DEPENDENCY_CONFLICT',message:'链接复核使用的配件来源或加购包已变化，请刷新并重新核对后再同步',
+   details:{field:'salesReview',...(isLinkSalesReview(item.sourceDigest)?{product_id:product}:{}),
+    currentSettingsVersion:review.settingsVersion,currentSourceDigest:review.sourceDigest}};
  try{
   await checkThawedSkus(db,shop,product);
-  await validateThaw(db,shop,product);
+  validatePublished(product);
  }catch(error){
   if(!(error instanceof Fault))throw error;
   return {status:'failed',code:error.code,details:error.details??null};
@@ -141,12 +143,15 @@ async function publishProduct(db,shop,item,review){
 
 export async function applySalesPublish(db,shop,products,op){
  if(!await salesPendingImageInstalled(db))throw new Fault('NAS_SALES_PENDING_IMAGE_NOT_INSTALLED',503);
- const review=await readSalesReview(db,shop),results=[],changes=[];
+ const linked=products.filter(item=>isLinkSalesReview(item.sourceDigest));
+ const {reviews,validatePublished}=await readLinkSalesReviews(db,shop,products.map(item=>item.product_id),null,linked.map(item=>item.product_id));
+ const legacy=linked.length===products.length?null:await readSalesReview(db,shop),results=[],changes=[];
  // 逐链使用保存点。业务校验失败保留该链冻结，其余已核对的链接继续发布。
  for(const [index,item] of products.entries()){
   const savepoint='sales_publish_'+index;
   await db.query('SAVEPOINT '+savepoint);
-  const result=await publishProduct(db,shop,item,review);
+  const review=reviews.has(item.product_id)?{settingsVersion:null,sourceDigest:reviews.get(item.product_id)}:legacy;
+  const result=await publishProduct(db,shop,item,review,validatePublished);
   if(result.status!=='published')await db.query('ROLLBACK TO SAVEPOINT '+savepoint);
   await db.query('RELEASE SAVEPOINT '+savepoint);
   results.push({product_id:item.product_id,...result});

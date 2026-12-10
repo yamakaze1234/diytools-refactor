@@ -12,6 +12,7 @@ import {addonPackInputs,addonPackPosterText,assessAddonPack} from '../../../apps
 import {posterAddonEntries} from '../../../apps/desktop/public/workbench/poster-addon-entries.js';
 import {productInstallment} from '../../../apps/desktop/public/workbench/pricing.js';
 import {isSpecialComponent,isSpecialPresetId} from '../../../apps/desktop/public/workbench/special-components.js';
+import {createSourceIndex} from '../../../apps/desktop/public/workbench/component-index.js';
 
 export const salesShops=Object.freeze({
  intel:'英特尔官方旗舰店',gigabyte:'技嘉旗舰店',jonsbo:'乔思伯官方旗舰店',
@@ -141,12 +142,12 @@ function cleanAddonLabel(label){
 }
 
 // 来源定义按店复用，只在确有旧文案需要补绑时才装载硬件资料。
-function fallbackCatalog(shop,sources){
+function fallbackCatalog(shop,sources,hardwareIndex){
  const catalog=new Map();
  return source=>{
   if(!catalog.has(source.sourceId)){
    const addons=sourceAddonsForSync(source,{follow:true});
-   attachAddonHardware({shopId:shop,addons},sources);
+   attachAddonHardware({shopId:shop,addons},sources,hardwareIndex);
    catalog.set(source.sourceId,addons);
   }
   return catalog.get(source.sourceId);
@@ -249,8 +250,7 @@ function salesAddons(config,actual,byGoods,byId,getFallback,saved){
  return result;
 }
 
-function publicPacks(config,packs,sources,actual){
- const inputs=addonPackInputs(sources,[]);
+function publicPacks(config,packs,inputs,actual){
  const rows=actual.map(part=>({...part.raw,goodsId:part.goods_id,qty:part.qty}));
  const projected=packs.filter(pack=>pack?.mode==='parts'&&Array.isArray(pack.rules)&&Number.isSafeInteger(pack.priceCents)&&pack.priceCents>=0)
   .flatMap(pack=>{
@@ -298,9 +298,8 @@ function syncPartHardware(parts,byId,byGoodsAll){
  });
 }
 
-export function projectShop(shop,rows,sources,packs,checked=false){
+function salesSourceIndex(sources){
  const byId=new Map(sources.map(source=>[source.sourceId,source]));
- const getFallback=fallbackCatalog(shop,sources);
  const byGoods=new Map(),byGoodsAll=new Map();
  for(const source of sources){
   if(skuCode(source.goodsId)&&str(source.name)&&!byGoods.has(source.goodsId))byGoods.set(source.goodsId,source);
@@ -310,13 +309,27 @@ export function projectShop(shop,rows,sources,packs,checked=false){
    byGoodsAll.set(source.goodsId,list);
   }
  }
+ return {byId,byGoods,byGoodsAll,hardware:createSourceIndex(sources),packs:addonPackInputs(sources,[])};
+}
+
+export function projectShop(shop,rows,sources,packs,checked=false,index=salesSourceIndex(sources),observe=null){
+ // 实际销售投影读取的来源与候选集合同时进入链接复核，缺项也留下观察记录。
+ const track=(map,kind)=>observe?{get(id){if(id)observe[kind].add(id);return map.get(id);}}:map;
+ const byId=track(index.byId,'sources'),byGoods=track(index.byGoods,'goods'),byGoodsAll=track(index.byGoodsAll,'goods');
+ const hardware=observe?{byGoodsId(shop,id){if(id)observe.goods.add(id);return index.hardware.byGoodsId(shop,id);}}:index.hardware;
+ const getFallback=fallbackCatalog(shop,sources,hardware);
+ const packInputs={...index.packs,sources:track(index.packs.sources,'sources')};
  function project(row){
   const d=row.document,spu=str(row.spu??d.spu);
   if(!spu||d.isTemplate===true||d.productCategory==='主机模板'||d.emptyLinkDraft===true||d.productDraft===true)return [];
+  if(observe)for(const part of [...d.parts??[],...d.actualParts??[]]){
+   if(part.goodsId)observe.goods.add(part.goodsId);
+   if(part.sourceFollow?.sourceId)observe.sources.add(part.sourceFollow.sourceId);
+  }
   const config={...d,id:row.configuration_id,shopId:shop,parts:syncPartHardware(d.parts,byId,byGoodsAll),
    ...(d.actualParts?{actualParts:syncPartHardware(d.actualParts,byId,byGoodsAll)}:{})};
   config.addons=effectiveNasAddons(d.addons??[],byId,config.parts).filter(value=>value.available).map(value=>value.addon);
-  attachAddonHardware(config,sources);
+  attachAddonHardware(config,sources,hardware);
   const actual=publicParts(config,byId,shop),price=cents(row.workbench_price_cents);
   return [{
    shop_id:shop,shop_name:salesShops[shop],product_id:str(d.productId),product_name:str(d.product),
@@ -327,7 +340,7 @@ export function projectShop(shop,rows,sources,packs,checked=false){
    price_status:price===null?'pending':'available',installment:productInstallment([config])??0,
    workspace_order:Number(row.workspace_order),version:String(row.version),
    actual_parts:actual.map(({raw,...part})=>part),...salesAddons(config,actual,byGoods,byId,getFallback,d.addons??[]),
-   addon_packs:publicPacks(config,packs,sources,actual),
+   addon_packs:publicPacks(config,packs,packInputs,actual),
   }];
  }
  return rows.flatMap(row=>{
@@ -343,9 +356,11 @@ export function projectShop(shop,rows,sources,packs,checked=false){
  });
 }
 
-const activeConfigurations="c.shop_id=$1 AND c.archived_at IS NULL AND btrim(c.spu) <> '' "+
+const eligibleAfterThaw="btrim(c.spu) <> '' "+
  "AND c.fields->>'productCategory' IS DISTINCT FROM '主机模板' AND c.fields->'isTemplate' IS DISTINCT FROM 'true'::jsonb "+
- "AND c.fields->'emptyLinkDraft' IS DISTINCT FROM 'true'::jsonb AND c.fields->'productDraft' IS DISTINCT FROM 'true'::jsonb";
+ "AND c.fields->'emptyLinkDraft' IS DISTINCT FROM 'true'::jsonb";
+const activeConfigurations="c.shop_id=$1 AND c.archived_at IS NULL AND "+eligibleAfterThaw+
+ " AND c.fields->'productDraft' IS DISTINCT FROM 'true'::jsonb";
 const activeSources="(owner_shop=$1 OR owner_shop='shared' OR shared) AND attrs->>'deletedAt' IS NULL";
 const shopSettings="FROM intel_live.shops s LEFT JOIN intel_live.intel_settings_overrides o USING(shop_id) WHERE s.shop_id=$1";
 const sourceDigestSql="(SELECT md5(COALESCE(string_agg(jsonb_build_array(source_id,version)::text, ',' ORDER BY source_id),'')) "+
@@ -371,6 +386,48 @@ export async function readSalesReview(db,shop){
  const {rows:[row]}=await db.query('SELECT o.version::text AS version,'+sourceDigestSql+' AS sources '+shopSettings,[shop]);
  requireValue(row,'SERVICE_UNAVAILABLE',503);
  return {settingsVersion:row.version,sourceDigest:row.sources};
+}
+
+const linkDigestPrefix='link-v1:';
+export const isLinkSalesReview=value=>typeof value==='string'&&value.startsWith(linkDigestPrefix);
+const reviewOrder=value=>Array.isArray(value)?value.map(reviewOrder):value&&typeof value==='object'?
+ Object.fromEntries(Object.keys(value).sort().map(key=>[key,reviewOrder(value[key])])):value;
+
+// 对一组链接共用来源、候选与加购索引。草稿移回使用预计恢复的实时正文，冻结正文仍原样读出。
+export async function readLinkSalesReviews(db,shop,products,catalogSources=null,reviewProducts=products){
+ if(!products.length)return {reviews:new Map()};
+ const {rows:[settings]}=await db.query("SELECT COALESCE(o.settings,s.settings)->'addonPacks' AS packs "+shopSettings,[shop]);
+ requireValue(settings,'SERVICE_UNAVAILABLE',503);
+ const sourceRows=catalogSources??(await db.query(`SELECT source_id,goodsid,version::text,
+  attrs||jsonb_build_object('sourceId',source_id,'shopId',$1::text,'goodsId',goodsid,'name',name) AS document
+  FROM intel_live.sources WHERE owner_shop=$1 OR owner_shop='shared' OR shared ORDER BY source_id`,[shop])).rows;
+ const {rows}=await db.query('SELECT c.product_id,'+liveColumns+','+eligibleAfterThaw+` AS eligible FROM intel_live.configurations c
+  LEFT JOIN intel_live.configuration_documents d ON d.configuration_id=c.configuration_id AND d.shop_id=c.shop_id
+  WHERE c.shop_id=$1 AND c.archived_at IS NULL AND c.product_id=ANY($2::text[]) ORDER BY c.workspace_order,c.configuration_id`,[shop,products]);
+ const sources=sourceRows.filter(row=>row.document.deletedAt==null).map(row=>row.document),index=salesSourceIndex(sources);
+ const byId=new Map(sourceRows.map(row=>[row.source_id,[row.version,row.document.deletedAt!=null]]));
+ const byGoods=Map.groupBy(sourceRows,row=>row.goodsid);
+ const byProduct=Map.groupBy(rows,row=>row.product_id);
+ const packs=Map.groupBy(Array.isArray(settings.packs)?settings.packs.filter(Boolean):[],pack=>pack.productId);
+ const reviews=new Map(reviewProducts.map(product=>{
+  const localPacks=packs.get(product)??[],observe={sources:new Set(),goods:new Set()};
+  const projection=(byProduct.get(product)??[]).filter(row=>row.eligible).flatMap(row=>{
+   try{return projectShop(shop,[{...row,document:{...row.document,productDraft:false}}],sources,localPacks,false,index,observe);}
+   catch{return [{invalid:row.configuration_id}];}
+  });
+  const refs=[...observe.sources].sort().map(id=>[id,byId.get(id)??null]);
+  const candidates=[...observe.goods].sort().map(id=>[id,(byGoods.get(id)??[]).map(row=>[row.source_id,...byId.get(row.source_id)])]);
+  // 时间戳和操作者不参与销售语义；本链接的规则、价格、文案以及实际投影一起核对。
+  const semanticPacks=localPacks.map(({id,productId,mode,name,priceCents,rules,copyMode,customCopy,preset,presetEdits})=>
+   ({id,productId,mode,name,priceCents,rules,copyMode,customCopy,preset,presetEdits}));
+  return [product,linkDigestPrefix+sha(JSON.stringify(reviewOrder([refs,candidates,semanticPacks,projection])))];
+ }));
+ return {reviews,validatePublished(product){
+  // 发布仍走正式投影校验，但各链接复用上面批量读取的配置、来源与加购索引。
+  const live=(byProduct.get(product)??[]).filter(row=>row.eligible);
+  if(!live.length)throw new Fault('SALES_PROJECTION_EMPTY',409,{product_id:product});
+  return projectShop(shop,live,sources,packs.get(product)??[],true,index);
+ }};
 }
 
 async function readSources(db,shop){

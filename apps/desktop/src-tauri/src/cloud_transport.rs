@@ -12,6 +12,7 @@ use session_vault::{SavedSession, SessionVault};
 
 pub const CLOUD_NOT_CONFIGURED: &str = "CLOUD_NOT_CONFIGURED: 本机尚未配置云服务";
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+const NAS_RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
 const MAX_REQUEST: usize = 600_000;
 const MAX_ASSET: usize = 24 * 1024 * 1024;
 const LOGIN_REQUIRED: &str = "请先登录成员账号";
@@ -64,6 +65,34 @@ pub struct CloudTransport {
 enum HttpError {
     Unauthorized,
     Safe(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct NasRequestError {
+    status: u16,
+    pub(crate) code: &'static str,
+    limit_bytes: Option<usize>,
+}
+
+impl From<(u16, &'static str)> for NasRequestError {
+    fn from((status, code): (u16, &'static str)) -> Self {
+        Self { status, code, limit_bytes: None }
+    }
+}
+
+impl NasRequestError {
+    fn response_too_large(limit: usize) -> Self {
+        // 保持 503，写请求的回执读不全时仍需按原编号查询保存结果。
+        Self { status: 503, code: "RESPONSE_TOO_LARGE", limit_bytes: Some(limit) }
+    }
+
+    pub(crate) fn into_response(self) -> (u16, Value) {
+        let mut body = json!({"ok":false,"error":self.code});
+        if let Some(limit) = self.limit_bytes {
+            body["details"] = json!({"limitBytes":limit});
+        }
+        (self.status, body)
+    }
 }
 
 // 只返回固定认证阶段，不把 URL、代理地址、请求正文或底层错误带到界面。
@@ -694,7 +723,7 @@ impl CloudTransport {
         method: reqwest::Method,
         body: Option<(String, Vec<u8>)>,
         expected: Option<(String, String)>,
-    ) -> Result<(u16, Value), (u16, &'static str)> {
+    ) -> Result<(u16, Value), NasRequestError> {
         self.require_configured().map_err(|_| (401, "UNAUTHENTICATED"))?;
         self.check_nas_deployment(&endpoint)?;
         let (epoch, old_access) = {
@@ -703,7 +732,7 @@ impl CloudTransport {
             if let Some((workspace, uid)) = expected.as_ref() {
                 if session.member["workspaceId"].as_str() != Some(workspace.as_str()) ||
                     session.member["uid"].as_str() != Some(uid.as_str()) {
-                    return Err((403, "MEMBER_CHANGED"));
+                    return Err((403, "MEMBER_CHANGED").into());
                 }
             }
             (state.epoch, session.tokens.access.clone())
@@ -724,15 +753,15 @@ impl CloudTransport {
         let reply = request.send().map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
         if let Some(deployment)=&self.nas_deployment{
             if reply.headers().get("x-workbench-deployment").and_then(|value|value.to_str().ok())!=Some(deployment.as_str()){
-                return Err((409,"NAS_DEPLOYMENT_MISMATCH"));
+                return Err((409,"NAS_DEPLOYMENT_MISMATCH").into());
             }
         }
         let status = reply.status();
-        if status.is_redirection() { return Err((503, "NETWORK_OR_RESPONSE_ERROR")); }
+        if status.is_redirection() { return Err((503, "NETWORK_OR_RESPONSE_ERROR").into()); }
         let mut output=read_nas_json(reply,limit)?;
         let state = self.state().map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
         if state.epoch != epoch {
-            return Err((503, "NETWORK_OR_RESPONSE_ERROR"));
+            return Err((503, "NETWORK_OR_RESPONSE_ERROR").into());
         }
         let session = state.session.as_ref().ok_or((503, "NETWORK_OR_RESPONSE_ERROR"))?;
         scrub_value(&mut output, &[&access, &session.tokens.access, &session.tokens.refresh]);
@@ -960,53 +989,36 @@ fn status(member: Option<Value>) -> Value {
     }
 }
 
-// 严格读取访问令牌、刷新令牌与主体字段，拒绝不完整或匿名身份。
-// 只给两条专用只读路径单独预算；其他接口不扩大原 4 MiB 上限。
+// 来源引用保留专用预算，旧版 NAS 的整份店铺目录使用通用上限。
 fn nas_response_limit(method: &reqwest::Method, path: &str) -> usize {
     match (method, path) {
-        (&reqwest::Method::GET, "/api/v1/operations/workspace-export-snapshot") => 64 * 1024 * 1024,
         (&reqwest::Method::GET, "/api/v1/operations/workspace-source-refs") => 16 * 1024 * 1024,
-        _ => 4 * 1024 * 1024,
+        _ => NAS_RESPONSE_LIMIT,
     }
 }
 
-fn read_nas_json(reply: impl std::io::Read, limit: usize) -> Result<Value, (u16, &'static str)> {
+fn read_nas_json(mut reply: reqwest::blocking::Response, limit: usize) -> Result<Value, NasRequestError> {
+    // 已知的正文长度可提前拒绝，分块、无长度或自动解码后的正文仍按实际读取量限制。
+    if reply.content_length().is_some_and(|length| length > limit as u64) {
+        return Err(NasRequestError::response_too_large(limit));
+    }
     let mut bytes = Vec::new();
-    reply
-        .take((limit + 1) as u64)
+    (&mut reply)
+        .take(limit as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
-    if bytes.len() > limit {
-        return Err((503, "INVALID_API_RESPONSE"));
+    // 另读一字节判定超限，避免为这一字节扩容整个缓冲区。
+    if bytes.len() == limit {
+        match reply.read_exact(&mut [0]) {
+            Ok(()) => return Err(NasRequestError::response_too_large(limit)),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(_) => return Err((503, "NETWORK_OR_RESPONSE_ERROR").into()),
+        }
     }
-    serde_json::from_slice(&bytes).map_err(|_| (503, "INVALID_API_RESPONSE"))
+    serde_json::from_slice(&bytes).map_err(|_| (503, "INVALID_API_RESPONSE").into())
 }
 
-#[cfg(test)]
-#[test]
-fn only_bulk_nas_reads_allow_payload_over_four_mib() {
-    let bytes = serde_json::to_vec(&json!({"data":"a".repeat(5*1024*1024)})).unwrap();
-    let normal = nas_response_limit(
-        &reqwest::Method::GET,
-        "/api/v1/operations/workspace-catalog",
-    );
-    assert_eq!(
-        read_nas_json(bytes.as_slice(), normal).unwrap_err(),
-        (503, "INVALID_API_RESPONSE")
-    );
-    let bulk = nas_response_limit(
-        &reqwest::Method::GET,
-        "/api/v1/operations/workspace-export-snapshot",
-    );
-    assert_eq!(
-        read_nas_json(bytes.as_slice(), bulk).unwrap()["data"]
-            .as_str()
-            .unwrap()
-            .len(),
-        5 * 1024 * 1024
-    );
-}
-
+// 严格读取访问令牌、刷新令牌与主体字段，拒绝不完整或匿名身份。
 fn parse_tokens(response: &Value) -> Result<Tokens, String> {
     let field = |name, max| {
         response[name]

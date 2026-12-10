@@ -138,8 +138,13 @@ test('新增配置字段在 NAS 保存、摘要和显式 false 上保留，并�
  };
  try{
   let current=(await call('configurations/fixture-overlap')).data;
-  const document={...current.document,productDraft:true,overviewPrice99:false,overviewAccessoryLimit:2};
+  const document={...current.document,overviewPrice99:false,overviewAccessoryLimit:2};
   let result=await call('configurations/fixture-overlap','PUT',{operation_id:randomUUID(),expected_version:current.version,dependencies:current.dependencies,document});
+  assert.equal(result.status,200,JSON.stringify(result));
+  // 038 合成库通过整链入口切换草稿区；单套保存只能改配置声明字段。
+  const {settingsVersion,sourceDigest}=(await call('workspace-catalog')).data;
+  result=await call('workspace/link-zone','POST',{operation_id:randomUUID(),product_id:document.productId,action:'freeze',
+   members:[{id:document.id,expected_version:result.data.version}],settingsVersion,sourceDigest});
   assert.equal(result.status,200,JSON.stringify(result));
   current=(await call('configurations/fixture-overlap')).data;
   assert.equal(current.document.productDraft,true);assert.equal(current.document.overviewPrice99,false);assert.equal(current.document.overviewAccessoryLimit,2);

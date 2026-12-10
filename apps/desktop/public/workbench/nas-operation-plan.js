@@ -52,9 +52,9 @@ export function buildSalesHold(changes,hold){
  return holdBody(changes,hold,holdChanges(changes,hold));
 }
 
-export function buildNasOperationPlan(kind,changes,{group=null,title='',holdSales=null,uuid=()=>crypto.randomUUID()}={}){
+export function buildNasOperationPlan(kind,changes,{group=null,title='',holdSales=null,coverage=null,uuid=()=>crypto.randomUUID()}={}){
  if(!changes.length)throw new NasApiError('NO_CHANGES');
- const id=uuid(),body=(changes,operation_id)=>({operation_id,changes,...(group?{group}:{})});
+ const id=uuid(),body=(changes,operation_id)=>({operation_id,changes,...(group?{group}:{}),...(coverage?{coverage}:{})});
  const hold=kind==='configurations'&&holdSales&&typeof holdSales==='object'?{...holdSales,batchId:holdSales.batchId??id}:null;
  const byId=hold?holdChanges(changes,hold,group):null;
  const itemBytes=new Map(changes.map(item=>[item,size(item)]));
@@ -151,7 +151,7 @@ export async function verifyCrossBatchReceipt(client,operationIds,shopId){
 export function buildNasLinkPlan(productId,action,members,{sourceDigest,settingsVersion},title,uuid=()=>crypto.randomUUID()){
  if(!members.length||new Set(members.map(row=>row.id)).size!==members.length||
     members.some(row=>!row.id||typeof row.expected_version!=='string'||!/^[1-9]\d{0,18}$/.test(row.expected_version)))throw new NasApiError('PRODUCT_MEMBERS_CHANGED');
- if(!/^[a-f0-9]{32}$/.test(sourceDigest)||settingsVersion!==null&&!/^[1-9]\d*$/.test(settingsVersion??''))
+ if(!/^(?:[a-f0-9]{32}|link-v1:[a-f0-9]{64})$/.test(sourceDigest)||settingsVersion!==null&&!/^[1-9]\d*$/.test(settingsVersion??''))
   throw new NasApiError('LINK_ZONE_UNAVAILABLE');
  const body={operation_id:uuid(),product_id:productId,action,members,settingsVersion,sourceDigest};
  if(size(body)>maxBody)throw new NasApiError('GROUP_PLAN_TOO_LARGE');
@@ -161,27 +161,45 @@ export function buildNasLinkPlan(productId,action,members,{sourceDigest,settings
 export function nasPlanStorage(driver=globalThis.indexedDB){
  let connected;
  const connect=()=>connected??=new Promise((resolve,reject)=>{
-  if(!driver)return reject(new NasApiError('DRAFT_STORAGE_UNAVAILABLE'));
+  if(!driver)return reject(new NasApiError('NAS_PLAN_STORAGE_UNAVAILABLE'));
   const request=driver.open('diy-nas-operation-plans',1);
   request.onupgradeneeded=()=>request.result.createObjectStore('plans');
   request.onsuccess=()=>resolve(request.result);
-  request.onerror=()=>reject(new NasApiError('DRAFT_STORAGE_UNAVAILABLE'));
+  request.onerror=()=>reject(new NasApiError('NAS_PLAN_STORAGE_UNAVAILABLE'));
  });
  const use=async(key,value,mode)=>{
   const db=await connect();
   return new Promise((resolve,reject)=>{
    const tx=db.transaction('plans',mode),store=tx.objectStore('plans');
-   const req=mode==='readonly'?store.get(key):value===null?store.delete(key):store.put(value,key);
+   const fail=()=>reject(new NasApiError('NAS_PLAN_STORAGE_UNAVAILABLE'));
+   let req;
    tx.oncomplete=()=>resolve(mode==='readonly'?req.result??null:undefined);
-   tx.onerror=tx.onabort=()=>reject(new NasApiError('DRAFT_STORAGE_UNAVAILABLE'));
+   tx.onerror=tx.onabort=fail;
+   try{req=mode==='readonly'?store.get(key):value===null?store.delete(key):store.put(value,key);}
+   catch{fail();}
   });
  };
  return {get:key=>use(key,null,'readonly'),put:(key,value)=>use(key,value,'readwrite')};
+}
+export function nasPlanProgress(plan){
+ const confirmed=plan.batches.reduce((count,batch)=>count+(batch.status==='done'?batch.result.changes.length:0),0);
+ const unknown=plan.batches.some(batch=>batch.status==='unknown');
+ const rejected=plan.batches.some(batch=>batch.status==='rejected');
+ return {kind:plan.kind,confirmed,total:plan.total,unknown,rejected,retryable:unknown||!rejected&&confirmed<plan.total};
 }
 export function createNasOperationQueue({client,storage,key,shopId='intel',lock=globalThis.navigator?.locks}){
  let busy=false;
  const read=()=>storage.get(key);
  const persist=record=>storage.put(key,record);
+ // 在持锁时记录实际已确认数，删除失败保留原计划及操作号。
+ const finishPlan=async plan=>{
+  try{await persist(null);}
+  catch(cause){
+   const error=new NasApiError('NAS_PLAN_CLEANUP_FAILED');
+   error.cause=cause;error.nasPlanId=plan.id;error.nasPlanProgress=nasPlanProgress(plan);
+   throw error;
+  }
+ };
  const run=async action=>{
   if(busy)throw new NasApiError('SAVE_IN_PROGRESS');
   busy=true;
@@ -222,6 +240,16 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   if(expectedId&&plan?.id!==expectedId)throw new NasApiError('WORKSPACE_PLAN_PENDING');
   return plan;
  }
+ // 只根据已落盘的明确失败状态结束整批。401、404、回读或落盘失败均不能证明零写入。
+ const dependencyRejected=batch=>batch.status==='rejected'&&batch.error?.code==='DEPENDENCY_CONFLICT'&&
+  (batch.error.status===409||batch.error.status===undefined);
+ function clearDependencyConflict(expectedId){return run(async()=>{
+  const plan=await read();
+  if(!expectedId||plan?.id!==expectedId||plan.kind!=='configurations'||plan.route||
+   !plan.batches.some(dependencyRejected)||!plan.batches.every(batch=>batch.status==='ready'||dependencyRejected(batch)))return false;
+  await finishPlan(plan);
+  return true;
+ });}
  function submit(onProgress=()=>{},expectedId=null){return run(async()=>{
   const plan=await readExpected(expectedId);if(!plan)throw new NasApiError('NO_CHANGES');
   if(plan.batches.some(batch=>batch.status==='unknown'))throw new NasApiError('SAVE_STATUS_UNKNOWN');
@@ -234,7 +262,7 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
    try{receipt=await client.workspaceWrite(plan.route??plan.kind,batch.body);}
    catch(error){
     if(known.has(error?.code)&&error.status>=400&&error.status<500||migrationNotInstalled(error)){
-     batch.status='rejected';batch.error={code:error.code,details:error.details};await persist(plan);
+     batch.status='rejected';batch.error={code:error.code,status:error.status,details:error.details};await persist(plan);
     }
     throw error;
    }
@@ -258,8 +286,9 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
    // 保留原批号和正文；确认后其余批次仍留待用户继续。
    try{result=await client.workspaceWrite(plan.route??plan.kind,batch.body);}
    catch(rejected){
-    if(originalVersionRejected(rejected)||plan.route==='link-zone'&&(['PRODUCT_MEMBERS_CHANGED','DEPENDENCY_CONFLICT','SKU_ALREADY_USED','SALES_PROJECTION_EMPTY','SALES_PROJECTION_INVALID'].includes(rejected.code)&&rejected.status===409||migrationNotInstalled(rejected))){
-     batch.status='rejected';batch.error={code:rejected.code,details:rejected.details};await persist(plan);
+    if(originalVersionRejected(rejected)||
+     plan.route==='link-zone'&&(['PRODUCT_MEMBERS_CHANGED','SKU_ALREADY_USED','SALES_PROJECTION_EMPTY','SALES_PROJECTION_INVALID'].includes(rejected.code)&&rejected.status===409||migrationNotInstalled(rejected))){
+     batch.status='rejected';batch.error={code:rejected.code,status:rejected.status,details:rejected.details};await persist(plan);
     }
     throw rejected;
    }
@@ -271,7 +300,7 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   // 另一窗口已结束原计划并建立新计划时，不清理新操作。
   if(expectedId&&plan?.id!==expectedId)return;
   if(plan?.batches.some(row=>row.status==='unknown'))throw new NasApiError('SAVE_STATUS_UNKNOWN');
-  await persist(null);
+  if(plan)await finishPlan(plan);
  });}
- return {read,add,submit,receipt,retry,clear};
+ return {read,add,submit,receipt,retry,clear,clearDependencyConflict};
 }

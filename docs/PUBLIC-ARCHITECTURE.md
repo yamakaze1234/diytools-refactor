@@ -52,6 +52,7 @@ flowchart LR
 | 身份与权限 | `cloud_transport.rs` 处理原生会话，`nas-api/src/local-auth.mjs` 验证 NAS 凭据，店铺作用域沿用原授权 |
 | 编辑与恢复 | `nas-main-workspace.js`、`nas-draft-controller.js`、`nas-operation-plan.js` 按端点、部署、成员隔离草稿和回执 |
 | 配置清单与定价 | 价格表沿用摘要索引的配置顺序，完整详情用于利润计算。批量按利润定价按所选范围补齐详情 |
+| 配置索引与实际货号 | NAS 索引按同一快照分页返回配置及实际配件货号摘要。旧协议仍可读取完整索引。侧栏通过摘要按完整 GoodsID 筛选配置 |
 | 输出源维护 | `shared-source-editor.js` 投影各店生效字段，`source-editor.js` 暂存字段恢复并沿用原共用目录提交机制 |
 | PostgreSQL | `services/nas-api/src` 通过受限角色操作各店数据；SQL 与部署模板不带生产密码 |
 | 图片 | 预览分辨率受限，旧画布释放，原图缓存有数量和体积上限；导出生成高清图 |

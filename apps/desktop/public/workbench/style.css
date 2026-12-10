@@ -409,3 +409,6 @@ html.dark .source-shared-field-state .source-shared-override{color:#ffc680}
 .nas-config-conflict .cloud-conflict-table table{min-width:820px;table-layout:fixed}
 .nas-config-conflict .cloud-conflict-table th,.nas-config-conflict .cloud-conflict-table td{width:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .nas-config-conflict tr[data-nas-diff="conflict"] td:nth-child(2){font-weight:700;color:var(--ef-warning-ink,#805700)}
+
+/* 搜索命中标签与原配置摘要分行显示。 */
+.config-item .actual-goods-match{font-weight:600;color:var(--blue);overflow-wrap:anywhere}

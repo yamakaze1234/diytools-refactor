@@ -4,7 +4,10 @@ import {suggestedName} from './legacy-names.js';
 import {syncPosterShortName} from './short-name-poster.js';
 
 export const NAME_FORMATS=[['compact','格式二：CPU＋显卡＋内存＋硬盘'],['default','格式一：CPU丨显卡 版本']];
-const namingInput=c=>JSON.stringify({id:c.id,shopId:c.shopId,deletedAt:c.deletedAt,name:c.name,version:c.version,shortName:c.shortName,nameFormat:c.nameFormat,shortNameAuto:c.shortNameAuto,parts:(c.parts||[]).map(({slot,name,goodsId,qty})=>({slot,name,goodsId,qty}))});
+// 自动简称还使用 CPU/GPU 人工覆盖和内存、硬盘容量等硬件字段。
+export const namingInput=c=>JSON.stringify({id:c.id,shopId:c.shopId,deletedAt:c.deletedAt,name:c.name,version:c.version,
+ shortName:c.shortName,nameFormat:c.nameFormat,shortNameAuto:c.shortNameAuto,
+ names:NAME_FORMATS.map(([format])=>suggestedName(c,format))});
 const manualName=c=>c.shortNameAuto!==true&&Boolean(String(c.shortName||'').trim());
 
 /** 按店铺、格式和是否覆盖手工名称生成修改计划。 */
@@ -49,10 +52,13 @@ export function mountNameFormatPreview(container,{getConfigs,shopId,esc,toast,fo
 }
 
 /** 打开批量命名界面，由调用方完成业务保存。 */
-export function openNameFormatBatch({openDialog,closeDialog,esc,toast,getConfigs,shopId,apply,scope,format}){
+export function openNameFormatBatch({openDialog,closeDialog,esc,toast,getConfigs,shopId,apply,scope,format,capturePreview}){
  openDialog('批量修改简称格式','<div id="batch-name-format-mount"></div><div class="actions"><button id="batch-name-format-apply" class="primary" disabled>应用预览中的简称</button></div>');
  const button=document.querySelector('#batch-name-format-apply'),mount=document.querySelector('#batch-name-format-mount');
- const control=mountNameFormatPreview(mount,{getConfigs,shopId,esc,toast,scope,format,onPreview:plan=>button.disabled=!plan.rows.some(r=>!r.preserved),onInvalidate:()=>button.disabled=true});
+ const control=mountNameFormatPreview(mount,{getConfigs,shopId,esc,toast,scope,format,onPreview:plan=>{
+  if(capturePreview)plan.nasPreview=capturePreview(getConfigs());
+  button.disabled=!plan.rows.some(r=>!r.preserved);
+ },onInvalidate:()=>button.disabled=true});
  button.onclick=async()=>{try{const plan=control.read();if(await apply(plan)!==false&&button.isConnected)closeDialog();}catch(error){button.disabled=true;toast(nasErrorText(error));}};
 }
 

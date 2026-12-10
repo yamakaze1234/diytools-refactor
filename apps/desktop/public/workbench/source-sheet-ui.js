@@ -21,6 +21,7 @@ import {mountAddonAudit} from './addon-audit.js';
 import {mountSourceSync} from './source-sync-ui.js';
 import {SourceChangeSession} from './source-sync-data.js';
 import {sameNasDocument as equal} from './nas-main-workspace.js';
+import {configCostLinksHtml} from './config-cost.js';
 import {sourceSheetCategories,sourceSheetFilters,buildSourceSheet,sourceSheetView,sourceSheetMatches,
  sourceSheetNavCounts,sourceSheetTaxCompare,sourceSheetDefaultTax,sheetTaxInput,editSourceSheetField,createSourceSheetDraft,sourceSheetChanges,sourceSheetEffective,
  sourceSheetRestorePlan,sourceSheetCommonCanRestore,promoteSourceSheetField} from './source-sheet-model.js';
@@ -84,6 +85,7 @@ export function openSourceSheet(root,api){
   <div class="ss-header-actions">
    <label class="ss-shop"><span>店铺</span><select id="source-sheet-shop" aria-label="切换店铺">${shopIds.map(id=>`<option value="${esc(id)}"${id===shop?' selected':''}>${esc(shopById(id).shortName)}</option>`).join('')}</select></label>
    ${action('export','导出表格')}${action('audit','检查加购差价')}
+   ${api.nas&&api.updateLinkCosts?action('link-costs','链接共用核算价'):''}
    ${api.applySync?action('automatic','本次变动 <span data-auto-badge class="badge badge-cat" hidden></span>')+action('differences','<span>待确认差异</span><span data-diff-badge class="badge badge-unk">0</span>'):''}
   </div>
  </header>
@@ -123,6 +125,7 @@ export function openSourceSheet(root,api){
   const drawerStatus=drawerHost.querySelector('[data-sheet-drawer-message]');
   if(drawerStatus)drawerStatus.textContent=text;
  };
+ const errorText=(error,context)=>api.errorText?.(error,context)??error?.message??String(error);
  const editable=item=>api.canManage!==false&&item.base.deletedAt==null&&(created.has(item.id)||api.canEdit?.(item.base)!==false);
  const deletedHost=$('[data-deleted-view]');
  const deleted=mountDeletedSources(deletedHost,{
@@ -508,7 +511,7 @@ export function openSourceSheet(root,api){
    try{
     const {prices,source}=await api.readManualTax(ids);
     if(latest()){manual.prices=prices;manual.source=source;}
-   }catch(error){if(latest())manual.error='成本表读取失败 · '+(error.message||String(error))+'。请在桌面端读取成本表后恢复。';}
+   }catch(error){if(latest())manual.error='成本表读取失败 · '+errorText(error)+'。请在桌面端读取成本表后恢复。';}
    finally{if(latest()){manual.busy=false;refreshTable();}}
   },120);
  }
@@ -540,17 +543,17 @@ export function openSourceSheet(root,api){
     busy=true;confirm.disabled=cancel.disabled=true;updateStatus();
     try{await plan.execute();}
     catch(error){
-     if(result.isConnected){result.textContent=api.errorText?.(error)??error.message;cancel.disabled=false;}
-     else message(api.errorText?.(error)??error.message);
+     if(result.isConnected){result.textContent=errorText(error);cancel.disabled=false;}
+     else message(errorText(error));
      busy=false;updateStatus();return;
     }
     busy=false;manual.selected.clear();manual.refs=null;
     if(result.isConnected)api.closeDialog();
     try{await refreshSaved();}
-    catch(error){readRows();refreshTable();message('恢复已保存，目录读取失败 · '+error.message);}
+    catch(error){readRows();refreshTable();message('恢复已保存，目录读取失败 · '+errorText(error));}
     api.toast?.('已恢复 '+selected.length+' 项成本表核算价');
    };
-  }catch(error){message(api.errorText?.(error)??error.message);}
+  }catch(error){message(errorText(error));}
   finally{busy=false;updateStatus();}
  }
  function locate(id,{focusName=false}={}){
@@ -586,8 +589,8 @@ export function openSourceSheet(root,api){
    const value=key==='tax'?sheetTaxInput(field.value):field.value.trim();
    if(editing?.field===field&&editing.value!==field.value)draft=editSourceSheetField(item,draft,'shared',key,value);
   }catch(error){
-   button.disabled=true;hint.hidden=false;hint.textContent=error.message;
-   for(const control of storeButtons){control.disabled=true;control.title=error.message;}
+   button.disabled=true;hint.hidden=false;hint.textContent=errorText(error);
+   for(const control of storeButtons){control.disabled=true;control.title=errorText(error);}
    return;
   }
   const row=project(item,draft),plan=sourceSheetRestorePlan(row);
@@ -618,7 +621,7 @@ export function openSourceSheet(root,api){
    changeField(itemById(id),field.dataset.scope,type,next);
    showValue(next);
    message('');
-  }catch(error){showValue(value);previewRestore(field);message(error.message);updateStatus();}
+  }catch(error){showValue(value);previewRestore(field);message(errorText(error));updateStatus();}
  }
 
  function closeCombo(){
@@ -653,7 +656,7 @@ export function openSourceSheet(root,api){
      return {candidate,name:splitErpName(candidate.name).main,description:`加入输出源 · ${candidate.goodsId} · ERP ${unit} · ${stock}`};
     });
     comboResults([...local,...erp]);
-   }catch(error){if(!disposed&&comboActive&&serial===comboSerial)comboResults(local,false,error.message||String(error));}
+   }catch(error){if(!disposed&&comboActive&&serial===comboSerial)comboResults(local,false,errorText(error));}
   },250);
  }
  async function selectErp(index){
@@ -671,7 +674,7 @@ export function openSourceSheet(root,api){
    const erpName=candidate.erpName||candidate.name;
    const added=await addPart({...candidate,erpName,displayName:splitErpName(erpName).main},initialTax);
    locate(added.id,{focusName:true});message(added.notice);
-  }catch(error){message(error.message||String(error));}
+  }catch(error){message(errorText(error));}
   finally{busy=false;updateStatus();}
  }
  // 工具栏与弹窗共用建源逻辑。单店建源收到回执后读取版本，再暂存本店人工规格。
@@ -679,7 +682,7 @@ export function openSourceSheet(root,api){
   if(adoptOnly){
    const sourceId=await api.adoptErp(candidate,initialTax);
    try{await api.sharedSources?.refresh?.();}
-   catch(error){throw Error('已加入当前店铺，但目录版本读取失败。请重试以接续维护：'+error.message);}
+   catch(error){throw Error('已加入当前店铺，但目录版本读取失败。请重试以接续维护：'+errorText(error));}
    readRows();
    const item=[...base.values()].find(item=>item.aliases.some(alias=>alias.sourceId===sourceId));
    if(!item)throw Error('已加入当前店铺，尚未读回新增记录。请重试以接续维护。');
@@ -826,7 +829,7 @@ function makeAddonPanel(host,item,id){
     const changes=overriddenFields().filter(key=>!restore.has(key)).map(key=>[key,value(key,true)]);
     for(const [key,val] of changes)if(valid(key,val))drawer.promotions.set(key,{id,value:val});
     refresh();updateStatus();
-   }catch(error){message(error.message);}
+   }catch(error){message(errorText(error));}
   };
   mountAddon(original);
   if(name){name.readOnly=!edited;name.oninput=()=>{clearIntent('name');refresh();updateStatus();};}
@@ -959,7 +962,7 @@ const row=views.get(item.id),addons=panel==='addons';
   try{
    const before=pending.get(item.id),next=drawerDraft(item,before);
    clearDrawer();setDraft(item,next);message(equal(before,next)?'没有需要应用的修改':'已应用到草稿');return true;
-  }catch(error){message(error.message);return false;}
+  }catch(error){message(errorText(error));return false;}
  }
  async function toggleArchive(){
   if(!drawer||!api.setDeleted||busy)return;
@@ -970,7 +973,7 @@ const row=views.get(item.id),addons=panel==='addons';
   if(!confirm(deleting?'停用这条本店输出源？已有配置会保留。':'恢复这条本店输出源？'))return;
   busy=true;updateStatus();
   try{await api.setDeleted(row.sourceId,deleting);clearDrawer();readRows();refreshTable();message(deleting?'已停用本店输出源':'已恢复本店输出源');}
-  catch(error){message(error.message);}
+  catch(error){message(errorText(error));}
   finally{busy=false;updateStatus();}
  }
 
@@ -990,7 +993,11 @@ const row=views.get(item.id),addons=panel==='addons';
    message(`已保存 ${pending.size} 条输出源修改`);pending.clear();created.clear();clearDrawer();readRows();
    if(confirmedSource&&!views.has(marked))marked=[...views.values()].find(row=>row.aliases.some(alias=>alias.sourceId===confirmedSource))?.id??'';
    refreshTable();
-  }catch(error){message('保存未完成，草稿已保留。'+(error.message||error));throw error;}
+  }catch(error){
+   const context={pendingDrafts:pending.size};
+   message(error.code==='NAS_PLAN_CLEANUP_FAILED'?errorText(error,context):'保存未完成，草稿已保留。'+errorText(error));
+   throw error;
+  }
   finally{busy=false;root.classList.remove('ss-saving');updateStatus();}
  }
  function discard(){
@@ -1024,7 +1031,7 @@ const row=views.get(item.id),addons=panel==='addons';
    const result=await saveSingleFile({fileName:`${shopById(shop).name}_输出源_${stamp}.xlsx`,
     createBlob:()=>sourceExportWorkbook(rows),download:api.download,accept:xlsxAccept});
    notify(sourceFileMessage(result,rows.length,hasDraft));
-  }catch(error){notify('导出失败：'+(error?.message??error));}
+  }catch(error){notify('导出失败：'+errorText(error));}
   finally{exporting=false;button.disabled=false;}
  }
  function childDialog(title){
@@ -1041,12 +1048,33 @@ const row=views.get(item.id),addons=panel==='addons';
     showDrawer(row,'addons');
    }});
  }
+ async function linkCosts(){
+  if(hasPending()){message('请先保存或放弃输出源修改，再读取链接核算价。');return;}
+  const host=childDialog('链接共用核算价');
+  host.innerHTML='<p role="status">正在读取本店配置…</p><div data-link-cost-list></div>';
+  const status=host.querySelector('[role="status"]'),list=host.querySelector('[data-link-cost-list]');
+  const render=()=>{list.innerHTML=configCostLinksHtml(api.getConfigs(),shop)||'<p class="hint">本店配置没有单独核算价。</p>';};
+  try{await api.flush();if(!host.isConnected)return;render();status.textContent='';}
+  catch(error){status.textContent=errorText(error);return;}
+  list.onclick=async event=>{
+   const button=event.target.closest('[data-update-link-cost]');
+   if(!button||button.disabled)return;
+   button.disabled=true;status.textContent='正在读取最新共用核算价…';
+   try{
+    const result=await api.updateLinkCosts(button.dataset.updateLinkCost);
+    render();
+    status.textContent=`已更新 ${result.ids.length} 套配置、${result.count} 项核算价。`+
+     (result.skipped?`另有 ${result.skipped} 项无有效共用价，保留单独价。`:'');
+   }catch(error){status.textContent=errorText(error);}
+   finally{button.disabled=false;}
+  };
+ }
  function review(view){
   const host=childDialog(view==='automatic'?'本次变动':'待确认差异');
   let firstRead=true;
   sync=mountSourceSync(host,{webLite:api.webLite,getRows:api.getReviewRows??(()=>sheetRows()),getConfigs:api.getConfigs,getDraftStates:api.getDraftStates,shopId:api.shopId,isEdited:hasPending,
    flush:async()=>{await api.flush();if(firstRead){await api.refreshAlerts?.();firstRead=false;}},
-   saveSkuMode:api.saveSkuMode,apply:api.applySync,holdSales:api.holdSales,validateImage:api.validateImage,download:api.download,
+   saveSkuMode:api.saveSkuMode,apply:api.applySync,holdSales:api.holdSales,validateImage:api.validateImage,download:api.download,capturePreview:api.capturePreview,
    prepareExport:api.prepareExport,onChanged:api.refreshAlerts,errorText:api.errorText,message,view,deferRefresh:true});
   if(view==='automatic')sync.showAutomaticChanges(automatic.records);
   else void sync.refresh();
@@ -1201,6 +1229,7 @@ const row=views.get(item.id),addons=panel==='addons';
    case 'more':appendRows();break;
    case 'export':void exportRows(button);break;
    case 'audit':audit();break;
+   case 'link-costs':void linkCosts();break;
    case 'differences':review('pending');break;
    case 'automatic':review('automatic');break;
    case 'save':void save().catch(()=>{});break;

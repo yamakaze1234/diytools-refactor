@@ -30,7 +30,7 @@ export function nasWorkbenchCapability(me,shop){
 export const receiptNotFound=error=>error?.status===404&&error.code==='NOT_FOUND';
 export const receiptLookupError=error=>receiptNotFound(error)?new NasApiError('RECEIPT_NOT_FOUND',404):error;
 // 重放时鉴权、权限或临时失败不能证明原请求未落库；只有不可通过的原版本条件可结束此次尝试。
-export const originalVersionRejected=error=>error?.status===409&&['VERSION_CONFLICT','ERP_WORKER_OUTDATED'].includes(error.code);
+export const originalVersionRejected=error=>error?.status===409&&['VERSION_CONFLICT','DEPENDENCY_CONFLICT','ERP_WORKER_OUTDATED'].includes(error.code);
 // 这些受限接口明确回滚缺少迁移的事务；其它 5xx 仍视为提交结果未知。
 export const migrationNotInstalled=error=>error?.status===503&&['NAS_SALES_FREEZE_NOT_INSTALLED','NAS_SALES_PENDING_IMAGE_NOT_INSTALLED','NAS_GLOBAL_TAX_NOT_INSTALLED','NAS_GLOBAL_UPGRADE_NOT_INSTALLED','NAS_ERP_ADOPTION_NOT_INSTALLED','NAS_COST_SYNC_NOT_INSTALLED','NAS_RETENTION_NOT_INSTALLED','NAS_SOURCE_CREATION_NOT_INSTALLED'].includes(error.code);
 
@@ -51,7 +51,8 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   if(typeof value!=='string'||!value||value.length>256||/[\x00-\x1f]/.test(value)||value==='.'||value==='..')throw new NasApiError('INVALID_IDENTIFIER');
   return encodeURIComponent(value);
  };
- const request=async(path,parameters={},method='GET',data)=>{
+ const request=async(path,parameters={},method='GET',data,{signal}={})=>{
+  signal?.throwIfAborted();
   const headers={};
   if(native&&identityHeader&&path!=='me')headers['x-workbench-nas-owner']=identityHeader;
   if(!native){
@@ -69,11 +70,14 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   const commit=write&&typeof (data?.operation_id??data?.operationId)==='string';
   if(commit)pendingCommits++;
   const controller=new AbortController();
+  const requestSignal=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
   const timer=setTimeout(()=>controller.abort(),timeoutMs);
   try{
    // 拒绝重定向，避免服务器重定向到其他地址时暴露原账号令牌。
-   const response=await (native?nativeRequest('/'+route,{...options,signal:controller.signal}):fetchImpl(new URL(route,base),{...options,signal:controller.signal}));
+   requestSignal.throwIfAborted();
+   const response=await (native?nativeRequest('/'+route,{...options,signal:requestSignal}):fetchImpl(new URL(route,base),{...options,signal:requestSignal}));
    const body=await response.json();
+   requestSignal.throwIfAborted();
    if(!response.ok||body?.ok!==true){
     const code=typeof body?.error==='string'&&/^[A-Z_]{1,64}$/.test(body.error)?body.error:'INVALID_API_RESPONSE';
     if(write&&!migrationNotInstalled({code,status:response.status})&&(response.status>=500||(response.ok&&body?.ok!==true)))throw new NasApiError('SAVE_STATUS_UNKNOWN',response.status);
@@ -84,14 +88,61 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    const confirmedReceipt=method==='GET'&&/^operations\/(?:save-receipts|workspace\/receipts|catalog\/receipts)\//.test(path);
    if(onSaved&&receipt?.shop_id===shopId&&typeof receipt.operation_id==='string'&&
      (write&&receipt.operation_id===(data?.operation_id??data?.operationId)||confirmedReceipt&&path.endsWith('/'+receipt.operation_id))){
-    try{onSaved(receipt);}catch{/* 显示层失败不能改变一份已确认回执。 */}
+    try{await onSaved(receipt);}catch{/* 本机变更提示失败不能改变一份已确认回执。 */}
    }
    return body;
   }catch(error){
    if(error instanceof NasApiError)throw error;
+   signal?.throwIfAborted();
    throw new NasApiError(write?'SAVE_STATUS_UNKNOWN':controller.signal.aborted?'REQUEST_TIMEOUT':'NETWORK_OR_RESPONSE_ERROR');
   }finally{clearTimeout(timer);if(commit)pendingCommits--;}
  };
+ async function workspaceIndex({signal}={}){
+  const expectedOwner=identityHeader;
+  const path='operations/workspace-index',parameters={shop_id:shopId,index_format:'page-v1'};
+  const read=async params=>{
+   if(identityHeader!==expectedOwner)throw new NasApiError('MEMBER_CHANGED',403);
+   const {data}=await request(path,params,'GET',undefined,{signal});
+   if(identityHeader!==expectedOwner)throw new NasApiError('MEMBER_CHANGED',403);
+   if(typeof data?.revision!=='string'||!Array.isArray(data.summaries))throw new NasApiError('INVALID_API_RESPONSE',0,{field:'workspaceIndex'});
+   return data;
+  };
+  let first;
+  try{first=await read(parameters);}
+  catch(error){
+   // 旧服务拒绝未知查询参数。鉴权、超限、快照变化与后续页错误都按真实失败处理。
+   if(error.status!==400||error.code!=='INVALID_REQUEST')throw error;
+   const legacy=await read({shop_id:shopId});
+   if(Object.hasOwn(legacy,'indexPage'))throw new NasApiError('INVALID_API_RESPONSE',0,{field:'workspaceIndex'});
+   return legacy;
+  }
+  if(!Object.hasOwn(first,'indexPage'))return first;
+  const head={...first},snapshot=first.indexPage?.snapshot,total=first.indexPage?.total;
+  delete head.summaries;delete head.indexPage;
+  const header=JSON.stringify(head);
+  const encoder=new TextEncoder(),rows=[],seen=new Set();
+  const maxBytes=64*1024*1024,invalid=()=>new NasApiError('INVALID_API_RESPONSE',0,{field:'workspaceIndex'});
+  let bytes=0;
+  for(let data=first,page=0;;page++){
+   const {summaries,indexPage,...metadata}=data;
+   const end=rows.length+summaries.length;
+   if(page>=64||indexPage?.format!=='page-v1'||indexPage.shop!==shopId||
+    typeof snapshot!=='string'||!/^[a-f0-9]{64}$/.test(snapshot)||indexPage.snapshot!==snapshot||
+    !Number.isSafeInteger(total)||total<0||indexPage.total!==total||indexPage.offset!==rows.length||
+    JSON.stringify(metadata)!==header||end>total||indexPage.next!==(end===total?null:end)||
+    (!summaries.length&&end<total))throw invalid();
+   bytes+=encoder.encode(JSON.stringify(data)).length;
+   if(bytes>maxBytes)throw invalid();
+   for(const row of summaries){
+    if(row?.shopId!==shopId||typeof row.id!=='string'||!row.id||seen.has(row.id)||
+     !Array.isArray(row.actualGoodsIds)||!row.actualGoodsIds.every(id=>typeof id==='string'&&/^\d{1,20}$/.test(id)&&/[1-9]/.test(id)))throw invalid();
+    seen.add(row.id);rows.push(row);
+   }
+   // 只在完整校验后发布索引，任何旧页、取消或身份错误都不会替换 UI 中的现有目录。
+   if(indexPage.next===null)return {...head,summaries:rows};
+   data=await read({...parameters,index_offset:indexPage.next,index_snapshot:snapshot});
+  }
+ }
  const scope=(role,shop)=>{
   if(!['operations','sales'].includes(role))throw new NasApiError('INVALID_ROLE');
   segment(shop);
@@ -105,7 +156,7 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    identityHeader=encodeURIComponent(JSON.stringify([workspace,uid]));
   },
   me:()=>request('me'),
-  async workspaceIndex(){return (await request('operations/workspace-index',{shop_id:shopId})).data;},
+  workspaceIndex,
   async workspaceCatalog(){return (await request('operations/workspace-catalog',{shop_id:shopId})).data;},
   async costSyncSnapshot(){return (await request('operations/workspace/costs/sync-preview',{shop_id:shopId})).data;},
   async workspaceWrite(kind,body){

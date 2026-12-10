@@ -86,7 +86,7 @@ export function mountPriceProfit(root,api){
  let renderedRows=new Map(),renderedLinks=new Map(),paintedCells=new Set(),paintedCurrent=null;
  let pendingWrites=0,writeTail=Promise.resolve(),savedState=null,saving=false,fullDrawRequested=false;
  const pendingInputResults=new Set();let inputRejected=null;
- const pendingInputs=new WeakSet(),dirtyRows=new Set();
+ const pendingInputs=new WeakSet(),editChecks=new WeakMap(),dirtyRows=new Set(),unverifiedInputs=new Map();
  let rowCache=new Map(),stockIndex=new Map(),linkScopeIds=new Set();
  let viewLinks=new Map(),viewTerms=new Map(),sourceOrder=new Map(),scopeIds=new Set(),basicIds=new Set(),summaryCounts=null;
  const acceptedRowCache=new Map();
@@ -214,6 +214,21 @@ export function mountPriceProfit(root,api){
  const inputFor=(id,key)=>renderedRows.get(id)?.querySelector('[data-pp-cell="'+key+'"]');
  const focusCell=(id,key)=>{const el=inputFor(id,key);if(el){el.focus({preventScroll:true});el.select();el.scrollIntoView({block:'nearest',inline:'nearest'});}return !!el;};
  const isEdited=el=>el?.matches('[data-pp-cell]')&&el.value!==el.defaultValue;
+ const liveInput=el=>visible()&&el.isConnected&&body.contains(el);
+ function forgetUnverifiedInput(el){
+  if(inputRejected?.field===el)inputRejected=null;
+  if(unverifiedInputs.delete(el))saveStatus();
+ }
+ function pruneUnverifiedInputs(){
+  // 折叠、筛选和切店后，仅当前表格内还能继续编辑的输入有权阻止保存。
+  const previousSize=unverifiedInputs.size;
+  for(const el of unverifiedInputs.keys()){
+   if(liveInput(el)&&isEdited(el))continue;
+   editChecks.delete(el);unverifiedInputs.delete(el);
+  }
+  if(unverifiedInputs.size!==previousSize)saveStatus();
+  if(inputRejected&&!liveInput(inputRejected.field))inputRejected=null;
+ }
  const partIdentity=part=>JSON.stringify([part.slot,part.goodsId||part.name]);
  const table=$('.pp-table'),partPanel=$('#pp-part-panel');
  const taxTools=mountTaxOverrideTools(root,{
@@ -244,7 +259,7 @@ export function mountPriceProfit(root,api){
     else cell.removeAttribute('data-profit-tone');
    }
    if(input&&replacement){
-    if(!pendingInputs.has(input)&&!(document.activeElement===input&&isEdited(input))){
+    if(!pendingInputs.has(input)&&!unverifiedInputs.has(input)&&!(document.activeElement===input&&isEdited(input))){
      const focused=document.activeElement===input;
      const value=focused&&replacement.dataset.ppPrecise!==undefined?replacement.dataset.ppPrecise:replacement.value;
      input.value=input.defaultValue=value;
@@ -288,6 +303,7 @@ export function mountPriceProfit(root,api){
   const retained=new Set(wanted);for(const row of [...body.children])if(!retained.has(row))row.remove();
   let cursor=body.firstElementChild;
   for(const row of wanted){if(row!==cursor)body.insertBefore(row,cursor);cursor=row.nextElementSibling;}
+  pruneUnverifiedInputs();
   for(const [id,item] of cards)api.renderCard?.(item.container,id);
  }
  const dirtyValues=r=>({1:r.config.spu||'',2:r.config.skuId||'',3:r.config.shortName||r.config.name,4:r.quote.listPrice,5:r.quote.arrival,6:overviewFeeRate(r.config),7:r.metrics.taxProfitAfter,8:r.metrics.erpProfitAfter,11:r.metrics.tax,12:r.metrics.erp,15:r.metrics.basis});
@@ -674,10 +690,26 @@ export function mountPriceProfit(root,api){
   clearTimeout(renderTimer);
   renderTimer=setTimeout(flushRowRefresh,0);
  }
- function rejectInput(error){
-  inputRejected=error;announce(api.errorText?.(error)||error.message);return false;
+ function rejectInput(field,error){
+  if(!liveInput(field))return true;
+  inputRejected={field,error};announce(api.errorText?.(error)||error.message);return false;
  }
- function commitInput(el){
+ function beginEditCheck(field,id){
+  if(!api.prepareEdit||readOnly)return;
+  if(!editChecks.has(field)){
+   // 在实际输入时固定本次查验。失焦或按 Enter 只等待这一轮，避免把后来发生的并发变化折进原输入。
+   const check=api.prepareEdit([id]);
+   check.catch(()=>{});editChecks.set(field,check);
+  }
+  return editChecks.get(field);
+ }
+ function checkFocusedRow(id,onReplace=()=>{}){
+  if(!api.prepareEdit||readOnly)return;
+  void api.prepareEdit([id],{observedOnly:true}).then(replaced=>{
+   if(replaced){onReplace();scheduleRefresh([id]);}
+  }).catch(()=>{});
+ }
+ function commitInput(el,started){
   if(readOnly){el.value=el.defaultValue;return true;}
   if(pendingInputs.has(el))return false;
   if(!isEdited(el))return true;
@@ -687,12 +719,22 @@ export function mountPriceProfit(root,api){
    const current=priceConfig(id);if(!current)throw Error('配置范围已变化，请重新选择。');
    // 单格与矩阵复用完整校验，目标利润复用总表 priceForTarget/snap99。
    const value=el.value;
-   let plan=planPriceMatrix(key==='spu'||key==='sku'?api.allConfigs():[current],[id],[key],[[value]],api.settings);
-   if(!plan.length){el.value=el.defaultValue;return true;}
+   let plan=[];
+   if(!api.prepareEdit){
+    plan=planPriceMatrix(key==='spu'||key==='sku'?api.allConfigs():[current],[id],[key],[[value]],api.settings);
+    if(!plan.length){el.value=el.defaultValue;return true;}
+   }
+   const check=started??beginEditCheck(el,id);
+   editChecks.delete(el);
    pendingInputs.add(el);el.readOnly=true;
-   const result=mutate(()=>api.apply(configs=>{
-    plan=planPriceMatrix(configs,[id],[key],[[value]],api.settings);return plan;
-   },key==='price'?'调整到手价':'修改 '+fieldNames[key],{scopeIds:[id],cellEdit:true})).then(()=>{
+   let verified=false;
+   const result=mutate(async()=>{
+    await check;verified=true;
+    await api.apply(configs=>{
+     plan=planPriceMatrix(configs,[id],[key],[[value]],api.settings);return plan;
+    },key==='price'?'调整到手价':'修改 '+fieldNames[key],{scopeIds:[id],cellEdit:true,verified:true});
+   }).then(()=>{
+    forgetUnverifiedInput(el);
     if(preciseKeys.has(key)){
      // 目标利润经过反推及整链取整，提交后显示实际核算值。
      const updated=getPriceRow(priceConfig(id),viewTerms);
@@ -701,16 +743,24 @@ export function mountPriceProfit(root,api){
     }
     el.defaultValue=el.value;
     if(preciseKeys.has(key)&&document.activeElement!==el)formatAmount(el);
-    scheduleRefresh(plan.map(row=>row.id));return true;
+    scheduleRefresh([id,...plan.map(row=>row.id)]);return true;
    },error=>{
-    el.value=el.defaultValue;
-    if(preciseKeys.has(key)&&document.activeElement!==el)formatAmount(el);
-    return rejectInput(error);
+    if(!verified){
+     // 查验返回时行可能已移除，不能重新登记一个已无法修正的输入框。
+     if(liveInput(el)&&isEdited(el)){
+      unverifiedInputs.set(el,error);saveStatus();
+     }
+    }
+    else{
+     forgetUnverifiedInput(el);el.value=el.defaultValue;
+     if(preciseKeys.has(key)&&document.activeElement!==el)formatAmount(el);
+    }
+    return rejectInput(el,error);
    }).finally(()=>{
     pendingInputs.delete(el);pendingInputResults.delete(result);el.readOnly=false;
    });
    pendingInputResults.add(result);return result;
-  }catch(error){el.value=el.defaultValue;return rejectInput(error);}
+  }catch(error){el.value=el.defaultValue;return rejectInput(el,error);}
  }
  function formatAmount(field){
   const precise=field.dataset.ppPrecise;
@@ -718,9 +768,14 @@ export function mountPriceProfit(root,api){
  }
  body.addEventListener('focusin',event=>{const field=event.target;if(field.matches('[data-pp-cell]')){
   if(pendingInputs.has(field))return;
-  if(field.dataset.ppPrecise!==undefined)field.value=field.defaultValue=field.dataset.ppPrecise;
+  if(!unverifiedInputs.has(field)&&field.dataset.ppPrecise!==undefined)field.value=field.defaultValue=field.dataset.ppPrecise;
   field.select();if(!pointerDown)markRange(cellPosition(field));
+  checkFocusedRow(field.dataset.rowId);
  }});
+ body.addEventListener('input',event=>{
+  const field=event.target;
+  if(isEdited(field))beginEditCheck(field,field.dataset.rowId);
+ });
  body.addEventListener('focusout',event=>{
   const field=event.target;
   if(rendering||pendingInputs.has(field))return;
@@ -728,7 +783,10 @@ export function mountPriceProfit(root,api){
   if(edited){
    const result=commitInput(field);
    if(typeof result==='boolean'&&field.dataset.ppPrecise!==undefined)formatAmount(field);
-  }else if(field.dataset.ppPrecise!==undefined)formatAmount(field);
+  }else{
+   editChecks.delete(field);forgetUnverifiedInput(field);
+   if(field.dataset.ppPrecise!==undefined)formatAmount(field);
+  }
   if(deferredDraw)scheduleRefresh();
  });
  function focusRange(){
@@ -806,7 +864,7 @@ export function mountPriceProfit(root,api){
   const el=event.target,key=el.dataset.ppCell,id=el.dataset.rowId;
   if(!key||event.isComposing)return;
   if(pendingInputs.has(el)){if(['Escape','Enter','Tab','ArrowUp','ArrowDown'].includes(event.key))event.preventDefault();return;}
-  if(event.key==='Escape'){event.preventDefault();el.value=el.defaultValue;el.select();if(deferredDraw)scheduleRefresh();return;}
+  if(event.key==='Escape'){event.preventDefault();editChecks.delete(el);forgetUnverifiedInput(el);el.value=el.defaultValue;el.select();if(deferredDraw)scheduleRefresh();return;}
   if(!['Enter','Tab','ArrowUp','ArrowDown'].includes(event.key))return;
   const idx=drawnIds.indexOf(id),oldOrder=drawnIds.slice(),col=fields.indexOf(key);
   let row=idx,fieldIndex=col;
@@ -846,6 +904,7 @@ export function mountPriceProfit(root,api){
   d.querySelector('#pp-status-apply').onclick=()=>{statusFilter=new Set(Array.from(d.querySelectorAll('[data-pp-status-choice]:checked'),el=>el.dataset.ppStatusChoice));api.closeDialog();reroute();};
  };
  $('#pp-shop').onchange=e=>{
+  pruneUnverifiedInputs();
   if(api.switchShop){const target=e.target.value;e.target.value=shop;void api.switchShop(target);return;}
   shop=e.target.value;product='';activeLink='';collapsed.clear();partFilters.clear();reroute();refreshSheetIndicator(sheetShop());};
  $('#pp-product').onchange=e=>{product=e.target.value;activeCollapsed?.delete(product);reroute();};
@@ -1088,13 +1147,22 @@ export function mountPriceProfit(root,api){
   const price=inputFor(formulaRowId,'price');
   formulaEditor.value=price.dataset.ppPrecise;
   formulaEditor.select();
+  const id=formulaRowId,initial=formulaEditor.value;
+  checkFocusedRow(id,()=>{
+   if(formulaRowId!==id||formulaEditor.value!==initial)return;
+   const quote=getPriceRow(priceConfig(id),viewTerms).quote.arrival;
+   formulaEditor.value=String(quote??'');
+   price.dataset.ppPrecise=formulaEditor.value;
+  });
  };
+ formulaEditor.oninput=()=>{if(formulaRowId)beginEditCheck(formulaEditor,formulaRowId);};
  formulaEditor.onblur=()=>{
   const price=inputFor(formulaRowId,'price');formulaRowId=null;
+  const check=editChecks.get(formulaEditor);editChecks.delete(formulaEditor);
   if(!price||pendingInputs.has(price)){paintRange();return;}
   price.defaultValue=price.dataset.ppPrecise;
   price.value=formulaEditor.value;
-  const result=commitInput(price);
+  const result=commitInput(price,check);
   if(typeof result==='boolean'){formatAmount(price);paintRange();}
  };
  formulaEditor.onkeydown=event=>{
@@ -1105,16 +1173,21 @@ export function mountPriceProfit(root,api){
  };
 
  async function flush(){
+  pruneUnverifiedInputs();
   const field=document.activeElement;
   if(field===formulaEditor)formulaEditor.blur();
-  else if(root.contains(field)&&isEdited(field)&&!pendingInputs.has(field))commitInput(field);
+  else if(isEdited(field)&&liveInput(field)&&!unverifiedInputs.has(field)&&!pendingInputs.has(field))commitInput(field);
+  // 用户点击保存时，重试仍能操作的输入，包括焦点已移到工具栏的单元格。
+  for(const input of unverifiedInputs.keys())if(!pendingInputs.has(input))commitInput(input);
   // 鼠标点击工具栏时可能先触发失焦，须检查该次提交的结果再读取全店数据。
   const results=await Promise.all([...pendingInputResults]);
   while(pendingWrites)await writeTail;
-  if(inputRejected||results.includes(false)){
-   const error=inputRejected??Error('请先修正当前输入');
-   inputRejected=null;
-   throw error;
+  pruneUnverifiedInputs();
+  const [problem,error]=unverifiedInputs.entries().next().value??[inputRejected?.field,inputRejected?.error];
+  inputRejected=null;
+  if(problem||results.includes(false)){
+   if(problem)focusCell(problem.dataset.rowId,problem.dataset.ppCell);
+   throw error??Error('请先修正当前输入');
   }
  }
  function hasUnsavedPrices(configs,targetShop){
@@ -1174,16 +1247,17 @@ export function mountPriceProfit(root,api){
  function saveStatus(next=savedState){
   if(readOnly){saveButton.disabled=true;return;}
   savedState=next;
-  saveButton.disabled=saving||Boolean(next?.disabled);
+  // 只有未核验输入时也能点击保存重试，但仍受 NAS 写入权限和忙碌状态约束。
+  saveButton.disabled=saving||Boolean(next?.blocked||next?.disabled&&!unverifiedInputs.size);
   if(!next)return;
   saveButton.textContent=next.label+(api.nas?' ('+(next.count||0)+')':'');
   saveCount.hidden=false;
-  saveCount.textContent=next.count?`${next.count} 套待保存`:'无待保存';
+  saveCount.textContent=next.count?`${next.count} 套待保存`:unverifiedInputs.size?'有价格输入待核验':'无待保存';
  }
  saveButton.onclick=async()=>{
   if(saveButton.disabled)return;
   saving=true;saveStatus();
-  try{await mutate(api.save);refresh({force:true});}
+  try{await flush();await mutate(api.save);refresh({force:true});}
   catch(error){announce(api.errorText?.(error)||error.message);}
   finally{saving=false;saveStatus();}
  };
@@ -1371,15 +1445,12 @@ export function mountPriceProfit(root,api){
   if(!visible()||leaving)return;
   leaving=true;
   try{
-   const field=document.activeElement;
-   if(root.contains(field)&&isEdited(field)&&!pendingInputs.has(field)&&!await commitInput(field)){inputRejected=null;return;}
    // 先提交当前输入并等待已入队的失焦写入，再交还焦点或定位配置。
-   const inputResults=await Promise.all([...pendingInputResults]);
-   while(pendingWrites)await writeTail;
-   if(inputRejected||inputResults.includes(false)){inputRejected=null;return;}
+   await flush();
    if(partPanel.matches(':popover-open'))partPanel.hidePopover();
    for(const id of cards.keys())releaseCard(id);
    cancelDetails();root.hidden=true;workspace.classList.remove('price-profit-active');pointerDown=false;rangePointer=null;
+   pruneUnverifiedInputs();
    await api.onClose();
    if(target)await api.locate(target);
   }catch(error){announce(api.errorText?.(error)||error.message);}
@@ -1391,11 +1462,13 @@ export function mountPriceProfit(root,api){
   grid.scrollTop=scrollTop;grid.scrollLeft=scrollLeft;
  }
  function hasInput(){
+  pruneUnverifiedInputs();
+  if(!visible())return false;
   if(readOnly)return pointerDown;
   // WebView 冻结 iframe 时不会触发失焦，原生关闭前要读取仍留在输入框中的值。
   const field=document.activeElement;
-  return pendingWrites>0||pointerDown||isEdited(field)||Boolean(
-   field?.matches('[data-pp-link-rate]')&&field.value!==field.defaultValue||
+  return pendingWrites>0||unverifiedInputs.size>0||pointerDown||isEdited(field)&&liveInput(field)||Boolean(
+   field?.matches('[data-pp-link-rate]')&&root.contains(field)&&field.value!==field.defaultValue||
    field?.matches('[data-ov-input-baseline]')&&root.contains(field)&&field.value!==field.dataset.ovInputBaseline||
    field?.matches('[data-ov-text-baseline]')&&root.contains(field)&&field.innerText.replace(/\s+/g,' ').trim()!==field.dataset.ovTextBaseline||
    root.querySelector('[data-ov-commit-pending]')||
@@ -1407,6 +1480,7 @@ export function mountPriceProfit(root,api){
  return {show,hide,visible,refresh,refreshFromWindow,hasInput,historyButtons,saveStatus,cancelDetails,detailsPending:waiting,selectedIds:()=>[...chosen],
   sheetBusy:()=>sheet?.busy()===true,refreshSheetIndicator,openPriceSheet,openActiveShopSheet:()=>sheet?.open(api.activeShop(),false),flush,clearCaches:()=>{
   for(const id of cards.keys())releaseCard(id);
+  pruneUnverifiedInputs();
   rowCache.clear();stockIndex.clear();acceptedRowCache.clear();linkScopeIds.clear();
   viewLinks.clear();viewTerms.clear();sourceOrder.clear();scopeIds.clear();basicIds.clear();manualCounts.clear();summaryCounts=null;
   api.clearAcceptedCache?.();

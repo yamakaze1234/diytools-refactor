@@ -60,7 +60,7 @@ export function openSourceEditor(liveApi){
   const button=event.target.closest('[data-update-link-cost]');if(!button||busy)return;
   busy=true;button.disabled=true;message('正在更新本链接核算价…');
   try{const result=await api.updateLinkCosts(button.dataset.updateLinkCost);list();sourceSync?.invalidate();message(`已更新 ${result.ids.length} 套配置、${result.count} 项核算价。${result.skipped?'另有 '+result.skipped+' 项无有效共用价，保留单独价。':''}`);}
-  catch(error){message('更新未完成：'+error.message);}
+  catch(error){message(api.errorText?.(error)??error.message);}
   finally{busy=false;button.disabled=false;}
  };
  // 两个独立弹窗复用同一业务组件，各自保留筛选、分页和选择状态。
@@ -70,8 +70,8 @@ export function openSourceEditor(liveApi){
   const close=document.createElement('button');close.type='button';close.className='source-changes-close';close.textContent='×';close.setAttribute('aria-label','关闭');
   const host=document.createElement('section');modal.append(close,host);document.body.append(modal);
   const sync=mountSourceSync(host,{getRows:api.getReviewRows??api.getRows,getConfigs:api.getConfigs,getDraftStates:api.getDraftStates,shopId:api.shopId,isEdited:()=>pending.size>0||!!draft&&isEdited(),
-   flush:api.flush,saveSkuMode:api.saveSkuMode,apply:api.applySync,holdSales:api.holdSales,webLite:api.webLite,
-   validateImage:api.validateImage,download:api.download,message,view,deferRefresh:true,
+   flush:api.flush,saveSkuMode:api.saveSkuMode,apply:api.applySync,holdSales:api.holdSales,webLite:api.webLite,capturePreview:api.capturePreview,
+   validateImage:api.validateImage,download:api.download,errorText:api.errorText,message,view,deferRefresh:true,
    prepareExport:api.prepareExport,onChanged:()=>api.refreshAlerts?.({complete:true})});
   close.onclick=()=>{if(!sync.isBusy())modal.close();};
   const entry={modal,sync,open:async()=>{if(busy)return;modal.showModal();if(view==='pending')await sync.refresh();}};changeWindows.push(entry);return entry;

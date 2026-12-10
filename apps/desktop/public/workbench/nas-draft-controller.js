@@ -2,6 +2,7 @@
 import {NasApiError,nasWorkbenchCapability,receiptNotFound,receiptLookupError,originalVersionRejected} from './nas-api-client.js';
 import {effectiveNasAddons} from './addon-data.js';
 import {applyNasRenumber} from './nas-renumber-receipt.js';
+import {collectActualGoodsIds} from './sidebar-search.js';
 const clone=value=>structuredClone(value);
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const knownRejection=new Set(['VALIDATION_FAILED','VERSION_CONFLICT','DEPENDENCY_CONFLICT','INVALID_DEPENDENCY',
@@ -23,7 +24,7 @@ export function ensureNasPartLineIds(document,base){
  }
  return document;
 }
-const dependencyParts=document=>{
+export const dependencyParts=document=>{
  const parts=[...document.parts,...document.actualParts];
  const add=addon=>{
   for(const item of [addon,...(addon?.items||[]),...(addon?.choices||[])])if(typeof item?.goodsId==='string'&&item.goodsId)
@@ -47,11 +48,13 @@ export async function nasDependencies(client,document,prior={sources:{},costs:{}
   return memo.get(key);
  };
  const sources=new Map();
- for(const id of new Set(document.addons.filter(addon=>addon.followPolicy==='follow'&&addon.sourceId).map(addon=>addon.sourceId))){
-  const value=await resource('sources',id);
-  if(value)sources.set(id,value.document);
+ const following=[...document.addons.filter(addon=>addon.followPolicy==='follow').map(addon=>addon.sourceId),
+  ...document.parts.filter(part=>part.sourceFollow?.upgrade?.mode==='follow'&&part.sourceFollow.upgrade.structured===true).map(part=>part.sourceId)];
+ for(const id of new Set(following.filter(Boolean))){
+  const source=snapshot?.sourceRows?snapshot.sourceRows.get(id):(await resource('sources',id))?.document;
+  if(source)sources.set(id,source);
  }
- parts.push(...dependencyParts({parts:[],actualParts:[],addons:effectiveNasAddons(document.addons,sources).filter(row=>row.available).map(row=>row.addon)}));
+ parts.push(...dependencyParts({parts:[],actualParts:[],addons:effectiveNasAddons(document.addons,sources,document.parts).filter(row=>row.available).map(row=>row.addon)}));
  for(const [type,field] of [['sources','sourceId'],['costs','goodsId']]){
   const known=result[type];
   for(const id of new Set(parts.map(x=>x[field]).filter(Boolean)))if(!Object.hasOwn(known,id)){
@@ -126,11 +129,13 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   foreign=isForeign(saved);
   record=!foreign&&saved&&saved.id===id&&saved.document?.id===id&&saved.document?.shopId===shopId&&saved.format===1?saved:null;
  }
- async function useKey(id){
+ function draftText(id){
   const name=prefix()+JSON.stringify(id);
+  return draftStorage?draftStorage.getFresh(name):storage.getItem(name);
+ }
+ async function useKey(id){
   try{
-   const text=draftStorage?await draftStorage.getFresh(name):storage.getItem(name);
-   useText(id,text);
+   useText(id,await draftText(id));
   }catch(error){throw error instanceof NasApiError?error:new NasApiError('DRAFT_STORAGE_UNAVAILABLE');}
  }
  const prefix=()=>'diy-nas-draft:'+owner+':';
@@ -165,7 +170,8 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
  // 两种存储返回相同的草稿摘要，链接名称采用草稿内的实际文案。
  function draftSummary(value){
   if(value?.format!==1||value.id!==value.document?.id||value.document?.shopId!==shopId)return null;
-  return {id:value.id,name:value.document.name,product:value.document.product,version:value.version,pending:!!value.pending,...(isForeign(value)?{foreign:true}:{})};
+  return {id:value.id,name:value.document.name,product:value.document.product,version:value.version,
+   actualGoodsIds:collectActualGoodsIds(value.document),pending:!!value.pending,...(isForeign(value)?{foreign:true}:{})};
  }
  function listEntries(entries,memo){
   const result=[];
@@ -262,11 +268,14 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   await persist({format:1,id:document.id,version:null,base:null,dependencies:{sources:{},costs:{}},document:clone(document),pending:null},true);
   return read();
  }
- function edit(document){
+ function edit(document,profitReview=undefined){
   if(viewer)throw new NasApiError('WRITES_DISABLED',405);
   assertOwned();
   if(!record||record.pending||working||document?.id!==configurationId||document?.shopId!==shopId)throw new NasApiError('INVALID_DRAFT');
   const next={...record,document:clone(document)};
+  // 继续编辑其他字段时保留定价依据；手工改价或改分期和尾数时采用新的手工值。
+  if(profitReview)next.profitReview=clone(profitReview);
+  else if(profitReview===null||['price','installment','overviewPrice99'].some(key=>!same(document[key],record.document[key])))delete next.profitReview;
   if(next.version&&same(next.base,next.document)){persist(null);record=next;}
   else persist(next);
   return read();
@@ -279,11 +288,12 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   remote=detail;
   return {base:clone(record.base),remote:clone(remote),draft:clone(record.document)};
  }
- function abandonForRemote(){
+ function abandonForRemote({immediate=false}={}){
   if(working||record?.pending||!remote)throw new NasApiError('INVALID_DRAFT');
   const next={format:1,id:record.id,version:remote.version,dependencies:remote.dependencies,base:remote.document,document:remote.document,pending:null};
-  persist(null);record=next;
-  return read();
+  const saved=persist(null,immediate);
+  const accept=()=>{record=next;return read();};
+  return saved?.then?saved.then(accept):accept();
  }
  async function finish(receipt){
   if(receipt?.configuration_id!==record?.id||receipt?.shop_id!==shopId||
@@ -294,6 +304,7 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   // 已确认回执后先落本机检查点；详情回读中断也不能把已提交误判为未保存。
   const submitted=record.pending.body.document||record.document;
   const next={...record,version:receipt.version,dependencies:record.pending.body.dependencies||record.dependencies,base:submitted,document:submitted,pending:null};
+  delete next.profitReview;
   await persist(null,true);record=next;
   return receipt;
  }
@@ -322,9 +333,16 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
    async function prepareDocument(dependencies){
     // 只补新请求的正文。已经提交或待查回执的原请求保持原字节。
     body.document=clone(original);
-    body.dependencies=await nasDependencies(client,body.document,dependencies,new Map(),alignDraftCosts);
+    const align=alignDraftCosts?(doc,versions,readCost)=>alignDraftCosts(doc,versions,readCost,record.profitReview):null;
+    body.dependencies=await nasDependencies(client,body.document,dependencies,new Map(),align);
    }
-   if(original)await prepareDocument(record.dependencies);
+   async function freshDependencies(){
+    const detail=await client.detail(record.id,{archived:remote?.archived===true});
+    if(detail?.document?.id!==record.id||detail.document.shopId!==shopId)throw new NasApiError('INVALID_API_RESPONSE');
+    if(detail.version!==record.version)throw new NasApiError('VERSION_CONFLICT',409,{current_version:detail.version});
+    return detail.dependencies;
+   }
+   if(original)await prepareDocument(record.profitReview&&action==='replace'?await freshDependencies():record.dependencies);
    for(let refreshed=0;;refreshed++){
     await persist({...record,pending:{action,body:clone(body)}},true);
     try{
@@ -337,11 +355,8 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
      let freshBase={sources:{},costs:{}};
      if(action==='replace'){
       if(typeof record.version!=='string'||!/^[1-9]\d{0,18}$/.test(record.version))throw error;
-      const detail=await client.detail(record.id,{archived:remote?.archived===true});
-      if(detail?.document?.id!==record.id||detail.document.shopId!==shopId)throw new NasApiError('INVALID_API_RESPONSE');
       // 不推进配置基线；同一套配置被别人保存时必须转回人工处理。
-      if(detail.version!==record.version)throw new NasApiError('VERSION_CONFLICT',409,{current_version:detail.version});
-      freshBase=detail.dependencies;
+      freshBase=await freshDependencies();
      }else if(record.version!==null)throw error;
      await prepareDocument(freshBase);
      await persist({...record,dependencies:clone(body.dependencies)},true);
@@ -442,5 +457,5 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   // 只替换当前窗口的依赖映射，保留配置原文和其他窗口的持久草稿。
   record={...record,dependencies};return true;
  }
- return {verify,open,openVerified,assertEditable,snapshotDrafts,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,hasEdits,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies,acceptBatchDraft};
+ return {verify,open,openVerified,assertEditable,draftText,snapshotDrafts,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,hasEdits,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies,acceptBatchDraft};
 }

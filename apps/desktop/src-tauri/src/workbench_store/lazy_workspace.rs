@@ -1,6 +1,7 @@
 // 按需加载存储：配置实体是权威数据；列表投影可清理，单套编辑只写目标实体与根版本。
 //! Configuration entities remain authoritative; summaries are rebuildable caches.
 use super::*;
+use std::collections::BTreeSet;
 
 const SUMMARY_FIELDS: &[&str] = &[
     "id", "shopId", "shop", "productId", "product", "productUrl", "spu",
@@ -22,6 +23,20 @@ fn summary(row: &Value) -> Value {
         Value::Object(projected)
     }).collect();
     result.insert("parts".into(), json!(parts));
+    // 空的实际配件数组是有效正文，只有旧文档缺实际件时才使用原配件。
+    let parts = row.get("actualParts").unwrap_or(&row["parts"]);
+    let goods_ids: BTreeSet<String> = parts.as_array()
+        .into_iter().flatten().filter(|part| part["specialComponent"] != true)
+        .filter_map(|part| {
+            let goods = &part["goodsId"];
+            let id = match goods.as_str() {
+                Some(text) => text.trim().to_owned(),
+                None => goods.as_u64().filter(|number| *number <= (1u64 << 53) - 1)?.to_string(),
+            };
+            (!id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+                && id.bytes().any(|b| b != b'0')).then_some(id)
+        }).collect();
+    result.insert("actualGoodsIds".into(), json!(goods_ids));
     if let Some(line) = row.get("wpsImport").and_then(|v| v.get("lineStart")) {
         result.insert("wpsImport".into(), json!({"lineStart":line}));
     }
@@ -63,9 +78,28 @@ fn header(c: &Connection) -> Result<Value> {
     Ok(Value::Object(result))
 }
 // 仅版本不匹配时逐套重建投影，避免为展示列表在 Rust 内存展开整库。
-fn ensure_projection(tx: &Transaction, revision: i64) -> Result<()> {
-    let cached: Option<i64> = tx.query_row("SELECT revision FROM workbench_config_projection_meta WHERE id=1", [], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
-    if cached == Some(revision) { return Ok(()); }
+// 负标记只在缓存表使用。旧版按非负业务版本比对，遇到新标记会重建原格式。
+pub(super) fn projection_marker(meta: &Value) -> Option<i64> {
+    meta["revision"].as_i64().filter(|revision| *revision >= 0).map(|revision| !revision)
+}
+fn projection_matches(tx: &Transaction, meta: &Value) -> Result<bool> {
+    let Some(marker) = projection_marker(meta) else { return Ok(false); };
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM workbench_config_projection_meta WHERE id=1 AND revision=?1)", [marker], |r|r.get(0))
+        .map_err(|e|e.to_string())
+}
+fn set_projection_marker(tx: &Transaction, marker: Option<i64>) -> Result<()> {
+    match marker {
+        Some(marker) => tx.execute("INSERT OR REPLACE INTO workbench_config_projection_meta VALUES(1,?1)", [marker]),
+        None => tx.execute("DELETE FROM workbench_config_projection_meta WHERE id=1", []),
+    }.map(|_| ()).map_err(|e|e.to_string())
+}
+// 元数据变更不必重读配置。仅当缓存匹配旧版本和格式时接续标记。
+pub(super) fn advance_projection_marker(tx: &Transaction, before: &Value, after: &Value) -> Result<()> {
+    let marker = if projection_matches(tx, before)? { projection_marker(after) } else { None };
+    set_projection_marker(tx, marker)
+}
+fn ensure_projection(tx: &Transaction, meta: &Value) -> Result<()> {
+    if projection_matches(tx, meta)? { return Ok(()); }
     tx.execute("DELETE FROM workbench_config_projection", []).map_err(|e|e.to_string())?;
     // json_each returns one serialized object at a time. Never create an owned
     // serde tree for the whole workspace merely to show a list.
@@ -78,15 +112,14 @@ fn ensure_projection(tx: &Transaction, revision: i64) -> Result<()> {
         let id = row["id"].as_str().filter(|id|!id.is_empty()).ok_or("配置 ID 无效")?;
         insert.execute(params![id,position,raw,summary(&row).to_string()]).map_err(|e|e.to_string())?;
     }
-    tx.execute("INSERT OR REPLACE INTO workbench_config_projection_meta VALUES(1,?1)", [revision]).map_err(|e|e.to_string())?;
-    Ok(())
+    set_projection_marker(tx, projection_marker(meta))
 }
 // 在同一事务返回根元数据和按原顺序排列的摘要，保证前端加载基线一致。
 pub(super) fn index(store: &WorkbenchStore) -> Result<ApiResponse> {
     let mut c = db(&store.path)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
     let meta = metadata(&tx)?;
-    ensure_projection(&tx,revision(&meta))?;
+    ensure_projection(&tx,&meta)?;
     let summaries = {
         let mut q = tx.prepare("SELECT summary FROM workbench_config_projection ORDER BY position").map_err(|e|e.to_string())?;
         q.query_map([], |r|r.get::<_,String>(0)).map_err(|e|e.to_string())?
@@ -137,7 +170,7 @@ pub(super) fn save_patch(store: &WorkbenchStore, input: &Value) -> Result<ApiRes
         return Ok(response(200,receipt));
     }
     if base_revision>revision(&before){return Ok(failure(409,"保存基线版本无效"));}
-    let cached: Option<i64> = tx.query_row("SELECT revision FROM workbench_config_projection_meta WHERE id=1", [], |r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    let cached = projection_matches(&tx,&before)?;
     let rebased=base_revision!=revision(&before);
     let mut seen=HashSet::new();let mut saved=Vec::new();let mut changes=Vec::new();let mut patches=Vec::new();
     for change in rows {
@@ -169,14 +202,12 @@ pub(super) fn save_patch(store: &WorkbenchStore, input: &Value) -> Result<ApiRes
         // 只更新变化的配置行；根元数据不再携带 configs，写放大与配置总数无关。
         for (_,id,raw,summary) in &patches {
             tx.execute("UPDATE workbench_configs SET document=?1 WHERE id=?2",params![raw,id]).map_err(|e|e.to_string())?;
-            if cached == Some(revision(&before)) {
+            if cached {
                 tx.execute("UPDATE workbench_config_projection SET document=?1,summary=?2 WHERE id=?3",params![raw,summary,id]).map_err(|e|e.to_string())?;
             }
         }
         tx.execute("UPDATE workbench_metadata SET document=json_set(document,'$.revision',?1,'$.updatedAt',?2) WHERE id=1",params![revision(&after),after["updatedAt"].as_str()]).map_err(|e|e.to_string())?;
-        if cached == Some(revision(&before)) {
-            tx.execute("UPDATE workbench_config_projection_meta SET revision=?1 WHERE id=1",[revision(&after)]).map_err(|e|e.to_string())?;
-        }
+        set_projection_marker(&tx, if cached { projection_marker(&after) } else { None })?;
         tx.execute("INSERT INTO workbench_history(at,revision,document) VALUES(?1,?2,?3)",params![after["updatedAt"].as_str(),revision(&after),delta.to_string()]).map_err(|e|e.to_string())?;
         for change in delta["configs"].as_array().unwrap() {
             let record=&change["after"];
@@ -213,6 +244,60 @@ mod tests {
         assert_eq!(decode(load(&s,&json!({"ids":["a"],"revision":7})).unwrap())["configs"][0],initial["configs"][0]);
         assert_eq!(load(&s,&json!({"ids":["a"],"revision":6})).unwrap().status,409);
         assert_eq!(state(&db(&s.path).unwrap()).unwrap(),initial);
+    }
+    #[test]
+    fn goods_index_rebuilds_in_both_directions_for_full_and_empty_databases() {
+        for empty in [false,true] {
+            let s=fixture();
+            let c=db(&s.path).unwrap();
+            if empty {
+                let mut original=state(&c).unwrap();
+                original["configs"]=json!([]);
+                entities::replace_fixture(&c,&original);
+            }
+            let marker=||c.query_row("SELECT revision FROM workbench_config_projection_meta WHERE id=1",[],|row|row.get::<_,i64>(0)).unwrap();
+            // 执行旧版的正版本比较和两列位置式写入，模拟读回并重建旧格式。
+            let old_read=|| {
+                c.execute("UPDATE workbench_config_projection SET summary=json_remove(summary,'$.actualGoodsIds')",[]).unwrap();
+                c.execute("INSERT OR REPLACE INTO workbench_config_projection_meta VALUES(1,?1)",[7]).unwrap();
+                assert_eq!(marker(),7);
+                let old_rows:i64=c.query_row("SELECT count(*) FROM workbench_config_projection WHERE json_type(summary,'$.actualGoodsIds') IS NOT NULL",[],|r|r.get(0)).unwrap();
+                assert_eq!(old_rows,0);
+            };
+            old_read();
+            let first=decode(index(&s).unwrap());
+            assert_eq!(first["revision"],7);
+            assert_eq!(marker(),!7);
+            assert_eq!(first["summaries"].as_array().unwrap().len(),if empty {0} else {2});
+            assert!(first["summaries"].as_array().unwrap().iter().all(|row|row["actualGoodsIds"]==json!([])&&row.get("actualParts").is_none()));
+            old_read();
+            assert_eq!(decode(index(&s).unwrap()),first);
+            assert_eq!(marker(),!7);
+            c.execute("UPDATE workbench_metadata SET document=json_set(document,'$.revision',-1)",[]).unwrap();
+            assert_eq!(decode(index(&s).unwrap())["revision"],-1);
+            assert_eq!(c.query_row::<i64,_,_>("SELECT count(*) FROM workbench_config_projection_meta",[],|r|r.get(0)).unwrap(),0);
+        }
+    }
+    #[test]
+    fn goods_projection_updates_with_edits_and_cost_settings() {
+        let s=fixture();
+        decode(index(&s).unwrap());
+        let c=db(&s.path).unwrap();
+        let base=state(&c).unwrap()["configs"][0].clone();
+        let parts=json!([{"goodsId":"00012"},{"goodsId":"12345678901234567890"},{"goodsId":"00012"},
+            {"goodsId":"000"},{"goodsId":"5544","specialComponent":true},{"goodsId":""}]);
+        decode(save_patch(&s,&patch(&s,base,"actualParts",parts,"goods",7)).unwrap());
+        let marker=||c.query_row("SELECT revision FROM workbench_config_projection_meta WHERE id=1",[],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(marker(),!8);
+        let row=decode(index(&s).unwrap())["summaries"][0].clone();
+        assert_eq!(row["actualGoodsIds"],json!(["00012","12345678901234567890"]));
+        assert!(row.get("actualParts").is_none());
+        let mut settings=cost_sync::settings(&s).unwrap();
+        settings["sheet"]="货号测试".into();
+        cost_sync::save_settings(&s,&settings).unwrap();
+        assert_eq!(marker(),!9);
+        assert_eq!(decode(index(&s).unwrap())["summaries"][0],row);
+        assert_eq!(summary(&json!({"parts":[{"goodsId":"00012"}]}))["actualGoodsIds"],json!(["00012"]));
     }
     #[test]
     fn patch_preserves_other_rows_unknowns_history_and_replays(){

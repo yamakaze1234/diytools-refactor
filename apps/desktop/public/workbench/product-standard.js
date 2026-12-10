@@ -65,6 +65,14 @@ export function planStandardProduct(input,state,product,options={}){
  const configs=state.configs.filter(c=>!c.deletedAt&&c.shopId===product.shopId&&c.productId===product.id);
  if(configs.some(c=>c.spu&&c.spu!==data.SPU编码))throw Error('SPU 与当前链接不一致，请选择对应链接或新建空白链接');
  const catalog=sourcesFor(state,product.shopId),costs=state.costSource||[];
+ // 槽位回退读取本店实际 BOM。同一批商品的货号只汇总一次。
+ const slotReads=new Map();
+ for(const c of state.configs.filter(c=>!c.deletedAt&&c.shopId===product.shopId))for(const part of actualParts(c)){
+  if(!part.goodsId)continue;
+  if(!slotReads.has(part.goodsId))slotReads.set(part.goodsId,new Set());
+  slotReads.get(part.goodsId).add(part.slot);
+ }
+ const goods=new Set();
  for(const [skuId,sku] of Object.entries(data.SKU)){
   const matches=state.configs.filter(c=>!c.deletedAt&&c.shopId===product.shopId&&c.skuId===skuId);
   if(matches.length>1||matches.some(c=>c.productId!==product.id)){errors.push(`SKU ${skuId} 在本店重复或属于其他链接`);continue;}
@@ -79,10 +87,11 @@ export function planStandardProduct(input,state,product,options={}){
   const parts=[],used=new Set();
   const grouped=new Map();for(const detail of sku.SKU明细||[]){const prev=grouped.get(detail.goods_id);grouped.set(detail.goods_id,{...detail,n:detail.n+(prev?.n||0)});}
   for(const detail of grouped.values()){
+   goods.add(detail.goods_id);
    const choices=catalog.filter(p=>p.goodsId===detail.goods_id&&!p.deletedAt&&!isSpecialComponent(p));
    const old=existing?actualParts(existing).filter(p=>p.goodsId===detail.goods_id):[];
    const preferred=choices.find(p=>old.length===1&&p.sourceId===old[0].sourceId)||choices[0];
-   const knownSlots=new Set(state.configs.filter(c=>!c.deletedAt&&c.shopId===product.shopId).flatMap(c=>actualParts(c)).filter(p=>p.goodsId===detail.goods_id&&slots.includes(p.slot)).map(p=>p.slot));
+   const knownSlots=new Set([...(slotReads.get(detail.goods_id)??[])].filter(slot=>slots.includes(slot)));
    const inferred=old.length===1?old[0].slot:knownSlots.size===1?[...knownSlots][0]:new Set(choices.map(p=>p.slot)).size===1?choices[0]?.slot:null;
    const slot=options.slots?.[detail.goods_id]||inferred;
    if(!slots.includes(slot))needs.set(detail.goods_id,{...detail,name:preferred?.name||detail.简称||detail.商品名称});
@@ -104,7 +113,9 @@ export function planStandardProduct(input,state,product,options={}){
  const capacityError=configCapacityMessage(state.configs,product.shopId,added);if(capacityError)errors.push(capacityError);
  const unchanged=configs.filter(c=>!rows.some(r=>r.existingId===c.id)).length;
  if(unchanged)warnings.push(`本链接另有 ${unchanged} 套配置未出现在结果中，将保留`);
- return {data,rows,errors,warnings,needs:[...needs.values()],bindings,added,updated:rows.length-added,options:clone(options),productId:product.id,shopId:product.shopId,baseline:JSON.stringify({configs,stateSettings:settings,catalog,costs})};
+ const observedSlots=Object.fromEntries([...goods].sort().map(id=>[id,[...(slotReads.get(id)??[])].sort()]));
+ return {data,rows,errors,warnings,needs:[...needs.values()],bindings,added,updated:rows.length-added,options:clone(options),productId:product.id,shopId:product.shopId,observedSlots,
+  baseline:JSON.stringify({configs,stateSettings:settings,catalog:catalog.filter(row=>goods.has(row.goodsId)),costs:costs.filter(row=>goods.has(row.goodsId)),observedSlots})};
 }
 /** 应用已确认计划到工作区和指定链接。 */
 export function applyStandardProduct(plan,state,product){

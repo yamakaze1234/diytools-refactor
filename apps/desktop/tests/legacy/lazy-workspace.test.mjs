@@ -9,6 +9,7 @@ import {saveFullState} from '../../public/workbench/full-save.js';
 import {mergeEditorState} from '../../public/workbench/editor-performance.js';
 import {mountTemplateArea} from '../../public/workbench/template-area.js';
 import {productGroups} from '../../public/workbench/core.js';
+import {matchSidebarSearch} from '../../public/workbench/sidebar-search.js';
 
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{promise,resolve,reject};};
 const config=id=>({id,shopId:'intel',productId:'link',name:id,parts:[],actualParts:[],modules:[],unknown:{preserved:true}});
@@ -124,7 +125,7 @@ test('collapsed link groups create no hidden config DOM; searching renders only 
  // 测试使用真实兼容桥接收列表标记，React 节点稳定性另由浏览器专项覆盖。
  const context=vm.createContext({configurationSummaryHtml,reactWorkbench:createReactWorkbenchAdapter(null,{}),document:{querySelector:()=>null},$:node,$$:()=>[],closeLinkCardMenu(){},productGroups,ordinaryConfigs:x=>x,available:()=>rows,linkCategories:()=>[],categoryMatches:()=>true,listedConfigs:()=>rows,selected:new Set(),localArchivedConfigs:()=>[],listPinnedProduct:null,current:()=>null,collapsedProducts:new Set(['link']),searchCollapse:{q:'',products:new Set(),zones:new Set()},active:null,esc:String,linkCardHeading:g=>`<header>${g.name}</header>`,mountTemplateArea(){},templateSectionOpen:false,bindLinkCardMenus(){},fullAction:f=>f,bindConfigDrag(){},bindLinkDrag(){},collapsedZones:new Set(),paintZones(){},syncScrollHighlight(){}});
  Object.assign(context,{savedHostTemplates:()=>[],openHostTemplate(){},renderHostTemplateView(){},openCreateHostTemplate(){},importHostTemplate(){},
-  canCreateTemplateLink:()=>true,renameHostTemplate(){},hostTemplateView:null});
+  canCreateTemplateLink:()=>true,renameHostTemplate(){},hostTemplateView:null,sidebarSearch:groups=>matchSidebarSearch(groups,node('#search').value)});
  vm.runInContext('var nasMain=false;\n'+implementation,context);context.renderList();assert.doesNotMatch(node('#config-list').innerHTML,/class="config-item/);assert.match(node('#config-list').innerHTML,/<header>链接<\/header>/);
  node('#search').value='配置2999';context.renderList();assert.equal((node('#config-list').innerHTML.match(/class="config-item/g)||[]).length,1);assert.match(node('#config-list').innerHTML,/data-id="c2999"/);
  assert(context.collapsedProducts.has('link'));

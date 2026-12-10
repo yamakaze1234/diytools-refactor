@@ -63,7 +63,7 @@ pub fn save_settings(store: &WorkbenchStore, v: &Value) -> Result<Value> {
     let mut after=before.clone();after["revision"]=(revision(&metadata)+1).into();after["updatedAt"]=now().into();
     after["costSync"]=json!({"mode":v["mode"],"path":v["path"],"sheet":v["sheet"],"goodsColumn":v["goodsColumn"],"taxColumn":v["taxColumn"]});
     tx.execute("UPDATE workbench_metadata SET document=json_set(document,'$.costSync',json(?1),'$.revision',?2,'$.updatedAt',?3) WHERE id=1",params![after["costSync"].to_string(),revision(&after),after["updatedAt"].as_str()]).map_err(|e|e.to_string())?;
-    tx.execute("UPDATE workbench_config_projection_meta SET revision=?1 WHERE revision=?2",params![revision(&after),revision(&metadata)]).map_err(|e|e.to_string())?;
+    lazy_workspace::advance_projection_marker(&tx,&metadata,&after)?;
     tx.execute("INSERT INTO workbench_history(at,revision,document) VALUES(?1,?2,?3)",params![after["updatedAt"].as_str(),revision(&after),delta(&before,&after).to_string()]).map_err(|e|e.to_string())?;
     let activity=json!({"id":unique(),"at":after["updatedAt"],"operator":"本机操作员","origin":"local","message":"设置本机成本来源","summary":"工作台内容已修改"});
     tx.execute("INSERT INTO workbench_activity(document) VALUES(?1)",[activity.to_string()]).map_err(|e|e.to_string())?;

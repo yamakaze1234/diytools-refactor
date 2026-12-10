@@ -178,6 +178,68 @@ test('三店 038 迁移与待同步、复核发布事务',async t=>{
   assert.deepEqual(await sale(shop,d),[]);
  });
 
+ await t.test('链接摘要联动候选与归档，隔离成本和其他链接加购，批量按原回执幂等',async()=>{
+  const scoped=row=>({settingsVersion:null,sourceDigest:row.linkSourceDigest});
+  for(const shop of shops){
+   const ns=shop+'_live',first=document(shop,'scoped-a','21'),second=document(shop,'scoped-b','22',{
+    parts:[{...part,goodsId:'880022'}],actualParts:[{...part,goodsId:'880022'}],
+   });
+   for(const doc of [first,second]){
+    await create(shop,doc);
+    await write(shop,hold(randomUUID(),[await replace(shop,doc.id,{price:7799})],[{product_id:doc.productId}]));
+   }
+   const a=await locate(shop,first.productId),b=await locate(shop,second.productId);
+   assert.match(a.linkSourceDigest,/^link-v1:[a-f0-9]{64}$/);
+   await api.db.query(`UPDATE ${ns}.costs SET version=version+1,erp=erp+1 WHERE goodsid='100001'`);
+   await api.db.query(`INSERT INTO ${ns}.intel_settings_overrides(shop_id,settings,version) VALUES($1,$2,1)
+    ON CONFLICT(shop_id) DO UPDATE SET settings=${ns}.intel_settings_overrides.settings||excluded.settings,version=${ns}.intel_settings_overrides.version+1`,
+    [shop,JSON.stringify({addonPacks:[{id:'b-only',productId:second.productId,mode:'text',name:'另一链接加购',priceCents:100}]})]);
+   assert.equal((await locate(shop,first.productId)).linkSourceDigest,a.linkSourceDigest);
+   assert.notEqual((await locate(shop,second.productId)).linkSourceDigest,b.linkSourceDigest);
+   await api.db.query(`INSERT INTO ${ns}.sources(source_id,owner_shop,shared,goodsid,name,attrs)
+    VALUES('scoped-candidate',$1,false,'880011','同货号候选','{}')`,[shop]);
+   const aWithCandidate=await locate(shop,first.productId),bWithPack=await locate(shop,second.productId);
+   assert.notEqual(aWithCandidate.linkSourceDigest,a.linkSourceDigest);
+   const from=row=>({product_id:row.productId,members:members(row.members),...scoped(row)});
+   const request={operation_id:randomUUID(),...scoped(a),products:[from(a),from(bWithPack)]};
+   const receipt=await publish(shop,request);
+   assert.deepEqual(receipt.results.map(row=>row.status),['version_conflict','published']);
+   assert.equal(receipt.results[0].code,'DEPENDENCY_CONFLICT');
+   assert.deepEqual(await publish(shop,request),receipt);
+   await call(shop,'workspace/link-zone',{body:{operation_id:randomUUID(),product_id:first.productId,
+    action:'freeze',members:members(aWithCandidate.members),...scoped(aWithCandidate)}});
+   const draft=await locate(shop,first.productId);
+   await api.db.query(`UPDATE ${ns}.sources SET version=version+1,attrs=attrs||'{"deletedAt":"2026-12-10"}'
+    WHERE source_id='scoped-candidate'`);
+   const thaw=row=>({operation_id:randomUUID(),product_id:row.productId,action:'thaw',members:members(row.members),...scoped(row)});
+   assert.equal(await call(shop,'workspace/link-zone',{body:thaw(draft),status:409}),'DEPENDENCY_CONFLICT');
+   const reviewed=await locate(shop,first.productId);
+   assert.notEqual(reviewed.linkSourceDigest,draft.linkSourceDigest);
+   await call(shop,'workspace/link-zone',{body:thaw(reviewed)});
+   assert.equal((await locate(shop,first.productId)).inDraft,false);
+  }
+ });
+
+ await t.test('共用输出源提交后，三家店的相关链接复核一并失效',async()=>{
+  const goods='99002100',link='shared-scoped-review',old=new Map();
+  for(const shop of shops){
+   const row={...part,goodsId:goods};
+   const doc=document(shop,link,'31',{parts:[row],actualParts:[row]});
+   await create(shop,doc);
+   await write(shop,hold(randomUUID(),[await replace(shop,doc.id,{price:7799})],[{product_id:link}]));
+   old.set(shop,await locate(shop,link));
+  }
+  await call('intel','catalog/shared-sources',{status:201,body:{operation_id:randomUUID(),document:{id:goods,
+   edits:{shared:{values:{name:'三店同货号候选',tax:123},restore:[]}}}}});
+  for(const shop of shops){
+   const previous=old.get(shop),current=await locate(shop,link);
+   assert.notEqual(current.linkSourceDigest,previous.linkSourceDigest);
+   const result=await publish(shop,{operation_id:randomUUID(),settingsVersion:null,sourceDigest:previous.linkSourceDigest,
+    products:[{product_id:link,members:members(previous.members)}]});
+   assert.equal(result.results[0].code,'DEPENDENCY_CONFLICT');
+  }
+ });
+
  await t.test('输入白名单、草稿冻结兼容、空链接跳过和未装迁移回退',async()=>{
   const shop='intel',draft=document(shop,'draft-only','81',{productDraft:true}),
    empty=document(shop,'empty-spu','82',{spu:'',skuId:''}),legacy=document(shop,'legacy-draft','83');

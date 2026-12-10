@@ -1,5 +1,5 @@
 /** 保存后的单次批量还原：只恢复该批次改动的字段，保留后续其他字段编辑。 */
-import {sameValue} from './workspace-ui-merge.js';
+import {mergeEditingState,sameValue} from './workspace-ui-merge.js';
 const clone=value=>structuredClone(value);
 export function captureBatchRevert(plan,configs,{onlyChanged=false}={}){
  const byId=new Map(configs.map(c=>[c.id,c]));
@@ -29,8 +29,12 @@ export function batchRevertPlan(records,configs){
   const after=clone(current);
   for(const key of record.fields??new Set([...Object.keys(record.before),...Object.keys(record.saved)])){
    if(sameValue(record.before[key],record.saved[key]))continue;
-   if(!sameValue(current[key],record.saved[key])&&!sameValue(current[key],record.before[key]))throw Error(`“${current.name}”的 ${key} 后来已修改，不能覆盖还原`);
-   if(Object.hasOwn(record.before,key))after[key]=clone(record.before[key]);else delete after[key];
+   // 对有稳定身份的配件行复用三方合并；未被本次换件触及的行和字段保持当前值。
+   const wrap=value=>({configs:[{id:record.id,[key]:value}]});
+   const merged=mergeEditingState(wrap(record.saved[key]),wrap(record.before[key]),wrap(current[key]));
+   if(merged.conflict)throw Error(`“${current.name}”的 ${key} 后来已修改，不能覆盖还原`);
+   const value=merged.state.configs[0][key];
+   if(value===undefined)delete after[key];else after[key]=value;
   }
   if(!sameValue(current,after))changes.push({id:current.id,productId:current.productId,name:current.name,product:current.product,before:clone(current),after});
  }

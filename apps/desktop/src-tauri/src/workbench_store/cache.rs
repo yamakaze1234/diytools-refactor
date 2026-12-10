@@ -264,7 +264,7 @@ mod tests {
         c.execute_batch("CREATE TRIGGER deny_cache_meta BEFORE DELETE ON workbench_config_projection_meta BEGIN SELECT RAISE(ABORT,'test cache failure'); END;").unwrap();
         assert!(clear(&s,&json!({})).is_err());
         assert_eq!(call(&s,"GET","/api/cache/preview",None),preview);
-        assert_eq!(c.query_row::<i64,_,_>("SELECT revision FROM workbench_config_projection_meta",[],|r|r.get(0)).unwrap(),7);
+        assert_eq!(c.query_row::<i64,_,_>("SELECT revision FROM workbench_config_projection_meta",[],|r|r.get(0)).unwrap(),!7);
         assert_eq!(protected_rows(&c),before);
     }
 

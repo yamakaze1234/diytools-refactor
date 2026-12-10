@@ -262,6 +262,38 @@ test('正式三店 HTTP：固定身份、同名配置与回执、目录、报价
    assert.equal(snapshot.configs.length,index.summaries.length);
    assert(snapshot.configs.every(row=>row.shopId===shop&&Array.isArray(row.actualParts)));
    assert(snapshot.sourceResources.every(row=>row.owner_shop===shop||row.owner_shop==='shared'||row.shared===true));
+   const saved=await call(route,{shop});
+   const part=saved.document.parts[0];
+   const {sourceId,...bare}=part;
+   const goodsId={intel:'00012',gigabyte:'140602',jonsbo:'12345678901234567890'}[shop];
+   const actualParts=[{...bare,goodsId},{...bare,goodsId:'000'}, {...bare,goodsId:'',name:'空货号'}]
+    .map((row,i)=>({...row,lineId:'search-'+i}));
+   const replacement=await call(route,{shop,method:'PUT',body:{
+    operation_id:randomUUID(),expected_version:saved.version,dependencies:saved.dependencies,document:{...saved.document,actualParts},
+   }});
+   // 在合成库中模拟导入后保留的特殊行和重复货号，不推进配置业务版本。
+   const schema=`${shop}_live`;
+   const indexPage=()=>call('/operations/workspace-index',{shop,query:{index_format:'page-v1'}});
+   const changed=await indexPage();
+   await db.query(`UPDATE ${schema}.parts SET goodsid=$1,attrs=attrs||'{"specialComponent":true}'::jsonb
+    WHERE configuration_id='fixture-overlap' AND part_kind='actual' AND position=2`,['991100']);
+   await db.query(`UPDATE ${schema}.parts SET goodsid=$1 WHERE configuration_id='fixture-overlap' AND part_kind='actual' AND position=3`,[goodsId]);
+   const refreshed=await indexPage();
+   assert.equal(refreshed.revision,changed.revision);
+   const summary=refreshed.summaries.find(row=>row.id==='fixture-overlap');
+   assert.deepEqual(summary.actualGoodsIds,[goodsId]);
+   assert.equal(Object.hasOwn(summary,'actualParts'),false);
+   assert(refreshed.summaries.every(row=>row.shopId===shop));
+   const indexBytes=Buffer.byteLength(JSON.stringify({ok:true,data:refreshed}));
+   assert(indexBytes<4*1024*1024);
+   console.log(`三店合成索引 ${shop}：${refreshed.summaries.length} 套，${indexBytes} 字节`);
+   await call(route,{shop,method:'PUT',body:{operation_id:randomUUID(),expected_version:replacement.version,dependencies:saved.dependencies,
+    document:{...saved.document,actualParts:[]}}});
+   const legacyIndex=await call('/operations/workspace-index',{shop});
+   assert(legacyIndex.summaries.every(row=>!Object.hasOwn(row,'actualGoodsIds')));
+   const empty=(await indexPage()).summaries.find(row=>row.id==='fixture-overlap');
+   assert(empty.parts.some(row=>row.goodsId));
+   assert.deepEqual(empty.actualGoodsIds,[]);
   }
 
   for(const [index,owner] of shops.entries()){

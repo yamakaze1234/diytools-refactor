@@ -212,6 +212,7 @@ export function mountSourceSync(root,api){
    const fields=all('[data-source-field]:checked').map(el=>el.dataset.sourceField);
    if(fields.length){
     preview=sourceFollowPlan(api.getConfigs(),api.getRows(),fields,api.shopId(),{includeIgnored:true});
+    if(api.capturePreview)preview.nasPreview=api.capturePreview(preview.changes.map(row=>row.before));
     const drafts=api.getDraftStates?.();
     items=preview.changes.flatMap(config=>config.details.map(detail=>({config,detail,draft:drafts?.get(config.id)})));
    }
@@ -225,6 +226,7 @@ export function mountSourceSync(root,api){
   try{
    if(api.isEdited())throw Error('输出源有新修改，请先保存并重新预览。');
    const approved=sourceFollowPlan(preview.changes.map(c=>c.before),preview.sources,preview.fields,preview.shopId,{keys,action});
+   approved.nasPreview=preview.nasPreview;
    if(!approved.changes.length)return;
    const options=readExportOptions(root),auto=!api.webLite&&action==='update'&&$('[data-review-export]').checked&&options.layouts.length;
    lock(true);await api.apply(approved,{holdSales:action==='update'&&!!$('#review-hold-sales')?.checked});saved=true;

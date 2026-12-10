@@ -17,10 +17,15 @@ function fixture(count=1){
  const client=shop=>({
   bindIdentity(){},async me(){f.calls.me++;return member();},
   async workspaceIndex(){f.calls.head++;return {revision:f.rev,summaries:f.ids.map(id=>({id,shopId:shop,parts:[],nasVersion:f.versions.get(id)??f.version}))};},
-  async workspaceCatalog(){f.calls.catalog++;return {shopSettings:{[shop]:{}},sourceCatalog:[{sourceId:'s',addonText:f.source}],costSource:[]};},
+  async workspaceCatalog(){f.calls.catalog++;return {shopSettings:{[shop]:{}},
+   sourceCatalog:f.archived?[]:[{sourceId:'s',addonText:f.source}],costSource:[],
+   ...(f.modern?{costVersions:f.costVersions??{},sourceVersions:{s:f.sourceVersion??'1'},sourceArchives:f.archived?{s:true}:{}}:{})};},
   async detail(id){
+   const captured={document:f.saved.get(id)??doc(id,shop),version:f.versions.get(id)??f.version??'1',
+    dependencies:{costs:f.costVersions??{},sources:{s:f.sourceVersion??'1'}},effective_addons:[{addon:{text:f.source}}],
+    ...(f.modern?{source_archives:{s:!!f.archived}}:{})};
    f.calls.details.push(id);await f.beforeDetail?.(id);
-   return {document:f.saved.get(id)??doc(id,shop),version:f.versions.get(id)??f.version??'1',dependencies:{costs:{},sources:{s:'1'}},effective_addons:[{addon:{text:f.source}}]};
+   return captured;
   },
   async resource(){return {version:'1',document:{sourceId:'s',addonText:f.source}};},
   async save(action,id,body){
@@ -37,6 +42,64 @@ function fixture(count=1){
 }
 const nextTurn=()=>new Promise(resolve=>setTimeout(resolve,0));
 function gate(){let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};}
+
+test('成功回执的版本下限按五维隔离，乱序回执、旧原文和清缓存均不能降版',async()=>{
+ const {cache,idb,doc}=fixture(),other=createNasDetailCache(idb),scope=['e','w','u','intel'];
+ const row=version=>({version,document:doc('c0','intel'),dependencies:{costs:{},sources:{}}});
+ await cache.putMany(scope,[['c0',row('1')]],cache.epoch(),()=>true);
+ await Promise.all([cache.confirmVersions(scope,[['c0','3']]),other.confirmVersions(scope,[['c0','2']])]);
+ await other.putMany(scope,[['c0',row('2')]],other.epoch(),()=>true);
+ assert.equal(await other.get(scope,'c0'),undefined);
+ assert.equal((await other.currentDetailVersion(scope,'c0')).confirmed,'3');
+ await cache.clear(scope);
+ assert.equal((await other.currentDetailVersion(scope,'c0')).version,'3');
+ const isolated=[['other','w','u','intel'],['e','other','u','intel'],['e','w','other','intel'],['e','w','u','jonsbo']];
+ for(const key of isolated)assert.equal((await other.currentDetailVersion(key,'c0')).version,undefined);
+ assert.equal((await other.currentDetailVersion(scope,'c1')).version,undefined);
+});
+
+test('跨窗旧详情不能覆写已观察到的目录和配置版本，重开按新来源归档与成本版本回源',async()=>{
+ const {f,build,load,cache,idb,doc}=fixture(2),scope=['e','w','u','intel'];
+ f.modern=true;
+ f.saved.set('c0',{...doc('c0','intel'),actualParts:[{goodsId:'10001'}]});
+ const a=build(),b=build('intel',{detailCache:createNasDetailCache(idb)});
+ await a.request('/api/workspace/index');
+ const began=gate(),late=gate();
+ f.beforeDetail=async()=>{began.resolve();await late.promise;};
+ const old=a.loadSavedPriceDetails(['c0'],{revision:f.rev,onRow:()=>{}});
+ await began.promise;
+ f.beforeDetail=null;f.sourceVersion='2';f.archived=true;f.costVersions={'10001':'1'};
+ await b.request('/api/workspace/index');
+ await b.loadSavedPriceDetails(['c0'],{revision:f.rev,onRow:()=>{}});
+ late.resolve();await old;
+ const current=await cache.get(scope,'c0');
+ assert.deepEqual(current.dependencies,{sources:{s:'2'},costs:{'10001':'1'}});
+ assert.deepEqual(current.source_archives,{s:true});
+ const key='diy-nas-draft:'+JSON.stringify(['e:main','w','u'])+':"c0"';
+ const base=doc('c0','intel'),draft={format:1,id:'c0',version:'1',base,document:{...base,name:'本机草稿'},
+  pending:null,dependencies:{sources:{s:'1'},costs:{}}};
+ await f.drafts.setNow(key,JSON.stringify(draft));
+ f.sourceVersion='3';f.archived=false;f.costVersions={'10001':'2'};
+ const restarted=build();
+ await restarted.request('/api/workspace/index');
+ assert.equal(await cache.get(scope,'c0'),undefined);
+ await load(restarted,{onRow(raw){restarted.attach(raw);}});
+ assert.deepEqual(JSON.parse(await f.drafts.getFresh(key)),draft);
+ assert.equal(restarted.drafts()[0].name,'本机草稿');
+ assert.equal((await cache.get(scope,'c0')).dependencies.costs['10001'],'2');
+});
+
+test('缺少读取票据时保留已接受序号，拒绝更早的目录对账',async()=>{
+ const {cache}=fixture(0),scope=['e','w','u','intel'];
+ const first=await cache.beginCatalogRead(scope),latest=await cache.beginCatalogRead(scope);
+ const valid=()=>true;
+ assert.ok(await cache.reconcile(scope,'catalog',valid,valid,latest,'current'));
+ for(const signature of ['catalog','changed']){
+  const token=await cache.reconcile(scope,signature,valid,valid,undefined,'current');
+  assert.ok(token);
+  assert.equal(await cache.reconcile(scope,'stale',valid,valid,first,'old'),null);
+ }
+});
 
 test('六路完成即补，优先级变化可插队；逐套恢复仅对有草稿的键读取并保留原版本',async t=>{
  const {f,build,load,doc,idb}=fixture(15),main=build();

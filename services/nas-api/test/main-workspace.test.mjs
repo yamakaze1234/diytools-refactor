@@ -265,25 +265,25 @@ test('删除编号回执接续重开后未打开的价格草稿及独立价格�
 // 用真实 API 客户端协议验证工作区所有保存入口共用依赖重试，并保留其它配置草稿。
 function dependencyFixture(){
  const values=new Map(),storage={get length(){return values.size;},key:i=>[...values.keys()][i],getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)};
- let dependency='1',version='1',document={...raw,parts:[{lineId:'p',slot:'CPU',sourceId:'s',goodsId:'1'}]},writes=[];
- const dependencies=()=>({sources:{s:dependency},costs:{'1':dependency,'2':dependency}});
+ let dependency='1',costDependency='1',version='1',document={...raw,parts:[{lineId:'p',slot:'CPU',sourceId:'s',goodsId:'1'}]},writes=[];
+ const dependencies=()=>({sources:{s:dependency},costs:{'1':costDependency,'2':costDependency}});
  const nativeRequest=async(path,options={})=>{
   const route=new URL(path,'https://fixture.invalid').pathname,reply=(status,data)=>new Response(JSON.stringify(data),{status});
   const ok=data=>reply(200,{ok:true,data});
   if(route==='/settings')return reply(200,{configured:true,main_editor:true,endpoint_id:'dependency-fixture'});
   if(route.endsWith('/me'))return reply(200,{ok:true,uid:'owner',workspace_id:'w',data_source:'intel_live',shops:[{shop_id:'intel',role:'operations'}],configuration_writes:true});
   if(route.endsWith('/workspace-index'))return ok({revision:version,summaries:[{...document,nasVersion:version,parts:[]}]});
-  if(route.endsWith('/workspace-catalog'))return ok({shopSettings:{intel:{}},costVersions:{'1':dependency},sourceCatalog:[{sourceId:'s',addonText:'升级',addonGoodsId:'2'}],costSource:[{goodsId:'1',tax:Number(dependency)}]});
+  if(route.endsWith('/workspace-catalog'))return ok({shopSettings:{intel:{}},costVersions:dependencies().costs,sourceCatalog:[{sourceId:'s',addonText:'升级',addonGoodsId:'2'}],costSource:[{goodsId:'1',tax:Number(costDependency)}]});
   if(route.endsWith('/configurations/c')&&options.method==='GET')return ok({version,document,dependencies:dependencies()});
   if(route.includes('/sources/'))return ok({version:dependency,document:{sourceId:'s',addonText:'升级',addonGoodsId:'2'}});
-  if(route.includes('/costs/'))return ok({version:dependency,document:{}});
+  if(route.includes('/costs/'))return ok({version:costDependency,document:{}});
   if(route.endsWith('/workspace/configurations')&&options.method==='POST'){
    const body=JSON.parse(options.body);writes.push(body);
    const [change]=body.changes;
    if(change.expected_version!==version)return reply(409,{ok:false,error:'VERSION_CONFLICT'});
    const parts=[...change.document.parts,...change.document.actualParts];
    if(parts.some(part=>change.dependencies.sources[part.sourceId]!==dependency||
-      change.dependencies.costs[part.goodsId]!==dependency))return reply(409,{ok:false,error:'DEPENDENCY_CONFLICT'});
+      change.dependencies.costs[part.goodsId]!==costDependency))return reply(409,{ok:false,error:'DEPENDENCY_CONFLICT'});
    document=change.document;version=String(Number(version)+1);
    return ok({shop_id:'intel',kind:'configurations',operation_id:body.operation_id,
     changes:[{configuration_id:'c',version,archived:false}]});
@@ -291,7 +291,7 @@ function dependencyFixture(){
   if(route.endsWith('/configurations/c')&&options.method==='PUT'){
    const body=JSON.parse(options.body);writes.push(body);
    if(body.expected_version!==version)return reply(409,{ok:false,error:'VERSION_CONFLICT',details:{current_version:version}});
-   if(body.dependencies.sources.s!==dependency||body.dependencies.costs['1']!==dependency)return reply(409,{ok:false,error:'DEPENDENCY_CONFLICT'});
+   if(body.dependencies.sources.s!==dependency||body.dependencies.costs['1']!==costDependency)return reply(409,{ok:false,error:'DEPENDENCY_CONFLICT'});
    document=body.document;version=String(Number(version)+1);
    return ok({configuration_id:'c',shop_id:'intel',version,operation_id:body.operation_id,archived:false});
   }
@@ -300,7 +300,8 @@ function dependencyFixture(){
  const plans=new Map();
  return {main:()=>createNasMainWorkspace({nativeRequest,storage,planStorage:{get:async key=>structuredClone(plans.get(key)??null),
   put:async(key,value)=>plans.set(key,structuredClone(value))}}),values,writes,
-  advance:()=>{dependency=String(Number(dependency)+1);},
+  advance:()=>{dependency=String(Number(dependency)+1);costDependency=String(Number(costDependency)+1);},
+  advanceCost:()=>{costDependency=String(Number(costDependency)+1);},
   changeName:name=>{document={...document,name};version=String(Number(version)+1);},document:()=>document};
 }
 
@@ -322,6 +323,28 @@ test('批量配置计划补齐来源跟随加购成本，既有队列仍只准�
  view.addons=[{sourceId:'s',text:'旧方案',items:[],followPolicy:'follow',followAll:true}];
  const [change]=await main.configurationChanges([{id:'c',action:'replace',document:view}]);
  assert.equal(change.dependencies.costs['2'],'1');assert.equal(change.expected_version,'1');assert.equal(t.writes.length,0);
+});
+
+test('与成本无关的批量文案接续成本版本，配件来源和预计配置版本仍按原值核对',async()=>{
+ const t=dependencyFixture(),main=t.main(),view=await attach(main),queue=main.queue();
+ const rows=[{id:'c',action:'replace',document:{...view,name:'新配置文案'}}];
+ t.advanceCost();
+ const oldPlan=buildNasOperationPlan('configurations',await main.configurationChanges(rows));
+ await queue.add(oldPlan);
+ await assert.rejects(queue.submit(),{code:'DEPENDENCY_CONFLICT'});
+ await queue.clear(oldPlan.id);
+ const changes=await main.configurationChanges(rows,{refreshCosts:true});
+ assert.equal(changes[0].expected_version,'1');
+ assert.equal(changes[0].dependencies.costs['1'],'2');
+ assert.equal(changes[0].dependencies.sources.s,'1');
+ await queue.add(buildNasOperationPlan('configurations',changes));
+ await queue.submit();
+ assert.equal(t.document().name,'新配置文案');
+ assert.deepEqual(t.document().parts,view.parts);
+ t.advance();
+ const [next]=await main.configurationChanges(rows,{refreshCosts:true});
+ assert.equal(next.dependencies.sources.s,'1');
+ assert.equal(next.dependencies.costs['1'],'3');
 });
 
 test('重新打开后批量回存旧草稿，保存原编辑并使用最新来源和成本版本',async()=>{

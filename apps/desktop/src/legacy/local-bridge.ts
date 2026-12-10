@@ -8,7 +8,14 @@ export type WorkbenchInvoke = <T = unknown>(command: string, args?: Record<strin
 export interface WorkbenchResponse { status: number; body: string }
 export interface WorkbenchAsset { mime: string; base64: string }
 export interface WorkbenchFolderPayload { name: string; files: Array<{ name: string; base64: string }> }
-export interface PriceWindowUpdate { shop: string; shared: boolean; kind: string; ids: string[] }
+export interface PriceWindowUpdate {
+    shop: string;
+    shared: boolean;
+    kind: string;
+    ids: string[];
+    scope?: [string, string, string];
+    versions?: { configuration_id: string; version: string }[];
+}
 export interface WorkbenchBridgeOptions {
   /** Explicit dependency injection for tests. Never supplies an implicit success fixture. */
   invoke?: WorkbenchInvoke;

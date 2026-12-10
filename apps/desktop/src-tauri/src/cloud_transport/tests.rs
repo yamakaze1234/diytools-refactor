@@ -148,7 +148,8 @@ fn formal_nas_never_sends_account_headers_to_an_unrecognized_endpoint() {
         Reply::json(json!({"ok":true,"checks":{"process":true}}))
     });
     let guard=transport.nas_request(reqwest::Url::parse(&format!("{}/api/v1/me",legacy.url)).unwrap(),reqwest::Method::GET,None,None);
-    assert_eq!(guard.unwrap_err(),(409,"NAS_DEPLOYMENT_MISMATCH"));assert_eq!(hits.load(Ordering::SeqCst),1);
+    assert_eq!(guard.unwrap_err().into_response(),(409,json!({"ok":false,"error":"NAS_DEPLOYMENT_MISMATCH"})));
+    assert_eq!(hits.load(Ordering::SeqCst),1);
     let good=Server::new(|wire|{
         let mut reply=if wire.path=="/healthz"{Reply::json(json!({"ok":true,"deployment_id":"intel-production-v1"}))}else{
             assert!(wire.headers.to_ascii_lowercase().contains("x-workbench-deployment: intel-production-v1"));
@@ -158,6 +159,90 @@ fn formal_nas_never_sends_account_headers_to_an_unrecognized_endpoint() {
         reply.extra_headers="x-workbench-deployment: intel-production-v1\r\n".into();reply
     });
     assert_eq!(transport.nas_request(reqwest::Url::parse(&format!("{}/api/v1/me",good.url)).unwrap(),reqwest::Method::GET,None,None).unwrap().0,200);
+}
+
+#[test]
+fn legacy_nas_login_reads_complete_eight_mib_workspace_catalog() {
+    const CATALOG: &str = "/api/v1/operations/workspace-catalog?shop_id=jonsbo";
+    const ROWS: usize = 8192;
+    let name = "x".repeat(1024) + "配件";
+    let server_name = name.clone();
+    // 模拟尚未升级的 NAS，仅实现既有登录协议和整份目录读取。
+    let legacy = Server::new(move |wire| {
+        let headers = wire.headers.to_ascii_lowercase();
+        let reply = match wire.path.as_str() {
+            "/healthz" => json!({"ok":true,"deployment_id":"legacy-nas-fixture","auth_mode":"local"}),
+            "/api/v1/auth/login" => token("legacy-fixture-access"),
+            "/api/v1/auth/session" => member(),
+            CATALOG => {
+                assert!(headers.contains("authorization: bearer legacy-fixture-access"));
+                assert!(headers.contains("x-workbench-deployment: legacy-nas-fixture"));
+                let costs: Vec<_> = (0..ROWS).map(|i| json!({"goodsId":i.to_string(),"name":server_name})).collect();
+                json!({"ok":true,"data":{"shopSettings":{"jonsbo":{}},"costSource":costs,"sourceCatalog":[],"caseGallery":[]},"request_id":"old-nas"})
+            }
+            _ => panic!("旧 NAS 收到未知路由 {}", wire.path),
+        };
+        let mut reply = Reply::json(reply);
+        reply.extra_headers = "x-workbench-deployment: legacy-nas-fixture\r\n".into();
+        reply
+    });
+    let base = reqwest::Url::parse(&legacy.url).unwrap();
+    let mut transport = CloudTransport::unconfigured().unwrap();
+    transport.nas_client = Some(Client::builder().no_proxy().build().unwrap());
+    let transport = transport.with_nas_deployment("legacy-nas-fixture".into()).unwrap()
+        .with_local_nas_auth(&base).unwrap();
+    let login = transport.login("fixture", "fixture-only").unwrap();
+    assert_eq!(login["member"]["uid"], "member-1");
+    let (method, endpoint) = crate::cloud_native::nas_route(&base, "GET", CATALOG).unwrap();
+    let (status, body) = transport.nas_request(endpoint, method, None, transport.nas_actor()).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["request_id"], "old-nas");
+    let costs = body["data"]["costSource"].as_array().unwrap();
+    assert_eq!(costs.len(), ROWS);
+    for (i, row) in costs.iter().enumerate() {
+        assert_eq!(row["goodsId"], i.to_string());
+        assert_eq!(row["name"], name);
+    }
+}
+
+#[test]
+fn nas_chunked_response_stops_at_sixty_four_mib_without_waiting_for_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = reqwest::Url::parse(&format!(
+        "http://{}/api/v1/operations/workspace-catalog?shop_id=jonsbo",
+        listener.local_addr().unwrap(),
+    )).unwrap();
+    let (release, hold_open) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(read_request(&mut stream).is_some());
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n").unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..64 {
+            write!(stream, "{:x}\r\n", chunk.len()).unwrap();
+            stream.write_all(&chunk).unwrap();
+            stream.write_all(b"\r\n").unwrap();
+        }
+        // 超限一字节后故意不发送结束块，客户端须在服务端结束正文前返回。
+        stream.write_all(b"1\r\n \r\n").unwrap();
+        hold_open.recv_timeout(Duration::from_secs(8)).is_ok()
+    });
+    let account = Server::new(|wire| if wire.path == "/auth/v1/signin" {
+        Reply::json(token("fixture-access"))
+    } else {
+        Reply::json(member())
+    });
+    let mut transport = account.transport();
+    transport.client = Client::builder().no_proxy().build().unwrap();
+    transport.login("fixture", "fixture-only").unwrap();
+    let result = transport.nas_request(endpoint, reqwest::Method::GET, None, None);
+    let _ = release.send(());
+    assert!(server.join().unwrap(), "客户端应在分块响应仍未结束时返回");
+    assert_eq!(result.unwrap_err().into_response(), (503, json!({
+        "ok":false,"error":"RESPONSE_TOO_LARGE","details":{"limitBytes":67108864}
+    })));
 }
 
 #[test]
