@@ -47,6 +47,8 @@ class FixtureSession(Session):
     def handle(self,request):
         if request.get('action')=='fixture_control':
             options=request.get('payload',{})
+            # 用同一个离线网关覆盖旧版与新版组件能力协商。
+            if 'orderRepair' in options:gateway.supports_order_repair=options['orderRepair']
             # 浏览器发出取消后再放行当前写入，使停止边界可以重复验证。
             if options.get('holdWrite'):
                 gateway.at_step.clear()
@@ -56,6 +58,11 @@ class FixtureSession(Session):
                 gateway.pause=None
             if 'failReads' in options:gateway.fail_reads=options['failReads']
             if 'failWrite' in options:gateway.fail=options['failWrite']
+            # 离线模拟单条平台 SKU 下架或恢复，不改变同批其他套餐。
+            if 'availability' in options:
+                for row in gateway.platform:
+                    if row['sku'] in options['availability']:
+                        row['onSale']=options['availability'][row['sku']]
             # 调整已匹配的合成套餐，用于界面重复预览及二次确认验收。
             if 'adjustMatchedBom' in options:
                 row=next(row for row in gateway.platform if row['sku']==options['adjustMatchedBom'])

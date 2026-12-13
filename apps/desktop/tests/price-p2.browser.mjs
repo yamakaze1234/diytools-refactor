@@ -386,5 +386,45 @@ try{
  await previewButton.click();await blockedRows.first().waitFor({state:'detached'});
  await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').disabled);
  assert.equal(previewRequests.length,previews+1);
- assert.deepEqual(errors,[]);assert.equal(stderr,'');console.log(JSON.stringify({ok:true,settingsTabs:true,extrasMergedSaved:true,noAutomaticSkuReads:true,backgroundEditing:true,closeConfirmation:true,costLock:true,readRetry:true,unknownWriteReviewed:true,serialRequests:true,inlineCancel:true,autoCleared:true,legacyClearFallback:true,validationRowsAndLocate:true,queueRoot}));
+ // 已下架、需更新、本地缺货号三种配置同批预览。只看异常时确认仍执行全批中的正常项。
+ await page.locator('#erp-match-close').click();await open();
+ for(const id of ['c0','c1','c2'])await checks(id).check();
+ const originalC2=await replaceParts('c2',[{slot:'显卡',name:'待修正',goodsId:'',qty:1}]);
+ const baseline=(await control({availability:{8000:false},adjustMatchedBom:'8001'})).result;
+ await toolbar.click();await previewButton.click();
+ const skip=page.getByRole('button',{name:'跳过异常，匹配 1 套'});
+ await skip.waitFor();
+ await page.locator('[data-erp-filter="conflict"]').click();
+ await page.waitForFunction(()=>document.querySelectorAll('#erp-match-results .erp-badge.conflict').length===2);
+ assert.match(await page.locator('#erp-match-results').innerText(),/未上架[\s\S]*缺少有效 GoodID/);
+ const mixed=(await native({action:'match_status'})).result.job;
+ assert.deepEqual(mixed.conflictIds,['c0','c2']);
+ const scanned=previewRequests.length,reads=(await control({})).result.reads.length;
+ const decline=page.waitForEvent('dialog'),attempt=skip.click(),prompt=await decline;
+ assert.match(prompt.message(),/跳过 2 套.*\n.*更新原套餐 BOM 1 套/);
+ await prompt.dismiss();await attempt;
+ assert.equal((await control({})).result.writes.length,baseline.writes.length);
+ page.once('dialog',dialog=>dialog.accept());await skip.click();
+ await page.getByText(/已核验 1 套，已跳过 2 套异常配置/).waitFor();
+ const receipt=(await native({action:'match_status'})).result.job,after=(await control({})).result;
+ assert.equal(receipt.id,mixed.id);assert.equal(receipt.phase,'partial');
+ assert.deepEqual(receipt.unfinishedIds,['c0','c2']);assert.equal(previewRequests.length,scanned);
+ assert.deepEqual(after.writes.slice(baseline.writes.length).map(([op])=>op),['save_bom']);
+ assert.equal(after.reads.slice(reads).some(([op])=>op==='refresh_product'),false);
+ await replaceParts('c2',originalC2);
+ await control({orderRepair:true});
+ await page.locator('#erp-match-retry').click();
+ await page.locator('#erp-match-orders').waitFor();
+ assert.deepEqual(previewRequests.at(-1).map(item=>item.configId),['c0','c2']);
+ // 新组件只对预览已一致的 SKU 发修复，未上架行不参与。
+ const orderStart=(await control({})).result.writes.length;
+ page.once('dialog',dialog=>dialog.accept());await page.locator('#erp-match-orders').click();
+ await page.getByText(/ERP 已受理 1 个 SKU/).waitFor();
+ assert.deepEqual((await control({})).result.writes.slice(orderStart).map(([op,p])=>[op,p.sku]),[['repair_orders','8002']]);
+ await control({orderRepair:false});
+ await control({availability:{8000:true}});await page.locator('#erp-match-retry').click();
+ await page.waitForFunction(()=>document.querySelector('#erp-match-execute:not([hidden])'));
+ assert.deepEqual(previewRequests.at(-1).map(item=>item.configId),['c0']);
+ assert.equal((await control({})).result.writes.length,baseline.writes.length+2);
+ assert.deepEqual(errors,[]);assert.equal(stderr,'');console.log(JSON.stringify({ok:true,settingsTabs:true,extrasMergedSaved:true,noAutomaticSkuReads:true,backgroundEditing:true,closeConfirmation:true,costLock:true,readRetry:true,unknownWriteReviewed:true,serialRequests:true,inlineCancel:true,autoCleared:true,legacyClearFallback:true,validationRowsAndLocate:true,skipConflicts:true,retryOnlyUnfinished:true,queueRoot}));
 }finally{await browser.close();worker.stdin.end();worker.kill();}

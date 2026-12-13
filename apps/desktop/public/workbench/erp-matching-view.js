@@ -1,8 +1,8 @@
 /** 快照与回执中的业务文本均按纯文本显示。 */
 export const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export const actions={create:'新建套餐',update:'更新原套餐',already:'已一致',conflict:'异常阻断',reuse:'复用套餐'};
-const states={pending:'待读取',previewed:'待确认执行',running:'处理中',verified:'已核验',needs_review:'待人工核验',not_run:'未执行',conflict:'已阻断',failed:'失败'};
-const steps={get_code:'获取套餐编码',create_package:'创建套餐',save_bom:'保存套餐明细',set_bom_type:'设置套餐类型',link_sku:'关联网店 SKU',repair_link:'刷新网店关联'};
+const states={pending:'待读取',previewed:'待确认执行',running:'处理中',verified:'已核验',needs_review:'待人工核验',not_run:'未执行',conflict:'已阻断',skipped:'已跳过',failed:'失败'};
+const steps={get_code:'获取套餐编码',create_package:'创建套餐',save_bom:'保存套餐明细',set_bom_type:'设置套餐类型',link_sku:'关联网店 SKU',repair_link:'刷新网店关联',repair_orders:'修复未关联订单'};
 
 export function renderValidationRow(row){
  const problems=row.problems.map(({slot,partName,message})=>`<li class="erp-reason">
@@ -25,8 +25,9 @@ export function renderMatchRow(row,partName,complete){
  }).join('');
  const parts=expected.map(([id,count])=>`<div class="erp-bom-line"><span>${esc(partName(id)||'配件')}</span><code>#${esc(id)}</code><strong>×${esc(count)}</strong></div>`).join('');
  const operation=row.pendingStep?' · '+(steps[row.pendingStep.operation]??'待核对原提交'):'';
- return `<tr><td><strong>${esc(row.name)}</strong><div class="erp-identities"><span>店铺 ${esc(row.shopId)}</span><span>SPU ${esc(row.spu)}</span><span>SKU ${esc(row.sku)}</span></div></td>
- <td class="erp-action-cell"><b class="erp-badge ${kind}">${actions[kind]??'读取中…'}</b><small>${esc(states[row.state]??'待核对')}</small></td>
+ return `<tr><td><strong>${esc(row.name)}</strong><div class="erp-identities"><span>店铺 ${esc(row.shopId)}</span><span>SPU ${esc(row.spu)}</span><span>SKU ${esc(row.sku)}</span></div>
+ ${kind==='conflict'?`<button type="button" data-erp-locate="${esc(row.configId)}">定位配置</button>`:''}</td>
+ <td class="erp-action-cell"><b class="erp-badge ${kind}">${actions[kind]??'读取中…'}</b><small>${esc(states[row.state]??'待核对')}</small>${row.orderRepair==='confirmed'?'<small>订单修复已受理</small>':''}</td>
  <td>${row.reason?'<div class="erp-reason">'+esc(row.reason)+'</div>':''}${operation?'<div class="erp-reason">'+esc(operation.slice(3))+'</div>':''}
  ${row.nameChanged?'<div>平台名称已变化：'+esc(row.platformName)+'</div>':''}${difference}
  ${expected.length?`<details class="erp-bom" data-bom-id="${esc(row.configId)}"><summary>目标 BOM · <b>${esc(row.expectedTotal??expected.length)} 种配件</b>${truncated?'':' · 共 '+esc(qty)+' 件'}</summary><div>${parts}</div></details>`:''}

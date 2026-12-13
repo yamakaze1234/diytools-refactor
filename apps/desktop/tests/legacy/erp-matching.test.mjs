@@ -3,7 +3,39 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {defaultErpExtrasForShop,normalizeErpDefaultExtras} from '../../public/workbench/erp-default-extras.js';
 import {erpMatchingRequest,matchingSnapshot,matchingSnapshots} from '../../public/workbench/erp-matching-model.js';
+import {matchingExecutionScope,safeBackgroundPreview} from '../../public/workbench/erp-matching-ui.js';
 const config={id:'c',shopId:'intel',name:'配置1',shortName:'简称',spu:'001',skuId:'002',actualParts:[{goodsId:'1',qty:2,name:'CPU'},{specialComponent:true,slot:'显卡',qty:1},{goodsId:'2',qty:1,name:'【写配置用/不会出货】占位'}]};
+
+test('仅修复订单时严格限定已一致的 SKU，拒绝异常和旧组件',()=>{
+ const ids=['a','b','c'],job={phase:'preview',total:3,previewDigest:'d',hasConflicts:true,conflictIds:['c'],
+  actionCounts:{already:1,create:1,conflict:1},alreadyIds:['a']};
+ assert.deepEqual(matchingExecutionScope(job,ids,true),['a']);
+ for(const alreadyIds of [undefined,['c'],['x'],['a','a']])assert.equal(matchingExecutionScope({...job,alreadyIds},ids,true),null);
+ assert.equal(safeBackgroundPreview(job),false);
+});
+
+test('只在新组件的混合预览中保留异常行，旧组件和全异常批次继续显示本地校验',()=>{
+ const bad={config:{...config,id:'bad',skuId:''},settings:{}},ok={config,settings:{}};
+ const mixed=matchingSnapshots([bad,ok],{allowIssues:true});
+ assert.deepEqual(mixed.map(row=>row.configId),['bad','c']);
+ assert.match(mixed[0].validationIssue,/缺少 SKU/);
+ assert.equal(Object.hasOwn(mixed[0],'actualParts'),false);
+ assert.deepEqual(mixed[1],matchingSnapshot(config,{}));
+ assert.throws(()=>matchingSnapshots([bad,ok]),{code:'MATCHING_VALIDATION'});
+ assert.throws(()=>matchingSnapshots([bad],{allowIssues:true}),{code:'MATCHING_VALIDATION'});
+});
+
+test('跨页混合预览使用全批异常编号，不能自动提交或接受缺失、重复、越界的异常名单',()=>{
+ const ids=Array.from({length:72},(_,i)=>String(i));
+ const job={phase:'preview',previewDigest:'frozen',total:72,hasConflicts:true,conflictIds:['1','71'],
+  actionCounts:{update:4,create:1,reuse:1,already:64,conflict:2},items:[{configId:'1',action:'conflict'}]};
+ assert.deepEqual(matchingExecutionScope(job,ids),ids.filter(id=>!job.conflictIds.includes(id)));
+ assert.equal(safeBackgroundPreview(job),false);
+ for(const patch of [{conflictIds:undefined},{conflictIds:['1']},{conflictIds:['1','1']},{conflictIds:['1','foreign']},
+  {hasConflicts:false},{phase:'previewing'},{total:71},{actionCounts:{conflict:2,already:70}}]){
+  assert.equal(matchingExecutionScope({...job,...patch},ids),null);
+ }
+});
 
 test('原生和浏览器 ERP 请求均按发起顺序串行，失败不会阻塞队列',async t=>{
  const previousWindow=globalThis.window,previousFetch=globalThis.fetch;

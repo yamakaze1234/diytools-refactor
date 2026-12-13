@@ -7,7 +7,7 @@ const isBlankPart=part=>!isSpecialComponent(part)&&!String(part?.name??'').trim(
 const valueText=value=>String(value??'').trim()?`「${String(value)}」`:'（当前为空）';
 const partLabel=({slot,partName})=>slot?`槽位「${slot}」${partName?` 配件「${partName}」`:''} · `:'';
 
-function checkSnapshot(config,settings,{version=null,costs=[]}={}){
+function checkSnapshot(config,settings,{version=null,costs=[]}={},indexes){
  const shopId=String(settings.erpShopId||{intel:'76',gigabyte:'32',jonsbo:'33'}[config.shopId]||'');
  const problems=[];
  if(!['76','32','33'].includes(shopId))problems.push({message:`ERP 店铺 ID${valueText(shopId)}无效（须为 76 / 32 / 33）。`});
@@ -16,7 +16,9 @@ function checkSnapshot(config,settings,{version=null,costs=[]}={}){
   else if(!/^\d{1,24}$/.test(value)||(typeof value==='number'&&!Number.isSafeInteger(value)))
    problems.push({message:`${label}${valueText(value)}无效（须为 1–24 位数字）。`});
  }
- const index=new Map(costs.map(row=>[String(row.goodsId),row]));
+ // 一批已保存配置通常共用同一份成本库，每次冻结只为同一数组建一次索引。
+ if(!indexes.has(costs))indexes.set(costs,new Map(costs.map(row=>[String(row.goodsId),row])));
+ const index=indexes.get(costs);
  let shipped=0;
  // 在冻结前移除空槽位。旧 ERP 组件接收的明细结构和出货规则保持兼容。
  const parts=actualParts(config).filter(part=>!isBlankPart(part)).map(part=>{
@@ -36,19 +38,23 @@ function checkSnapshot(config,settings,{version=null,costs=[]}={}){
   return {goodsId,qty,name,erpName,special};
  });
  if(!shipped)problems.push({message:'排除特殊件、非出货件和空行后没有实际出货配件。'});
- if(problems.length)return {issue:{configId:config.id,product:config.product,name:config.name,
+ if(problems.length)return {issue:{configId:config.id,shopId,product:config.product,name:config.name,
   shortName:config.shortName!==config.name?config.shortName:'',spu:String(config.spu??'').trim(),sku:String(config.skuId??'').trim(),problems}};
  return {snapshot:{configId:config.id,localShopId:config.shopId,shopId,spu:config.spu,sku:config.skuId,name:config.shortName||config.name,saved:true,savedVersion:version,
   actualParts:parts,extras:shopErpExtras(config.shopId,settings)}};
 }
 
-export function matchingSnapshots(entries){
- const items=[],issues=[];
+export function matchingSnapshots(entries,{allowIssues=false}={}){
+ const items=[],issues=[],indexes=new Map();
  for(const {config,settings,options} of entries){
-  const {snapshot,issue}=checkSnapshot(config,settings,options);
-  if(issue)issues.push(issue);else items.push(snapshot);
+  const {snapshot,issue}=checkSnapshot(config,settings,options,indexes);
+  if(!issue){items.push(snapshot);continue;}
+  issues.push(issue);
+  // 混合批次仅为异常行发送定位信息和原因，不构造可写的配件明细。
+  if(allowIssues)items.push({configId:issue.configId,shopId:issue.shopId,spu:issue.spu,sku:issue.sku,
+   name:issue.name||issue.configId,saved:true,validationIssue:Array.from(issue.problems.map(p=>partLabel(p)+p.message).join('；')).slice(0,200).join('')});
  }
- if(issues.length){
+ if(issues.length&&(!allowIssues||issues.length===entries.length)){
   const count=issues.reduce((total,issue)=>total+issue.problems.length,0),first=issues[0];
   const identity=[first.product,first.name||first.configId,first.shortName,first.spu&&`SPU ${first.spu}`,first.sku&&`SKU ${first.sku}`].filter(Boolean).join(' / ');
   const summary=`发现 ${issues.length} 套配置、共 ${count} 处校验问题，请修正并保存后重新预览。`;

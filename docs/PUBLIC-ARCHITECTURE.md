@@ -4,6 +4,8 @@
 
 ## 运行结构图
 
+ERP 匹配由独立签名组件执行。预览冻结每个 SKU 的匹配动作，桌面端按全批配置编号核对执行范围。订单修复按店铺和 SKU 发送，受理回执与套餐明细核验分开记录。未知写入结果不会自动重发。
+
 ```mermaid
 flowchart TB
   subgraph Desktop[Windows 工作台]

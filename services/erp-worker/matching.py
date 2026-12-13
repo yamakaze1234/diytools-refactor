@@ -16,7 +16,7 @@ SHOPS = {'76', '32', '33'}
 ACTIVE = {'previewing', 'running', 'recovering', 'stopping'}
 MARKER = '【写配置用/不会出货】'
 READS = {'platform_goods', 'refresh_product', 'find_packages', 'product_info', 'bom', 'search_goods'}
-WRITES = {'get_code', 'create_package', 'save_bom', 'set_bom_type', 'link_sku', 'repair_link'}
+WRITES = {'get_code', 'create_package', 'save_bom', 'set_bom_type', 'link_sku', 'repair_link', 'repair_orders'}
 
 
 class MatchError(Exception):
@@ -102,6 +102,29 @@ def unresolved(item):
     return item['state']!='verified' and bool(item.get('pendingStep') or item.get('steps') or item['state']=='needs_review')
 
 
+def conflict(reason):
+    # 异常行留在同一份快照和未完成清单中，不参与后续写入。
+    return {'action':'conflict', 'state':'conflict', 'reason':reason, 'diff':[]}
+
+
+def shared_package_updates(items, platforms):
+    # 只复用巡检已取得的平台行。即使 SKU 下架或配件核验失败，也可能仍绑定同一个套餐。
+    updates = {row['goodsId'] for row in items if row.get('action')=='update'}
+    if not updates:
+        return set()
+    selected = {(row['shopId'],row['sku']) for row in items}
+    owners = {gid:set() for gid in updates}
+    for future in platforms.values():
+        if future.exception():
+            continue
+        for remote in future.result() or []:
+            key = (str(remote['shopId']),str(remote.get('sku')))
+            gid = str(remote.get('goodsId')).lstrip('0')
+            if gid in updates and key in selected:
+                owners[gid].add(key)
+    return {gid for gid,keys in owners.items() if len(keys)>1}
+
+
 class MatchingService:
     def __init__(self, gateway, root, owner, clock=time.time):
         self.gateway, self.root, self.owner, self.clock = gateway, Path(root), owner, clock
@@ -148,10 +171,17 @@ class MatchingService:
             job = copy.deepcopy({key:value for key,value in self.job.items() if key!='items'}) if self.job else None
             if job:
                 items=self.job['items']
-                job['finished'] = sum(bool(row.get('action')) if job['phase'] in {'previewing','preview'} else row['state'] in {'verified','conflict','failed','not_run'} for row in items)
+                job['verifiedCount'] = sum(row['state']=='verified' for row in items)
+                job['finished'] = sum(bool(row.get('action')) for row in items) if job['phase'] in {'previewing','preview'} else job['verifiedCount']
                 job['total'] = len(items)
                 job['active'] = job['phase'] in ACTIVE
-                job['hasConflicts']=any(row.get('action')=='conflict' for row in items)
+                # 始终给出全批编号，界面即使停在第二页或只看异常也能核对冻结范围。
+                job['conflictIds']=[row['configId'] for row in items if row.get('action')=='conflict']
+                # 仅配套适配器支持订单修复，旧组件不能宣称已经修复。
+                if getattr(self.gateway,'supports_order_repair',False):
+                    job['alreadyIds']=[row['configId'] for row in items if row.get('action')=='already']
+                    job['orderRepairCount']=sum(row.get('orderRepair')=='confirmed' for row in items)
+                job['hasConflicts']=bool(job['conflictIds'])
                 job['unfinishedIds']=[row['configId'] for row in items if row['state']!='verified']
                 job['offset']=offset;job['limit']=limit
                 # 筛选在全批回执上执行，维持原排序后再分页。
@@ -298,6 +328,8 @@ class MatchingService:
                 unknown = any(unresolved(row) for row in self.job['items'])
                 final_phase = 'needs_review' if unknown else 'failed'
                 message = '写入结果未确认，已停止本批剩余写入，可只读核验。' if unknown else (error.message if isinstance(error, MatchError) else '本机匹配任务未完成，请重新预览。')
+                if any((row.get('pendingStep') or {}).get('operation')=='repair_orders' for row in self.job['items']):
+                    message='订单修复回执未确认，已停止剩余写入。请核对 ERP 订单，套餐核验不能代替订单确认。'
             # 发布终态、回执清理和解锁对轮询原子可见，收到终态便可立即清空或重新预览。
             with self.mutex:
                 try:
@@ -325,18 +357,34 @@ class MatchingService:
             snapshots = payload.get('items')
             require(isinstance(snapshots,list) and 1<=len(snapshots)<=500, '请选择 1–500 套已保存配置。')
             require(payload.get('mode','rematch') in {'normal','rematch'}, '匹配模式无效。')
-            items, identities = [], set()
+            items, config_ids = [], set()
             for snap in snapshots:
                 require(isinstance(snap,dict) and snap.get('saved') is True, '存在未保存的本地草稿，请先保存到服务端。', 'UNSAVED_DRAFT')
-                require(set(snap)<={'configId','localShopId','shopId','spu','sku','name','saved','savedVersion','actualParts','extras'},'匹配快照包含不支持的字段。')
+                require(set(snap)<={'configId','localShopId','shopId','spu','sku','name','saved','savedVersion','actualParts','extras','validationIssue'},'匹配快照包含不支持的字段。')
                 require(isinstance(snap.get('configId'),str) and 1<=len(snap['configId'])<=200 and isinstance(snap.get('name'),str) and len(snap['name'])<=2000,'配置名称或身份无效。')
+                require(snap['configId'] not in config_ids, '同一配置在本批中重复。', 'IDENTITY_CONFLICT')
+                config_ids.add(snap['configId'])
+                # 本地已确认不合规的配置仅携带定位信息，绝不把空 BOM 送进预览或执行。
+                if 'validationIssue' in snap:
+                    require(isinstance(snap['validationIssue'],str) and 0<len(snap['validationIssue'])<=200, '配置校验说明无效。')
+                    items.append({**{key:str(snap.get(key,''))[:200] for key in ('configId','name','shopId','spu','sku')},
+                                  'expected':{}, **conflict(snap['validationIssue'])})
+                    continue
                 shop, spu, sku = identifier(snap.get('shopId')), identifier(snap.get('spu'),zero=True), identifier(snap.get('sku'),zero=True)
                 require(shop in SHOPS, 'ERP 店铺只能选择已确认的 76 / 32 / 33。')
-                require((shop,sku) not in identities, '多套配置使用同一店铺 SKU，请先修正。', 'IDENTITY_CONFLICT')
-                identities.add((shop,sku))
-                expected = build_bom(snap.get('actualParts'),snap.get('extras',[]))
+                try:
+                    expected = build_bom(snap.get('actualParts'),snap.get('extras',[]))
+                except MatchError as error:
+                    items.append({'configId':snap['configId'],'name':snap['name'],'shopId':shop,'spu':spu,'sku':sku,
+                                  'expected':{}, **conflict(error.message)})
+                    continue
                 items.append({'configId':str(snap.get('configId','')), 'name':str(snap.get('name','')), 'shopId':shop,'spu':spu,'sku':sku,
                               'snapshot':copy.deepcopy(snap), 'packageName':shop+'-'+sku+'-AUTO', 'expected':expected,'state':'pending','pendingStep':None,'steps':[]})
+            # 同店重复 SKU 的所有行都阻断，不能因为另一行先被排除就选中剩下的一行。
+            identities = Counter((row['shopId'],row['sku']) for row in items)
+            for row in items:
+                if row['state']=='pending' and identities[row['shopId'],row['sku']]>1:
+                    row.update(conflict('多套配置使用同一店铺 SKU，请先修正。'))
             require(sum(len(row['expected']) for row in items)<=10000, '本批配件明细超过允许范围。')
             new_job = {'format':1,'id':uuid.uuid4().hex,'owner':self.owner,'mode':payload.get('mode','rematch'),'phase':'idle','createdAt':self.clock(),'expiresAt':self.clock()+1800,'items':items,'message':''}
             return self._launch('previewing', self._preview_batch, new_job)
@@ -369,14 +417,29 @@ class MatchingService:
         return {**decision, 'expected':expected, 'componentNames':names}
 
     def _preview_batch(self):
-        items = self.job['items']
+        items = [row for row in self.job['items'] if row['state']=='pending']
         groups = list(dict.fromkeys((item['shopId'], item['spu']) for item in items))
         # 刷新会触发 ERP 拉取平台商品，始终串行且在查询前完成。
+        failed_groups = {}
         for shop, spu in groups:
             if self.stop.is_set():
-                break
-            result = self._read('refresh_product', shopId=shop, spu=spu)
-            require(isinstance(result, dict) and result.get('complete') is True, '平台商品刷新失败（数据校验失败）。')
+                return 'stopped'
+            try:
+                result = self._read('refresh_product', shopId=shop, spu=spu)
+                require(isinstance(result, dict) and result.get('complete') is True, '平台商品刷新失败（数据校验失败）。')
+            except MatchError as error:
+                failed_groups[shop,spu] = error
+        if failed_groups:
+            # 同一 SPU 的配置共享刷新结果，其他 SPU 仍可完成只读巡检。
+            with self.mutex:
+                for item in items:
+                    error = failed_groups.get((item['shopId'],item['spu']))
+                    if error:
+                        item.update(conflict(error.message))
+            groups = [key for key in groups if key not in failed_groups]
+            if not groups:
+                raise next(iter(failed_groups.values()))
+            items = [row for row in items if row['state']=='pending']
         # 旧组件未声明并发安全时继续串行读取。
         workers = 6 if getattr(self.gateway, 'concurrent_reads', False) else 1
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='erp-preview') as pool:
@@ -400,15 +463,20 @@ class MatchingService:
                         continue
                     result['state'] = 'conflict' if result['action']=='conflict' else 'previewed'
                 except MatchError as error:
-                    result = {'action':'conflict', 'state':'conflict', 'reason':error.message, 'diff':[]}
+                    result = conflict(error.message)
                 with self.mutex:
                     item.update(result)
         # 预览中间态只用于实时进度；整批结束时一次性冻结快照并持久化。
         with self.mutex:
             if self.stop.is_set():
                 return 'stopped'
+            # 更新套餐明细会影响所有关联 SKU。已知共用的套餐不能被当成独立正常项写入。
+            shared = shared_package_updates(self.job['items'], platforms)
+            for row in items:
+                if row.get('action')=='update' and row['goodsId'] in shared:
+                    row.update(conflict('本批多个 SKU 关联同一套餐，更新明细会同时影响其他配置，请人工核对。'))
             self.job['expiresAt'] = self.clock() + 1800
-            self.job['previewDigest'] = digest({'items':items, 'mode':self.job['mode'], 'expiresAt':self.job['expiresAt']})
+            self.job['previewDigest'] = digest({'items':self.job['items'], 'mode':self.job['mode'], 'expiresAt':self.job['expiresAt']})
             return 'preview'
 
     def _write(self,item,operation,**payload):
@@ -442,12 +510,32 @@ class MatchingService:
         with self.mutex:
             require(self.job and self.job['phase']=='preview' and payload.get('jobId')==self.job['id'] and payload.get('previewDigest')==self.job.get('previewDigest') and self.clock()<self.job['expiresAt'], '预览已过期或摘要不一致，请重新预览。','PREVIEW_EXPIRED')
             require(self.job['owner']==self.owner,'ERP 账号已变化，请重新预览。')
-            require(not any(row['action']=='conflict' for row in self.job['items']), '预览存在冲突，请排除冲突配置后重新预览。')
-            require(not any(row['action']=='update' for row in self.job['items']) or payload.get('confirmRematch') is True, '重新匹配必须明确确认更新原套餐。')
+            # 执行范围只取本机已冻结的判定，外部不能用一份自选编号覆盖冲突或注入新配置。
+            items = self.job['items']
+            blocked = [row for row in items if row['action']=='conflict']
+            only=payload.get('repairOnly') is True
+            repair=only or payload.get('repairOrders') is True
+            require(not repair or getattr(self.gateway,'supports_order_repair',False),'请先更新 ERP 匹配组件。')
+            if only:
+                require(any(row['action']=='already' for row in items),'没有已一致的套餐可修复。')
+                blocked=[row for row in items if row['action']!='already']
+            elif blocked:
+                require(payload.get('skipConflicts') is True, '预览存在冲突，请确认跳过异常配置。')
+                require(any(row['action'] in {'create','reuse','update'} for row in items), '本批没有可执行的匹配。')
+            require(only or not any(row['action']=='update' for row in items) or payload.get('confirmRematch') is True, '重新匹配必须明确确认更新原套餐。')
             def execute():
-                for item in self.job['items']:
+                with self.mutex:
+                    for row in blocked:
+                        row['state']='skipped'
+                    # 批次中断后，未发送的订单修复也必须保留在未完成清单。
+                    for row in items:
+                        if row['state']!='skipped' and (only or (repair and row['action'] in {'create','reuse'})):
+                            row['orderRepair']='pending'
+                for item in items:
                     if self.stop.is_set():
                         return 'stopped'
+                    if item['state']=='skipped':
+                        continue
                     # 写前再读：预览后平台关联、套餐身份或原 BOM 漂移时不发送写入。
                     current=self._inspect(item)
                     require(all(current.get(key)==item.get(key) for key in ['action','goodsId','originalBom']), '预览后 ERP 状态已变化，已停止本批，请重新预览。','PREVIEW_STALE')
@@ -467,9 +555,12 @@ class MatchingService:
                         self._write(item,'link_sku',shopId=item['shopId'],spu=item['spu'],sku=item['sku'],goodsId=item['goodsId'])
                         if action=='create':self._write(item,'repair_link',shopId=item['shopId'],sku=item['sku'])
                     require(self._verified(item),'平台 SKU 关联或套餐 BOM 回读不一致，请只读核验。','VERIFY_FAILED')
+                    if item.get('orderRepair')=='pending':
+                        self._write(item,'repair_orders',shopId=item['shopId'],sku=item['sku'])
+                        item['orderRepair']='confirmed'
                     with self.mutex:
                         item['state']='verified';self._save()
-                return 'done'
+                return 'partial' if blocked else 'done'
             return self._launch('running',execute)
 
     def recover(self,payload):
@@ -480,7 +571,16 @@ class MatchingService:
                 for item in self.job['items']:
                     if self.stop.is_set():
                         return 'stopped'
+                    # 只读核验不能把被跳过的异常配置误报为匹配成功。
+                    if item.get('action')=='conflict' or item['state']=='skipped':
+                        continue
                     if self._verified(item):
+                        # 只读回查只能证明套餐正确。订单接口无明确回执时绝不自动重发。
+                        if item.get('orderRepair')=='pending':
+                            item['state']='not_run'
+                            item['reason']='套餐已核验，订单修复未确认。请先核对订单，再按需重新预览并单独修复。'
+                            self._save()
+                            continue
                         item['pendingStep']=None;item['state']='verified'
                     elif unresolved(item):
                         item['state']='needs_review'

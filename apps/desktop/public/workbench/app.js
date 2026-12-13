@@ -5410,7 +5410,7 @@ function bind(){
    return shopId===activeShopId?ordinaryAvailable().filter(c=>wanted.has(c.id)&&!c.productDraft&&!c.emptyLinkDraft).map(c=>c.id):[];
   },
   onLabel:(label,disabled)=>{const button=$('#pp-erp-match');button.textContent=label;button.disabled=disabled||priceProfitView.detailsPending();},
-  snapshots:async (selectedIds,{verifyFresh=false,shopId=activeShopId}={})=>{
+  snapshots:async (selectedIds,{verifyFresh=false,shopId=activeShopId,allowIssues=false}={})=>{
    await priceProfitView.flush();const ids=selectedIds??priceProfitView.selectedIds();
    if(!ids.length)throw Error('请先勾选要匹配的已保存配置。');
    await loadNasScope(ids);
@@ -5432,7 +5432,7 @@ function bind(){
      throw Error('服务端配置已变化，请刷新后重新预览。');
     return {config:saved,settings:settingsFor(nasMain&&fresh?fresh:state,saved.shopId),options:{version,costs}};
    });
-   return matchingSnapshots(entries);
+   return matchingSnapshots(entries,{allowIssues});
   }
  });
  if(!webLite){

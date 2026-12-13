@@ -36,7 +36,13 @@ pwsh -File tools/build-erp-worker.ps1
 
 预览默认允许更新已关联套餐的 BOM，历史调用可显式传 `mode: "normal"`。快照中有 `update` 时执行必须携带 `confirmRematch: true`。状态支持按动作传入 `filter`，`actionCounts` 统计全批，`filteredTotal` 统计筛选后的总数。
 
-写操作仅有 `get_code`、`create_package`、`save_bom`、`set_bom_type`、`link_sku`、`repair_link`，每步只发一次；适配器必须禁用 HTTP 自动重试和跨来源重定向。回执为 `{confirmed:true}`，获取编码附带 `code`，创建附带 `goodsId`。创建固定使用编码分类 315、套餐分类 406；单件数量 1 也必须创建套餐。复用只关联，更新只保存原套餐 BOM，均须回读关联与 BOM 验收。
+会话声明 `supportsSkipConflicts: true` 时，混合预览可带有 `validationIssue` 的本地异常行，这些行不生成目标 BOM。组件将同店重复 SKU、单个 SPU 刷新失败和巡检发现的冲突按行保留。已知本批多个 SKU 共用同一套餐时，更新该套餐的操作也列为冲突。任务状态中的 `conflictIds` 覆盖全批，不受翻页或筛选影响。
+
+有冲突时，只有用户明确确认的 `match_execute` 才携带 `skipConflicts: true`。组件核对原任务、摘要、账号、有效期及原套餐更新确认，只处理冻结快照中的非冲突行。完成后返回 `partial`，`verifiedCount` 为已核验数，`skipped` 行保留原原因并计入 `unfinishedIds`。只读核验不会把跳过的配置算作成功。后台预览不得自动跳过冲突。
+
+写操作仅有 `get_code`、`create_package`、`save_bom`、`set_bom_type`、`link_sku`、`repair_link`、`repair_orders`。每步只发一次，适配器必须禁用 HTTP 自动重试和跨来源重定向。回执为 `{confirmed:true}`，获取编码附带 `code`，创建附带 `goodsId`。创建固定使用编码分类 315、套餐分类 406，单件数量 1 也必须创建套餐。更新只保存原套餐 BOM，均须回读关联与 BOM 验收。
+
+适配器声明 `supports_order_repair` 时，预览返回 `alreadyIds`。`match_execute` 的 `repairOrders:true` 在新建或复用核验后请求修复未关联订单。`repairOnly:true` 仅处理已一致的 SKU，跳过其余配置。`orderRepairCount` 按 ERP 已受理的 SKU 统计。回执不明时停止写入，核验套餐不会确认订单。
 
 `match_preview/status/detail/execute/recover/stop/clear/search` 为固定 JSONL 动作；预览完成后有效 30 分钟。状态按 50 项分页，完整 BOM 可按配置读取，避免大批量超过协议大小。队列冻结已保存配置和默认附加，`pendingStep` 先 fsync 到宿主指定的 `data/runtime/erp-matching` 再写 ERP；结果未知时停止本批写入，用户可只读核验、清空任务或重新预览。取消执行会等当前套写入与回读结束。完成或取消后删除任务回执，`match_clear` 清空内存状态。Worker 启动时清理上次遗留的回执，进入空态。
 

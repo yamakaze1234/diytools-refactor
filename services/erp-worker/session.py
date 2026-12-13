@@ -223,8 +223,9 @@ class Session:
         self._matching_factory = matching_factory
 
     def status(self):
+        # 新客户端仅在组件明确支持时，才把本地校验失败行随同正常配置送入预览。
         return {"connected": self._erp is not None, "user": self._erp.user if self._erp is not None else None,
-                "domain": self._domain, "package_version": self.version}
+                "domain": self._domain, "package_version": self.version, "supportsSkipConflicts": True}
 
     def disconnect(self):
         if self._matching and self._matching.active():

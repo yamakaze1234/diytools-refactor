@@ -152,6 +152,35 @@ class MatchingTests(unittest.TestCase):
                 result=self.execute(service,job,mode=='update');self.assertEqual(result['phase'],'done')
                 self.assertEqual([row[0] for row in gateway.writes],{'reuse':['link_sku'],'already':[],'update':['save_bom']}[mode])
 
+    def test_order_repair_after_verified_link_only(self):
+        # 新建与复用必须先验证绑定，订单修复只按店铺和 SKU 发送一次。
+        for reuse in (True,False):
+            service,gateway=self.fixture()
+            gateway.supports_order_repair=True
+            if reuse:gateway.package()
+            job=self.preview(service)
+            service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'repairOrders':True})
+            self.assertEqual(self.wait(service,'done')['orderRepairCount'],1)
+            self.assertEqual(gateway.writes[-1][:2],('repair_orders',{'shopId':'76','sku':'100'}))
+            self.assertEqual(sum(op=='repair_orders' for op,*_ in gateway.writes),1)
+
+    def test_order_only_skips_other_rows_and_never_replays_unknown(self):
+        service,gateway=self.fixture(('100','101'))
+        gateway.supports_order_repair=True
+        gateway.package()
+        gateway.platform[0]['goodsId']='90'
+        job=self.preview(service,[snapshot(),snapshot('101')])
+        self.assertEqual(job['alreadyIds'],['c100'])
+        gateway.fail='repair_orders'
+        service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'repairOnly':True})
+        self.assertIn('订单修复',self.wait(service,'needs_review')['message'])
+        service.recover({'jobId':job['id']})
+        result=self.wait(service,'partial')
+        self.assertEqual(result['verifiedCount'],0)
+        self.assertEqual(result['orderRepairCount'],0)
+        self.assertEqual([op for op,*_ in gateway.writes],['repair_orders'])
+        self.assertEqual(result['items'][1]['state'],'skipped')
+
     def test_unknown_write_stops_rest_and_recovery_is_read_only(self):
         service,gateway=self.fixture(('100','101'));gateway.package(parts={'1':2});gateway.platform[0]['goodsId']='90'
         job=self.preview(service,[snapshot(),snapshot('101')],mode='rematch');gateway.fail='save_bom'
@@ -184,6 +213,93 @@ class MatchingTests(unittest.TestCase):
             with self.assertRaises(OperationBusy):
                 with OperationLock(service.root):pass
         self.assertFalse(gateway.writes)
+
+    def test_skip_conflicts_uses_frozen_full_batch_and_only_retries_skipped_ids(self):
+        # 第一页之外的异常也必须保留。筛选不能改变实际执行范围。
+        skus = [str(100+i) for i in range(52)]
+        service, gateway = self.fixture(skus)
+        gateway.package(parts={'1':2})
+        gateway.platform[0]['goodsId'] = '90'
+        for index, row in enumerate(gateway.platform[1:], 1):
+            if index in (1, 51):
+                row['onSale'] = False
+            else:
+                gateway.package('8'+row['sku'], '套餐'+row['sku'])
+                row['goodsId'] = '8'+row['sku']
+        job = self.preview(service, [snapshot(sku) for sku in skus], 'rematch')
+        self.assertEqual(job['conflictIds'], ['c101','c151'])
+        self.assertEqual(service.status(action_filter='already')['job']['conflictIds'], job['conflictIds'])
+        request = {'jobId':job['id'],'previewDigest':job['previewDigest'],'confirmRematch':True,'skipConflicts':True}
+        for patch in ({'skipConflicts':False},{'skipConflicts':1},{'confirmRematch':False},{'previewDigest':'old'},{'jobId':'old'}):
+            with self.assertRaises(MatchError):
+                service.execute({**request, **patch})
+        self.assertFalse(gateway.writes)
+        gateway.calls.clear()
+        service.execute(request)
+        result = self.wait(service, 'partial')
+        self.assertEqual((result['id'],result['finished'],result['verifiedCount']), (job['id'],50,50))
+        self.assertEqual(result['unfinishedIds'], ['c101','c151'])
+        skipped = service.status(action_filter='conflict')['job']['items']
+        self.assertTrue(all(row['state']=='skipped' and '未上架' in row['reason'] for row in skipped))
+        self.assertEqual([(op,p['goodsId']) for op,p,_ in gateway.writes], [('save_bom','90')])
+        self.assertFalse(any(op=='refresh_product' or p.get('sku') in ('101','151') for op,p,_ in gateway.calls))
+        with self.assertRaises(MatchError):
+            service.execute(request)
+
+    def test_local_issues_duplicate_skus_and_failed_refresh_do_not_block_other_groups(self):
+        service, gateway = self.fixture(('100','101','102','103'))
+        original = gateway.read
+        def read(operation,payload,timeout):
+            if operation=='refresh_product' and payload['spu']=='901':
+                return {'complete':False}
+            return original(operation,payload,timeout)
+        gateway.read = read
+        problem = {'configId':'bad','name':'本地异常','shopId':'76','sku':'101','spu':'900','saved':True,'validationIssue':'缺少货号'}
+        job = self.preview(service,[problem,snapshot('101'),snapshot('102',spu='901'),snapshot('103',actualParts=[]),snapshot()])
+        self.assertEqual(job['conflictIds'],['bad','c101','c102','c103'])
+        self.assertIn('同一店铺 SKU',job['items'][1]['reason'])
+        self.assertIn('刷新失败',job['items'][2]['reason'])
+        self.assertIn('实际出货配件',job['items'][3]['reason'])
+        service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'skipConflicts':True})
+        result = self.wait(service,'partial')
+        self.assertEqual(result['unfinishedIds'],job['conflictIds'])
+        self.assertEqual([p['sku'] for op,p,_ in gateway.writes if op=='link_sku'],['100'])
+        self.assertEqual(gateway.platform[0]['goodsId'],'91')
+
+    def test_skipping_never_writes_all_conflict_or_continues_after_unknown_write(self):
+        service, gateway = self.fixture(('100','101','102'))
+        gateway.platform[0]['onSale']=False
+        job = self.preview(service)
+        with self.assertRaises(MatchError):
+            service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'skipConflicts':True})
+        self.assertFalse(gateway.writes)
+        gateway.package(parts={'1':2})
+        gateway.platform[1]['goodsId']='90'
+        gateway.fail='save_bom'
+        job = self.preview(service,[snapshot(),snapshot('101'),snapshot('102')],'rematch')
+        service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'skipConflicts':True,'confirmRematch':True})
+        result = self.wait(service,'needs_review')
+        self.assertEqual(result['items'][1]['pendingStep']['operation'],'save_bom')
+        self.assertEqual(result['verifiedCount'],0)
+        service.recover({'jobId':job['id']})
+        receipt = self.wait(service,'partial')
+        self.assertEqual(receipt['unfinishedIds'],['c100','c102'])
+        self.assertEqual(receipt['items'][0]['state'],'skipped')
+        self.assertEqual(len(gateway.writes),1)
+
+    def test_shared_package_with_offsale_sku_cannot_be_updated_indirectly(self):
+        # 下架 SKU 在身份校验时已阻断，仍要用平台原始行保护它与另一配置共用的套餐。
+        service, gateway = self.fixture(('100','101','102'))
+        gateway.package(parts={'1':2})
+        gateway.platform[0]['goodsId']=gateway.platform[1]['goodsId']='90'
+        gateway.platform[0]['onSale']=False
+        job = self.preview(service,[snapshot(),snapshot('101'),snapshot('102')],'rematch')
+        self.assertEqual(job['conflictIds'],['c100','c101'])
+        self.assertIn('同一套餐', job['items'][1]['reason'])
+        service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'skipConflicts':True,'confirmRematch':True})
+        self.assertEqual(self.wait(service,'partial')['verifiedCount'],1)
+        self.assertEqual(gateway.products['90']['bom'],{'1':2})
+        self.assertEqual([p['sku'] for op,p,_ in gateway.writes if op=='link_sku'],['102'])
 
     def test_background_freezes_snapshot_and_stops_after_current_item(self):
         service,gateway=self.fixture(('100','101'));release=threading.Event();gateway.pause=('get_code',release)
