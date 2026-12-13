@@ -89,6 +89,8 @@ pub async fn workbench_clear_cache(app:tauri::AppHandle,window:tauri::WebviewWin
         #[cfg(windows)] {
             let session = app.state::<crate::erp_session::ErpSessionState>();
             let mut report = tauri::async_runtime::block_on(session.when_idle(false, |data| {
+                // 手动清理与后台轮换在同一把锁内筛选和回收。
+                let _guard = retention::lock_cleanup()?;
                 let mut report = crate::cache_cleanup::recycle_old_packages(&root, CURRENT,
                     inner.pending.as_ref().map(|p| p.directory.as_path()), crate::cache_cleanup::recycle)?;
                 crate::cache_cleanup::matching_receipts(data, &mut report, crate::cache_cleanup::recycle)?;
@@ -376,7 +378,7 @@ fn asset_response(
     }
     Err("GitHub 附件重定向超过限制".into())
 }
-fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     reader
         .take(limit + 1)
@@ -593,7 +595,7 @@ fn install_capability() -> Result<(), String> {
 }
 // 拒绝符号链接和重解析点等特殊路径，防止更新动作越出预期目录。
 fn plain_path(path: &Path) -> Result<(), String> {
-    for ancestor in path.ancestors() {
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let metadata = fs::symlink_metadata(ancestor).map_err(|e| e.to_string())?;
         if metadata.file_type().is_symlink() {
             return Err("更新路径不能是符号链接".into());
@@ -1240,7 +1242,7 @@ fn apply_update(plan_path: &Path) -> Result<(), String> {
             if cfg!(feature="formal-nas-client") { "新版工作台已启动，原程序已保留，data 和连接配置未被替换" } else { "新版本已完成数据库及本机运行时初始化；更新前程序与一致性数据库备份已保留" },
         )?;
         // 清理失败不改变安装成功状态，更不能触发业务数据库回滚。
-        if !cfg!(feature="formal-nas-client") { retention::run(directory.parent().and_then(Path::parent).ok_or("更新目录无效")?); }
+        if let Some(root)=directory.parent().and_then(Path::parent){ retention::run(root); }
         Ok(())
     } else {
         write_status(
@@ -1260,7 +1262,7 @@ pub(crate) fn acknowledge_startup() -> Result<(), String> {
     let Some(directory) = std::env::var_os("DIYTOOLS_UPDATE_RECEIPT") else {
         // 普通启动重试此前因文件占用而未完成的清理，不阻塞初始化。
         if let Ok((_, root)) = executable_root() {
-            if !cfg!(feature="formal-nas-client") && portable_marker(&root).is_ok() {
+            if portable_marker(&root).is_ok() {
                 std::thread::spawn(move || retention::run(&root));
             }
         }

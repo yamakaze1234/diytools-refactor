@@ -4,8 +4,7 @@ import {ensureActualParts,syncActualParts} from './actual-parts.js';
 import {replaceSourcePart,preferredSourceRows} from './source.js';
 import {selectableComponents} from './component-policy.js';
 import {withSpecialPresets} from './special-components.js';
-import {suggestedName} from './legacy-names.js';
-import {syncPosterShortName} from './short-name-poster.js';
+import {syncAutoShortName} from './short-name-poster.js';
 
 const copy=value=>structuredClone(value);
 // 原生任务经 JSON 传递，预览时先移除对象中的 undefined；null 和实际字段值仍严格比较。
@@ -120,10 +119,7 @@ export function buildAgentPlan(state,request){
   if(action.type==='replace'&&action.displayName){
    for(const target of targets)setReplacementDisplayName(after.parts[target.partIndex],action.displayName);
   }
-  if(after.shortNameAuto){
-   const name=suggestedName(after,after.nameFormat||'compact');
-   if(after.shortName!==name){after.shortName=name;syncPosterShortName(after);}
-  }
+  syncAutoShortName(after);
   if(!same(before,after))changes.push({id:before.id,productId:before.productId,name:before.name,product:before.product,before:copy(before),after,targets:copy(targets)});
  }
  return transportPlan({baseRevision:state.revision,shopId:request.shopId,request:copy(request),changes,sources:source?[copy(source.effective)]:[],sourceBaselines:source?[copy(source.baseline)]:[],baselines,summary:{action:action.type,targetCount:request.targets.length,configCount:groups.size,changedConfigCount:changes.length,...salesSummary(request)}});

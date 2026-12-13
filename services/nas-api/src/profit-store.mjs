@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {buildNasProfitReport} from '../../../apps/desktop/public/workbench/nas-profit-check.js';
+import {buildNasProfitReport} from './profit-report.mjs';
 import {Fault,requireValue} from './config.mjs';
 
 const uuid=value=>typeof value==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);

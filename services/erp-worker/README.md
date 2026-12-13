@@ -42,9 +42,11 @@ pwsh -File tools/build-erp-worker.ps1
 
 写操作仅有 `get_code`、`create_package`、`save_bom`、`set_bom_type`、`link_sku`、`repair_link`、`repair_orders`。每步只发一次，适配器必须禁用 HTTP 自动重试和跨来源重定向。回执为 `{confirmed:true}`，获取编码附带 `code`，创建附带 `goodsId`。创建固定使用编码分类 315、套餐分类 406，单件数量 1 也必须创建套餐。更新只保存原套餐 BOM，均须回读关联与 BOM 验收。
 
-适配器声明 `supports_order_repair` 时，预览返回 `alreadyIds`。`match_execute` 的 `repairOrders:true` 在新建或复用核验后请求修复未关联订单。`repairOnly:true` 仅处理已一致的 SKU，跳过其余配置。`orderRepairCount` 按 ERP 已受理的 SKU 统计。回执不明时停止写入，核验套餐不会确认订单。
+预览返回 `supportsUpdateOnly:true` 时，重新匹配可用 `confirmRematch:true` 和 `updateOnly:true` 限定为只更新原套餐明细。已一致行只读核验，待新建和复用行跳过并保留在未完成列表。有异常仍需显式确认 `skipConflicts:true`。旧组件遇到混合批次时不能自动执行。
 
-`match_preview/status/detail/execute/recover/stop/clear/search` 为固定 JSONL 动作；预览完成后有效 30 分钟。状态按 50 项分页，完整 BOM 可按配置读取，避免大批量超过协议大小。队列冻结已保存配置和默认附加，`pendingStep` 先 fsync 到宿主指定的 `data/runtime/erp-matching` 再写 ERP；结果未知时停止本批写入，用户可只读核验、清空任务或重新预览。取消执行会等当前套写入与回读结束。完成或取消后删除任务回执，`match_clear` 清空内存状态。Worker 启动时清理上次遗留的回执，进入空态。
+桌面端匹配套餐不附带订单修复。`rematch` 模式忽略旧客户端附带的 `repairOrders:true`，只有旧协议的普通匹配（`normal` 且未确认重新匹配）保留显式请求修复新建或复用行的能力。适配器声明 `supports_order_repair` 时，预览返回 `alreadyIds`。单独提交 `repairOnly:true` 仅处理已一致的 SKU，跳过其余配置。`orderRepairCount` 按 ERP 已受理的 SKU 统计。回执不明时停止写入，核验套餐不会确认订单。
+
+`match_preview/status/detail/execute/recover/stop/clear/search` 为固定 JSONL 动作；预览完成后有效 30 分钟。状态按 50 项分页，完整 BOM 可按配置读取，避免大批量超过协议大小。队列冻结已保存配置和默认附加，`pendingStep` 先 fsync 到宿主指定的 `data/runtime/erp-matching` 再写 ERP；结果未知时停止本批写入，用户可只读核验、清空任务或重新预览。取消执行会等当前套写入与回读结束。完成或取消后保留磁盘回执，`match_clear` 只清空内存状态。Worker 启动时进入空态，查询不建目录或锁。宿主只回收修改时间严格超过七天且已确认安全的终态回执，未决任务保留。
 
 同一 `operation.lock` 由操作系统持有，库存/成本读取与匹配互斥；纯 Excel 读取器也使用此锁。密码和 Cookie 不写入队列。退出只关闭本进程 HTTP 客户端，不调用远端 logout。测试使用内存网关：`uv run --locked --with httpx python -m unittest discover -p 'test*.py'`，不登录或写入真实 ERP。
 

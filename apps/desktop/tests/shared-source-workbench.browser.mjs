@@ -306,15 +306,26 @@ try{
  await config.click();
  // 链接操作按当前界面布局排列，菜单关闭时常用六项也应可见。
  assert.equal(await el('#add-empty,#add-config-in-link').count(),0);
- for(const id of ['duplicate-product','overview','copy-open','save-product-template','add-special-page','product-stock-check'])assert.equal(await el('.product-actions > #'+id).isVisible(),true,id);
- assert.equal(await el('.ov-link-more #wps-export-open,.ov-link-more #poster-title-settings').count(),2);
- // 展开链接菜单后，右上快捷区仍须能实际接收点击，不能仅在 DOM 中保持可见。
- await el('.ov-link-more > summary').click();
- await el('.heading-actions .action-menu > summary').click({timeout:2500});
- for(const id of ['preview-toggle','undo','redo'])assert.equal(await el('#'+id).isVisible(),true,id);
- assert.equal(await el('#renumber').isVisible(),true);
- await el('.heading-actions .action-menu > summary').click();
- await el('.ov-link-more > summary').click();
+ // 标题栏唯一菜单与链接头必须使用真实可见顺序，避免隐藏节点掩盖权限回归。
+ assert.deepEqual(await el('.product-actions > *:visible').evaluateAll(nodes=>nodes.map(n=>n.id||n.classList[1])),
+  ['edit-product','add-template','duplicate-product','overview','copy-open','product-stock-check','link-batch-menu']);
+ const more=el('.page-heading .heading-actions > .ov-link-more');
+ assert.equal(await el('.ov-link-more').count(),1);
+ assert.equal(await el('#poster-title-settings,#nas-refresh-link-prices,[data-editor-open]').count(),0);
+ await el('.link-batch-menu > summary').click();
+ assert.deepEqual(await el('.link-batch-body button:visible').evaluateAll(nodes=>nodes.map(n=>n.id)),
+  ['link-parts','batch-profit-price','link-upgrades','link-display-names','batch-style','ids','batch-name-formats']);
+ await more.locator('summary').click();
+ assert.deepEqual(await more.locator('button:visible').evaluateAll(nodes=>nodes.map(n=>n.id)),
+  ['renumber','save-product-template','add-special-page','wps-export-open']);
+ assert.equal(await el('.link-batch-menu').evaluate(n=>n.open),false);
+ for(const id of ['preview-toggle','undo','redo'])assert.equal(await el('#'+id).isVisible(),false,id);
+ assert.equal(await el('#preview-close').isVisible(),true);
+ assert.equal(await el('#ov-tabs-tools .ov-history button:visible').count(),2);
+ await more.locator('#wps-export-open').click();
+ assert.equal(await more.evaluate(n=>n.open),false);
+ await el('#dialog[open]').waitFor();await frame.locator('#dialog').press('Escape');
+ await el('#preview-close').click();await el('#preview-toggle').click();
  await el('#select-all').check();
  await el('#copy-open').evaluate(button=>button.click());
  await el('[data-copy-kind="parts"]').click();

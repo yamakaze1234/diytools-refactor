@@ -17,16 +17,12 @@ export async function clickLinkBatch(page,selector){
  if(!await menu.evaluate(node=>node.open))await menu.locator('summary').click();
  await menu.locator(selector).click();
 }
-export async function openAdvanced(page,tab){
- const action=page.locator(`[data-editor-open="${tab}"]`);
- const menu=page.locator('.page-heading .action-menu');
- if(!await menu.evaluate(node=>node.open))await menu.locator('summary').click();
- await action.click();await page.locator('#editor').waitFor({state:'visible'});
-}
 export async function mainTable(page){await page.locator('.tabs [data-tab="parts"]').click();await page.locator('#continuous-workbench').waitFor();}
 export async function saveUi(page){await page.locator('#save').click();await page.waitForFunction(()=>!window.workbenchHasPendingChanges?.());}
 /** 历史可能先补载详情，等只读历史戳变化后才进行下一步保存。 */
-async function historyUi(page,id){const before=await page.evaluate(()=>window.memoryProbe.historyState());await page.locator(id).click();await page.waitForFunction(before=>JSON.stringify(window.memoryProbe.historyState())!==JSON.stringify(before),before);}
+async function historyUi(page,id){const before=await page.evaluate(()=>window.memoryProbe.historyState());const button=await page.locator('body.continuous-mode').count()
+  ?page.locator('#ov-tabs-tools .ov-history button').nth(id==='#undo'?0:1):page.locator(id);
+ await button.click();await page.waitForFunction(before=>JSON.stringify(window.memoryProbe.historyState())!==JSON.stringify(before),before);}
 export const undoUi=page=>historyUi(page,'#undo');
 export const redoUi=page=>historyUi(page,'#redo');
 export const closeUi=page=>page.locator('#dialog .dialog-title button').first().click();

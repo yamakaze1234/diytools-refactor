@@ -34,7 +34,7 @@ for(const [i,c] of state.configs.entries()){
  c.actualParts=c.actualParts.filter(part=>part.goodsId);
 }
 const matchingCalls=[];
-let matchingJob=null,matchingConflict=false;
+let matchingJob=null,matchingConflict=false,matchingMixed=false;
 const errors=[],requests=[],browser=await chromium.launch({channel:'msedge',headless:true});
 try{
  const topPage=await browser.newPage({viewport:{width:1500,height:1000},bypassCSP:true});let page=topPage;page.on('pageerror',e=>{errors.push(e.message);console.error(e.stack)});
@@ -49,11 +49,13 @@ try{
    const {action,payload}=req.postDataJSON();matchingCalls.push({action,payload});
    if(action==='status')value={connected:true};
    else if(action==='match_preview'){
-    const count=payload.items.length,actions=matchingConflict?{conflict:count}:{update:count};
-    matchingJob={id:'mock-'+matchingCalls.length,phase:'preview',previewDigest:'sealed',hasConflicts:matchingConflict,total:count,actionCounts:actions,active:false,items:[]};
+    // 模拟支持订单修复的新组件，分别覆盖全量更新、未绑定 SKU 和冲突。
+    const count=payload.items.length,actions=matchingConflict?{conflict:count}:matchingMixed?{update:count-1,create:1}:{update:count};
+    matchingJob={id:'mock-'+matchingCalls.length,phase:'preview',previewDigest:'sealed',hasConflicts:matchingConflict,total:count,actionCounts:actions,supportsUpdateOnly:true,alreadyIds:[],active:false,items:[]};
     value={job:matchingJob};
    }else if(action==='match_execute'){
-    matchingJob={...matchingJob,phase:'done',finished:matchingJob.total};
+    matchingJob=matchingMixed?{...matchingJob,phase:'partial',finished:1,verifiedCount:1,updateOnly:true,unfinishedIds:['c1']}:
+     {...matchingJob,phase:'done',finished:matchingJob.total};
     value={job:matchingJob};
    }else if(action==='match_clear'){matchingJob=null;value={job:null};}
    else value={job:matchingJob};
@@ -307,11 +309,19 @@ try{
  await toast.waitFor({state:'hidden',timeout:6000});
  const submit=matchingCalls.filter(row=>row.action==='match_execute');
  assert.equal(submit.length,1);assert.equal(submit[0].payload.previewDigest,'sealed');
+ assert.equal(submit[0].payload.updateOnly,true);assert.equal(submit[0].payload.repairOrders,undefined);
+ assert.equal(submit[0].payload.repairOnly,undefined);
  assert.deepEqual(matchingCalls.find(row=>row.action==='match_preview').payload.items.map(row=>row.configId),['c0','c1']);
+ matchingMixed=true;
+ await rematch.click();
+ await page.locator('.erp-match-floating').getByText(/部分完成 1\/2/).waitFor();
+ const mixedRequest=matchingCalls.filter(row=>row.action==='match_execute').at(-1).payload;
+ assert.equal(mixedRequest.updateOnly,true);assert.equal(mixedRequest.repairOrders,undefined);
+ assert.equal(mixedRequest.repairOnly,undefined);
  matchingConflict=true;
  await rematch.click();
  await page.locator('.erp-match-floating').getByText(/发现冲突/).waitFor();
- assert.equal(matchingCalls.filter(row=>row.action==='match_execute').length,1);
+ assert.equal(matchingCalls.filter(row=>row.action==='match_execute').length,2);
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({status:'passed',checks:['current link all configurations','rescan scope','replacement scope','global entry unchanged','price badge, shop and link restoration','direct recycle bin and removed controls','locate from price page','switch link','双主题和分组颜色','1360×900 三栏与固定底栏','影响数及库存排序','默认替代件和在途筛选','1300/900px toolbar','workspace unchanged','no page errors']}));
 }finally{await browser.close();}

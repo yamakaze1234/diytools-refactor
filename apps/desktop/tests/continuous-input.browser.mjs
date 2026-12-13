@@ -1,6 +1,6 @@
 /** ReUI 隔离验收：真实 React/业务页面，保存接口仅写合成样本。 */
 import assert from 'node:assert/strict';
-import {artifact,clickLinkBatch,configTable,displayText,actualPicker,openAdvanced,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
+import {artifact,clickLinkBatch,configTable,displayText,actualPicker,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
 import fs from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
@@ -106,10 +106,6 @@ try{
  await waitShortName(originalShortName);
 
  // 配置名称移入现有高级编辑；总表展示文字以失焦提交，输入中保持稳定节点。
- await openAdvanced(page,'display');
- const editing=page.locator('[data-config="name"]');await editing.focus();await editing.press('End');await editing.pressSequentially('test',{delay:30});await editing.press('Tab');
- await page.waitForFunction(()=>window.memoryProbe.snapshot().configs.find(c=>c.id==='c0').name==='配置1test');
- await mainTable(page);
  const field=displayText(page,'c0','CPU');await field.fill('');await field.focus();const original=await field.elementHandle();
  await page.evaluate(()=>{window.continuousDraws=0;window.renderTimes=[];window.perfEntries=[];new PerformanceObserver(list=>window.perfEntries.push(...list.getEntries().map(e=>e.duration))).observe({type:'longtask',buffered:false});});
  const begin=Date.now();await field.pressSequentially('顺畅输入ABC',{delay:25});
@@ -130,7 +126,7 @@ try{
  // 「批量修改本链接配件」收在链接卡片的「批量修改」菜单里，先展开菜单。
  const batchMenu=page.locator('.link-batch-menu');
  await batchMenu.locator('summary').click();
- await page.getByRole('searchbox',{name:'筛选当前链接配置'}).click();
+ await page.locator('.product-heading strong').click();
  assert.equal(await batchMenu.evaluate(n=>n.open),false);
  await clickLinkBatch(page,'#link-parts');
  assert.equal(await batchMenu.evaluate(n=>n.open),false);await page.locator('[data-reui-link-parts]').waitFor();

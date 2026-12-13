@@ -1,5 +1,9 @@
 use super::*;
 
+// 生产维护使用进程级 try_lock，多个不同临时库并行也会彼此返回 busy。
+// 仅隔离这组共用互斥量的测试，单例内部的并发写入与锁竞争仍真实执行。
+static TEST_MAINTENANCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn fixture() -> WorkbenchStore {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../sandbox/history-retention-tests")
@@ -57,6 +61,7 @@ fn age(s: &WorkbenchStore, seq: i64, at: i64) {
 
 #[test]
 fn boundary_named_migration_restore_restart_and_new_name_after_all_expire() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = clock();
     let cutoff = at - KEEP_MS;
@@ -150,6 +155,7 @@ fn boundary_named_migration_restore_restart_and_new_name_after_all_expire() {
 
 #[test]
 fn sql_failure_rolls_back_history_named_migration_and_files_then_retry_succeeds() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = clock();
     age(&s, 1, at - KEEP_MS - 1);
@@ -194,6 +200,7 @@ fn sql_failure_rolls_back_history_named_migration_and_files_then_retry_succeeds(
 
 #[test]
 fn registered_and_orphan_drafts_expire_by_creation_and_recycle_failure_survives_restart() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = clock();
     let c = db(&s.path).unwrap();
@@ -236,6 +243,7 @@ fn registered_and_orphan_drafts_expire_by_creation_and_recycle_failure_survives_
 
 #[test]
 fn writer_lock_defers_cleanup_and_clock_disorder_or_corrupt_snapshot_never_deletes_history() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = clock();
     let mut c = db(&s.path).unwrap();
@@ -273,6 +281,7 @@ fn writer_lock_defers_cleanup_and_clock_disorder_or_corrupt_snapshot_never_delet
 
 #[test]
 fn only_history_and_drafts_change_and_vacuum_reclaims_space_after_close() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = chrono::Utc::now().timestamp_millis();
     let c = db(&s.path).unwrap();
@@ -325,6 +334,7 @@ fn only_history_and_drafts_change_and_vacuum_reclaims_space_after_close() {
 
 #[test]
 fn named_snapshot_protects_image_reference_after_old_chain_is_removed() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = chrono::Utc::now().timestamp_millis();
     let mut c = db(&s.path).unwrap();
@@ -363,6 +373,7 @@ fn named_snapshot_protects_image_reference_after_old_chain_is_removed() {
 
 #[test]
 fn save_arriving_during_cleanup_waits_and_commits_without_losing_edits() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = chrono::Utc::now().timestamp_millis();
     call(
@@ -407,6 +418,7 @@ fn save_arriving_during_cleanup_waits_and_commits_without_losing_edits() {
 
 #[test]
 fn backup_failure_and_missing_named_dependency_preserve_rows_and_files() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = clock();
     age(&s, 1, at - KEEP_MS - 1);
@@ -436,6 +448,7 @@ fn backup_failure_and_missing_named_dependency_preserve_rows_and_files() {
 
 #[test]
 fn crash_after_database_commit_finishes_previous_result_without_redeleting() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = clock();
     age(&s, 1, at - KEEP_MS - 1);
@@ -455,6 +468,7 @@ fn crash_after_database_commit_finishes_previous_result_without_redeleting() {
 
 #[test]
 fn empty_workspace_can_still_bind_after_initial_history_expires() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = clock();
     let c = db(&s.path).unwrap();
@@ -475,6 +489,7 @@ fn empty_workspace_can_still_bind_after_initial_history_expires() {
 
 #[test]
 fn one_pass_migrates_multiple_legacy_names_including_shared_sequence() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     let s = fixture();
     let at = clock();
     let c = db(&s.path).unwrap();
@@ -574,6 +589,7 @@ fn windows_delete_failure_probe(block: impl FnOnce(&Path) -> Box<dyn std::any::A
 #[cfg(windows)]
 #[test]
 fn windows_locked_draft_preserved_then_deleted_after_unlock() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::windows::fs::OpenOptionsExt;
     windows_delete_failure_probe(
         |path| {
@@ -593,6 +609,7 @@ fn windows_locked_draft_preserved_then_deleted_after_unlock() {
 #[cfg(windows)]
 #[test]
 fn windows_acl_denied_draft_preserved_then_deleted_after_permission_restore() {
+    let _case = TEST_MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner());
     struct DenyDelete(Vec<PathBuf>);
     fn acl(path: &Path, args: &[&str]) {
         let exe =

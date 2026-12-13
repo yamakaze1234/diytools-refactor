@@ -2,10 +2,10 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import {createRequire} from 'node:module';
+import {chromium} from 'playwright';
 import {shops} from '../public/workbench/shops.js';
-const {chromium}=createRequire(import.meta.url)(path.join(process.env.USERPROFILE,'.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));
-const root=path.resolve('apps/desktop/public/workbench'),out=path.resolve('sandbox/save-timeout-diagnostics-20261017');
+// 使用项目锁定的 Playwright，截图可写入本轮独立验收目录。
+const root=path.resolve('apps/desktop/public/workbench'),out=path.resolve(process.env.WORKBENCH_SCREENSHOTS||'sandbox/save-timeout-diagnostics-20261017');
 await fs.mkdir(out,{recursive:true});
 const html=await fs.readFile(path.join(root,'index.html'),'utf8');
 const shell=html.match(/<dialog id="dialog">[\s\S]*?<\/dialog>/)[0],styles=html.match(/<link rel="stylesheet"[^>]*>/g).join('');

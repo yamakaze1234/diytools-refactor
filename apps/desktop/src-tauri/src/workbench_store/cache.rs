@@ -155,9 +155,9 @@ mod tests {
         for (day, phase) in [(10,"installed"),(11,"installed"),(12,"failed"),(13,"started-unconfirmed")] {
             let dir = root.join(".updates").join(uuid::Uuid::new_v4().to_string());
             fs::create_dir_all(dir.join("database-backup")).unwrap();
-            fs::write(dir.join("backup.exe"), b"rollback").unwrap();
+            fs::write(dir.join("backup.exe"), crate::updater::retention::sample_pe()).unwrap();
             fs::write(dir.join("database-backup/manifest.json"), r#"{"schema":1,"complete":true,"files":[]}"#).unwrap();
-            fs::write(dir.join("status.json"), json!({"phase":phase,"at":format!("2026-10-{day}T00:00:00Z")}).to_string()).unwrap();
+            fs::write(dir.join("status.json"), json!({"phase":phase,"version":"0.1.0","at":format!("2026-10-{day}T00:00:00Z")}).to_string()).unwrap();
             dirs.push(dir);
         }
         let before = protected_rows(&db(&original.path).unwrap());
@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(cleared["cleared"]["updates"]["count"],1);
         assert_eq!(cleared["cleared"]["updates"]["bytes"],category["bytes"]);
         assert!(!dirs[0].exists());
-        for dir in &dirs[1..] { assert_eq!(fs::read(dir.join("backup.exe")).unwrap(),b"rollback"); }
+        for dir in &dirs[1..] { assert_eq!(fs::read(dir.join("backup.exe")).unwrap(),crate::updater::retention::sample_pe()); }
         assert_eq!(protected_rows(&db(&original.path).unwrap()),before);
         let business_after: String = db(&store.path).unwrap().query_row("SELECT document FROM workbench_state",[],|r|r.get(0)).unwrap();
         assert_eq!(business_before,business_after);

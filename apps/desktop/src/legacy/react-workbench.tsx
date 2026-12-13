@@ -93,7 +93,12 @@ function WorkbenchNavigation({doc}:{doc:Document}) {
   <button className="rail-nav-button" onClick={()=>run('#logs-open')}><History/>记录</button>
   {group&&<section ref={panel} id="rail-tool-panel" className="rail-tool-panel" aria-label={group.title} inert={!open} aria-hidden={!open||undefined}>
    <header><strong>{group.title}</strong><button aria-label="关闭工具分类" onClick={()=>setOpen(null)}><X/></button></header>
-   {group.items.map(([label,selector])=><button key={selector} aria-label={label} onClick={()=>run(selector)}>{selector==='[data-nav="source"]'&&alert.count>0?
+   {group.items.filter(([,selector])=>{
+    // 维护入口按当前店铺与写权限动态创建，未挂载时不提供空操作。
+    if(selector!=='#addon-pack-maintenance-open')return true;
+    const target=doc.querySelector<HTMLButtonElement>(selector);
+    return !!target&&!target.hidden&&!target.disabled;
+   }).map(([label,selector])=><button key={selector} aria-label={label} onClick={()=>run(selector)}>{selector==='[data-nav="source"]'&&alert.count>0?
     <span className="rail-source-alert"><span>{label}{alert.time&&<small data-source-menu-time>最近变动 {alert.time}</small>}</span><span data-source-menu-badge>待确认 {alert.count}</span></span>:label}</button>)}
   </section>}
  </div>;

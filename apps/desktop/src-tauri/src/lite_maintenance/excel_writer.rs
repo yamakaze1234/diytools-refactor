@@ -1,5 +1,13 @@
 //! 仅在独立 STA 内控制新建的 Excel 实例，把通过包检查的临时 XLSX 重算为 XLSB。
-use super::Result;
+use super::{Result, plan::*};
+#[path = "com_array.rs"]
+mod com_array;
+#[path = "inplace.rs"]
+mod inplace;
+#[path = "main_sheet_inplace.rs"]
+mod main_sheet_inplace;
+#[path = "reference_guard.rs"]
+mod reference_guard;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -305,7 +313,10 @@ fn check_workbook(book: &Object, shop: &str) -> Result<()> {
         match cell(row, col)?.as_deref() {
             Some("店铺标识 (shopId)") => shop_ok = cell(row, col + 1)?.as_deref() == Some(shop),
             Some("同步格式") => {
-                format_ok = matches!(cell(row, col + 1)?.as_deref(), Some("workbench-lite-maintenance-v2" | "workbench-lite-maintenance-v3"))
+                format_ok = matches!(
+                    cell(row, col + 1)?.as_deref(),
+                    Some("workbench-lite-maintenance-v2" | "workbench-lite-maintenance-v3")
+                )
             }
             Some("部署标识") => {
                 deployment_ok = cell(row, col + 1)?.is_some_and(|v| !v.trim().is_empty())
@@ -323,7 +334,12 @@ fn excel_path(path: &Path) -> VARIANT {
     BSTR::from_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>()).into()
 }
 
-fn publish_sta(source: &Path, destination: &Path, shop: &str) -> Result<Value> {
+fn publish_sta(
+    source: &Path,
+    destination: &Path,
+    shop: &str,
+    plan: Option<&LiteWorkbookPlan>,
+) -> Result<Value> {
     let start = Instant::now();
     let _apartment = Apartment::new()?;
     let mut excel = Excel::start()?;
@@ -343,14 +359,26 @@ fn publish_sta(source: &Path, destination: &Path, shop: &str) -> Result<Value> {
     let book = books.object(
         "Open",
         DISPATCH_METHOD,
-        &mut [excel_path(source), 0.into(), true.into()],
+        &mut [excel_path(source), 0.into(), plan.is_none().into()],
     )?;
     let validated = Instant::now();
+    let mut report = Value::Null;
     let result = (|| {
         check_workbook(&book, shop)?;
+        let mut references = None;
+        if let Some(plan) = plan {
+            app.set("Calculation", (-4135).into())?;
+            let (receipt, guard) = inplace::update(&book, plan)?;
+            report = json!(receipt);
+            references = Some((guard, plan));
+        }
         let calculated = Instant::now();
         app.set("Calculation", (-4105).into())?;
         app.invoke("CalculateFullRebuild", DISPATCH_METHOD, &mut [])?;
+        // 重算才会显露 INDIRECT 等动态断链。任何异常都在保存和替换原表之前返回。
+        if let Some((guard, plan)) = references {
+            guard.verify(&book, plan)?;
+        }
         let saved = Instant::now();
         book.invoke(
             "SaveAs",
@@ -369,7 +397,7 @@ fn publish_sta(source: &Path, destination: &Path, shop: &str) -> Result<Value> {
     closed?;
     quit?;
     Ok(
-        json!({"excelPid":pid,"startupMs":(opened-start).as_millis(),"openMs":(validated-opened).as_millis(),
+        json!({"syncReport":report,"excelPid":pid,"startupMs":(opened-start).as_millis(),"openMs":(validated-opened).as_millis(),
         "validationMs":(calculated-validated).as_millis(),"calculateMs":(saved-calculated).as_millis(),
         "saveAsMs":(finished-saved).as_millis(),"cleanupMs":finished.elapsed().as_millis()}),
     )
@@ -378,7 +406,20 @@ fn publish_sta(source: &Path, destination: &Path, shop: &str) -> Result<Value> {
 pub(super) fn publish(source: &Path, destination: &Path, shop: &str) -> Result<Value> {
     std::thread::scope(|scope| {
         scope
-            .spawn(|| publish_sta(source, destination, shop))
+            .spawn(|| publish_sta(source, destination, shop, None))
+            .join()
+    })
+    .map_err(|_| "Excel 自动化线程异常退出".to_owned())?
+}
+
+pub(super) fn publish_inplace(
+    source: &Path,
+    destination: &Path,
+    plan: &LiteWorkbookPlan,
+) -> Result<Value> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| publish_sta(source, destination, &plan.shop_id, Some(plan)))
             .join()
     })
     .map_err(|_| "Excel 自动化线程异常退出".to_owned())?

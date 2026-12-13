@@ -19,12 +19,11 @@ export async function clickWorkbenchControl(page,selector){
  await control.click();
 }
 
-/** 总表、加购福利、图片样式保持主入口；完整编辑能力从「更多操作」进入。 */
 export async function openWorkbenchEditor(page,panel){
- if(['parts','perks','modules'].includes(panel))await page.locator('.main > .tabs [data-tab="'+panel+'"]').click();
- else await clickWorkbenchControl(page,'[data-editor-open="'+panel+'"]');
+ if(!['parts','perks','modules','addon-packs','benefits'].includes(panel))throw Error('无效页签 '+panel);
+ await page.locator('.main > .tabs [data-tab="'+panel+'"]').click();
  if(panel==='parts')await page.locator('#continuous-workbench:visible [data-continuous-config]').first().waitFor();
- else await page.locator('#editor:visible [data-react-editor="'+(panel==='display'?'parts':panel)+'"]').waitFor();
+ else if(panel==='modules'||panel==='perks')await page.locator('#editor:visible [data-react-editor="'+panel+'"]').waitFor();
 }
 
 /** 对话框关闭也使用可见按钮，避免绕过用户关闭时的业务保护。 */

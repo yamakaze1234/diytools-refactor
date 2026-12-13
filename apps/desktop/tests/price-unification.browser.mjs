@@ -35,7 +35,7 @@ try{
  await import('/workbench/app.js');document.body.classList.remove('login-required');</script>`);
  const app=await fs.readFile(new URL('../public/workbench/app.js',import.meta.url),'utf8');
  await page.route('**/workbench/unification-fixture',r=>r.fulfill({contentType:'text/html',body:html}));
- await page.route('**/workbench/app.js',r=>r.fulfill({contentType:'text/javascript',body:app+'\nwindow.p0Probe={snapshot:()=>structuredClone(state),history:()=>history.length,pending:()=>[...pendingImages],standard:()=>fullAction(openLocalStandardProduct)()};'}));
+ await page.route('**/workbench/app.js',r=>r.fulfill({contentType:'text/javascript',body:app+'\nwindow.p0Probe={snapshot:()=>structuredClone(state),history:()=>history.length,pending:()=>[...pendingImages]};'}));
  await page.route('**/catalog.json',r=>r.fulfill({json:[]}));
  await page.route('**/api/**',async route=>{
   const request=route.request(),path=new URL(request.url()).pathname,payload=request.method()==='POST'?request.postDataJSON():null;
@@ -62,11 +62,11 @@ try{
  // 四个实际页面利润输入、NAS检测与追踪返回同一笔精确到分的利润。
  const consistency=await page.evaluate(async()=>{
   const {priceProfitRow}=await import('/workbench/price-profit-model.js'),{overviewTableTotals}=await import('/workbench/overview-table-model.js');
-  const {buildNasProfitReport}=await import('/workbench/nas-profit-check.js'),{trackedProfit}=await import('/workbench/price-changes.js');
+  const {trackedProfit}=await import('/workbench/price-changes.js');
   return p0Probe.snapshot().configs.map(c=>{const settings=p0Probe.snapshot().shopSettings.intel,r=priceProfitRow(c,settings),o=overviewTableTotals(c,r.metrics,r.quote);
-   return {id:c.id,price:r.metrics.taxProfitAfter,overview:o.taxProfit,nas:buildNasProfitReport({shopId:'intel',configIds:[c.id],configs:[c],settings}).results[0].profit_cents/100,tracked:trackedProfit(c,settings).tax/100};});
+   return {id:c.id,price:r.metrics.taxProfitAfter,overview:o.taxProfit,tracked:trackedProfit(c,settings).tax/100};});
  });
- for(const r of consistency){assert.equal(r.price,r.overview);assert.equal(r.price,r.nas);assert.equal(r.price,r.tracked);assert.equal(await cell(r.id,'taxTarget').inputValue(),new Intl.NumberFormat('zh-CN',{maximumFractionDigits:0}).format(r.price));assert.equal(Number(await cell(r.id,'taxTarget').getAttribute('data-pp-precise')),r.price);}
+ for(const r of consistency){assert.equal(r.price,r.overview);assert.equal(r.price,r.tracked);assert.equal(await cell(r.id,'taxTarget').inputValue(),new Intl.NumberFormat('zh-CN',{maximumFractionDigits:0}).format(r.price));assert.equal(Number(await cell(r.id,'taxTarget').getAttribute('data-pp-precise')),r.price);}
  assert.equal(await row('c0').locator('[data-pp-dirty]').count(),0);
  // Tab 和 Shift+Tab 都跳过只读售价，沿可编辑列顺序移动。
  await cell('c0','shortName').click();
@@ -167,25 +167,15 @@ try{
  await page.locator('#pp-search').fill('');await row('c0').locator('[data-pp-expand]').click();
  if(!await card('c0').count())await row('c0').locator('[data-pp-expand]').click();
  await page.locator('#pp-close-expanded').click();assert.equal(await page.evaluate(()=>cardRoots.size),0);
- // 通过正式商品同步弹窗导出、修改、再导入，验证简称和店铺券真实往返。
  await page.locator('#pp-back').evaluate(button=>button.click());
  if(!await page.locator('[data-id="c0"]').isVisible())await page.locator('[data-product-toggle="p0"] .link-arrow').click();
  await page.locator('[data-id="c0"]').click();
- await page.evaluate(()=>p0Probe.standard());await page.locator('#standard-export').waitFor();
- const [jsonDownload]=await Promise.all([page.waitForEvent('download'),page.locator('#standard-export').click()]);
- const standard=JSON.parse(await fs.readFile(await jsonDownload.path(),'utf8'));
- assert.equal(standard.SKU['8100'].SKU名称,'新简称甲');assert.equal(standard.SKU['8100'].SKU价格,3700);
- standard.SKU['8100'].SKU名称='标准表更新的简称';standard.SKU['8100'].SKU价格=3900;
- await page.locator('#standard-json').fill(JSON.stringify(standard));await page.locator('#standard-import').click();
- await page.locator('#standard-prices').check();await page.locator('#standard-apply').click();
- await page.waitForFunction(()=>p0Probe.snapshot().configs.find(c=>c.id==='c0').shortName==='标准表更新的简称');
- assert.equal(find(await snapshot(),'c0').name,'配置1');assert.equal(find(await snapshot(),'c0').price,3500);
- assert.equal(find(await snapshot(),'c0').shortNameAuto,false);
  await page.locator('#image-export-kind').selectOption('long');
  const [posterDownload]=await Promise.all([page.waitForEvent('download'),page.locator('#download').click()]);
- assert.match(posterDownload.suggestedFilename(),/_配置1_/);assert.ok(!posterDownload.suggestedFilename().includes('标准表更新的简称'));
+ assert.match(posterDownload.suggestedFilename(),/_配置1_/);assert.ok(!posterDownload.suggestedFilename().includes('新简称甲'));
  assert.equal(await posterDownload.failure(),null);
- await page.locator('#renumber').evaluate(button=>button.click());await page.locator('#renumber-apply').waitFor();
+ await page.locator('.page-heading .heading-actions > .ov-link-more > summary').click();
+ await page.locator('.ov-link-more #renumber').click();await page.locator('#renumber-apply').waitFor();
  assert.equal(await page.locator('#renumber-apply').isDisabled(),true);await page.locator('#dialog').press('Escape');
  assert.deepEqual(errors,[]);console.log(JSON.stringify({ok:true,matrixUndoSave:true,failedPastePreserved:true,formulaTerms:4,rootLifecycle:true,columnWidths:true,selection:true,sharedCard:true}));
 }finally{await browser.close();}

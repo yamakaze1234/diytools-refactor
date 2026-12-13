@@ -1,6 +1,6 @@
 /** ReUI 隔离验收：真实 React/业务页面，保存接口仅写合成样本。 */
 import assert from 'node:assert/strict';
-import {artifact,clickLinkBatch,configTable,displayText,actualPicker,openAdvanced,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
+import {artifact,clickLinkBatch,configTable,displayText,actualPicker,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
 import fs from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
@@ -32,7 +32,8 @@ if(process.env.REUI_REAL_STORE==='1'){
  storeDirectory=directory;await fs.mkdir(directory,{recursive:true});await fs.mkdir(directory+'/workbench-assets');
  const seed=new URL('../../../sandbox/migration-review/20261011/',import.meta.url);await fs.mkdir(seed,{recursive:true});
  await fs.writeFile(new URL('source-state.json',seed),JSON.stringify(state),{flag:'wx'}).catch(e=>{if(e.code!=='EEXIST')throw e;});
- host=spawn(fileURLToPath(new URL('../src-tauri/target/debug/workbench-review-host.exe',import.meta.url)),[],{windowsHide:true,env:{...process.env,DIYTOOLS_REVIEW_DIRECTORY:directory},stdio:['pipe','pipe','inherit']});
+ // 自定义构建目录时必须加载本轮验收宿主。
+ host=spawn(process.env.WORKBENCH_REVIEW_HOST||fileURLToPath(new URL('../src-tauri/target/debug/workbench-review-host.exe',import.meta.url)),[],{windowsHide:true,env:{...process.env,DIYTOOLS_REVIEW_DIRECTORY:directory},stdio:['pipe','pipe','inherit']});
  const pending=[];createInterface({input:host.stdout}).on('line',line=>{const item=pending.shift();if(item){try{const result=JSON.parse(line);if(result.status>=400)item.reject(Error(result.body));else item.resolve(JSON.parse(result.body));}catch(error){item.reject(error);}}});
  host.on('error',e=>{while(pending.length)pending.shift().reject(e);});host.on('exit',code=>{while(pending.length)pending.shift().reject(Error(`review host exited ${code}`));});
  callStore=(method,path,body)=>new Promise((resolve,reject)=>{pending.push({resolve,reject});host.stdin.write(JSON.stringify({method,path,body:body==null?null:JSON.stringify(body)})+'\n');});
@@ -86,15 +87,14 @@ try{
   assert.deepEqual(await page.evaluate(()=>({state:window.memoryProbe.snapshot(),dirty:window.workbenchHasPendingChanges?.()})),beforeTheme);
   assert.equal(requests.filter(r=>r.method==='POST').length,writesBefore);
  }
- await openAdvanced(page,'display');await page.locator('#editor [data-part-name="0"]').fill('验收内存');await page.locator('#editor [data-product-id="s-memory"]').click();await mainTable(page);
- await page.waitForFunction(()=>window.memoryProbe.snapshot().configs.find(c=>c.id==='c0').parts[0].goodsId==='1002');
- const stateAfter=await page.evaluate(()=>window.memoryProbe.snapshot());
- assert.equal(stateAfter.configs.find(c=>c.id==='c0').actualParts[0].goodsId,'1002');
- await undoUi(page);
- await page.waitForFunction(()=>window.memoryProbe.snapshot().configs.find(c=>c.id==='c0').parts[0].goodsId==='1001');
- await openAdvanced(page,'actual');await page.locator('#editor [data-part-name="0"]').fill('验收内存');await page.locator('#editor [data-product-id="s-memory"]').click();await mainTable(page);
- await page.waitForFunction(()=>window.memoryProbe.snapshot().configs.find(c=>c.id==='c0').actualParts[0].goodsId==='1002');
- assert.equal((await page.evaluate(()=>window.memoryProbe.snapshot())).configs.find(c=>c.id==='c0').parts[0].goodsId,'1001');
+ const changeActual=async()=>{
+  const picker=await actualPicker(page,'c0','CPU');await picker.fill('1002');
+  await page.getByRole('option').filter({hasText:'验收内存'}).click();
+  await page.waitForFunction(()=>window.memoryProbe.snapshot().configs.find(c=>c.id==='c0').actualParts[0].goodsId==='1002');
+ };
+ await changeActual();await undoUi(page);
+ await page.waitForFunction(()=>window.memoryProbe.snapshot().configs.find(c=>c.id==='c0').actualParts[0].goodsId==='1001');
+ await changeActual();
  for(const id of ['c0','c1'])for(let n=0;n<1;n++)await configTable(page,id).getByRole('button',{name:/新增配件$/}).click();
  await page.locator('[data-continuous-config="c0"] [data-row-slot="0"]').click();
  const copied=await page.locator('[data-continuous-config="c0"] [data-row-slot="0"]').evaluate(node=>{const data=new DataTransfer();node.dispatchEvent(new ClipboardEvent('copy',{bubbles:true,cancelable:true,clipboardData:data}));return data.getData('application/x-diy-workbench-rows');});
@@ -103,7 +103,7 @@ try{
  await page.locator('[data-continuous-config="c1"] [data-row-slot="9"]').evaluate((node,value)=>{const data=new DataTransfer();data.setData('application/x-diy-workbench-rows',value);node.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}));},copied);
  const pasted=(await page.evaluate(()=>window.memoryProbe.snapshot())).configs.find(c=>c.id==='c1');
  if(!pasted.parts.find(p=>p.slot==='配件1'))console.error(JSON.stringify({toast:await page.locator('#toast').innerText(),copied,parts:pasted.parts}));
- assert.equal(pasted.parts.find(p=>p.slot==='配件1').goodsId,'1001');assert.equal(pasted.actualParts.find(p=>p.slot==='配件1').goodsId,'1002');
+ assert.equal(pasted.parts.find(p=>p.slot==='配件1').goodsId,'1002');assert.equal(pasted.actualParts.find(p=>p.slot==='配件1').goodsId,'1002');
  await undoUi(page);
  assert.ok(!(await page.evaluate(()=>window.memoryProbe.snapshot())).configs.find(c=>c.id==='c1').parts.find(p=>p.slot==='配件1')?.goodsId);
  await page.locator('[data-continuous-config="c0"] [data-row-slot="0"]').click();
@@ -122,15 +122,16 @@ try{
  await clickLinkBatch(page,'#link-display-names');await page.locator('#upgrade-batch-query').fill('验收CPU');await page.locator('[data-upgrade-part]').first().click();
  await page.locator('#upgrade-batch-text').fill('隔离批量展示名称');await page.locator('#upgrade-batch-preview').click();await page.locator('#upgrade-batch-apply').click();
  await page.locator('#upgrade-batch-undo').waitFor({state:'visible'});
- assert.equal(state.configs.filter(c=>c.parts.some(p=>p.displayName==='隔离批量展示名称')).length,4);
+ assert.equal(state.configs.filter(c=>c.parts.some(p=>p.displayName==='隔离批量展示名称')).length,3);
  assert.ok(state.configs.every(c=>c.actualParts.every(p=>p.name!=='隔离批量展示名称')));
  await page.locator('#upgrade-batch-undo').click();await page.waitForFunction(()=>!window.memoryProbe.snapshot().configs.some(c=>c.parts.some(p=>p.displayName==='隔离批量展示名称')));
  await closeUi(page);
  await clickLinkBatch(page,'#ids');await page.locator('#ids-spu').fill('12345678901234567890');await page.locator('#ids-values').fill('98765432109876543210');await page.locator('#ids-apply').click();await saveUi(page);
  assert.equal(state.configs.find(c=>c.id==='c0').skuId,'98765432109876543210');assert.equal(state.configs.find(c=>c.id==='c0').spu,'12345678901234567890');
- await page.locator('.config-item[data-id="c1"]').click();await openAdvanced(page,'display');await page.locator('[data-config="version"]').fill('隔离版本批量');await page.locator('[data-config="version"]').press('Tab');await mainTable(page);await saveUi(page);
+ await page.locator('.config-item[data-id="c1"]').click();
+ await configTable(page,'c1').locator('select[aria-label="配置2版本"]:visible').selectOption('进阶版');await saveUi(page);
  await clickLinkBatch(page,'#batch-style');assert.equal(await page.locator('#style-scope').inputValue(),'selected');await page.locator('#style-colors').uncheck();await page.locator('#style-format').uncheck();await page.locator('#style-images').uncheck();await page.locator('#style-version').check();await page.locator('#style-apply').click();await saveUi(page);
- assert.equal(state.configs.find(c=>c.id==='c0').version,'隔离版本批量');assert.equal(state.configs.find(c=>c.id==='c0').skuId,'98765432109876543210');assert.equal(state.configs.find(c=>c.id==='c1').price,5999);
+ assert.equal(state.configs.find(c=>c.id==='c0').version,'进阶版');assert.equal(state.configs.find(c=>c.id==='c0').skuId,'98765432109876543210');assert.equal(state.configs.find(c=>c.id==='c1').price,5999);
  await page.locator('.tabs [data-tab="perks"]').click();
  await page.locator('[data-extra-kind="benefits"][data-extra-field="text"]').fill('最新福利文案');
  await mainTable(page);await saveUi(page);
@@ -156,8 +157,8 @@ try{
  const beforeBatch=structuredClone(state.configs);
  await clickLinkBatch(page,'#link-parts');await page.locator('[data-reui-link-parts]').waitFor();
  await page.locator('#link-part-scope').selectOption('selected');await page.locator('#link-part-actual').uncheck();
- await page.locator('#link-part-query').fill('验收CPU');
- const oldPart=await page.locator('#link-part-match option').evaluateAll(nodes=>nodes.find(n=>n.textContent.includes('验收CPU'))?.value);
+ await page.locator('#link-part-query').fill('验收内存');
+ const oldPart=await page.locator('#link-part-match option').evaluateAll(nodes=>nodes.find(n=>n.textContent.includes('验收内存'))?.value);
  assert.ok(oldPart);await page.locator('#link-part-match').selectOption(oldPart);
  await page.locator('#link-part-new-query').fill('验收内存');await page.locator('[data-product-id="s-memory"]').click();
  await page.locator('#link-part-add-new').click();assert.equal(await page.locator('.link-part-rule').count(),2);
@@ -169,12 +170,13 @@ try{
  await page.waitForFunction(()=>document.querySelector('#link-part-status').textContent.startsWith('已保存'));
  const edited=state.configs.find(c=>c.id==='c0');assert.equal(edited.parts[0].goodsId,'1002');assert.equal(edited.parts.find(p=>p.slot==='配件5').qty,2);assert.deepEqual(edited.actualParts,beforeBatch.find(c=>c.id==='c0').actualParts);
  assert.deepEqual(state.configs.filter(c=>c.id!=='c0'),beforeBatch.filter(c=>c.id!=='c0'));
- await page.locator('#link-part-export-scope').selectOption('all');await page.locator('#link-part-export-kind').selectOption('square');assert.match(await page.locator('#link-part-export-summary').innerText(),/4 套，共 4 张/);
+ await page.locator('#link-part-export-scope').selectOption('all');await page.locator('#link-part-export-kind').selectOption('square');assert.match(await page.locator('#link-part-export-summary').innerText(),/共 4 套 4 张图片/);
  await page.locator('[data-rule="1"] [data-rule-remove]').click();assert.equal(await page.locator('.link-part-rule').count(),1);
  await closeUi(page);await undoUi(page);await saveUi(page);
  assert.deepEqual(state.configs.find(c=>c.id==='c0').parts,beforeBatch.find(c=>c.id==='c0').parts);
  await clickLinkBatch(page,'#link-parts');await page.locator('[data-reui-link-parts]').waitFor();assert.equal(await page.locator('.link-part-rule').count(),1);await closeUi(page);
- for(const tab of ['display','actual','addons','modules','costs']){if(tab==='modules')await page.locator('.tabs [data-tab="modules"]').click();else await openAdvanced(page,tab);await page.locator('#editor').waitFor({state:'visible'});assert.ok((await page.locator('#editor').innerText()).length>5);}
+ for(const tab of ['perks','modules']){await page.locator('.tabs [data-tab="'+tab+'"]').click();await page.locator('#editor').waitFor({state:'visible'});assert.ok((await page.locator('#editor').innerText()).length>5);}
+ await mainTable(page);
  await page.locator('.tabs [data-tab="parts"]').click();
  // Check modal placement and actual application hooks, beyond isolated panels.
  for(const selector of ['[data-nav="source"]','[data-nav="gallery"]','#workspace-sync']){

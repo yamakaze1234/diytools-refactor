@@ -195,7 +195,7 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
    catch(error){
     state.needsBinding=error.code==='LITE_PATH_REQUIRED';
     const hint=state.needsBinding?'绑定后点击「同步至销售端」补写。':error.code==='LITE_UNSAVED_EDITS'?'':'如 Excel 正在占用，请关闭后再次点击「同步至销售端」补写。';
-    message(`${salesSheetPending}。${api.errorText?.(error)||error.message} ${hint}`,'notice');
+    message(`${salesSheetPending}。${/请先保存并关闭/.test(error?.message||String(error))?error.message||String(error):api.errorText?.(error)||error.message} ${hint}`,'notice');
     return;
    }
    saveReceipt([]);

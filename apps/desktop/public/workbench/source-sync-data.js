@@ -1,3 +1,4 @@
+import {syncAutoShortName} from './short-name-poster.js';
 import {skuImageConfig} from './sku-image-mode.js';
 /** 输出源同步计划：逐字段展示配置差异，核验后应用，并提取受影响的图片导出任务。 */
 import {numberedImageEntries,imageFolderName} from './image-export-order.js';
@@ -47,6 +48,7 @@ export function sourceSyncPlan(configs,rows,fields,shopId,options={}){
    if(!selected.some(d=>d.field==='tax')){if(Object.hasOwn(before,'taxUpdatedAt'))after.taxUpdatedAt=before.taxUpdatedAt;else delete after.taxUpdatedAt;}
    details.push(...selected);used.set(id,structuredClone(row));
   }
+  if(details.some(detail=>detail.field==='name'))syncAutoShortName(after);
   if(details.length)changes.push({id:c.id,product:c.product,name:c.name,before:structuredClone(c),after,details});
  }
  return {shopId,fields:[...fields],sources:[...used.values()],changes};

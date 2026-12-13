@@ -475,7 +475,7 @@ try{
  await stock.locator('#stock-apply').click();
  await waitText('#stock-message','预览使用的配件成本已变化');
  const stockText=await stock.locator('#stock-message').innerText();
- assert.match(stockText,/908102.*本次没有配置保存成功.*0 \/ 1.*核对原回执并结束原计划/);
+ assert.match(stockText,/908102.*本次没有配置保存成功.*0 \/ 1.*核对原回执并点击「结束计划」/);
  assert.doesNotMatch(stockText,/DEPENDENCY_CONFLICT|草稿已保留|保存待确认/);
  const rejectedStock=calls.filter(row=>row.body&&row.route.includes('/workspace/configurations')).at(-1);
  const stockQueue=await page.evaluate(async()=>{
@@ -581,7 +581,10 @@ try{
   settingsVersion:draftReview.settingsVersion,sourceDigest:draftReview.sourceDigest});
  await page.reload();await page.waitForFunction(()=>window.workbenchReady);
  await action('toggle').click();
+ // 等目录中两批配置均已实际展开，避免冷启动时向仍在替换的搜索框发送输入。
+ await check(100).waitFor();await check(227).waitFor();
  await filter().fill('更换处理器与到手价');
+ console.log('密集任务筛选',await filter().inputValue(),await ico().locator('[data-pending-row]').count());
  await page.waitForFunction(()=>document.querySelectorAll('#pending-image-bar [data-pending-row]').length===128);
  assert.equal(await ico().locator('[data-pending-row]').count(),128);
  assert.equal(await check(226).isDisabled(),true);

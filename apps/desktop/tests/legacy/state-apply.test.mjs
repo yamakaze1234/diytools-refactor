@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
+import {changeQuantity} from '../../public/workbench/continuous-workbench.js';
 import * as editor from '../../public/workbench/editor-performance.js';
 import {sameEditingState,sameEditingStateAsync,mergeEditingState,mergeEditingStateAsync} from '../../public/workbench/workspace-ui-merge.js';
 import {normalizeWorkspaceState,normalizeWorkspaceStateAsync} from '../../public/workbench/shops.js';
@@ -100,11 +101,6 @@ test('ERP准备期间输入或undo改变当前草稿时拒绝应用，保留草�
  assert.equal(await context.receive({configIds:['c0']}),false);assert.equal(context.state,previous);assert.equal(context.acceptedState,previous);
  assert.equal(context.state.configs[0].name,'新输入');assert.equal(context.history.length,1);assert.equal(calls.render.length,0);assert.equal(context.conflict,true);
 });
-test('ERP载入新状态后清除旧图片记录，避免归一后的预览仍链接上一版本图片',async()=>{
- const {context}=erpHarness();context.prepareWorkspaceState=async next=>{const prepared=structuredClone(next);prepared.configs[0].parts[0].name='归一后的展示名称';return {state:prepared,catalog:[]};};
- assert.equal(await context.receive({configIds:['c0']}),true);
- assert.equal(context.imageRecords.size,0);assert.equal(context.dirty,false);
-});
 test('ERP准备期间仅换店不回退店铺和选中项，刷新仍不触发保存',async()=>{
  const {context,next}=erpHarness();next.configs[1].shopId='gigabyte';context.activeShopId='intel';
  context.available=()=>context.state.configs.filter(c=>c.shopId===context.activeShopId);
@@ -143,12 +139,14 @@ test('真实大回执入口等待分片重基，保留飞行输入，远端与�
 });
 for(const count of [3,102])test(`${count}套回执物化后继续使用已绑定数量输入，写入当前草稿而非失联旧对象`,async()=>{
  const sent=state(count),remote=structuredClone(sent),live=structuredClone(sent);remote.configs[0].parts[0].lineId='server';live.configs[0].parts[0].qty=2;
- const input={dataset:{qty:'0'},value:'4',setCustomValidity(){}},boundParts=live.configs[0].parts;
- const context={...fullBranch,...editor,state:live,acceptedState:sent,changeCounter:1,dirty:true,history:[],redoHistory:[],sameEditingState,sameEditingStateAsync,syncHistoryButtons(){},trimHistory(){},sourceCatalog:rows=>rows,renderAll(){assert.fail('dirty编辑期间不能全量重绘失焦');},parts:boundParts,$$:()=>[input],checkpointConfig(){},changed(){context.dirty=true;context.changeCounter++;}};
- const handler=app.slice(app.indexOf("  $$('[data-qty]').forEach"),app.indexOf("  $$('[data-copy-part]').forEach"));
- vm.runInNewContext('var nasMain=false;\n'+handler,context);
+ // 当前总表以配置对象和槽位绑定数量编辑，展示与实际件相同时同步跟随。
+ for(const snapshot of [sent,remote,live])snapshot.configs[0].actualParts=structuredClone(snapshot.configs[0].parts);
+ const bound=live.configs[0],boundParts=bound.parts;
+ const editQuantity=()=>changeQuantity(bound,'CPU',4);
+ const context={...fullBranch,...editor,state:live,acceptedState:sent,changeCounter:1,dirty:true,history:[],redoHistory:[],sameEditingState,sameEditingStateAsync,syncHistoryButtons(){},trimHistory(){},sourceCatalog:rows=>rows,renderAll(){assert.fail('dirty编辑期间不能全量重绘失焦');}};
  vm.runInNewContext('var nasMain=false;\n'+receiptCode+app.slice(app.indexOf('function acceptSavedState('),app.indexOf('async function save(){'))+'\nglobalThis.accept=acceptSavedState;',context);
- await context.accept(sent,remote);input.oninput();
+ await context.accept(sent,remote);editQuantity();
+ assert.equal(context.state.configs[0].actualParts[0].qty,4);assert.equal(remote.configs[0].actualParts[0].qty,1);
  assert.equal(context.state.configs[0].parts[0].qty,4);assert.equal(context.state.configs[0].parts[0].lineId,'server');assert.equal(remote.configs[0].parts[0].qty,1);
  assert.equal(context.state.configs[0],live.configs[0]);assert.equal(context.state.configs[0].parts,boundParts);
 });

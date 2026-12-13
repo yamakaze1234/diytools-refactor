@@ -1,37 +1,38 @@
 use super::*;
+// 在内存中构造最小合法 XLSB 行记录，避免依赖外部工作簿。
+fn record(out: &mut Vec<u8>, id: u16, bytes: &[u8]) {
+    if id >= 128 {
+        out.extend([(id as u8 & 127) | 128, (id >> 7) as u8]);
+    } else {
+        out.push(id as u8);
+    }
+    let mut size = bytes.len();
+    while size >= 128 {
+        out.push((size as u8 & 127) | 128);
+        size >>= 7;
+    }
+    out.push(size as u8);
+    out.extend(bytes);
+}
+fn row(out: &mut Vec<u8>, n: u32, values: &[&str]) {
+    let mut hdr = [0; 17];
+    hdr[..4].copy_from_slice(&n.to_le_bytes());
+    record(out, 0, &hdr);
+    for (i, s) in values.iter().enumerate() {
+        if s.is_empty() {
+            continue;
+        }
+        let mut cell = (i as u32).to_le_bytes().to_vec();
+        cell.extend([0; 4]);
+        cell.extend((s.encode_utf16().count() as u32).to_le_bytes());
+        cell.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+        record(out, 6, &cell);
+    }
+}
 
 #[test]
 fn invalid_headers_identities_hashes_and_missing_keys_are_rejected() {
     // 模拟最小的 SheetData，逐项篡改同步列，检验校验失败时不会交出读表证明。
-    fn record(out: &mut Vec<u8>, id: u16, bytes: &[u8]) {
-        if id >= 128 {
-            out.extend([(id as u8 & 127) | 128, (id >> 7) as u8]);
-        } else {
-            out.push(id as u8);
-        }
-        let mut size = bytes.len();
-        while size >= 128 {
-            out.push((size as u8 & 127) | 128);
-            size >>= 7;
-        }
-        out.push(size as u8);
-        out.extend(bytes);
-    }
-    fn row(out: &mut Vec<u8>, n: u32, values: &[&str]) {
-        let mut hdr = [0; 17];
-        hdr[..4].copy_from_slice(&n.to_le_bytes());
-        record(out, 0, &hdr);
-        for (i, s) in values.iter().enumerate() {
-            if s.is_empty() {
-                continue;
-            }
-            let mut cell = (i as u32).to_le_bytes().to_vec();
-            cell.extend([0; 4]);
-            cell.extend((s.encode_utf16().count() as u32).to_le_bytes());
-            cell.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
-            record(out, 6, &cell);
-        }
-    }
     let base = r#"{"shopId":"intel","key":"a","link":"x","version":"1"}"#;
     let good = ["spu", "sku", "配置", "", "", "", "a", "x", "1", "", base];
     let check = |header: &[&str], rows: &[&[&str]], hash: &str| {
@@ -138,7 +139,11 @@ fn excel_saved_three_shops_sorted_formulas_mixed_formats_and_legacy_match_com() 
         &["-Folder".as_ref(), root.path().as_os_str()],
     );
     for name in ["intel", "gigabyte", "jonsbo", "v2", "legacy"] {
-        let shop = if matches!(name,"v2"|"legacy") { "intel" } else { name };
+        let shop = if matches!(name, "v2" | "legacy") {
+            "intel"
+        } else {
+            name
+        };
         let file = root.path().join(format!("{name}.xlsb"));
         let mut expected = super::super::excel(root.path(), "read", shop, &file, &file).unwrap();
         expected.as_object_mut().unwrap().remove("excelPid");
@@ -149,18 +154,18 @@ fn excel_saved_three_shops_sorted_formulas_mixed_formats_and_legacy_match_com() 
         assert_eq!(actual["rows"][1]["feeIsPercent"], false);
         assert_eq!(actual["rows"][2]["overviewFeeRate"].as_f64(), Some(0.04125));
         assert_eq!(actual["rows"][2]["price"].as_f64(), Some(5299.0));
-        if matches!(name,"v2"|"legacy"){
+        if matches!(name, "v2" | "legacy") {
             assert!(actual["rows"][0].get("sku").is_none());
-        }else{
-            let r=&actual["rows"];
-            assert_eq!(r[2]["sku"],"000000000000000000000000123456");
-            assert_eq!(r[2]["skuIsText"],true);
-            assert_eq!(r[1]["sku"],"00019");
-            assert_eq!(r[1]["skuIsText"],false);
-            assert_eq!(r[1]["spu"].as_f64(),Some(1234.0));
-            assert_eq!(r[1]["spuIsText"],false);
-            assert_eq!(r[0]["spuIsText"],false);
-            assert_eq!(r[0]["skuIsText"],true);
+        } else {
+            let r = &actual["rows"];
+            assert_eq!(r[2]["sku"], "000000000000000000000000123456");
+            assert_eq!(r[2]["skuIsText"], true);
+            assert_eq!(r[1]["sku"], "00019");
+            assert_eq!(r[1]["skuIsText"], false);
+            assert_eq!(r[1]["spu"].as_f64(), Some(1234.0));
+            assert_eq!(r[1]["spuIsText"], false);
+            assert_eq!(r[0]["spuIsText"], false);
+            assert_eq!(r[0]["skuIsText"], true);
             assert!(r[0]["sku"].is_null());
         }
         // PowerShell 和 serde_json 输出 7/7.0 的文本形式不同，按 JSON 数值语义比较。
@@ -182,6 +187,11 @@ fn excel_saved_three_shops_sorted_formulas_mixed_formats_and_legacy_match_com() 
                 _ => assert_eq!(a, b),
             }
         }
+        // 新增的扩展页清单是原生同步协议字段，旧版 COM 脚本无此字段。
+        assert_eq!(
+            actual.as_object_mut().unwrap().remove("extraSheets"),
+            Some(json!([]))
+        );
         compare(&actual, &expected);
         if name == "legacy" {
             super::super::convert_legacy_rows(&mut actual, shop).unwrap();
@@ -243,6 +253,16 @@ fn numeric_records_and_percent_literals() {
 fn rejects_duplicate_ids_and_truncated_records() {
     let r=br#"<Relationships><Relationship Id='s' Type='/worksheet' Target='../xl/worksheets/sheet1.bin'/></Relationships>"#;
     assert_eq!(sheet_targets(r).unwrap()["s"], "xl/worksheets/sheet1.bin");
+    let chart = br#"<Relationships><Relationship Id='c' Type='/chartsheet' Target='chartsheets/sheet1.bin'/></Relationships>"#;
+    assert_eq!(
+        sheet_targets(chart).unwrap()["c"],
+        "xl/chartsheets/sheet1.bin"
+    );
+    assert!(
+        relationship_targets(chart, "/threadedComment", "xl/worksheets")
+            .unwrap()
+            .is_empty()
+    );
     let duplicate = String::from_utf8(r.to_vec()).unwrap().replace(
         "</Relationships>",
         "<Relationship Id='s' Type='/worksheet' Target='sheet2.bin'/></Relationships>",
@@ -250,4 +270,115 @@ fn rejects_duplicate_ids_and_truncated_records() {
     assert!(sheet_targets(duplicate.as_bytes()).is_err());
     assert!(next_record(&mut &[0x80, 0x80][..]).is_err());
     assert!(next_record(&mut &[1, 3, 0][..]).is_err());
+}
+
+#[test]
+fn archived_protected_status_and_ext_cols() {
+    let base = r#"{"shopId":"intel","key":"a","link":"x","version":"1","fields":{"price":null,"overviewFeeRate":null,"installment":null,"spu":"0001","skuId":"0002"}}"#;
+    let mut header = HEADERS.to_vec();
+    header.extend(["状态", "_归档SPU", "人工备注"]);
+    let cells = [
+        "",
+        "0002",
+        "配置",
+        "",
+        "",
+        "",
+        "a",
+        "x",
+        "1",
+        "",
+        base,
+        "已归档(保留备注)",
+        "0001",
+        "保存",
+    ];
+    let params = HashMap::from([
+        ("同步格式".into(), "workbench-lite-maintenance-v3".into()),
+        ("部署标识".into(), "fixture".into()),
+        ("基线校验".into(), baseline_digest(vec![base])),
+    ]);
+    let check = |h: &[&str]| {
+        let mut data = vec![];
+        record(&mut data, 145, &[]);
+        row(&mut data, 1, h);
+        row(&mut data, 2, &cells);
+        record(&mut data, 146, &[]);
+        sync_rows(&data, &[], &[false], &params, "intel")
+    };
+    assert_eq!(check(&header).unwrap()["rows"][0]["spu"], "0001");
+    header[13] = "SPU";
+    assert!(check(&header).unwrap_err().contains("第 N 列"));
+    assert_eq!(
+        baseline_digest(vec!["\u{e000}", "😀"]),
+        format!("{:x}", Sha256::digest("😀\n\u{e000}".as_bytes()))
+    );
+}
+
+#[test]
+fn review_regression_triple_and_slot_order() {
+    let mut labels: Vec<String> = LEFT.iter().map(|s| s.to_string()).collect();
+    for slot in [
+        "CPU",
+        "散热",
+        "主板",
+        "内存",
+        "硬盘",
+        "显卡",
+        "电源",
+        "机箱",
+        "风扇",
+        "配件1",
+        "配件2",
+        "配件3",
+        "配件4",
+        "配件5",
+        "配件6",
+        "配件7",
+        "扩展配件1",
+    ] {
+        labels.extend([
+            format!("{slot}_id"),
+            slot.to_string(),
+            format!("{slot}_数量"),
+        ]);
+    }
+    labels.extend(RIGHT.iter().map(|s| s.to_string()));
+    assert!(inspect_controlled_layout(&labels).is_ok());
+    for (offset, label, letter) in [
+        (15, "CPU", "P"),
+        (15, "主板", "P"),
+        (60, "扩展配件2", "BI"),
+        (60, "人工", "BI"),
+        (60, "配件7", "BI"),
+    ] {
+        let mut altered = labels.clone();
+        altered.splice(
+            offset..offset,
+            [format!("{label}_id"), label.into(), format!("{label}_数量")],
+        );
+        let error = inspect_controlled_layout(&altered)
+            .err()
+            .expect("必须拦截重复或错序整组");
+        assert!(
+            error.contains(&format!("第 {letter} 列")) && error.contains(&format!("{label}_id")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn review_regression_relationship_kind() {
+    let rel = |kind: &str| {
+        format!(
+            "<Relationships><Relationship Type='{kind}/hyperlink' TargetMode='External' Target='https://example.org'/></Relationships>"
+        )
+    };
+    assert!(sheet_targets(rel("test").as_bytes()).is_err());
+    assert!(
+        sheet_targets(
+            rel("http://schemas.openxmlformats.org/officeDocument/2006/relationships").as_bytes()
+        )
+        .is_ok()
+    );
 }

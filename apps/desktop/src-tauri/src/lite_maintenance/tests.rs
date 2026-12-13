@@ -30,7 +30,10 @@ fn v1_checks_original_python_checksum_before_converting_numeric_fields() {
 fn three_bindings_survive_restart_and_only_allow_the_selected_paths() {
     let root = tempfile::tempdir().unwrap();
     let rt = Runtime::new(root.path().join("data"));
-    assert_eq!(rt.allowed_open("intel", "backupDir").unwrap(), rt.folder.join(BACKUP_FOLDER));
+    assert_eq!(
+        rt.allowed_open("intel", "backupDir").unwrap(),
+        rt.folder.join(BACKUP_FOLDER)
+    );
     for shop in ["intel", "gigabyte", "jonsbo"] {
         let path = root
             .path()
@@ -56,7 +59,11 @@ fn three_bindings_survive_restart_and_only_allow_the_selected_paths() {
     let legacy = root.path().join("_backup").join("nested");
     for backup_dir in [nested, legacy] {
         fs::create_dir_all(&backup_dir).unwrap();
-        assert!(reopened.bind("intel", &backup_dir.join("backup.xlsb")).is_err());
+        assert!(
+            reopened
+                .bind("intel", &backup_dir.join("backup.xlsb"))
+                .is_err()
+        );
     }
     assert!(
         reopened
@@ -80,7 +87,8 @@ fn five_backup_rotations_keep_three_and_leave_unrelated_files() {
     fs::create_dir_all(&documents).unwrap();
     fs::create_dir_all(&other_documents).unwrap();
     let target = documents.join("test.xlsb");
-    rt.bind("gigabyte", &other_documents.join("test.xlsb")).unwrap();
+    rt.bind("gigabyte", &other_documents.join("test.xlsb"))
+        .unwrap();
     rt.bind("intel", &target).unwrap();
     let target = rt.load().unwrap().shops["intel"].clone();
     let dir = checked_backup_dir(&rt.folder, true).unwrap();
@@ -89,13 +97,18 @@ fn five_backup_rotations_keep_three_and_leave_unrelated_files() {
     let unrelated = dir.join(unrelated_name);
     fs::write(&unrelated, "另一店铺同名绑定表的备份").unwrap();
     let mut bindings = rt.load().unwrap();
-    bindings.histories.entry(bindings.shops["gigabyte"].clone()).or_default().backups.push(Backup {
-        name: unrelated_name.into(),
-        digest: digest(&unrelated).unwrap(),
-        time: "0".into(),
-        direction: "pull".into(),
-        summary: "另一店铺".into(),
-    });
+    bindings
+        .histories
+        .entry(bindings.shops["gigabyte"].clone())
+        .or_default()
+        .backups
+        .push(Backup {
+            name: unrelated_name.into(),
+            digest: digest(&unrelated).unwrap(),
+            time: "0".into(),
+            direction: "pull".into(),
+            summary: "另一店铺".into(),
+        });
     let history = bindings.histories.entry(target.clone()).or_default();
     for seq in 1..=5 {
         let name = format!("test.lite-{}.xlsb", uuid::Uuid::new_v4());
@@ -128,10 +141,19 @@ fn five_backup_rotations_keep_three_and_leave_unrelated_files() {
     let extra_path = dir.join(&extra.name);
     fs::copy(dir.join(&history.backups[2].name), &extra_path).unwrap();
     history.backups.push(extra);
-    trim_backups(&rt.folder, &target, history, |_| Err("测试回收站拒绝".into())).unwrap();
+    trim_backups(&rt.folder, &target, history, |_| {
+        Err("测试回收站拒绝".into())
+    })
+    .unwrap();
     assert_eq!(history.backups.len(), 4);
     assert!(extra_path.is_file());
-    assert!(history.backup_warning.as_deref().unwrap().contains("文件仍保留"));
+    assert!(
+        history
+            .backup_warning
+            .as_deref()
+            .unwrap()
+            .contains("文件仍保留")
+    );
     trim_backups(&rt.folder, &target, history, |p| {
         fs::rename(p, root.path().join(p.file_name().unwrap())).map_err(file_error)
     })
@@ -150,7 +172,11 @@ fn five_backup_rotations_keep_three_and_leave_unrelated_files() {
         ["5", "4", "3"]
     );
     assert_eq!(records[0]["size"], 1);
-    assert!(records.iter().all(|r| Path::new(r["path"].as_str().unwrap()).parent() == Some(&dir)));
+    assert!(
+        records
+            .iter()
+            .all(|r| Path::new(r["path"].as_str().unwrap()).parent() == Some(&dir))
+    );
     assert!(!documents.join("_backup").exists());
     assert!(!other_documents.join("_backup").exists());
     assert!(
@@ -163,8 +189,15 @@ fn five_backup_rotations_keep_three_and_leave_unrelated_files() {
             .is_err()
     );
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
-    assert_eq!(rt.allowed_open("gigabyte", unrelated.to_str().unwrap()).unwrap(), unrelated);
-    assert_eq!(fs::read_to_string(unrelated).unwrap(), "另一店铺同名绑定表的备份");
+    assert_eq!(
+        rt.allowed_open("gigabyte", unrelated.to_str().unwrap())
+            .unwrap(),
+        unrelated
+    );
+    assert_eq!(
+        fs::read_to_string(unrelated).unwrap(),
+        "另一店铺同名绑定表的备份"
+    );
 }
 
 #[test]
@@ -180,13 +213,18 @@ fn existing_registered_backup_is_available_from_data_after_upgrade() {
     fs::write(&old, "旧版备份").unwrap();
     let mut bindings = rt.load().unwrap();
     let target = bindings.shops["intel"].clone();
-    bindings.histories.entry(target).or_default().backups.push(Backup {
-        name: name.clone(),
-        digest: digest(&old).unwrap(),
-        time: "0".into(),
-        direction: "pull".into(),
-        summary: "旧版记录".into(),
-    });
+    bindings
+        .histories
+        .entry(target)
+        .or_default()
+        .backups
+        .push(Backup {
+            name: name.clone(),
+            digest: digest(&old).unwrap(),
+            time: "0".into(),
+            direction: "pull".into(),
+            summary: "旧版记录".into(),
+        });
     rt.save(&bindings).unwrap();
     let dir = rt.allowed_open("intel", "backupDir").unwrap();
     let status = rt.status("intel").unwrap();
@@ -206,7 +244,10 @@ fn verify_requires_the_same_binding_contents_and_completed_read() {
     let fingerprint = digest(&path).unwrap();
     // 单有文件摘要不足以写回；必须有同店、同路径的已读证明。
     assert!(rt.verify("intel", &path, &fingerprint).is_err());
-    rt.read_proofs.lock().unwrap().insert(("intel".into(), path.clone()), fingerprint.clone());
+    rt.read_proofs
+        .lock()
+        .unwrap()
+        .insert(("intel".into(), path.clone()), fingerprint.clone());
     rt.verify("intel", &path, &fingerprint).unwrap();
     fs::write(&path, b"second").unwrap();
     assert!(rt.verify("intel", &path, &fingerprint).is_err());
@@ -232,7 +273,11 @@ fn fingerprint_and_excel_share_lock_stop_concurrent_changes() {
         .share_mode(1)
         .open(&path)
         .unwrap();
-    assert_eq!(verified_file(&path, Some(&original)).unwrap_err(), BUSY);
+    assert!(
+        verified_file(&path, Some(&original))
+            .unwrap_err()
+            .contains("请先保存并关闭")
+    );
     drop(opened);
     let _lock = PathLock::acquire(&path).unwrap();
     assert!(
@@ -276,7 +321,16 @@ fn real_excel_publish_read_republish_and_recover_history() {
     rt.bind("intel", &path).unwrap();
     let path = rt.load().unwrap().shops["intel"].clone();
     let status = rt
-        .publish("intel", &path, None, &bytes, "工作台 → 表格", "首次同步")
+        .publish(
+            "intel",
+            &path,
+            None,
+            &bytes,
+            None,
+            false,
+            "工作台 → 表格",
+            "首次同步",
+        )
         .unwrap();
     assert_eq!(status["exists"], true);
     assert_eq!(status["records"][0]["summary"], "首次同步");
@@ -295,6 +349,8 @@ fn real_excel_publish_read_republish_and_recover_history() {
             &path,
             Some(fingerprint),
             &bytes,
+            None,
+            true,
             "表格 → 工作台",
             "回读",
         )
@@ -304,11 +360,18 @@ fn real_excel_publish_read_republish_and_recover_history() {
     let dir = rt.folder.join(BACKUP_FOLDER);
     assert_eq!(status["backupDir"], json!(dir));
     assert_eq!(rt.allowed_open("intel", "backupDir").unwrap(), dir);
-    assert_eq!(Path::new(backup["path"].as_str().unwrap()).parent(), Some(dir.as_path()));
+    assert_eq!(
+        Path::new(backup["path"].as_str().unwrap()).parent(),
+        Some(dir.as_path())
+    );
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     assert!(!root.path().join("_backup").exists());
     assert!(fs::read_dir(root.path()).unwrap().all(|entry| {
-        !entry.unwrap().file_name().to_string_lossy().starts_with(".lite-maintenance-")
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".lite-maintenance-")
     }));
     assert_eq!(
         digest(Path::new(backup["path"].as_str().unwrap())).unwrap(),
@@ -366,4 +429,62 @@ fn real_excel_releases_only_owned_pid_in_both_powershell_hosts() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[test]
+fn inspect_package_and_lock_messages() {
+    use std::io::Write;
+    assert_eq!(office_name("Microsoft Excel"), Some("Excel"));
+    assert_eq!(office_name("WPS 表格"), Some("WPS"));
+    assert_eq!(office_name("et.exe"), Some("WPS"));
+    assert_eq!(office_name("PowerShell"), None);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("test.xlsb");
+    let check = |part: &str, kind: &str, target: &str| {
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        for entry in [
+            "xl/workbook.bin",
+            part,
+            "xl/worksheets/_rels/sheet1.bin.rels",
+        ] {
+            zip.start_file(entry, zip::write::SimpleFileOptions::default())
+                .unwrap();
+        }
+        write!(zip,"<Relationships><Relationship Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}' TargetMode = 'External' Target='{target}'/></Relationships>").unwrap();
+        drop(zip.finish().unwrap());
+        inspect_package(&path, true)
+    };
+    let huge = "a".repeat(16 * 1024 * 1024);
+    assert!(
+        check("xl/test.bin", "hyperlink", &huge)
+            .unwrap_err()
+            .contains("16 MiB")
+    );
+    {
+        let mut archive = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert!(xlsb_reader::part(&mut archive, "xl/worksheets/_rels/sheet1.bin.rels").is_err());
+    }
+    for part in [
+        "xl/pivotTables/pivot.bin",
+        "xl/charts/chart.xml",
+        "xl/comments1.bin",
+    ] {
+        assert!(check(part, "hyperlink", "https://example.org").is_ok());
+        for target in ["file://disk", "\\\\host\\share", "https&#58;//test\\disk"] {
+            assert!(check(part, "hyperlink", target).is_err())
+        }
+        assert!(check(part, "externalLinkPath", "https://example.org").is_err());
+    }
+    for part in [
+        "xl/vbaProject.bin",
+        "xl/activeX/a.bin",
+        "xl/externalLinks/a.bin",
+        "xl/connections.bin",
+        "xl/queryTables/a.bin",
+        "xl/embeddings/a.bin",
+        "xl/macrosheets/a.bin",
+        "xl/intlmacrosheets/a.bin",
+    ] {
+        assert!(check(part, "hyperlink", "https://example.org").is_err())
+    }
 }

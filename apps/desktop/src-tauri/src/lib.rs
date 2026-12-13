@@ -13,8 +13,6 @@ mod erp_environment;
 mod erp_runtime;
 mod erp_session;
 mod sql_sync;
-mod local_store;
-mod migration_store;
 mod workbench_store;
 pub mod lite_maintenance;
 mod updater;
@@ -125,15 +123,13 @@ pub fn run() {
                     }
                 }
                 // 服务端模式没有本机业务库，完成身份/运行时装配后仍须确认更新启动成功。
-                if !cfg!(feature="nas-acceptance") { updater::acknowledge_startup().map_err(std::io::Error::other)?; }
+                if !cfg!(feature="nas-acceptance") {
+                    updater::acknowledge_startup().map_err(std::io::Error::other)?;
+                    #[cfg(windows)]
+                    cache_cleanup::schedule_receipts(app.handle().clone(),folder.clone());
+                }
                 return Ok(());
             }
-            let path = folder.join("refactor.sqlite");
-            local_store::initialize(&path).map_err(std::io::Error::other)?;
-            app.manage(local_store::LocalStore(path));
-            let migration_path = folder.join("migration.sqlite");
-            migration_store::initialize(&migration_path).map_err(std::io::Error::other)?;
-            app.manage(migration_store::ImportedStore(migration_path));
             let captured = folder.join("migration-review/20261011/source-state.json");
             // 只有主库和迁移源都不存在时才生成空种子，已有保存数据不能被初始化覆盖。
             let seed = if !cfg!(debug_assertions) && !folder.join("workbench.sqlite").exists() && !captured.exists() {
@@ -227,10 +223,8 @@ pub fn run() {
             updater::access::updater_access_status,
             updater::access::updater_access_save,
             updater::access::updater_access_clear,
-            erp_environment::check_erp_environment,
             erp_session::erp_session_request,
             sql_sync::sql_sync_request,
-            cloud_native::cloud_native_request,
             cloud_native::cloud_native_json_request,
             nas_connection::nas_connection_settings,
             nas_connection::nas_connection_certificate,
@@ -241,16 +235,6 @@ pub fn run() {
             cloud_native::nas_upload_request,
             cloud_native::nas_identity_request,
             cloud_native::nas_erp_read,
-            local_store::list_configs,
-            local_store::get_config,
-            local_store::save_config,
-            local_store::undo_config,
-            migration_store::preview_legacy_import,
-            migration_store::apply_legacy_import,
-            migration_store::list_imported_workspaces,
-            migration_store::get_imported_workspace,
-            migration_store::rename_imported_config,
-            migration_store::undo_imported_workspace,
             workbench_store::workbench_request,
             workbench_store::workbench_read_asset,
             workbench_store::workbench_export_folder,

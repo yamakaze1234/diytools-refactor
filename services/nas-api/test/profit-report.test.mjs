@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildNasProfitReport} from '../../public/workbench/nas-profit-check.js';
+import {buildNasProfitReport} from '../src/profit-report.mjs';
 
 const config=(id,fields={})=>({id,shopId:'intel',productId:id,name:id,product:'链接',price:300,installment:0,
  parts:[{name:'只用于展示',qty:1,tax:9999}],actualParts:[{name:'实际配件',slot:'CPU',qty:1,tax:0}],...fields});

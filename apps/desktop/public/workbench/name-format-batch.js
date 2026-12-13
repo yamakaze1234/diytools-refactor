@@ -63,6 +63,10 @@ export function openNameFormatBatch({openDialog,closeDialog,esc,toast,getConfigs
 }
 
 export function mountNameFormatEntry(open){
- const input=document.querySelector('[data-config="name"]');if(!input||document.querySelector('#batch-name-formats'))return;
- const button=document.createElement('button');button.type='button';button.id='batch-name-formats';button.textContent='批量修改简称格式';button.onclick=open;input.after(button);
+ const existing=document.querySelector('#batch-name-formats');
+ if(existing){existing.onclick=open;return;}
+ const button=document.createElement('button');
+ button.type='button';button.id='batch-name-formats';button.textContent='批量修改简称格式';button.onclick=open;
+ const menu=document.querySelector('.link-batch-body');
+ if(menu)menu.append(button);else document.querySelector('[data-config="name"]')?.after(button);
 }

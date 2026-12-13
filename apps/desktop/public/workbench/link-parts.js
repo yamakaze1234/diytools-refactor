@@ -1,4 +1,5 @@
 /** 单链接配件批量维护：支持展示与实际 BOM 范围、多条任务和变更后图片导出。 */
+import {syncAutoShortName,shortNameDiff} from './short-name-poster.js';
 import {actualParts,ensureActualParts} from './actual-parts.js';
 import {clone,slots,productGroups} from './core.js';
 import {replaceSourcePart} from './source.js';
@@ -35,6 +36,7 @@ export function additionPlan(configs,productId,row,slot,qty){
   const after=clone(c);let i=after.parts.findIndex(p=>p.slot===slot);
   if(i<0){i=after.parts.length;after.parts.push({slot});}
   replaceSourcePart(after,i,row);after.parts[i].qty=qty;
+  syncAutoShortName(after);
   return {id:c.id,name:c.name,product:c.product,before:clone(c),after};
  })};
 }
@@ -54,7 +56,7 @@ function removalPlan(configs,partKey){
  return {changes:configs.filter(c=>!c.deletedAt&&c.parts.some(p=>partIdentity(p)===partKey)).map(c=>({id:c.id,name:c.name,product:c.product,before:clone(c),after:{...clone(c),parts:c.parts.filter(p=>partIdentity(p)!==partKey).map(p=>clone(p))}}))};
 }
 /** 依据选定范围和任务生成一条配件增删换计划。 */
-export function linkPartsPlan(configs,{scope={parts:true,actualParts:true},mode='replace',partKey,row,slot,qty=null}){
+export function linkPartsPlan(configs,{scope={parts:true,actualParts:true},mode='replace',partKey,row,slot,qty=null,syncShortName=true}){
  const fields=targetFields(scope),changes=new Map(),productIds=[...new Set(configs.map(c=>c.productId))],byId=new Map(configs.map(c=>[c.id,c]));
  for(const field of fields){
   // Field plans only edit parts/addons; full snapshots are captured once when merging.
@@ -67,10 +69,11 @@ export function linkPartsPlan(configs,{scope={parts:true,actualParts:true},mode=
    if(field==='parts')merged.after.addons=change.after.addons;
   }
  }
+ if(syncShortName&&scope.parts)for(const {after} of changes.values())syncAutoShortName(after);
  return {changes:[...changes.values()],productIds,replacement:clone(row),scope:{...scope}};
 }
 export function linkPartsDiff(plan){
- return plan.changes.map(c=>c.product+' / '+c.name+'\n'+linkPartsOverview({...plan,overview:[c]}).filter(r=>r.changed).map(r=>`${r.field==='parts'?'展示配件':'实际配置'} · ${r.slot}：${r.before?.name||'空'} ×${r.before?.qty||0} → ${r.after?`${r.after.name} ×${r.after.qty}`:'删除'}`).join('\n')).join('\n\n');
+ return plan.changes.map(c=>c.product+' / '+c.name+'\n'+(shortNameDiff(c)?shortNameDiff(c)+'\n':'')+linkPartsOverview({...plan,overview:[c]}).filter(r=>r.changed).map(r=>`${r.field==='parts'?'展示配件':'实际配置'} · ${r.slot}：${r.before?.name||'空'} ×${r.before?.qty||0} → ${r.after?`${r.after.name} ×${r.after.qty}`:'删除'}`).join('\n')).join('\n\n');
 }
 
 // Build on copies so a later invalid rule cannot partially modify live data.
@@ -86,13 +89,15 @@ export function linkPartsBatchPlan(configs,{scope={parts:true,actualParts:true},
    if(rule.mode==='replace'&&!rule.partKey)throw Error('请选择原配件');
    if(rule.mode==='add'&&!rule.row||rule.row?.deletedAt)throw Error('请选择有效的新配件');
    if(working.some(c=>rule.row?.shopId&&c.shopId!==rule.row.shopId))throw Error('请选择当前店铺的配件');
-   const step=linkPartsPlan(working,{...rule,scope});
+   const step=linkPartsPlan(working,{...rule,scope,syncShortName:false});
    const byId=new Map(step.changes.map(c=>[c.id,c.after]));
    for(let i=0;i<working.length;i++)if(byId.has(working[i].id))working[i]=byId.get(working[i].id);
    results.push({mode:rule.mode==='replace'&&rule.row==null?'delete':rule.mode,count:step.changes.length,name:rule.row?.name||rule.partKey});
   }catch(error){throw Error(`第 ${index+1} 条任务：${error.message}`);}
  }
  const changes=working.flatMap((after,i)=>JSON.stringify(after)===JSON.stringify(originals[i])?[]:[{id:after.id,name:after.name,product:after.product,before:clone(originals[i]),after}]);
+ // 连续规则可能先删后加，只对最终有展示变化的配置计算一次。
+ if(scope.parts)for(const {after} of changes)syncAutoShortName(after);
  return {scope:{...scope},changes,productIds:[...new Set(originals.map(c=>c.productId))],replacements:rules.filter(r=>r.row!=null).map(r=>clone(r.row)),rules:results,overview:working.map((after,i)=>({id:after.id,name:after.name,product:after.product,before:clone(originals[i]),after}))};
 }
 
@@ -218,8 +223,9 @@ export function openLinkParts(api){
  const renderOverview=()=>{
   if(!plan)return;
   const all=linkPartsOverview(plan),rows=$('#link-part-show-all').checked?all:all.filter(r=>r.changed);
+  const names=plan.changes.map(row=>({name:row.name,text:shortNameDiff(row)})).filter(row=>row.text);
   const summary=`${plan.scopeIds.length} 套配置中 ${plan.changes.length} 套有变化 · ${plan.rules.length} 条任务 · ${all.filter(r=>r.changed).length} 处配件变化`;
-  if(api.renderOverview?.($('#link-part-diff'),{summary,rules:plan.rules,rows}))return;
+  if(api.renderOverview?.($('#link-part-diff'),{summary,rules:plan.rules,rows,names}))return;
   $('#link-part-diff').innerHTML=`<h3>修改结果总览</h3><p class="hint">${summary}</p><div class="link-part-rule-results">${plan.rules.map((r,i)=>`<span>任务 ${i+1} · ${r.mode==='add'?'新增':r.mode==='delete'?'删除':'替换'} ${esc(r.name)}：${r.count} 套</span>`).join('')}</div>${rows.length?`<div class="link-part-overview-wrap" tabindex="0" aria-label="修改结果总览"><table class="link-part-overview"><thead><tr><th>配置</th><th>修改内容</th><th>槽位</th><th>修改前</th><th>修改后</th></tr></thead><tbody>${rows.map(r=>`<tr class="${r.changed?'is-changed':''}"><th scope="row">${esc(r.name)}<small>${esc(r.product)}</small></th><td>${r.field==='parts'?'展示配件':'实际配置'}</td><td>${esc(r.slot)}</td><td>${esc(partText(r.before))}<small>${esc(r.before?.goodsId?'ERP ID '+r.before.goodsId:'')}</small></td><td>${esc(r.after?partText(r.after):'删除')}<small>${esc(r.after?.goodsId?'ERP ID '+r.after.goodsId:'')}${r.changed?' · 已修改':''}</small></td></tr>`).join('')}</tbody></table></div>`:'<p class="hint">没有需要修改的配件。可勾选“显示全部配件”查看当前配置。</p>'}`;
  };
  const refreshScope=()=>{scopeSummary();rules.forEach(rule=>rule.refreshMatches());};
@@ -243,6 +249,7 @@ export function openLinkParts(api){
   if(api.loadScope){lock(true);await loadScope();if(!active())return;}
   const targets=configs();plan=linkPartsBatchPlan(targets,{scope:scope(),rules:rules.map(r=>r.read())});
   if(api.capturePreview)plan.nasPreview=api.capturePreview(targets);
+  if(api.memoryGuard&&!await api.memoryGuard.preview(plan)){invalidate();return;}
   plan.scopeIds=targets.map(c=>c.id).sort();plan.scopeType=$('#link-part-scope').value;
   renderOverview();$('#link-part-status').textContent=`将修改 ${plan.changes.length} 套配置，${plan.scope.parts?'维护表加购描述写入逐项升级说明，人工加购保留。':'仅更新实际配置。'}`;enableApply(plan.changes.length);
   $('#link-part-diff').scrollIntoView({block:'start'});

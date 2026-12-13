@@ -7,17 +7,6 @@ const known=new Set(['INVALID_REQUEST','INVALID_CONTENT_TYPE','PAYLOAD_TOO_LARGE
  'QUOTATION_NOT_AVAILABLE','QUOTATION_IDENTITY_MISMATCH','ERP_WORKER_OUTDATED']);
 const size=value=>new TextEncoder().encode(JSON.stringify(value)).length;
 const maxBody=1024*1024;
-// 只清已经确认的价格字段。相同基线下的新修改接续已确认版本，其他基线不自动更新。
-export function acknowledgeNasPriceDraft(plan,drafts,equal=Object.is){
- const saved=new Map(plan.batches.filter(batch=>batch.status==='done').flatMap(batch=>
-  batch.body.changes.map((change,i)=>[change.id,{change,version:batch.result.changes[i].version}])));
- return drafts.flatMap(row=>{
-  const confirmed=saved.get(row.id);
-  if(!confirmed||row.expected_version!==confirmed.change.expected_version)return [row];
-  const fields=Object.fromEntries(Object.entries(row.fields).filter(([key,value])=>!equal(value,confirmed.change.document?.[key])));
-  return Object.keys(fields).length?[{...row,fields,expected_version:confirmed.version}]:[];
- });
-}
 // 完整文档自带链接身份；归档等轻量变更可以由调用方传入配置与链接的对应关系。
 function holdChanges(changes,{products=[]},group){
  const name=value=>typeof value==='string'?value.trim():'';

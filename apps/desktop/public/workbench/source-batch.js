@@ -1,3 +1,4 @@
+import {syncAutoShortName} from './short-name-poster.js';
 import {attachAddonHardware} from './hardware-upgrade.js';
 import {validateHardware,copyHardware,hardwareFacts} from './component-hardware.js';
 import {validateCapacities,copyCapacity} from './component-capacity.js';
@@ -90,6 +91,8 @@ export function sourceBatch(state,changes,at=new Date().toISOString(),{deferUpgr
  for(const c of next.configs){if(c.deletedAt)continue;for(const p of [...(c.parts||[]),...(c.actualParts||[])]){const row=sourceMap.get(JSON.stringify([c.shopId||'intel',p.sourceId]));if(row&&row.goodsId===p.goodsId&&JSON.stringify([row.capacityOverrides,row.hardwareOverrides,row.hardwareFacts,row.erpSpec,row.erpModel])!==JSON.stringify([p.capacityOverrides,p.hardwareOverrides,p.hardwareFacts,p.erpSpec,p.erpModel])){copyCapacity(row,p);copyHardware(row,p);capacityIds.add(c.id);}}}
  // 在改动前的来源上识别旧配置是否跟随；决策窗确认之前保留相应的配置文案。
  const followed=followSourceChanges(next.configs,state.sourceCatalog,next.sourceCatalog,{captureChanges:true,deferUpgrade,deferText});
+ // 容量与硬件覆盖不一定产生名称差异，也要在来源跟随后重算。
+ for(const c of next.configs)if(capacityIds.has(c.id))syncAutoShortName(c);
  const addonSources=createSourceIndex(next.sourceCatalog);
  for(const c of next.configs){const before=JSON.stringify(c.addons);attachAddonHardware(c,next.sourceCatalog,addonSources);if(before!==JSON.stringify(c.addons))capacityIds.add(c.id);}
  return {next,configIds:[...new Set([...configIds,...erpIds,...capacityIds,...followed.configIds])],autoUpdatedFields:followed.count,autoChanges:followed.autoChanges,count:changes.length,skipped};

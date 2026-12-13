@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DATABASES: [&str; 3] = ["workbench.sqlite", "refactor.sqlite", "migration.sqlite"];
+pub(super) const DATABASES: [&str; 3] = ["workbench.sqlite", "refactor.sqlite", "migration.sqlite"];
 
 pub(super) struct Snapshot {
     data: PathBuf,
@@ -17,7 +17,7 @@ pub(super) struct Snapshot {
 }
 
 // 数据库可能大于程序文件，单独流式计算摘要，不沿用 EXE 的长度上限。
-fn digest(path: &Path) -> Result<String, String> {
+pub(super) fn digest(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 65536];

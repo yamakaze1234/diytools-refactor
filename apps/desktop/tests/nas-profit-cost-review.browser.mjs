@@ -8,6 +8,7 @@ import {createNasApiClient} from '../public/workbench/nas-api-client.js';
 import {startSourceAcceptance,fixtureActor,fixtureWorkspace,fixtureDeployment} from '../../../services/nas-api/tools/shared-sources-acceptance.mjs';
 
 const [fixture,uploads]=process.argv.slice(2);
+const cold=process.argv.includes('--cold');
 if(!fixture||!uploads)throw Error('需要合成三店 fixture 目录和隔离上传目录');
 const api=await startSourceAcceptance({fixture,root:uploads,authenticate:async()=>({uid:fixtureActor,workspaceId:fixtureWorkspace})});
 const product='profit-cost-link',id=i=>'profit-cost-config-'+i;
@@ -20,11 +21,22 @@ try{
  await api.db.query("INSERT INTO intel_live.products(shop_id,product_id) VALUES('intel',$1)",[product]);
  await api.db.query(`INSERT INTO intel_live.configurations(configuration_id,shop_id,product_id,name,sku,spu,workspace_order,workbench_price_cents,fields,design)
   SELECT 'profit-cost-config-'||i,'intel',$1,'配置'||i,(20261000+i)::text,'100020003000400',200+i,280000,
-  '{"product":"利润定价测试链接","installment":0,"overviewFeeRate":0}','{}' FROM generate_series(1,20) i`,[product]);
+  '{"product":"利润定价测试链接","installment":0,"overviewFeeRate":0}','{}' FROM generate_series(1,${cold?6:20}) i`,[product]);
  await api.db.exec(`INSERT INTO intel_live.parts(configuration_id,part_kind,position,line_id,slot,goodsid,name,qty,source_id,attrs)
   SELECT 'profit-cost-config-'||i,kind,position,line_id,slot,goodsid,name,qty,source_id,attrs||'{"tax":13,"erp":12}'
-  FROM intel_live.parts CROSS JOIN generate_series(1,20) i CROSS JOIN (VALUES ('display'),('actual')) AS kinds(kind)
+  FROM intel_live.parts CROSS JOIN generate_series(1,${cold?6:20}) i CROSS JOIN (VALUES ('display'),('actual')) AS kinds(kind)
   WHERE configuration_id='fixture-overlap' AND part_kind='display';`);
+ const readRules=async()=>(await api.db.query("SELECT configuration_id id,fields->>'product' link,fields->'pricingRule' rule,fields->>'posterSubtitle' subtitle FROM intel_live.configurations WHERE product_id=$1 ORDER BY workspace_order",[product])).rows;
+ if(cold){
+ // 第一套无旧规则，另外五套有不同历史值。保存前后从真实隔离数据库读取原文。
+ await api.db.query(`UPDATE intel_live.configurations SET fields=fields||jsonb_build_object('pricingRule',CASE WHEN configuration_id=$1 THEN NULL ELSE jsonb_build_object('fee6',workspace_order-200,'fee12',7,'taxFixed',120) END,'posterFields',jsonb_build_object('name',true,'version',false,'subtitle',true),'posterSubtitle','旧副标题'||configuration_id)
+   WHERE product_id=$2`,[id(1),product])
+ const c=(await client.detail(id(6))).document
+ const item={name:'测试 CPU',goodsId:'100001',slots:['CPU'],configIds:[id(6)],before:{tax:1200,erp:1100},after:{tax:1300,erp:1200}}
+ await api.db.query("INSERT INTO intel_live.price_history(workspace_id,operation_id,message,items,configs) VALUES($1,gen_random_uuid(),'合成价变',$2,$3)",[fixtureWorkspace,JSON.stringify([item]),JSON.stringify([{before:c,after:c}])])
+
+
+ }
  await updateCost();
  server=await createServer({root:fileURLToPath(new URL('../',import.meta.url)),server:{host:'127.0.0.1',port:0}});
  await server.listen();
@@ -44,6 +56,8 @@ try{
   if(path==='/erp-read')return route.fulfill({json:{ok:true,saved:false,settings:{path:''}}});
   if(!path.startsWith('/api/v1/'))return route.fulfill({json:{}});
   if(request.method()==='PUT'&&path.endsWith('/configurations/'+id(1)))singleWrites++;
+  if(cold&&path==='/api/v1/operations/workspace/source-usage')return route.fulfill({json:{ok:true,data:[]}});
+  if(cold&&request.method()==='GET'&&/profit-cost-config-[12345]$/.test(path))await new Promise(r=>setTimeout(r,200));
   const writesConfig=request.method()==='POST'&&path.endsWith('/workspace/configurations');
   if(writesConfig&&race){race=false;await updateCost(7);}
   const response=await send(path+url.search,{method:request.method(),headers:request.headers(),body:request.postData()??undefined});
@@ -60,6 +74,35 @@ try{
   if(await link.getAttribute('aria-expanded')==='false')await link.locator('.link-arrow').click();
   await page.locator(`.config-item[data-id="${id(1)}"]`).click();
  }
+ if(cold){
+ // 首次从不同链接点价变，六套目标中只先读取了末套，不能因异步加载而把第一套留在眼前。
+ const first=page.locator('[data-product-toggle="fixture-link"]')
+ if(!await page.locator('[data-id="fixture-overlap"]').isVisible())await first.locator('.link-arrow').click()
+ await page.locator('[data-id="fixture-overlap"]').click()
+ await page.locator('[data-continuous-config="fixture-overlap"]').waitFor()
+ await page.locator('.tabs [data-tab=modules]').click();await page.locator('.rail-navigation').getByRole('button',{name:'库存',exact:true}).click()
+ await page.locator('#rail-tool-panel').getByRole('button',{name:'检查价格变化',exact:true}).click()
+ await page.locator('#pc-metric').selectOption('tax')
+ await page.locator('#pc-content [data-goods]').first().click();await page.locator('#pc-locate').click()
+ await page.locator('[data-continuous-config="profit-cost-config-6"]').waitFor()
+ await page.waitForFunction(()=>document.querySelectorAll('[data-continuous-config]').length===6)
+  // 验证目标在滚动区内的真实几何位置，不能只看激活标识。
+  const visible=()=>{
+   const view=document.querySelector('.ov-sheet-scroll').getBoundingClientRect();
+   const card=document.querySelector('[data-continuous-config="profit-cost-config-6"][data-active]')?.getBoundingClientRect();
+   return card&&card.top>=view.top-1&&card.top<view.bottom-100;
+  };
+  await page.waitForFunction(visible);
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+  assert.ok(await page.evaluate(visible));
+  const before=await readRules();
+  assert.equal(before.length,6);assert.equal(before[0].rule,null);assert.equal(before[5].rule.fee6,6);
+  await page.locator('#edit-product').click();await page.locator('#product-name').fill('仅改名称');
+  await page.locator('#product-apply').click();await page.locator('#dialog').waitFor({state:'hidden'});
+  assert.deepEqual(await readRules(),before.map(row=>({...row,link:'仅改名称'})));
+  assert.deepEqual((await client.detail(id(6))).document.pricingRule,before[5].rule);
+  assert.deepEqual(errors,[]);console.log('跨链冷载第六套、逐套历史规则与改名回读 PASS');
+ }else{
  await selectProduct();
  const menu=page.locator('.link-batch-menu'),dialog=page.locator('#dialog[open]'),submit=dialog.locator('#bpp-apply');
  const target=dialog.locator('#bpp-target'),price=dialog.locator('#bpp-rows tr').first().locator('td').nth(3);
@@ -108,7 +151,7 @@ try{
  race=true;await submit.click();
  await page.waitForFunction(()=>{
   const text=document.querySelector('#toast')?.textContent??'';
-  return /配件成本已变化.*没有配置保存成功.*0 \/ 20.*核对原回执并结束原计划/.test(text);
+  return /配件成本已变化.*没有配置保存成功.*0 \/ 20.*核对原回执并点击「结束计划」/.test(text);
  });
  const rejected=writes.at(-1);
  assert.equal(rejected.status,409);
@@ -157,4 +200,5 @@ try{
  assert.equal((await client.detail(id(1))).document.price,updated);
  assert.deepEqual(errors,[]);
  console.log('20 套利润定价、零确认成本冲突与原计划、并发成本复核、重开后批量及单套草稿共 5 项通过。');
+ }
 }finally{await browser?.close();await server?.close();await api.close();}

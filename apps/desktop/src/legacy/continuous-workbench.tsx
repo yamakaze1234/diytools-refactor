@@ -258,6 +258,7 @@ function HeadLine({c,model,draft,onDraft,actual,addons,view,mobile=false}:{c:Row
     <select aria-label={c.name+'版本'} value={c.version||''} onChange={e=>model.field(c.id,'version',e.currentTarget.value)}>
      {!c.version&&<option value="">未设置</option>}{versions.map(version=><option key={version}>{version}</option>)}
     </select></div><CommitInput value={c.shortName||c.name} label={c.name+'简称'} className="ov-short-name" fit onCommit={value=>model.field(c.id,'shortName',value)}/>
+    {c.memoryHint&&<strong className="memory-hint" title={c.memoryHint}>⚠ {c.memoryHint}</strong>}
    </div>;
  const priceLabel=<>到手价<span className="ov-price-tags">{terms?' · 分期':''}{c.overviewPrice99?' · 99':''}</span></>;
  const profit=(label:unknown,value:unknown)=>label==='核算利润'||label==='ERP利润'?<CommitInput numeric className="ov-profit-input" value={value} label={c.name+label} onCommit={text=>model.targetProfit(c.id,label==='核算利润'?'tax':'erp',text)}/>:amount(value);
@@ -598,8 +599,21 @@ export function ContinuousWorkbench({model}:{model:Row}){
  useLayoutEffect(()=>{
   const node=sheet.current;if(!node||!locateId)return;
   if(virtual){const index=list.findIndex((c:Row)=>c.id===locateId);if(index>=0)virtualizer.scrollToIndex(index,{align:'start',behavior:'auto'});setLocateId(null);return;}
+  // 冷载时目标可能最先返回。前面的占位卡展开后会改变目标位置，等真实卡片出现再校正。
+  const index=list.findIndex((c:Row)=>c.id===locateId);
+  if(index<0||list.slice(0,index+1).some((c:Row)=>c.loading))return;
   const target=[...node.querySelectorAll<HTMLElement>('[data-continuous-config]')].find(item=>item.dataset.continuousConfig===locateId);
-  if(target){node.scrollTo({top:node.scrollTop+target.getBoundingClientRect().top-node.getBoundingClientRect().top-2,left:0});setLocateId(null);}
+  if(!target)return;
+  let frame=0,last=-1,stable=0;
+  const correct=()=>{
+   if(!target.isConnected)return;
+   const top=node.scrollTop+target.getBoundingClientRect().top-node.getBoundingClientRect().top-2;
+   node.scrollTo({top,left:0,behavior:'instant'});
+   stable=Math.abs(top-last)<0.5?stable+1:0;last=top;
+   if(stable>=2)setLocateId(null);else frame=requestAnimationFrame(correct);
+  };
+  correct();
+  return()=>cancelAnimationFrame(frame);
  },[locateId,list,virtual,virtualizer]);
  const renderConfig=(c:Row):ReactNode=>c.loading?<p role="status">正在加载 {c.name}</p>:
   model.viewer?<ViewerConfiguration config={c}/>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current} view={view}/>;

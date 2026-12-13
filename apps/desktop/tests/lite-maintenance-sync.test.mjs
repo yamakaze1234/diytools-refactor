@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createLiteSession,liteSheetEdits} from '../public/workbench/lite-maintenance-sync.js';
+import {createLiteSession,liteSheetEdits,liteSyncSummary} from '../public/workbench/lite-maintenance-sync.js';
 import {liteWorkbookBaseline,liteConfigVersion} from '../public/workbench/lite-maintenance-workbook.js';
 
 // 用实际导出的 XLSX 可编辑单元格模拟 COM 的 Value2 回读，避免只验证内存里的 pending。
@@ -309,4 +309,18 @@ test('不同 NAS 部署、本地与 NAS 间不能写回或强制覆盖，即便�
   await assert.rejects(session.push(),/部署或运行模式/);
   assert.equal(model.patches.length,0);
  }
+});
+
+test('close_hint_and_sync_report_banner：明确重建与待调价强制覆盖互不替代',async()=>{
+ const {model,session}=fixture([config('a')]);
+ model.sheet.structureError='同步表头重复：SPU（第 CC 列）';
+ await assert.rejects(session.pull(),/备份旧表并重建干净表/);
+ await assert.rejects(session.pull(true),/第 CC 列/);
+ model.sheet.fingerprint='changed';
+ await assert.rejects(session.rebuild(),/表格已变化/);
+ assert.equal(model.publications.length,0);
+ await assert.rejects(session.pull(),/备份旧表并重建干净表/);
+ await session.rebuild();
+ assert.ok(model.publications[0].forceRebuild&&model.publications[0].bytesBase64);
+ assert.match(liteSyncSummary({updated:1,inserted:2,deleted:3,archived:4,bomAdded:9,bomRemoved:0,userColumns:3,preservedExtraSheets:['分析']}),/更新 1 行.*新增 2 行.*删除 3 行.*归档保护 4 行.*增加 9 列.*扩展列 3 列.*额外工作表 1 张/);
 });

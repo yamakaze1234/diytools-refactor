@@ -303,3 +303,8 @@ html.dark .erp-match-floating { background:#1f1f1f; color:#ededed; border-color:
 [data-workbench-theme="dark"] :is(.erp-session-status,.erp-rematch-warning) { background:#423319; color:#ffda93; }
 [data-workbench-theme="dark"] .erp-session-status[data-connected="true"] { background:#193b2b; color:#99eac1; }
 [data-workbench-theme="dark"] #shop-extra-results button[aria-pressed="true"] { background:#4a3d1a; color:#ffdc86; }
+
+/* 价格页共用本页保存和同步入口，离开页面后自动恢复顶栏。 */
+body:has(.workspace.price-profit-active) .topbar :is(#save, #topbar-lite-maintenance),
+body.price-window .topbar :is(#save, #topbar-lite-maintenance),
+body.price-window .topbar .erp-sync-controls { display: none !important; }

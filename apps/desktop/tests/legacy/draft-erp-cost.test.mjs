@@ -35,7 +35,7 @@ function fixture(){
   const view=visibleNasCosts(result.configs[0],new Map([[id,index.metadata.costSource[0]]]));
   workspace.attach(view);return view;
  }
- return {build,load,writes,client,changeDuringSave:()=>{advanceOnSave=true;}};
+ return {build,load,writes,client,values,changeDuringSave:()=>{advanceOnSave=true;}};
 }
 
 test('只打开、展示和暂存干净配置不会制造成本差异或提交请求',async()=>{
@@ -98,7 +98,7 @@ test('成本依赖冲突后用新版本的明确空价重建正文',async()=>{
 });
 
 const observed={sources:{},costs:{'212618':'2'}};
-test('预加载后另一窗口产生的草稿和旧版价格草稿都阻止来源差异替换',async()=>{
+test('预加载后另一窗口产生的草稿阻止来源差异替换',async()=>{
  const f=fixture(),reader=f.build(),writer=f.build(),view=await f.load(reader),other=await f.load(writer);
  const replacement=[{id:view.id,action:'replace',document:{...view,name:'来源同步'}}];
  other.name='另一窗口的编辑';const saved=writer.stage(other);
@@ -108,12 +108,6 @@ test('预加载后另一窗口产生的草稿和旧版价格草稿都阻止来�
  await assert.rejects(reader.checkLinkDrafts(['c']),{code:'UNSAVED_DRAFT'});
  assert.deepEqual(writer.stage(other),saved);
  other.name='已保存';writer.stage(other);
- const prices=[{id:'c',expected_version:'1',fields:{price:160}}];writer.priceDraft(prices);
- assert.deepEqual([...await reader.acceptObservedDependencies(observed)],[]);
- await assert.rejects(reader.configurationChanges(replacement,{sourceSync:true}),{code:'UNSAVED_DRAFT'});
- await assert.rejects(reader.checkLinkDrafts(['c']),{code:'UNSAVED_DRAFT'});
- assert.deepEqual(writer.priceDraft(),prices);
- writer.priceDraft([]);
  assert.deepEqual([...await reader.acceptObservedDependencies(observed)],['c']);
  assert.equal((await reader.configurationChanges(replacement,{sourceSync:true}))[0].dependencies.costs['212618'],'2');
  assert.deepEqual(f.writes,[]);
@@ -136,4 +130,11 @@ test('刷新等待时产生的草稿及已发送但尚未回执的保存保留�
   await assert.rejects(workspace.configurationChanges([{id:'c',action:'replace',document:view}],{sourceSync:true}),{code:'UNSAVED_DRAFT'});
  }finally{resume.resolve();await saving;}
  assert.equal(f.writes.length,1);assert.deepEqual(f.writes[0].document.parts[0].hardwareOverrides,{cpuName:'本机手填'});
+});
+
+test('初始化仅清理当前端点和成员的旧价废键',async()=>{
+ const f=fixture(),key='diy-nas-price-draft:'+JSON.stringify(['test:main',JSON.stringify(['test','user'])]);
+ f.values.set(key,'损坏的记录');f.values.set(key+'other','保留');
+ await f.load(f.build());
+ assert.equal(f.values.has(key),false);assert.equal(f.values.get(key+'other'),'保留');
 });

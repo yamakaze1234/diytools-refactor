@@ -72,7 +72,7 @@ export function openSourceEditor(liveApi){
   const sync=mountSourceSync(host,{getRows:api.getReviewRows??api.getRows,getConfigs:api.getConfigs,getDraftStates:api.getDraftStates,shopId:api.shopId,isEdited:()=>pending.size>0||!!draft&&isEdited(),
    flush:api.flush,saveSkuMode:api.saveSkuMode,apply:api.applySync,holdSales:api.holdSales,webLite:api.webLite,capturePreview:api.capturePreview,
    validateImage:api.validateImage,download:api.download,errorText:api.errorText,message,view,deferRefresh:true,
-   prepareExport:api.prepareExport,onChanged:()=>api.refreshAlerts?.({complete:true})});
+   memoryGuard:api.memoryGuard,prepareExport:api.prepareExport,onChanged:()=>api.refreshAlerts?.({complete:true})});
   close.onclick=()=>{if(!sync.isBusy())modal.close();};
   const entry={modal,sync,open:async()=>{if(busy)return;modal.showModal();if(view==='pending')await sync.refresh();}};changeWindows.push(entry);return entry;
  };

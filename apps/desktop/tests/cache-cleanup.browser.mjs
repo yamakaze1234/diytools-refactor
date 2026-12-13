@@ -59,5 +59,34 @@ try{
  await page.getByRole('button',{name:'放弃全部加购包草稿'}).click();
  await page.getByRole('button',{name:'清理缓存',exact:true}).waitFor();
  assert.equal(await page.evaluate(()=>probe.calls.length),2);
+ // 诊断弹窗使用独立 portal，复制和导出仅走本页内存替身。
+ await page.getByRole('button',{name:'取消',exact:true}).click();
+ await page.evaluate(async()=>{
+  const React=(await import('/node_modules/.vite/deps/react.js')).default;
+  const {createRoot}=(await import('/node_modules/.vite/deps/react-dom_client.js')).default;
+  await import('/src/App.css');
+  const {default:Diagnostics}=await import('/src/DiagnosticExport.tsx');
+  const el=document.createElement('details');document.body.append(el);el.open=true;
+  Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copiedDiagnostic=text;}}});
+  window.__TAURI_INTERNALS__.invoke=async(cmd,{payload})=>{window.diagnosticCall=cmd;return {ok:true,files:payload.files.map(f=>f.name)};};
+  createRoot(el).render(React.createElement(Diagnostics));
+ });
+ await page.getByRole('button',{name:'诊断日志',exact:true}).click();
+ const diagnostics=page.getByRole('dialog',{name:'诊断日志'});
+ const text=diagnostics.locator('textarea');
+ const selected=()=>text.evaluate(n=>document.activeElement===n&&n.selectionStart===0&&n.selectionEnd===n.value.length&&!!n.value);
+ await diagnostics.waitFor();
+ assert.ok(await diagnostics.evaluate(n=>{const b=n.getBoundingClientRect();return Math.abs(2*b.left+b.width-innerWidth)<2&&Math.abs(2*b.top+b.height-innerHeight)<2;}));
+ assert.ok(await selected());
+ const old=await text.inputValue();
+ await page.evaluate(async()=>{const {diagnostics}=await import('/src/diagnostics.ts');diagnostics.begin('startup')();});
+ await diagnostics.getByRole('button',{name:'刷新'}).click();
+ assert.ok(await selected());assert.notEqual(await text.inputValue(),old);
+ await diagnostics.getByRole('button',{name:'复制'}).click();
+ assert.equal(await page.evaluate(()=>window.copiedDiagnostic),await diagnostics.locator('textarea').inputValue());
+ await diagnostics.getByRole('button',{name:'导出诊断日志'}).click();
+ await diagnostics.getByText(/诊断日志已保存/).waitFor();
+ assert.equal(await page.evaluate(()=>window.diagnosticCall),'workbench_export_folder');
+ await diagnostics.getByRole('button',{name:'关闭'}).click();
  assert.deepEqual(errors,[]);console.log(JSON.stringify({ok:true,saveBeforeCleanup:true,explicitDiscard:true,pendingBlocked:true,reloadAfterNativeFailure:true}));
 }finally{await browser.close();}

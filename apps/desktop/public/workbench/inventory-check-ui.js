@@ -74,7 +74,7 @@ export function openInventoryCheck(api){
     <p class="history-export-note">${row.images?`已导出 ${esc(row.images)} 张图片 · ${esc(row.directory||'ZIP 下载')}`:'本次未导出图片'}</p>
     <details><summary class="history-links-toggle">涉及链接与配置</summary><ul class="history-links-detail">${[...links.values()].map(configs=>
      `<li>${esc(configs[0].product)} · ${esc(configs.map(c=>c.name).join('、'))}</li>`).join('')}</ul></details>
-    ${api.rematch?`<div class="history-card-actions"><small>在 ERP 匹配任务中查看进度</small><button type="button" class="wb-btn wb-btn-primary wb-btn-sm" data-stock-rematch="${esc(row.id)}">一键重新匹配对应配置（${row.configs.length} 套）</button></div>`:''}
+    ${api.rematch?`<div class="history-card-actions"><small>仅更新原套餐，不修复订单</small><button type="button" class="wb-btn wb-btn-primary wb-btn-sm" data-stock-rematch="${esc(row.id)}">一键重新匹配对应配置（${row.configs.length} 套）</button></div>`:''}
     </div></article>`;
   }).join('');
   $('#stock-history').innerHTML=`<div class="history-tip"><span>仅保留最近 <b>3 次</b>已保存任务${api.rematch?'，可在后台重新匹配对应配置':''}。</span><span class="badge badge-cat">${records.length} / 3</span></div>
@@ -156,9 +156,11 @@ export function openInventoryCheck(api){
   single=b.dataset.scopeBtn==='link';resetReport();scan();
  };
  $('#stock-back').onclick=()=>api.back();
- $('#stock-preview').onclick=()=>{try{
+ $('#stock-preview').onclick=async()=>{try{
+  invalidate();
   plan=stockReplacementTasksPlan(getConfigs(),getCosts(),getCatalog(),report,tasks.drafts);
   if(api.capturePreview)plan.nasPreview=api.capturePreview(plan.changes.map(row=>row.before));
+  if(api.memoryGuard&&!await api.memoryGuard.preview(plan)){invalidate();return;}
   $('#stock-diff').innerHTML=`<pre>${esc(replacementDiff(plan))}</pre>`;
   $('#stock-apply').disabled=!plan.changes.length;
   message(`${plan.taskCount} 条任务，将修改 ${plan.productIds.length} 个链接、${plan.changes.length} 套配置。`+(plan.skippedPrices?' '+plan.skippedPrices+' 套售价为空，跳过调价。':''));
@@ -167,6 +169,7 @@ export function openInventoryCheck(api){
   const configs=inventoryLinks(getConfigs(),shop.id).filter(g=>saved.productIds.includes(g.id)).flatMap(g=>g.configs);
   const entries=sourceImageEntries(configs,saved.exportScope==='changed'?saved.changedIds:null,saved.skuMode,saved.layouts,{nested:true});
   if(!entries.length)throw Error('当前没有可导出的配置图');
+  if(api.memoryGuard&&!await api.memoryGuard.images(entries)){message('修改已保存，已取消导图。');return false;}
   let native=saved.native;
   if(folder||(!native&&canOpenImageFolder())){
    const selected=folder||await pickExportParent();

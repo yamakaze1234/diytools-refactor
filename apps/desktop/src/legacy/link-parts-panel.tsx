@@ -47,6 +47,7 @@ export function LinkPartsOverview({model}:{model:Row}) {
  const partText=(part:Row|null)=>part&&(part.name||part.goodsId)?`${part.displayName||part.name||'未命名'} ×${part.qty??1}`:'空';
  return <div className="flex flex-col gap-3">
   <h3>修改结果总览</h3><p className="text-sm text-muted-foreground">{model.summary}</p>
+  {model.names?.length>0&&<details><summary>简称变化与提醒（{model.names.length}）</summary>{model.names.map((row:Row,i:number)=><p key={i}>{row.name} · {row.text}</p>)}</details>}
   <div className="flex flex-wrap gap-2">{model.rules.map((rule:Row,i:number)=><Badge key={i} variant="info-light">任务 {i+1} · {rule.mode==='add'?'新增':rule.mode==='delete'?'删除':'替换'} {rule.name}：{rule.count} 套</Badge>)}</div>
   {model.rows.length?<div className="link-part-overview-wrap" tabIndex={0} aria-label="修改结果总览"><table className="link-part-overview"><thead><tr>{['配置','修改内容','槽位','修改前','修改后'].map(title=><th key={title}>{title}</th>)}</tr></thead><tbody>{model.rows.map((row:Row,index:number)=><tr key={`${row.id}:${row.field}:${row.slot}:${index}`} className={row.changed?'is-changed':''}><th scope="row">{row.name}<small>{row.product}</small></th><td>{row.field==='parts'?'展示配件':'实际配件'}</td><td>{row.slot}</td><td>{partText(row.before)}<small>{row.before?.goodsId?'ERP ID '+row.before.goodsId:''}</small></td><td>{row.after?partText(row.after):'删除'}<small>{row.after?.goodsId?'ERP ID '+row.after.goodsId:''}{row.changed?' · 已修改':''}</small></td></tr>)}</tbody></table></div>:<p className="text-sm text-muted-foreground">没有需要修改的配件。可勾选“显示全部配件”查看当前配置。</p>}
  </div>;

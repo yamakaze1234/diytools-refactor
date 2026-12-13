@@ -6,6 +6,16 @@ import {erpMatchingRequest,matchingSnapshot,matchingSnapshots} from '../../publi
 import {matchingExecutionScope,safeBackgroundPreview} from '../../public/workbench/erp-matching-ui.js';
 const config={id:'c',shopId:'intel',name:'配置1',shortName:'简称',spu:'001',skuId:'002',actualParts:[{goodsId:'1',qty:2,name:'CPU'},{specialComponent:true,slot:'显卡',qty:1},{goodsId:'2',qty:1,name:'【写配置用/不会出货】占位'}]};
 
+test('后台重新匹配只更新原套餐，旧组件遇到待新建或复用项时停在预览',()=>{
+ const job={phase:'preview',total:2,previewDigest:'d',hasConflicts:false,alreadyIds:[],actionCounts:{update:1,already:1}};
+ assert.equal(safeBackgroundPreview(job),true);
+ for(const action of ['create','reuse']){
+  const mixed={...job,actionCounts:{update:1,[action]:1}};
+  assert.equal(safeBackgroundPreview(mixed),false);
+  assert.equal(safeBackgroundPreview({...mixed,supportsUpdateOnly:true}),true);
+  assert.equal(safeBackgroundPreview({...mixed,supportsUpdateOnly:true,actionCounts:{[action]:2}}),false);
+ }
+});
 test('仅修复订单时严格限定已一致的 SKU，拒绝异常和旧组件',()=>{
  const ids=['a','b','c'],job={phase:'preview',total:3,previewDigest:'d',hasConflicts:true,conflictIds:['c'],
   actionCounts:{already:1,create:1,conflict:1},alreadyIds:['a']};

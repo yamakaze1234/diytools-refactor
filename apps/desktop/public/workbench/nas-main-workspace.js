@@ -247,6 +247,8 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    catalogScope=settings.endpoint_id;
    endpoint=settings.endpoint_id+':main'+(shopId==='intel'?'':':'+shopId);
    identity=JSON.stringify([me.workspace_id,me.uid]);
+   // 仅清除当前端点和成员的废键，存储不可用不影响登录。
+   try{storage.removeItem('diy-nas-price-draft:'+JSON.stringify([endpoint,identity]));}catch{}
    member=me;client.bindIdentity(me.workspace_id,me.uid);
    lookup=createNasDraftController({client:owned,...draftOptions,endpointId:endpoint,shopId});
    catalogController=createNasCatalogController({client:owned,storage,scope:[endpoint,me.workspace_id,me.uid],shopId});
@@ -669,7 +671,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  }
  // 目录刷新和差异提交都查当前成员的持久记录，另一窗口的草稿可能晚于本窗口打开详情。
  async function sourceSyncDraftIds(){
-  return new Set([...await lookup.draftsFresh(),...priceDraft()].map(row=>row.id));
+  return new Set((await lookup.draftsFresh()).map(row=>row.id));
  }
  // 整链切换涵盖未打开的配置、跨窗口落盘草稿以及价格页的独立草稿。
  async function checkLinkDrafts(ids){
@@ -898,33 +900,10 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    result.push(...page);if(page.length<100)return result;
   }
  }
- function priceDraft(next,scope=endpoint){
-  ready();
-  if(capability.viewer){
-   if(next!==undefined&&next.length)throw new NasApiError('WRITES_DISABLED',405);
-   return [];
-  }
-  const key='diy-nas-price-draft:'+JSON.stringify([scope,identity]);
-  try{
-   if(next!==undefined){if(next.length)storage.setItem(key,JSON.stringify(next));else storage.removeItem(key);}
-   const rows=JSON.parse(storage.getItem(key)||'[]');
-   if(!Array.isArray(rows))throw Error('invalid');
-   return rows;
-  }catch{throw new NasApiError('DRAFT_STORAGE_UNAVAILABLE');}
- }
- function canMergePriceDraft({id,expected_version,fields}){
-  const record=controllers.get(id)?.read();
-  return Boolean(record&&!record.pending&&record.version===expected_version&&fields&&Object.keys(fields).length&&
-   Object.entries(fields).every(([key,value])=>['price','skuId','spu','priceUpdatedAt','priceImportedAt'].includes(key)&&
-    (equal(record.base[key],record.document[key])||equal(value,record.document[key]))));
- }
  function discardArchivedDrafts(changes){
   if(!changes.length)return;
   const archived=new Map(changes.map(({configuration_id,version})=>[configuration_id,version]));
   return after(each(archived,([id,version])=>lookup.discardArchived(id,version)),()=>{
-   const oldPrices=priceDraft(),remaining=oldPrices.filter(({id,expected_version})=>
-    !archived.has(id)||!versionNumber(expected_version)||BigInt(expected_version)>=BigInt(archived.get(id)));
-   if(remaining.length!==oldPrices.length)priceDraft(remaining);
    // 服务端已确认移除，立即淘汰旧原文。下一次索引刷新也会清掉离线时移除的配置。
    if(detailCache)return detailCache.remove(cacheScope(),archived.keys()).catch(()=>{});
   });
@@ -941,7 +920,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   },async assertDrafts(ids){
    const draft=shop===shopId?lookup:createNasDraftController({client:reader,...draftOptions,endpointId:scope,shopId:shop});
    if(draft!==lookup)await draft.verify({preload:false});
-   if([...await draft.draftsFresh(),...priceDraft(undefined,scope)].some(row=>ids.includes(row.id)))
+   if((await draft.draftsFresh()).some(row=>ids.includes(row.id)))
     throw new NasApiError('UNSAVED_DRAFT',409);
    const plans=shop===shopId?queue:createNasOperationQueue({client:reader,storage:planStorage,key:JSON.stringify([scope,member.workspace_id,member.uid]),shopId:shop});
    if(await plans.read())throw new NasApiError('WORKSPACE_PLAN_PENDING',409);
@@ -971,13 +950,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
     accepted.push(row.configuration_id);
    });
   });
-  return after(updates,()=>{
-   // 价格利润表有独立草稿，编号回执只推进相同基线的版本。
-   const prices=priceDraft();let changed=false;
-   for(const row of rows)for(const draft of prices)if(draft.id===row.configuration_id&&draft.expected_version===row.previous_version){draft.expected_version=row.version;changed=true;}
-   if(changed)priceDraft(prices);
-   return accepted;
-  });
+  return after(updates,()=>accepted);
  }
  return {initialize,request,refreshDependencies,attach,applyPresentation,stage,pending,pendingState,conflict,submit,submitDraft,compare,useServer,drafts,sourceDraftStates,discardLocalDrafts,release,close,documentFor,acceptRenumber,checkDraftVersions,receiveConfigurationVersions,
   loadSavedPriceDetails,loadPriceDetails,priceDetailReady(id){
@@ -1004,7 +977,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   serverVersion,serverDataTime,isCommitting:()=>client.isCommitting?.()===true,serverDisplayScope:()=>JSON.stringify([endpoint,identity]),
   deploymentId:()=>ready().deployment_id,
   editorAddons,configurationVersion:id=>controllers.get(id)?.baseVersion(),
-  configurationChanges,dependencyBasis,advanceDependencyBasis,observeDependencies,savedFieldChanges,draftBatchChanges,acceptBatchDrafts,checkLinkDrafts,archived,canMergePriceDraft,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),
+  configurationChanges,dependencyBasis,advanceDependencyBasis,observeDependencies,savedFieldChanges,draftBatchChanges,acceptBatchDrafts,checkLinkDrafts,archived,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),
   async readErp(kind,goodsIds=[],connection,targetShop=shopId,requireSyncSnapshot=false){
    return call(async()=>{
     // Agent 可针对另一家已授权店铺建源，原生桥按实际目标店与当前账号再验权。
@@ -1031,10 +1004,8 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   salesReviewBasis:()=>({settingsVersion:meta?.settingsVersion??null,sourceDigest:meta?.sourceDigest??null}),
   salesPublish:owned.salesPublish,verifyCrossBatchReceipt:operationIds=>verifyCrossBatchReceipt(owned,operationIds,shopId),
   supportsAddonPacks:()=>meta?.addonPacksSupported===true,
-  priceDraft,
   quotation:id=>call(()=>client.quotation(id)),activity:()=>call(()=>client.activity()),activityPage:query=>call(()=>client.activityPage(query)),
   memberUid:()=>member?.uid,purgeActivity:body=>call(()=>client.purgeActivity(body)),
-  profit:(action,input)=>call(()=>client.profit(action,input)),
   sourceUsage:(sources,goods)=>call(()=>client.sourceUsage(sources,goods)),
   priceHistory:(action,input)=>call(()=>client.priceHistory(action,input)),
   queue:()=>{ready();return queue;},canPlan:()=>Boolean(capability?.workspace_writes===true),
@@ -1070,18 +1041,19 @@ export const nasErrorText=(error,configs=[],{draft=false,subject='',loading=fals
   const limit=Number.isSafeInteger(details.limitBytes)&&details.limitBytes>0?details.limitBytes/(1024*1024):64;
   return `${object}：NAS 返回的数据超过单次读取上限（${limit} MiB），本次数据未载入。${state}请联系工作台管理员检查店铺资料量，处理后刷新重试。`;
  }
- const endPlan='原计划仍留在本机。请打开顶栏「NAS 批量操作」核对原回执并结束原计划，再刷新、重新预览和提交。';
+ const queryPlan='请打开顶栏「NAS 批量操作」点击「查询原回执」或「重试原批次」，回执确认后再点击「结束计划」。';
+ const endPlan='原计划仍留在本机。请打开顶栏「NAS 批量操作」核对原回执并点击「结束计划」，再刷新、重新预览和提交。';
  if(code==='NAS_PLAN_CLEANUP_FAILED'){
   const pending=typeof pendingDrafts==='number'?`本次 ${pendingDrafts} 项草稿待保存。`:
    progress?.rejected?`原计划有 ${total-confirmed} 项未保存。`:`原计划有 ${total-confirmed} 项待保存。`;
-  return `原批量计划记录删除失败。原计划已确认 ${confirmed} / ${total} 项保存。${pending}原计划仍留在本机，请打开顶栏「NAS 批量操作」核对原回执或结束原计划。`;
+  return `原批量计划记录删除失败。原计划已确认 ${confirmed} / ${total} 项保存。${pending}原计划仍留在本机。${progress?.unknown?queryPlan:'请打开顶栏「NAS 批量操作」核对原回执，或点击「结束计划」。'}`;
  }
  const reasons={
   DEPENDENCY_CONFLICT:[({costs:'预览使用的配件成本已变化',sources:'预览使用的配件来源资料已变化',
    candidates:'同货号的配件来源候选已变化',settings:'预览使用的店铺设置已变化',salesReview:'销售复核使用的来源或本链接加购包已变化'})[field]??'预览使用的配件资料已变化','请刷新相关资料并重新预览，再提交。'],
   VERSION_CONFLICT:[field==='coverage'?'符合批量改价条件的配置范围已变化':'已保存版本发生变化','请刷新并核对服务端版本，再提交。'],
   PRICE_PREVIEW_STALE:['配件成本已更新','请按原目标利润重新预览并核对到手价，再保存。'],
-  WORKSPACE_PLAN_PENDING:['当前店铺已有一项未结束的批量计划','请打开顶栏「NAS 批量操作」核对原回执或结束原计划。'],
+  WORKSPACE_PLAN_PENDING:['当前店铺已有一项未结束的批量计划',queryPlan],
   NAS_PLAN_STORAGE_UNAVAILABLE:['本机批量计划的读取或写入失败','请在顶栏「NAS 批量操作」核对原计划及确认数，再决定是否继续。'],
   SAVE_STATUS_UNKNOWN:['服务器是否保存尚未确认','请在保存结果或顶栏「NAS 批量操作」按原编号查询回执。'],
   INVALID_DEPENDENCY:['关联配件或加购来源已归档、缺失或不可用','请刷新输出源，选择有效来源后重新预览。'],

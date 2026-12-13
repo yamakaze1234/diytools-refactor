@@ -84,21 +84,27 @@ fn rich(data: &[u8]) -> Result<String> {
     wide(&mut data.get(1..).ok_or(INVALID)?)
 }
 
-fn part(archive: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
+// 所有入口（含批注关系和工作簿索引）共用相同的解压上限。
+pub(super) const REL_LIMIT: u64 = 16 * 1024 * 1024;
+pub(super) fn part(archive: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
     let entry = archive
         .by_name(name)
         .map_err(|_| format!("缺少工作簿部件：{name}"))?;
     // 容量随实际解压数据增长，避免按未经验证的 ZIP 声明一次预分配内存。
-    const LIMIT: u64 = 512 * 1024 * 1024;
-    if entry.size() > LIMIT {
+    let limit = if name.to_ascii_lowercase().ends_with(".rels") {
+        REL_LIMIT
+    } else {
+        512 * 1024 * 1024
+    };
+    if entry.size() > limit {
         return Err("工作簿部件超过读取上限".into());
     }
     let mut bytes = Vec::new();
     entry
-        .take(LIMIT + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(file_error)?;
-    if bytes.len() as u64 > LIMIT {
+    if bytes.len() as u64 > limit {
         return Err("工作簿部件超过读取上限".into());
     }
     Ok(bytes)
@@ -133,7 +139,14 @@ fn xml_value(raw: &str) -> Result<String> {
 
 // OPC 的关系部件是一个仅含 Relationship 子元素的 XML 文档。仅解析包内目标，
 // 不解析 DTD、不加载外部实体，也不把目标字符串作为操作系统路径。
-fn sheet_targets(bytes: &[u8]) -> Result<HashMap<String, String>> {
+pub(super) fn sheet_targets(bytes: &[u8]) -> Result<HashMap<String, String>> {
+    relationship_targets(bytes, "/worksheet", "xl")
+}
+pub(super) fn relationship_targets(
+    bytes: &[u8],
+    suffix: &str,
+    parent: &str,
+) -> Result<HashMap<String, String>> {
     let mut xml = std::str::from_utf8(bytes)
         .map_err(|_| INVALID)?
         .trim_start_matches('\u{feff}');
@@ -209,9 +222,27 @@ fn sheet_targets(bytes: &[u8]) -> Result<HashMap<String, String>> {
             .get("TargetMode")
             .is_some_and(|s| s.eq_ignore_ascii_case("external"))
         {
+            let url = attrs
+                .get("Target")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(
+                attrs.get("Type").map(String::as_str),
+                Some(
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+                        | "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink"
+                )
+            ) && (url.starts_with("http://") || url.starts_with("https://"))
+                && !url.contains('\\')
+            {
+                continue;
+            }
             return Err("轻量维护表不能包含外部链接".into());
         }
-        if !attrs.get("Type").is_some_and(|s| s.ends_with("/worksheet")) {
+        // 独立图表页也属于用户工作表。v1 升级前必须识别它，不能把只含图表的工作簿视为干净底板。
+        if !attrs.get("Type").is_some_and(|s| {
+            s.ends_with(suffix) || (suffix == "/worksheet" && s.ends_with("/chartsheet"))
+        }) {
             continue;
         }
         let id = attrs.remove("Id").ok_or(INVALID)?;
@@ -219,7 +250,7 @@ fn sheet_targets(bytes: &[u8]) -> Result<HashMap<String, String>> {
         let mut segments = if target.starts_with('/') {
             vec![]
         } else {
-            vec!["xl"]
+            parent.split('/').collect()
         };
         for seg in target.split('/') {
             match seg {
@@ -241,7 +272,7 @@ fn sheet_targets(bytes: &[u8]) -> Result<HashMap<String, String>> {
     Ok(targets)
 }
 
-fn sheet_names(
+pub(super) fn sheet_names(
     mut data: &[u8],
     targets: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>> {
@@ -487,7 +518,11 @@ fn settings(bytes: &[u8], sst: &[String], shop: &str) -> Result<HashMap<String, 
     })?;
     if !matches!(
         result.get("同步格式").map(String::as_str),
-        Some("lite-maintenance-v1" | "workbench-lite-maintenance-v2" | "workbench-lite-maintenance-v3")
+        Some(
+            "lite-maintenance-v1"
+                | "workbench-lite-maintenance-v2"
+                | "workbench-lite-maintenance-v3"
+        )
     ) || result.get("店铺标识 (shopId)").map(String::as_str) != Some(shop)
         || result.get("部署标识").is_none_or(|v| v.trim().is_empty())
     {
@@ -496,6 +531,151 @@ fn settings(bytes: &[u8], sst: &[String], shop: &str) -> Result<HashMap<String, 
         );
     }
     Ok(result)
+}
+
+pub(super) fn baseline_digest(mut baselines: Vec<&str>) -> String {
+    // 与 JS 默认排序及 .NET Ordinal 一致；UTF-16 代理对与 BMP 私用字符的相对顺序也须一致。
+    baselines.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    let mut digest = Sha256::new();
+    for (i, line) in baselines.iter().enumerate() {
+        if i != 0 {
+            digest.update(b"\n");
+        }
+        digest.update(line.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+pub(super) fn column_label(mut n: usize) -> String {
+    let mut s = String::new();
+    while n > 0 {
+        n -= 1;
+        s.insert(0, (b'A' + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    s
+}
+
+const LEFT: [&str; 12] = [
+    "序",
+    "机箱",
+    "平台",
+    "SPU",
+    "SKU",
+    "简称",
+    "售价",
+    "到手价",
+    "核算利润",
+    "ERP利润",
+    "利率",
+    "可销",
+];
+const RIGHT: [&str; 20] = [
+    "含税成本",
+    "ERP成本",
+    "费率成本",
+    "运营费率",
+    "分期",
+    "息点",
+    "息费",
+    "ERP利率",
+    "满减",
+    "保本99价",
+    "状态",
+    "加购项数",
+    "配件加购",
+    "加购包",
+    "_配置键",
+    "_链接键",
+    "_版本",
+    "_特价差额",
+    "_基线摘要",
+    "_归档SPU",
+];
+pub(super) struct ControlledLayout {
+    pub right: usize,
+    pub end: usize,
+    pub addons: bool,
+    pub archived: bool,
+    pub ext: usize,
+}
+pub(super) fn inspect_controlled_layout(h: &[String]) -> Result<ControlledLayout> {
+    let at = |i: usize| h.get(i).map(String::as_str).unwrap_or("");
+    let bad = |i: usize| {
+        format!(
+            "主表受控区第 {} 列（表头「{}」）结构异常，请将自定义列移至主表最右侧，恢复原表头后重试。",
+            column_label(i + 1),
+            at(i)
+        )
+    };
+    let check = |i: usize, k: &str| if at(i) == k { Ok(()) } else { Err(bad(i)) };
+    for (i, k) in LEFT.iter().enumerate() {
+        check(i, k)?;
+    }
+    // 两种历史基础宽度为 14 / 16 组，之后只接受从 1 开始的连续扩展组。
+    let mut i = 12;
+    let group = |slot: &str, i: &mut usize| -> Result<()> {
+        check(*i, &format!("{slot}_id"))?;
+        check(*i + 1, slot)?;
+        check(*i + 2, &format!("{slot}_数量"))?;
+        *i += 3;
+        Ok(())
+    };
+    for slot in [
+        "CPU", "散热", "主板", "内存", "硬盘", "显卡", "电源", "机箱", "风扇", "配件1", "配件2",
+        "配件3", "配件4", "配件5",
+    ] {
+        group(slot, &mut i)?;
+    }
+    if at(i) == "配件6_id" {
+        group("配件6", &mut i)?;
+        group("配件7", &mut i)?;
+    }
+    let mut ext = 1;
+    while at(i) != "含税成本" {
+        group(&format!("扩展配件{ext}"), &mut i)?;
+        ext += 1;
+    }
+    let right = i + 1;
+    let mut addons = false;
+    let mut archived = false;
+    for (j, k) in RIGHT.iter().enumerate() {
+        if j == 11 {
+            addons = at(i) == "加购项数"
+        }
+        if (11..14).contains(&j) && !addons {
+            continue;
+        }
+        if j == 19 {
+            archived = at(i) == "_归档SPU";
+            if !archived {
+                break;
+            }
+        }
+        check(i, k)?;
+        i += 1;
+    }
+    for j in i..h.len() {
+        let label = at(j).trim();
+        if !label.is_empty()
+            && (h[..i].iter().any(|k| k.eq_ignore_ascii_case(label))
+                || label.to_lowercase().ends_with("_id")
+                || label.ends_with("_数量")
+                || RIGHT.iter().any(|k| k.eq_ignore_ascii_case(label)))
+        {
+            return Err(format!(
+                "同步表头重复：{label}（第 {} 列），请重命名右侧扩展列。",
+                column_label(j + 1)
+            ));
+        }
+    }
+    Ok(ControlledLayout {
+        right,
+        end: i,
+        addons,
+        archived,
+        ext: h.len() - i,
+    })
 }
 
 fn sync_rows(
@@ -523,20 +703,34 @@ fn sync_rows(
             for cell in cells {
                 let label = scalar_text(&cell.value(sst)?);
                 if identifiers {
-                    let optional = match label.as_str() { "_归档SPU" => Some(&mut archived_spu), "状态" => Some(&mut status), _ => None };
+                    let optional = match label.as_str() {
+                        "_归档SPU" => Some(&mut archived_spu),
+                        "状态" => Some(&mut status),
+                        _ => None,
+                    };
                     if optional.is_some_and(|slot| slot.replace(cell.column).is_some()) {
-                        return Err(format!("同步表头重复：{label}"));
+                        return Err(format!(
+                            "同步表头重复：{label}（第 {} 列），请重命名右侧扩展列。",
+                            column_label(cell.column + 1)
+                        ));
                     }
                 }
                 if let Some(slot) = HEADERS.iter().position(|k| k.eq_ignore_ascii_case(&label)) {
                     if columns[slot] != usize::MAX {
-                        return Err(format!("同步表头重复：{label}"));
+                        return Err(format!(
+                            "同步表头重复：{label}（第 {} 列），请重命名右侧扩展列。",
+                            column_label(cell.column + 1)
+                        ));
                     }
                     columns[slot] = cell.column;
                 }
                 header[cell.column] = label;
             }
             if let Some(i) = columns.iter().position(|&c| c == usize::MAX) {
+                // 缺列会早于完整布局检查返回，优先给出旧表首个冲突坐标和原文。
+                if !legacy && let Err(detail) = inspect_controlled_layout(&header) {
+                    return Err(format!("缺少同步列：{}。{detail}", HEADERS[i]));
+                }
                 return Err(format!("缺少同步列：{}", HEADERS[i]));
             }
             return Ok(());
@@ -566,34 +760,56 @@ fn sync_rows(
         {
             return Err(format!("第 {} 行{BAD_KEYS}", r + 1));
         }
-        if identifiers && !base["fields"].as_object().is_some_and(|fields| {
-            fields.len() == 5
-                && ["price","overviewFeeRate","installment"].iter().all(|k| fields.get(*k).is_some_and(|v| v.is_null() || v.is_number()))
-                && ["spu","skuId"].iter().all(|k| fields.get(*k).is_some_and(Value::is_string))
-        }) {
-            return Err(format!("第 {} 行缺少完整的五字段同步基线，请恢复原表。", r + 1));
+        if identifiers
+            && !base["fields"].as_object().is_some_and(|fields| {
+                fields.len() == 5
+                    && ["price", "overviewFeeRate", "installment"]
+                        .iter()
+                        .all(|k| fields.get(*k).is_some_and(|v| v.is_null() || v.is_number()))
+                    && ["spu", "skuId"]
+                        .iter()
+                        .all(|k| fields.get(*k).is_some_and(Value::is_string))
+            })
+        {
+            return Err(format!(
+                "第 {} 行缺少完整的五字段同步基线，请恢复原表。",
+                r + 1
+            ));
         }
         let style = formats.style_of(cells, columns[4]);
         let percent = *styles.get(style).ok_or("运营费率单元格样式索引无效")?;
-        let mut row=json!({"row":r+1,"key":key,"link":link,"version":version,"name":get(2)?,"taxOverride":get(9)?,
+        let mut row = json!({"row":r+1,"key":key,"link":link,"version":version,"name":get(2)?,"taxOverride":get(9)?,
             "baseline":raw,"price":get(3)?,"overviewFeeRate":get(4)?,"installment":get(5)?,"feeIsPercent":percent});
         if identifiers {
-            for (index,field,flag) in [(0,"spu","spuIsText"),(1,"sku","skuIsText")] {
-                row[field]=get(index)?;
+            for (index, field, flag) in [(0, "spu", "spuIsText"), (1, "sku", "skuIsText")] {
+                row[field] = get(index)?;
                 // 只接受原生文本或空白。公式缓存即使是数字字符串，也不能充当未经舍入的标识。
-                row[flag]=json!(find_cell(cells,columns[index]).is_none_or(|c| matches!(c.kind,1|6|7|62)));
+                row[flag] = json!(
+                    find_cell(cells, columns[index])
+                        .is_none_or(|c| matches!(c.kind, 1 | 6 | 7 | 62))
+                );
             }
             if let Some(backup) = archived_spu {
-                let value=value_at(cells,backup,sst)?;
-                let text=find_cell(cells,backup).is_none_or(|c| matches!(c.kind,1|6|7|62));
+                let value = value_at(cells, backup, sst)?;
+                let text =
+                    find_cell(cells, backup).is_none_or(|c| matches!(c.kind, 1 | 6 | 7 | 62));
                 // 大象按主 SPU 判断是否导入。仅已归档的冲突行可将待留原值放在备用列。
                 if !text || (!value.is_null() && value != "") {
-                    if row["spuIsText"] != true || (!row["spu"].is_null() && row["spu"] != "")
-                        || status.map(|col|value_at(cells,col,sst)).transpose()? != Some(json!("版本冲突")) {
-                        return Err(format!("第 {} 行归档 SPU 与主表状态不一致。",r+1));
+                    if row["spuIsText"] != true
+                        || (!row["spu"].is_null() && row["spu"] != "")
+                        || !matches!(
+                            status
+                                .map(|col| value_at(cells, col, sst))
+                                .transpose()?
+                                .as_ref()
+                                .and_then(Value::as_str),
+                            Some("版本冲突" | "已归档(保留备注)")
+                        )
+                    {
+                        return Err(format!("第 {} 行归档 SPU 与主表状态不一致。", r + 1));
                     }
-                    row["spu"]=value;
-                    row["spuIsText"]=json!(text);
+                    row["spu"] = value;
+                    row["spuIsText"] = json!(text);
                 }
             }
         }
@@ -604,20 +820,11 @@ fn sync_rows(
         return Err("缺少第 2 行同步表头".into());
     }
     if !legacy {
-        let mut baselines: Vec<&str> = rows
+        let baselines: Vec<&str> = rows
             .iter()
             .map(|r| r["baseline"].as_str().unwrap())
             .collect();
-        // 与 JS 默认排序及 .NET Ordinal 一致；UTF-16 代理对与 BMP 私用字符的相对顺序也须一致。
-        baselines.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        let mut digest = Sha256::new();
-        for (i, line) in baselines.iter().enumerate() {
-            if i != 0 {
-                digest.update(b"\n");
-            }
-            digest.update(line.as_bytes());
-        }
-        if params.get("基线校验") != Some(&format!("{:x}", digest.finalize())) {
+        if params.get("基线校验") != Some(&baseline_digest(baselines)) {
             return Err("同步基线或配置行不完整，请恢复完整轻量维护表。".into());
         }
     }
@@ -627,6 +834,15 @@ fn sync_rows(
 }
 
 pub(super) fn read(source: &Path, shop: &str) -> Result<Value> {
+    let result = read_for_sync(source, shop)?;
+    if let Some(error) = result["structureError"].as_str() {
+        return Err(error.into());
+    }
+    Ok(result)
+}
+
+// 仅当店铺、格式、部署和主表均存在且通过检查，才允许针对列结构问题返回专用的重建证明。
+pub(super) fn read_for_sync(source: &Path, shop: &str) -> Result<Value> {
     // 调用方已检查宏、外链和包类型，并持有此副本的来源指纹。
     let mut zip = ZipArchive::new(File::open(source).map_err(file_error)?).map_err(|_| INVALID)?;
     let targets = sheet_targets(&part(&mut zip, "xl/_rels/workbook.bin.rels")?)?;
@@ -653,7 +869,61 @@ pub(super) fn read(source: &Path, shop: &str) -> Result<Value> {
             .get(sheet)
             .ok_or_else(|| format!("缺少主表：{sheet}"))?,
     )?;
-    sync_rows(&main, &sst, &styles, &params, shop)
+    let mut data = match sync_rows(&main, &sst, &styles, &params, shop) {
+        Ok(data) => data,
+        Err(error)
+            if params["同步格式"] != "lite-maintenance-v1"
+                && (error.starts_with("同步表头重复") || error.starts_with("缺少同步列")) =>
+        {
+            return Ok(
+                json!({"structureError":error,"deployment":params["部署标识"],"schema":params["同步格式"]}),
+            );
+        }
+        Err(error) => return Err(error),
+    };
+    if params["同步格式"] != "lite-maintenance-v1" {
+        let labels: Vec<String> =
+            serde_json::from_value(data["headers"].clone()).map_err(|_| INVALID)?;
+        let layout = inspect_controlled_layout(&labels).and_then(|layout| {
+            // 首批 v3 已有归档列，加购页与三列是随后同时上线的。旧底板允许原位补齐。
+            let missing = if params["同步格式"] != "workbench-lite-maintenance-v3" {
+                None
+            } else if !layout.addons && names.contains_key("加购明细") {
+                Some((layout.right + 11, "加购项数"))
+            } else if !layout.archived {
+                Some((layout.end + 1, "_归档SPU"))
+            } else {
+                None
+            };
+            if let Some((index, label)) = missing {
+                return Err(format!(
+                    "主表受控区第 {} 列缺少表头「{label}」，请恢复原表头后重试。",
+                    column_label(index)
+                ));
+            }
+            Ok(layout)
+        });
+        if let Err(error) = layout {
+            return Ok(
+                json!({"structureError":error,"deployment":params["部署标识"],"schema":params["同步格式"]}),
+            );
+        }
+    }
+    data["extraSheets"] = json!(
+        names
+            .keys()
+            .filter(|n| !matches!(
+                n.as_str(),
+                "店铺参数"
+                    | "配件成本库"
+                    | "成本明细"
+                    | "加购明细"
+                    | "同步记录与使用说明"
+                    | "禁止编辑"
+            ) && *n != sheet)
+            .collect::<Vec<_>>()
+    );
+    Ok(data)
 }
 
 #[cfg(test)]

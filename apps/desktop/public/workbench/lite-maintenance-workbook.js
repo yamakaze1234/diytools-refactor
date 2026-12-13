@@ -105,6 +105,9 @@ function cell(ref, value, style=0) {
  return start+' t="inlineStr"><is><t xml:space="preserve">'+escapeXml(str)+'</t></is></c>';
 }
 function row(index,values,styles=[],height=20) {
+ return {index,values,styles,height};
+}
+function rowXml({index,values,styles,height}){
  return '<row r="'+index+'" ht="'+height+'" customHeight="1">'+values.map((v,i)=>cell(column(i)+index,v,styles[i]??0)).join('')+'</row>';
 }
 const fillColors=['D9D9D9','FFC000','2F5478','304878','4E5F69','00B0F0','808080','A6A6A6','FFFF00','CC00CC','4472C4','595959'];
@@ -139,8 +142,11 @@ function stylesXml(){
 }
 function sheet(rows,widths,{after='',options=[],view=''}={}){
  if(rows.length>1048576||widths.length>16384)throw Error('维护表超出 Excel 行列上限。');
+ return {rows,widths,options,view,after};
+}
+function sheetXml({rows,widths,options,view,after}){
  const cols=widths.map((w,i)=>'<col min="'+(i+1)+'" max="'+(i+1)+'" width="'+w+'" customWidth="1" '+(options[i]??'')+'/>');
- return '<worksheet xmlns="'+spreadsheet+'"><sheetPr><outlinePr summaryRight="0"/></sheetPr><dimension ref="A1:'+column(widths.length-1)+rows.length+'"/><sheetViews><sheetView workbookViewId="0">'+view+'</sheetView></sheetViews><sheetFormatPr defaultRowHeight="20" outlineLevelCol="1"/><cols>'+cols.join('')+'</cols><sheetData>'+rows.join('')+'</sheetData>'+after+'</worksheet>';
+ return '<worksheet xmlns="'+spreadsheet+'"><sheetPr><outlinePr summaryRight="0"/></sheetPr><dimension ref="A1:'+column(widths.length-1)+rows.length+'"/><sheetViews><sheetView workbookViewId="0">'+view+'</sheetView></sheetViews><sheetFormatPr defaultRowHeight="20" outlineLevelCol="1"/><cols>'+cols.join('')+'</cols><sheetData>'+rows.map(rowXml).join('')+'</sheetData>'+after+'</worksheet>';
 }
 function tableRows(headers,items){
  return [row(1,headers,headers.map(()=>header)),...items.map((values,i)=>row(i+2,values))];
@@ -394,7 +400,7 @@ function mainExtras(count,term,status,total){
 }
 
 /** 根据单店已保存的成本投影生成独立 XLSX；传入的 pending 只覆盖尚待处理的 Excel 原始单元格。 */
-export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sources=[],addonSources=sources,documents,publishedAddons,mode='local',deployment,pending=new Map(),direction='工作台 → 表格',summary='同步已保存配置'}){
+export function buildLiteWorkbookModel({plan=false,minSlots=14,shopId,configs,settings={},costs=[],sources=[],addonSources=sources,documents,publishedAddons,mode='local',deployment,pending=new Map(),direction='工作台 → 表格',summary='同步已保存配置'}){
  if(!['intel','gigabyte','jonsbo'].includes(shopId))throw Error('请选择单个店铺。');
  if(mode==='nas'&&!deployment)throw Error('缺少 NAS 部署标识，请重新读取工作台。');
  const live=restoreConfigOrder(configs.filter(c=>(c.shopId||'intel')===shopId&&!c.archived&&!c.deletedAt));
@@ -403,7 +409,7 @@ export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sou
  for(const {id} of groups){const key=id.toUpperCase();keyCounts.set(key,(keyCounts.get(key)??0)+1);}
  const stockIndex=new Map();
  for(const c of costs){if(!stockIndex.has(c.goodsId))stockIndex.set(c.goodsId,[]);stockIndex.get(c.goodsId).push(c);}
- const extra=live.some(c=>bomParts(c).some(p=>slots.slice(14).includes(p.slot)));
+ const extra=minSlots>=16||live.some(c=>bomParts(c).some(p=>slots.slice(14).includes(p.slot)));
  const slotNames=slots.slice(0,extra?16:14),layouts=new Map(),allSlots=new Set(slotNames);
  for(const c of live){
   const layout=layoutParts(c,slotNames);layouts.set(c.id,layout);
@@ -424,7 +430,7 @@ export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sou
  const packs=Array.isArray(settings.addonPacks)?settings.addonPacks:[];
  const projectAddons=createLiteMaintenanceAddonProjection(shopId,addonSources.filter(source=>!source.deletedAt),packs);
  const last=2+live.length+Math.max(0,groups.length-1);
- const entire=key=>'$'+address.get(key)+'$3:$'+address.get(key)+'$'+last;
+ const entire=key=>'$'+address.get(key)+'$3:$'+address.get(key)+'$'+(plan?'{last}':last);
  let seq=0;
  for(const [index,group] of groups.entries()){
   if(index){const sep=Array(metaStart).fill(null);sep[1]=sep[5]=group.name;rows.push(row(rows.length+1,sep,sep.map(()=>headerStyles['A6A6A6']),19));}
@@ -436,7 +442,7 @@ export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sou
    const cells=editableCells(base,keep);
    const actual=layouts.get(c.id),cpu=actual.get('CPU')?.name || '';
    const exactLink=base.link.replace(/[~?*]/g,'xx').length>=254||keyCounts.get(base.link.toUpperCase())>1;
-   const main={...cells,...formulas(k=>address.get(k)+n,first,details.length,entire('_链接键'),entire('分期'),exactLink),
+   const main={...cells,...formulas(k=>address.get(k)+(plan?'{row}':n),first,details.length,entire('_链接键'),entire('分期'),exactLink),
     '序':++seq,'机箱':actual.get('机箱')?.name,'可销':configurationStock(c,stockIndex).stockAvailable,
     '平台':cpu?(/AMD|锐龙|RYZEN/i.test(cpu)?'AMD':'INTEL'):'',
     '简称':c.shortName||c.name,'_配置键':base.key,'_链接键':base.link,'_版本':base.version,'_基线摘要':raw};
@@ -444,7 +450,7 @@ export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sou
    const saved=documents?.get(c.id)??c,additions=publishedAddons?.get(c.id)??projectAddons(saved);
    appendAddonDetails(addonDetails,saved,additions,addonStyles);
    const values=[...left.map(k=>main[k]),...[...allSlots].flatMap(s=>{const p=actual.get(s);return [p?.gid||null,p?.name,p?.qty];}),...right.map(k=>main[k]),...addonMainCells(additions),...meta.map(k=>main[k])];
-   rows.push(row(n,values,dataStyles,19.5));
+   rows.push({...row(n,values,dataStyles,19.5),linkName:group.name});
   }
  }
  const removed=[...pending].filter(([key])=>!layouts.has(key));
@@ -471,6 +477,7 @@ export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sou
   ['工作台 → 表格','成本明细按实际 BOM 逐行核算，每条配置的独享含税价只影响本行。'],
   ['表格 → 工作台','改价请修改「到手价」（售价由公式自动计算，勿直接改售价）。也可同步运营费率、分期、SPU 和 SKU。运营费率输入百分数，例如 4.00%。SPU / SKU 请按文本粘贴完整编号，保留前导零；支持 1–30 位数字，清空单元格表示清除编号。'],
   ['销售加购','在主表「状态」列旁点击 [+] 展开加购摘要。「加购明细」记录同销售接口的可兑现加购项和加购包，供销售数据源读取，表内修改不会回写。长 JSON 按配置键、类型和加购标识归组，依片段序号连接 json_fragment 再解析。'],
+  ['原地更新','同步前请先关闭已打开的维护表。自定义列请加在主表最右侧，同步保留右侧扩展列、批注和额外工作表。'],
   ['自动备份','覆盖前备份至工作台 data/lite-maintenance-backups/，每份绑定表保留最近三份。']];
  const sheets=[
   {name:shopId==='jonsbo'?'抖音 综合表':'综合表',xml:sheet(rows,widths,{options,view,after:mainExtras(rows.length,address.get('分期'),address.get('状态'),headers.length)})},
@@ -482,5 +489,32 @@ export async function buildLiteWorkbook({shopId,configs,settings={},costs=[],sou
   })},
   {name:'禁止编辑',hidden:true,xml:matchingSettingsSheet(shopId,settings)}
  ];
- return new Uint8Array(await packageSheets(sheets).arrayBuffer());
+ return {sheets,shopId,deployment:deployment||'local',syncTime:stamp,direction,summary,bomSlots:[...allSlots]};
+}
+
+export async function buildLiteWorkbook(options){
+ const {sheets}=buildLiteWorkbookModel(options);
+ return new Uint8Array(await packageSheets(sheets.map(s=>({...s,xml:sheetXml(s.xml)}))).arrayBuffer());
+}
+
+// 同一个投影分别生成 XML 与原始 COM 单元格。编号与看似公式的文本不走 Excel 的自动类型推断。
+function planCell(value){
+ if(value==null)return {t:'empty'};
+ if(typeof value==='number'&&Number.isFinite(value))return {t:'num',v:value};
+ if(typeof value==='boolean')return {t:'bool',v:value};
+ if(typeof value==='object'&&Object.hasOwn(value,'expr'))return {t:'formula',v:value.expr};
+ return {t:'str',v:String(value)};
+}
+export async function buildLiteWorkbookPlan(options){
+ const {sheets,bomSlots,...info}=buildLiteWorkbookModel({...options,plan:true});
+ const [main,catalogSheet,settingsSheet,costDetailsSheet,instructionsSheet,addonDetailsSheet,matchingSettings]=sheets.map(({name,xml})=>({
+  name,widths:xml.widths,rows:xml.rows.map(({values})=>values.map(planCell))
+ }));
+ const linkNames=sheets[0].xml.rows.map(r=>r.linkName||'');
+ const model={protocolVersion:1,schema:schemaV3,...info,shopName:shopById(info.shopId).name,
+  mainSheet:{...main,bomSlots,linkNames},catalogSheet,settingsSheet,costDetailsSheet,instructionsSheet,addonDetailsSheet,matchingSettings};
+ const bytes=encoder.encode(JSON.stringify(model));
+ if(bytes.length>128*1024*1024)throw Error('维护表写入计划超过 128 MiB，请缩小本次同步范围。');
+ const stream=new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+ return new Uint8Array(await new Response(stream).arrayBuffer());
 }

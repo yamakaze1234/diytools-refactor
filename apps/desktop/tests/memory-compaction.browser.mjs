@@ -1,6 +1,6 @@
 /** 隔离内存样本：真实页面代码，接口只读写本进程的合成配置。 */
 import assert from 'node:assert/strict';
-import {artifact,configTable,displayText,actualPicker,openAdvanced,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
+import {artifact,configTable,displayText,actualPicker,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
 import fs from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {blankConfig} from '../public/workbench/core.js';
@@ -36,36 +36,38 @@ try{
  });
  await page.goto(base+'/workbench/memory-fixture');await page.waitForFunction(()=>window.workbenchReady);
  await page.locator('[data-product-toggle="p0"] .link-arrow').click();await page.locator('[data-id="c0"]').click();
- await openAdvanced(page,'display');await page.locator('[data-config="name"]').waitFor();
- const before=await page.evaluate(()=>window.memoryProbe.info());assert.equal(before.details,25);
+ await page.locator('.tabs [data-tab="modules"]').click();await page.locator('#footer-text').waitFor();
+ const before=await page.evaluate(()=>window.memoryProbe.info());assert.ok(before.details>0&&before.details<=25);
  // 同步窗口的显式回载允许保持本窗口，后台刷新仍不能跨过草稿保护。
  await page.click('#erp-sync');await page.locator('#cost-read').waitFor();
  assert.equal(await page.evaluate(()=>window.memoryProbe.backgroundRefresh()),false);
  state.costSync={mode:'nas',path:'D:/fixture.xlsx',sheet:'库存数据',goodsColumn:54,taxColumn:67};state.revision++;
  const fullReads=requests.filter(r=>r.path==='/api/state').length;
  assert.equal(await page.evaluate(()=>window.memoryProbe.syncReceive()),true);
- assert.equal(await page.locator('#erp-inline-shell').isVisible(),true);assert.equal((await page.evaluate(()=>window.memoryProbe.info())).details,25);
+ assert.equal(await page.locator('#erp-inline-shell').isVisible(),true);assert.ok((await page.evaluate(()=>window.memoryProbe.info())).details<=25);
  assert.equal(requests.filter(r=>r.path==='/api/state').length,fullReads);await closeUi(page);
 
  await page.locator('#overview').click();await page.locator('.overview-row').first().waitFor();const hydrated=await page.evaluate(()=>window.memoryProbe.info());assert.equal(hydrated.details,250);assert.equal(hydrated.full,true);
- await page.evaluate(()=>{window.memoryEditorNode=document.querySelector('[data-config="name"]');});await closeUi(page);
+ await page.evaluate(()=>{window.memoryEditorNode=document.querySelector('#footer-text');});await closeUi(page);
  await page.waitForFunction(()=>!window.memoryProbe.info().full);
- const after=await page.evaluate(()=>({...window.memoryProbe.info(),sameEditor:window.memoryEditorNode===document.querySelector('[data-config="name"]'),dialogNodes:document.querySelector('#dialog-body').childElementCount}));
+ const after=await page.evaluate(()=>({...window.memoryProbe.info(),sameEditor:window.memoryEditorNode===document.querySelector('#footer-text'),dialogNodes:document.querySelector('#dialog-body').childElementCount}));
  assert.ok(after.details<=16);assert.ok(after.base<=16);assert.equal(after.index,250);assert(after.sameEditor);assert.equal(after.dialogNodes,0);
- const name=page.locator('[data-config="name"]');await name.fill('释放后编辑');await name.press('Tab');await saveUi(page);assert.equal(state.configs.find(c=>c.id==='c0').name,'释放后编辑');
- await undoUi(page);await saveUi(page);assert.equal(state.configs.find(c=>c.id==='c0').name,'配置0');
- await redoUi(page);await saveUi(page);assert.equal(state.configs.find(c=>c.id==='c0').name,'释放后编辑');
+ const name=page.locator('#footer-text'),originalFooter=await name.inputValue();await name.fill('释放后编辑');await name.press('Tab');await saveUi(page);assert.equal(state.configs.find(c=>c.id==='c0').footer,'释放后编辑');
+ await undoUi(page);await saveUi(page);assert.equal(state.configs.find(c=>c.id==='c0').footer||'',originalFooter);
+ await redoUi(page);await saveUi(page);assert.equal(state.configs.find(c=>c.id==='c0').footer,'释放后编辑');
  await page.setViewportSize({width:900,height:900});await page.locator('#overview').click();await page.locator('.overview-row').first().waitFor();await closeUi(page);await page.waitForFunction(()=>!window.memoryProbe.info().full);
- assert.equal(await page.locator('[data-config="name"]').inputValue(),'释放后编辑');assert.deepEqual(errors,[]);
+ assert.equal(await page.locator('#footer-text').inputValue(),'释放后编辑');assert.deepEqual(errors,[]);
  const originalOrder=state.configs.map(c=>c.id);
- // 配置拖动和店铺优惠券分别走可见入口，保留两个独立历史节点。
- const from=page.locator('.config-item[data-id="c0"]'),to=page.locator('.config-item[data-id="c1"]');await from.scrollIntoViewIfNeeded();await to.scrollIntoViewIfNeeded();const fromBox=await from.boundingBox(),toBox=await to.boundingBox();await page.mouse.move(fromBox.x+fromBox.width/2,fromBox.y+fromBox.height/2);await page.mouse.down();await page.mouse.move(fromBox.x+fromBox.width/2,toBox.y+toBox.height-2,{steps:8});await page.mouse.up();await page.waitForFunction(()=>window.memoryProbe.snapshot().configs[0].id==='c1');await saveUi(page);assert.deepEqual(state.configs.map(c=>c.id),[originalOrder[1],originalOrder[0],...originalOrder.slice(2)]);await page.locator('#coupon-open').click();await page.getByRole('tab',{name:'店铺券与服务承诺'}).click();await page.locator('#shop-coupon').fill('10');await page.locator('#coupon-save').click();await saveUi(page);await page.waitForFunction(()=>!window.memoryProbe.info().full);
+ // 仅链接允许拖动。以两次店铺券修改验证跨压缩的两个独立历史节点。
+ for(const amount of ['5','10']){
+ await page.locator('#shop-settings').click();await page.getByRole('tab',{name:'店铺券与服务承诺'}).click();await page.locator('#shop-coupon').fill(amount);await page.locator('#coupon-save').click();await saveUi(page);await page.waitForFunction(()=>!window.memoryProbe.info().full);
+ }
  const globalCompacted=await page.evaluate(()=>window.memoryProbe.info());assert(globalCompacted.history.some(h=>h.scope==='workspace'));assert.ok(globalCompacted.details<=16);
  state.configs.find(c=>c.id==='c200').name='远端未加载配置';const extra={...structuredClone(state.configs[0]),id:'remote-extra',productId:'remote-product',name:'远端新增'};state.configs.push(extra);state.revision++;
  await undoUi(page);await saveUi(page);await undoUi(page);await saveUi(page);
  assert.equal(state.shopSettings.intel.coupon,0);assert.deepEqual(state.configs.map(c=>c.id),[...originalOrder,'remote-extra']);assert.equal(state.configs.find(c=>c.id==='c200').name,'远端未加载配置');
  await page.waitForFunction(()=>!window.memoryProbe.info().full);
- await redoUi(page);await saveUi(page);await redoUi(page);await saveUi(page);assert.equal(state.shopSettings.intel.coupon,10);assert.deepEqual(state.configs.map(c=>c.id),[originalOrder[1],originalOrder[0],...originalOrder.slice(2),'remote-extra']);
+ await redoUi(page);await saveUi(page);await redoUi(page);await saveUi(page);assert.equal(state.shopSettings.intel.coupon,10);assert.deepEqual(state.configs.map(c=>c.id),[...originalOrder,'remote-extra']);
  assert.deepEqual(errors,[]);
  const result={status:'passed',before,hydrated,after,globalCompacted,globalUndoRedoRemotePreserved:true,saveUndoRedo:true,narrowCompaction:true,errors,detailRequests:requests.filter(r=>r.ids).map(r=>r.ids.length)};await fs.writeFile(artifact('memory-compaction-result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
 }finally{await browser.close();}

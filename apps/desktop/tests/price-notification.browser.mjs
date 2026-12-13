@@ -43,14 +43,14 @@ try{
  const mainTabs=page.locator('.main > [role="tablist"] [data-tab]');
  const checkEditorTabs=async()=>{
   // 新的三个主入口与完整编辑菜单都必须在通知弹窗前后保持可操作。
-  for(const name of ['display','actual','addons','perks','modules','costs','parts']){
+  for(const name of ['perks','modules','parts']){
    const button=page.locator(`.main > [role="tablist"] [data-tab="${name}"]`);
    await openWorkbenchEditor(page,name);
    assert.equal(await button.getAttribute('aria-selected'),'true',`主编辑页签 ${name} 应能切换`);
    assert.equal(await mainTabs.evaluateAll(nodes=>nodes.filter(n=>n.classList.contains('active')).length),1);
    // 页签选中后 React 才挂载总表卡片，等待卡片可见再继续通知测试。
    if(name==='parts'){await page.locator('#continuous-workbench:visible [data-continuous-config]').first().waitFor();continue;}
-   assert.equal(await page.locator('#editor [data-react-editor]').getAttribute('data-react-editor'),name==='display'?'parts':name);
+   assert.equal(await page.locator('#editor [data-react-editor]').getAttribute('data-react-editor'),name);
    assert.ok((await page.locator('#editor').textContent()).trim(),`主编辑页签 ${name} 应有内容`);
   }
  };
@@ -77,7 +77,7 @@ try{
  await page.evaluate(()=>window.memoryProbe.open());state.revision=3;batches=[{revision:3,seen:false},...batches];
  await page.evaluate(()=>window.memoryProbe.erp({ok:true,revision:3}));
  assert.equal(await page.locator('#dialog-title').textContent(),'配置总览');
- await page.evaluate(()=>window.memoryProbe.close());await page.locator('#link-parts').click();
+ await page.evaluate(()=>window.memoryProbe.close());await page.locator('.link-batch-menu > summary').click();await page.locator('#link-parts').click({force:true});
  await page.waitForFunction(()=>document.querySelector('#dialog-title').textContent==='链接内配件批量修改');
  await page.evaluate(()=>window.memoryProbe.close());await page.waitForTimeout(2700);
  assert.equal(await page.locator('#dialog').evaluate(n=>n.open),false);
@@ -85,7 +85,7 @@ try{
  waitForList=new Promise(resolve=>releaseList=resolve);
  const started=new Promise(resolve=>listStarted=resolve);state.revision=4;batches=[{revision:4,seen:false},...batches];
  await page.evaluate(()=>{window.pendingErp=window.memoryProbe.erp({ok:true,revision:4});});await started;
- await page.locator('#link-parts').click();await page.waitForFunction(()=>document.querySelector('#dialog').open&&document.querySelector('#dialog-title').textContent==='链接内配件批量修改');
+ await page.locator('.link-batch-menu > summary').click();await page.locator('#link-parts').click({force:true});await page.waitForFunction(()=>document.querySelector('#dialog').open&&document.querySelector('#dialog-title').textContent==='链接内配件批量修改');
  await page.evaluate(()=>window.memoryProbe.close());releaseList();waitForList=null;
  await page.evaluate(()=>window.pendingErp);await page.waitForTimeout(2700);
  assert.equal(await page.locator('#dialog').evaluate(n=>n.open),false);

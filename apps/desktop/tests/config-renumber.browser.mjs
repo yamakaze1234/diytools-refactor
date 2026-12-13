@@ -13,6 +13,11 @@ const configs=Array.from({length:250},(_,i)=>{
 });
 let state=normalizeWorkspaceState({revision:1,updatedAt:new Date().toISOString(),configs,templates:[],sourceCatalog:[],costSource:[],caseGallery:[],shopSettings:{intel:{coupon:0}},logs:[]},[]);
 state.configs[0].name='配置1';state.configs[1].name='颜值升级包';state.configs[2].name='配置五：16G / 1T';state.configs[2].shortName='配置五：270K+无卡+16G+1T | 豪华版';state.configs[2].shortNameAuto=false;state.configs[3].name='配置9 · 32G';state.configs[3].shortName='配置9：270K+5060+32G+1T丨进阶版';state.configs[3].shortNameAuto=false;
+// 含旧报价规则、海报可见性与自定副标题的历史配置，编辑链接不能覆盖这些字段。
+const legacyRule={fee6:3.125,fee12:6.75},legacyPoster={name:true,version:false,subtitle:true};
+for(const c of state.configs.slice(0,25))Object.assign(c,{pricingRule:{...legacyRule},posterFields:{...legacyPoster},posterSubtitle:'自定副标题'});
+// 首套有规则、后续有空值和另一组费率，防止统一写成首套。
+state.configs[1].pricingRule=null;state.configs[2].pricingRule={...legacyRule,fee6:7.5};
 const original=structuredClone(state);
 const errors=[],requests=[],browser=await chromium.launch({channel:'msedge',headless:true});
 try{
@@ -37,10 +42,11 @@ try{
  });
  await page.goto(base+'/workbench/renumber-fixture');await page.waitForFunction(()=>window.workbenchReady);
  await page.locator('[data-product-toggle="p0"] .link-arrow').click();await page.locator('[data-id="c0"]').click();
- // 重新编号沿用标题栏的「更多操作」入口，不属于批量维护折叠区。
- await page.locator('.heading-actions .action-menu > summary').click();
+ // 筛选后从标题栏唯一的更多链接操作进入，验证任一动作选中后收起。
+ const more=page.locator('.page-heading .heading-actions > details.ov-link-more');
  await page.locator('#search').fill('配置1');
- await page.locator('#renumber').click();await page.locator('#renumber-apply').waitFor();
+ await more.locator('summary').click();
+ await more.locator('#renumber').click();assert.equal(await more.evaluate(n=>n.open),false);await page.locator('#renumber-apply').waitFor();
  assert.match(await page.locator('#dialog-body').innerText(),/配置2：16G \/ 1T/);
  assert.match(await page.locator('#dialog-body').innerText(),/颜值升级包（跳过）/);
  await page.locator('#renumber-apply').click();await page.evaluate(()=>window.memoryProbe.save());
@@ -55,11 +61,20 @@ try{
  await page.evaluate(()=>window.memoryProbe.redo());await page.evaluate(()=>window.memoryProbe.save());
  assert.equal(state.configs[2].name,'配置2：16G / 1T');
  assert.equal(state.configs[2].shortName,'配置2：270K+无卡+16G+1T | 豪华版');
- if(!await page.locator('.heading-actions .action-menu').evaluate(n=>n.open))await page.locator('.heading-actions .action-menu > summary').click();await page.locator('#renumber').click();assert.equal(await page.locator('#renumber-apply').isDisabled(),true);
+ await more.locator('summary').click();await more.locator('#renumber').click();assert.equal(await page.locator('#renumber-apply').isDisabled(),true);
  await page.evaluate(()=>window.memoryProbe.close());
  await page.reload();await page.waitForFunction(()=>window.workbenchReady);
  await page.locator('[data-product-toggle="p0"] .link-arrow').click();await page.locator('[data-id="c2"]').click();
- await page.waitForFunction(()=>document.querySelector('[data-config="name"]')?.value==='配置2：16G / 1T');
+ await page.locator('[data-continuous-config="c2"]').waitFor();assert.match(await page.locator('[data-id="c2"]').innerText(),/配置2：16G \/ 1T/);
+ await page.locator('#edit-product').click();
+ await page.locator('#product-category').fill('合成分类');
+ await page.locator('#product-apply').click();await page.evaluate(()=>window.memoryProbe.save());
+ for(const c of state.configs.slice(0,25)){
+  assert.equal(c.productCategory,'合成分类');
+  assert.deepEqual(c.pricingRule,original.configs.find(row=>row.id===c.id).pricingRule);
+  assert.deepEqual(c.posterFields,legacyPoster);
+  assert.equal(c.posterSubtitle,'自定副标题');
+ }
  assert.deepEqual(errors,[]);
- console.log(JSON.stringify({status:'passed',filteredWholeLink:true,suffixPreserved:true,specialSkipped:true,otherLinksUnchanged:true,orderPreserved:true,saveUndoRedoReload:true,noOpDisabled:true,errors}));
+ console.log(JSON.stringify({status:'passed',legacyProductFields:true,filteredWholeLink:true,suffixPreserved:true,specialSkipped:true,otherLinksUnchanged:true,orderPreserved:true,saveUndoRedoReload:true,noOpDisabled:true,errors}));
 }catch(error){console.error(JSON.stringify({errors,requests:requests.slice(-8)}));throw error;}finally{await browser.close();}

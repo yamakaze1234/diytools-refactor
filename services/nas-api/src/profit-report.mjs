@@ -1,6 +1,6 @@
-import {chargeCents,moneyCents,pricing,readInstallment} from './pricing.js';
-import {overviewFeeRate,overviewTableTotals,PROFIT_FORMULA_VERSION} from './overview-table-model.js';
-import {isSpecialComponent,normalizeSpecialComponent} from './special-components.js';
+import {chargeCents,moneyCents,pricing,readInstallment} from '../../../apps/desktop/public/workbench/pricing.js';
+import {overviewFeeRate,overviewTableTotals,PROFIT_FORMULA_VERSION} from '../../../apps/desktop/public/workbench/overview-table-model.js';
+import {isSpecialComponent,normalizeSpecialComponent} from '../../../apps/desktop/public/workbench/special-components.js';
 
 const MAX=BigInt(Number.MAX_SAFE_INTEGER);
 const bounded=value=>value>=-MAX&&value<=MAX?Number(value):null;

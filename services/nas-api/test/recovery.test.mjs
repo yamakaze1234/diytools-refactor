@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createNasDraftController} from '../../../apps/desktop/public/workbench/nas-draft-controller.js';
 import {createNasCatalogController} from '../../../apps/desktop/public/workbench/nas-catalog-controller.js';
-import {acknowledgeNasPriceDraft,buildNasOperationPlan,createNasOperationQueue} from '../../../apps/desktop/public/workbench/nas-operation-plan.js';
+import {buildNasOperationPlan,createNasOperationQueue} from '../../../apps/desktop/public/workbench/nas-operation-plan.js';
 import {NasApiError} from '../../../apps/desktop/public/workbench/nas-api-client.js';
 const unknown=()=>new NasApiError('SAVE_STATUS_UNKNOWN');
 const missing=()=>new NasApiError('NOT_FOUND',404);
@@ -106,19 +106,19 @@ test('批量重放只处理原未知批次，不自动发送后续批次',async(
  assert.deepEqual(partially.batches.map(row=>row.status),['done','ready']);
  const complete=await reopened.submit();assert.equal(sent.length,3);assert.deepEqual(complete.batches.map(row=>row.status),['done','done']);
 });
-test('旧价格批次回执不吞掉提交未知后输入的新价格或未发送批次',()=>{
- const plan={batches:[{status:'done',body:{changes:[
-  {id:'newer',expected_version:'4',document:{price:11,coupon:0}},
-  {id:'confirmed',expected_version:'1',document:{price:22}},
-  {id:'other-base',expected_version:'2',document:{price:33}}
- ]},result:{changes:[{version:'5'},{version:'2'},{version:'3'}]}},{status:'ready'}]};
- const drafts=[{id:'newer',expected_version:'4',fields:{price:99,coupon:0}},
-  {id:'confirmed',expected_version:'1',fields:{price:22}},
-  {id:'other-base',expected_version:'9',fields:{price:33}},
-  {id:'not-sent',expected_version:'4',fields:{price:null}}];
- assert.deepEqual(acknowledgeNasPriceDraft(plan,drafts),[
-  {id:'newer',expected_version:'5',fields:{price:99}},drafts[2],drafts[3],
- ]);
+test('价格批次回执只消费同版本、同内容的共享草稿，保留新价格和未发送项',async()=>{
+ // 同一存储跨窗口重开，覆盖内容变化、版本不符、未发送和确已消费四种情形。
+ for(const scenario of ['newer','other-base','not-sent','confirmed']){
+  const f=draftFixture(),first=f.make();await first.open('test');
+  const sent={...document,price:11,coupon:0};first.edit(sent);
+  if(scenario==='newer')first.edit({...sent,price:99});
+  await first.acceptBatchDraft({id:scenario==='not-sent'?'other':'test',expected_version:scenario==='other-base'?'9':'1'},sent);
+  const reopened=f.make();await reopened.open('test');
+  const expected=scenario==='confirmed'?undefined:scenario==='newer'?99:11;
+  assert.equal(reopened.read().document.price,expected,scenario);
+  assert.equal(reopened.hasEdits(),scenario!=='confirmed',scenario);
+  assert.equal(f.sends.length,0);
+ }
 });
 
 test('编号回执推进尚未发送的后续批次，未知提交重放正文保持一致',async()=>{

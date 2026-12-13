@@ -94,6 +94,12 @@ def verify():
         assert orphan["SPU"] is None and orphan["CPU_id"] is None and orphan["到手价"] == 888.88
         assert orphan["_归档SPU"] == "0100000000012345678"
         assert json.loads(orphan["_基线摘要"])["fields"]["price"] == 799.99
+        # 线下保护区同样不得参与大象写入，隐藏键仍需完整可恢复。
+        if spec.get("protectedKey"):
+            protected = configs.pop(spec["protectedKey"])
+            assert protected["状态"] == "已归档(保留备注)"
+            assert protected["SPU"] is None and protected["CPU_id"] is None
+            assert protected["_归档SPU"] == json.loads(protected["_基线摘要"])["fields"]["spu"]
         assert len(configs) == len(spec["expected"])
         assert configs["config-0"]["加购项数"] == 2
         assert "1012345678901234567" in configs["config-0"]["配件加购"]
@@ -151,7 +157,7 @@ def verify():
         expected_ids = {e["key"]: (e["spu"], e["skuId"]) for e in spec["expected"]}
         imported_ids = 0
         for n, r in enumerate(imported[2:], 3):
-            if not r[key_col] or r[key_col] == "removed":
+            if not r[key_col] or r[key_col] in ("removed", spec.get("protectedKey")):
                 assert r[hdr.index("SPU")] == "" and r[hdr.index("简称")]
                 assert conn.execute("SELECT 1 FROM configs WHERE row=?", (n,)).fetchone() is None
             else:

@@ -40,15 +40,14 @@ try{
   preview(id){
    const before=structuredClone(dependencyProbe.document(id)),after=structuredClone(before);
    delete after.actualParts[0].sourceId;
-   Object.assign(after.actualParts[0],{goodsId:'99006600',name:'隔离替换实际配件'});
+   Object.assign(after.actualParts[0],{goodsId:'99006600',name:'隔离替换实际配件',taxOverride:{goodsId:'99006600',value:123.45,base:null}});
    this.plan={changes:[{id,before,after}],nasPreview:captureNasPreview([before])};
   },
   async save(source){try{await savePartBatch(this.plan,source,'隔离换件');return null;}
    catch(error){return {code:error.code,text:nasErrorText(error,listConfigs()),cleared:error.nasPlanCleared};}},
   queue:()=>nasWorkspace.queue().read(),undo:()=>stepHistory(history,redoHistory,'撤销原批次'),redo:()=>stepHistory(redoHistory,history,'重做原批次'),
-  async cost(){await activate('fixture-overlap');switchTab('costs');},
   async naming(){await activate('fixture-overlap');selected=new Set(['fixture-overlap']);await openNameFormatsFull();},
-  service:()=>openShopSettingsFull(),standard:()=>openNasStandardProduct(),
+  service:()=>openShopSettingsFull(),
   source:()=>openNasSources({storeOnly:true}),template:()=>openHostTemplate('group','template-link'),
   renameTemplate:()=>renameHostTemplate('group','template-link','保存后的隔离模板'),
  };
@@ -116,26 +115,7 @@ try{
  await page.evaluate(()=>dependencyBatchProbe.redo());
  assert.equal((await client.detail('fixture-overlap')).document.actualParts[0].goodsId,'99006600');
 
- const costPreview=async()=>{
-  await page.evaluate(()=>dependencyBatchProbe.cost());
-  await page.locator('#batch-config-cost').click();
-  await page.locator('#batch-cost-scope').selectOption('link');
-  await page.locator('#batch-cost-query').fill('99006600');
-  await page.locator('#batch-cost-match').selectOption('id:99006600');
-  await page.locator('#batch-cost-price').fill('123.45');
-  await page.locator('#batch-cost-preview').click();
- };
- await costPreview();
  await api.db.exec("INSERT INTO intel_live.costs(goodsid,owner_shop,shared,erp,tax,attrs) VALUES('99006600','intel',false,NULL,NULL,'{}')");
- await page.locator('#batch-cost-apply').click();
- await page.getByText(/配件成本已变化.*重新预览/).first().waitFor();
- assert.equal(await page.evaluate(()=>dependencyBatchProbe.queue()),null);
- await page.evaluate(()=>dependencyProbe.close());
- await costPreview();
- await page.locator('#batch-cost-apply').click();
- await page.getByText('批量修改价格已保存',{exact:true}).waitFor();
- assert.equal((await client.detail('fixture-overlap')).document.actualParts[0].taxOverride.value,123.45);
- await page.evaluate(()=>dependencyProbe.close());
  await page.evaluate(()=>dependencyBatchProbe.source());
  await page.locator('[data-sheet-action="link-costs"]').click();
  await page.locator('.source-cost-link summary').click();
@@ -164,15 +144,6 @@ try{
  await page.locator('#dialog[open]').waitFor({state:'hidden'});
  assert.equal((await client.detail('fixture-overlap')).document.modules.find(row=>row.type==='service').text,'新增合成服务承诺');
 
- await page.evaluate(()=>dependencyBatchProbe.standard());
- const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#standard-export').click()]);
- const input=JSON.parse(await readFile(await download.path(),'utf8'));
- input.SKU['12345'].SKU名称='标准 JSON 简称';
- await page.locator('#standard-json').fill(JSON.stringify(input));
- await page.locator('#standard-import').click();
- await page.locator('#standard-apply').click();
- await page.locator('#dialog[open]').waitFor({state:'hidden'});
- assert.equal((await client.detail('fixture-overlap')).document.shortName,'标准 JSON 简称');
  await page.evaluate(()=>{dependencyBatchProbe.template();});
  await page.locator('#host-template-save').waitFor();
  await page.evaluate(()=>dependencyBatchProbe.renameTemplate());
@@ -213,8 +184,8 @@ try{
  assert.doesNotMatch(await sheetError.innerText(),/DEPENDENCY_CONFLICT/);
  assert.deepEqual(errors,[]);
  const result={passed:true,realHttp:true,dependencyRefreshWithoutDialog:true,versionConflictDialog:true,backgroundFocusChangedTarget:true,partConflictDetails:true,refreshedDisplayedCost:true,abandonCorrectDraft:true,
-  removedPartDependency:true,clearedRejectedQueue:true,catalogEventRefresh:true,linkPartUndoRedo:true,configCostMissingVersion:true,
-  nameFormatWithNewCost:true,serviceDefaultOnly:true,standardProduct:true,sharedLinkCost:true,hostTemplate:true,
+  removedPartDependency:true,clearedRejectedQueue:true,catalogEventRefresh:true,linkPartUndoRedo:true,
+  nameFormatWithNewCost:true,serviceDefaultOnly:true,sharedLinkCost:true,hostTemplate:true,
   localizedStartup:true,localizedPriceShopSwitch:true,localizedSourceSheet:true,errors,saves:saves.map(row=>row.status)};
  await writeFile(join(out,'browser-result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));
 }finally{await browser?.close();await api.close();}

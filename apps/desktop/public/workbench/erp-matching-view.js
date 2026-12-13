@@ -40,4 +40,4 @@ export function actionCounts(job){
  for(const row of job?.items??[])if(row.action)counts[row.action]=(counts[row.action]??0)+1;
  return counts;
 }
-export const updatePrompt=count=>`本批含 ${count} 套将更新原套餐 BOM，确认执行本次快照？`;
+export const updatePrompt=(count,unlinked=0)=>`仅更新 ${count} 套原套餐的配件和数量，不修复订单。${unlinked?`跳过 ${unlinked} 套待新建或复用的配置。`:''}确认执行？`;

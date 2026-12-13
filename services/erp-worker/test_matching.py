@@ -135,7 +135,7 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(gateway.writes[1][1]['name'],'76-100-AUTO')
         self.assertTrue(all(call[2]==(120 if call[0]=='refresh_product' else 20) for call in gateway.calls))
         self.assertTrue(all(call[2]==20 for call in gateway.writes))
-        self.assertEqual(list(service.root.glob('job-*')), [])
+        self.assertEqual(json.loads(next(service.root.glob('job-*.json')).read_text(encoding='utf-8'))['phase'], 'done')
         service.clear()
         self.assertIsNone(service.status()['job'])
 
@@ -151,6 +151,49 @@ class MatchingTests(unittest.TestCase):
                     self.assertFalse(gateway.writes);continue
                 result=self.execute(service,job,mode=='update');self.assertEqual(result['phase'],'done')
                 self.assertEqual([row[0] for row in gateway.writes],{'reuse':['link_sku'],'already':[],'update':['save_bom']}[mode])
+
+    def test_update_only_skips_unlinked_and_leaves_orders_untouched(self):
+        # 更新、已一致、新建、复用、异常混在同一批，只允许修改原套餐的 BOM。
+        skus=('100','101','102','103','104')
+        service,gateway=self.fixture(skus)
+        gateway.supports_order_repair=True
+        gateway.package(parts={'1':2})
+        gateway.package('92','76-101-AUTO')
+        gateway.package('93','76-103-AUTO')
+        gateway.platform[0]['goodsId']='90'
+        gateway.platform[1]['goodsId']='92'
+        gateway.platform[4]['onSale']=False
+        before=copy.deepcopy(gateway.platform)
+        job=self.preview(service,[snapshot(sku) for sku in skus],'rematch')
+        self.assertTrue(job['supportsUpdateOnly'])
+        self.assertEqual(job['actionCounts'],dict(update=1,already=1,create=1,reuse=1,conflict=1))
+        request={'jobId':job['id'],'previewDigest':job['previewDigest'],'confirmRematch':True,
+                 'skipConflicts':True,'updateOnly':True,'repairOrders':True}
+        for changes in ({'repairOnly':True},{'confirmRematch':False},{'skipConflicts':False},{'updateOnly':1}):
+            with self.assertRaises(MatchError):service.execute({**request,**changes})
+        self.assertFalse(gateway.writes)
+        service.execute(request)
+        result=self.wait(service,'partial')
+        self.assertEqual(result['unfinishedIds'],['c102','c103','c104'])
+        self.assertEqual(result['verifiedCount'],2)
+        self.assertEqual(result['orderRepairCount'],0)
+        self.assertEqual(gateway.platform,before)
+        self.assertEqual([(op,p) for op,p,_ in gateway.writes],[('save_bom',{'goodsId':'90','items':[{'goodsId':'1','qty':1}]})])
+        self.assertFalse(any(row.get('orderRepair') for row in result['items']))
+
+    def test_legacy_rematch_never_repairs_orders(self):
+        # 旧版桌面端新建和复用时会自动带上 repairOrders，重新匹配不能沿用它。
+        for reuse in (False,True):
+            service,gateway=self.fixture()
+            gateway.supports_order_repair=True
+            if reuse:gateway.package()
+            job=self.preview(service,mode='rematch')
+            request={'jobId':job['id'],'previewDigest':job['previewDigest'],'confirmRematch':True,'repairOrders':True}
+            with self.assertRaises(MatchError):service.execute({**request,'updateOnly':True})
+            self.assertFalse(gateway.writes)
+            service.execute(request)
+            self.assertEqual(self.wait(service,'done')['orderRepairCount'],0)
+            self.assertNotIn('repair_orders',[op for op,*_ in gateway.writes])
 
     def test_order_repair_after_verified_link_only(self):
         # 新建与复用必须先验证绑定，订单修复只按店铺和 SKU 发送一次。
@@ -313,7 +356,7 @@ class MatchingTests(unittest.TestCase):
         release.set();result=self.wait(service,'stopped')
         self.assertEqual(result['unfinishedIds'], ['c101'])
         self.assertIsNone(gateway.platform[1]['goodsId'])
-        self.assertEqual(list(service.root.glob('job-*')), [])
+        self.assertEqual(json.loads(next(service.root.glob('job-*.json')).read_text(encoding='utf-8'))['phase'], 'stopped')
         self.assertEqual(result['items'][0]['state'],'verified');self.assertEqual(len(gateway.writes),6)
 
     def test_repeated_recovery_never_unprotects_confirmed_but_unverified_write(self):
@@ -352,9 +395,54 @@ class MatchingTests(unittest.TestCase):
         release.set()
         self.wait(service, 'stopped')
         self.assertEqual([row[0] for row in gateway.calls], ['refresh_product'])
-        self.assertEqual(list(service.root.glob('job-*')), [])
+        self.assertEqual(json.loads(next(service.root.glob('job-*.json')).read_text(encoding='utf-8'))['phase'], 'stopped')
 
-    def test_restart_clears_only_matching_receipts(self):
+    def test_status_read_only_without_directory_or_lock(self):
+        # 首次状态读取不建目录或锁，也不扫描或删除上个进程的回执。
+        service, _ = self.fixture()
+        root = service.root / 'absent'
+        for exists in (False, True):
+            if exists:
+                root.mkdir(exist_ok=True)
+                for name in ('job-review.json','job-running.json','job-old.tmp'):
+                    (root/name).write_bytes(b'unconfirmed')
+            with patch.dict(os.environ, {'DIYTOOLS_ERP_OPERATIONS': str(root)}), patch.object(Path, 'unlink') as unlink:
+                self.assertEqual(Session(config={}).handle({'id':'first','action':'match_status'}), {'job':None})
+                self.assertFalse(unlink.called)
+                self.assertEqual(root.exists(), exists)
+                self.assertFalse((root/'operation.lock').exists())
+
+    @unittest.skipUnless(os.name=='nt','NTFS 目录联接')
+    def test_junction_chain_blocked_for_lock_and_receipts(self):
+        import _winapi
+        service,_=self.fixture()
+        outside=service.root/'sentinel'
+        outside.mkdir()
+        linked=service.root/'junction'
+        _winapi.CreateJunction(str(outside),str(linked))
+        for root in (linked,linked/'child'):
+            with self.assertRaises(OperationBusy), OperationLock(root):
+                self.fail('持有了外部目录的锁')
+            copy=MatchingService(None,root,None)
+            copy.job={'id':'abc'}
+            with self.assertRaises((OSError,OperationBusy)):
+                copy._save()
+        for leaf in ('operation.lock','job-abc.json','job-abc.tmp'):
+            root=service.root/leaf.replace('.','-')
+            root.mkdir()
+            _winapi.CreateJunction(str(outside),str(root/leaf))
+            if leaf=='operation.lock':
+                with self.assertRaises(OperationBusy), OperationLock(root):
+                    self.fail('持有了不安全的锁')
+            else:
+                copy=MatchingService(None,root,None)
+                copy.job={'id':'abc'}
+                with self.assertRaises((OSError,OperationBusy)):
+                    copy._save()
+                self.assertEqual([f.name for f in root.iterdir()],[leaf])
+        self.assertEqual(list(outside.iterdir()),[])
+
+    def test_restart_preserves_matching_receipts(self):
         service, gateway = self.fixture()
         self.preview(service)
         (service.root / 'job-interrupted.json.tmp').write_bytes(b'partial')
@@ -362,7 +450,8 @@ class MatchingTests(unittest.TestCase):
         (service.root / 'other.json').write_bytes(b'keep')
         reopened = MatchingService(gateway, service.root, 'test-owner')
         self.assertIsNone(reopened.status()['job'])
-        self.assertEqual(list(service.root.glob('job-*')), [])
+        self.assertEqual(len(list(service.root.glob('job-*'))), 3)
+        self.assertEqual((service.root/'job-corrupt.json').read_bytes(),b'invalid')
         self.assertEqual((service.root / 'other.json').read_bytes(), b'keep')
 
     def test_unknown_write_can_clear_replace_or_verify(self):
@@ -379,12 +468,12 @@ class MatchingTests(unittest.TestCase):
                     new = self.preview(service)
                     self.assertNotEqual(new['id'], old['id'])
                     self.assertEqual(new['items'][0]['action'], 'already')
-                    self.assertEqual([p.name for p in service.root.glob('job-*')], ['job-' + new['id'] + '.json'])
+                    self.assertEqual({p.name for p in service.root.glob('job-*')}, {'job-' + j['id'] + '.json' for j in (new,old)})
                     continue
                 else:
                     service.recover({'jobId': old['id']})
                     self.wait(service, 'done')
-                self.assertEqual(list(service.root.glob('job-*')), [])
+                self.assertEqual(json.loads((service.root/('job-'+old['id']+'.json')).read_text(encoding='utf-8'))['phase'], 'done' if action=='recover' else 'needs_review')
 
     def test_session_clear_without_erp_login(self):
         service, _ = self.fixture()
@@ -398,7 +487,7 @@ class MatchingTests(unittest.TestCase):
             self.assertIsNotNone(service.job)
             self.assertFalse(service.stop.is_set())
             self.assertEqual(session.handle({'id':'clear', 'action':'match_clear'}), {'job':None})
-            self.assertEqual(list(service.root.glob('job-*')), [])
+        self.assertEqual(json.loads(next(service.root.glob('job-*.json')).read_text(encoding='utf-8'))['phase'], 'preview')
 
     def test_large_preview_is_paged_and_does_not_return_internal_snapshot(self):
         service,gateway=self.fixture(tuple(str(100+i) for i in range(300)))

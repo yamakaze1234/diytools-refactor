@@ -1,6 +1,6 @@
 /** ReUI 隔离验收：真实 React/业务页面，保存接口仅写合成样本。 */
 import assert from 'node:assert/strict';
-import {artifact,configTable,displayText,actualPicker,openAdvanced,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
+import {artifact,configTable,displayText,actualPicker,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
 import fs from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
@@ -99,20 +99,28 @@ try{
    await scenario({profit});
    // 总表使用已确认的成本加费口径，旧四档颜色在成本核算和总览继续验收。
    const table=configTable(page,'c0'),tableTax=Number((await table.locator('input[aria-label="配置1核算利润"]:visible').inputValue()).replaceAll(',','')),tableErp=Number((await table.locator('input[aria-label="配置1ERP利润"]:visible').inputValue()).replaceAll(',',''));assert.ok(Math.abs(tableTax-(1000-(900-profit)-100))<=.51);assert.ok(Math.abs(tableErp-profit)<=.5);
-   await openAdvanced(page,'costs');const summary=page.locator('#editor .summary-grid');await summary.locator('[data-profit-tone="'+tone+'"]').first().waitFor();assert.equal(await summary.locator('strong[data-profit-tone="'+tone+'"]').count(),2);assert.ok(Math.abs(Number((await summary.locator('strong[data-profit-tone]').first().innerText()).replace(/[¥,]/g,''))-profit)<=.5);colors.push({profit,tone,color:await summary.locator('strong[data-profit-tone]').first().evaluate(n=>getComputedStyle(n).color)});
+   await page.locator('#overview').click();
+   const summary=page.locator('.overview-row').first().locator('.overview-profit').nth(1);
+   await summary.waitFor();assert.equal(await summary.getAttribute('data-profit-tone'),tone);
+   colors.push({profit,tone,color:await summary.evaluate(n=>getComputedStyle(n).color)});await closeUi(page);
   }
   assert.equal(new Set(colors.map(c=>c.color)).size,4);
-  // 总表保留精简库存值，高级实际配件页保留偏低/缺货/未知等说明。
+  // 总表保留精简库存值，校验精简库存值与缺货标记。
   for(const [stock,status,text] of [[12,'ok','12'],[5,'low','5·库存偏低'],[0,'out','0·无库存'],[-2,'out','-2·无库存'],[null,'unknown','未知']]){
-   await scenario({stock});const cell=configTable(page,'c0').locator('tbody [data-metric="库存"]').first();assert.match(await cell.innerText(),stock==null?/未知/:new RegExp('^'+stock+'$'));assert.equal(await cell.evaluate(n=>n.classList.contains('ov-stock-out')),status==='out');await openAdvanced(page,'actual');const value=page.locator('#editor .component-stock.stock-'+status).first();await value.waitFor();assert.ok((await value.innerText()).replace(/\s/g,'').includes(text),JSON.stringify({stock,status,text,actual:await value.innerText()}));
+   await scenario({stock});const cell=configTable(page,'c0').locator('tbody [data-metric="库存"]').first();assert.match(await cell.innerText(),stock==null?/未知/:new RegExp('^'+stock+'$'));assert.equal(await cell.evaluate(n=>n.classList.contains('ov-stock-out')),status==='out');
   }
-  await scenario({special:true});assert.equal(await configTable(page,'c0').locator('tbody [data-metric="库存"]').first().innerText(),'—');await openAdvanced(page,'actual');await page.locator('#editor .component-stock.stock-special').waitFor();
-  await scenario({actualId:'999999'});await openAdvanced(page,'actual');await page.locator('#editor .component-stock.stock-unknown').waitFor();
+  await scenario({special:true});assert.equal(await configTable(page,'c0').locator('tbody [data-metric="库存"]').first().innerText(),'—');
   for(const term of [0,12,24]){
-   await scenario({term});if(term){assert.match(await configTable(page,'c0').locator('.ov-controls').first().innerText(),term===12?/−60/:/−100/);assert.match(await page.locator('#product-panel').innerText(),new RegExp(term+'\\s*期分期'));}else assert.equal(await configTable(page,'c0').locator('.ov-controls small').count(),0);await openAdvanced(page,'costs');const label=await page.locator('#installment-label').innerText();assert.match(label,term?new RegExp(term+'\\s*期'):/不分期/);if(term){assert.match(label,term===12?/6%/:/10%/);assert.match(await page.locator('#installment-fee').innerText(),term===12?/60(?:\.00)?/:/100(?:\.00)?/);assert.match(await page.locator('#erp-profit span').innerText(),/分期后实际.*¥1(?:\.00)?/);assert.match(await page.locator('#editor .summary-grid').innerText(),/分期后实际.*¥1(?:\.00)?/);}
+   await scenario({term});if(term){assert.match(await configTable(page,'c0').locator('.ov-controls').first().innerText(),term===12?/−60/:/−100/);assert.match(await page.locator('#product-panel').innerText(),new RegExp(term+'\\s*期分期'));}else assert.equal(await configTable(page,'c0').locator('.ov-controls small').count(),0);
   }
-  await mainTable(page);const maintenance=page.locator('.link-batch-menu');if(await maintenance.evaluate(n=>n.open))await maintenance.locator('summary').click();const menu=page.locator('.page-heading .action-menu');await menu.locator('summary').click();await page.waitForTimeout(260);const hit=await menu.locator('#delete-current').evaluate(n=>{const r=n.getBoundingClientRect();return n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));});assert.ok(hit,'menu must be hit-testable above tabs');await menu.locator('summary').click();
-  await scenario({profit:-100.01,term:24});await openAdvanced(page,'costs');assert.equal(await page.locator('#erp-profit').getAttribute('data-profit-tone'),'loss');assert.equal(await page.locator('#erp-profit span').getAttribute('data-profit-tone'),'loss');assert.equal(await page.locator('#editor .summary-grid strong[data-profit-tone=loss]').count(),2);await page.locator('#overview').click();await page.locator('.overview-profit').first().waitFor();assert.equal(await page.locator('.overview-row').first().locator('.overview-profit').nth(1).getAttribute('data-profit-tone'),'loss');const after=page.locator('.overview-row').first().locator('.overview-installment');assert.equal(await after.getAttribute('data-profit-tone'),'loss');await page.locator('.overview-row').first().hover();assert.equal(await after.evaluate(n=>getComputedStyle(n).color),colors.at(-1).color);await closeUi(page);await mainTable(page);results.push({theme,colors,menuVisible:hit,stockStates:7,installments:[0,12,24],summaryAndOverview:true});
+  await mainTable(page);const maintenance=page.locator('.link-batch-menu');if(await maintenance.evaluate(n=>n.open))await maintenance.locator('summary').click();const menu=page.locator('.page-heading .heading-actions .ov-link-more');await menu.locator('summary').click();await page.waitForTimeout(260);const hit=await menu.locator('#renumber').evaluate(n=>{const r=n.getBoundingClientRect();return n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));});assert.ok(hit,'menu must be hit-testable above tabs');
+  assert.deepEqual(await menu.locator('button:visible').evaluateAll(nodes=>nodes.map(n=>n.id)),['renumber','save-product-template','add-special-page','wps-export-open','copy-shop']);
+  await menu.locator('summary').click();
+  await page.locator('.tabs [data-tab="modules"]').click();await menu.locator('summary').click();
+  assert.deepEqual(await menu.locator('button:visible').evaluateAll(nodes=>nodes.map(n=>n.id)),['renumber','save-product-template','add-special-page','wps-export-open','duplicate','copy-shop','delete-current']);
+  await menu.locator('#copy-shop').click();assert.equal(await menu.evaluate(n=>n.open),false);
+  await closeUi(page);await mainTable(page);
+  await scenario({profit:-100.01,term:24});await page.locator('#overview').click();await page.locator('.overview-profit').first().waitFor();assert.equal(await page.locator('.overview-row').first().locator('.overview-profit').nth(1).getAttribute('data-profit-tone'),'loss');const after=page.locator('.overview-row').first().locator('.overview-installment');assert.equal(await after.getAttribute('data-profit-tone'),'loss');await page.locator('.overview-row').first().hover();assert.equal(await after.evaluate(n=>getComputedStyle(n).color),colors.at(-1).color);await closeUi(page);await mainTable(page);results.push({theme,colors,menuVisible:hit,stockStates:6,installments:[0,12,24],summaryAndOverview:true});
  }
  // 当前总表合并汇总行：各尺寸保持可读，可通过同一横向滚动到全部价格字段。
  const financeLayouts=[];for(const width of [1800,1280,800]){await topPage.setViewportSize({width,height:1000});await page.waitForTimeout(100);const layout=await configTable(page,'c0').evaluate(n=>{const sum=[...n.querySelectorAll('.ov-mobile-sums,.ov-sum-values')].find(e=>e.getBoundingClientRect().height);return {width:sum.getBoundingClientRect().width,font:getComputedStyle(sum.querySelector('input')).fontSize,fields:[...sum.querySelectorAll('input')].length,sheetWidth:document.querySelector('.ov-sheet-scroll').clientWidth,bodyWidth:document.documentElement.scrollWidth};});assert.equal(layout.fields,3);assert.ok(parseFloat(layout.font)>=12);assert.ok(layout.bodyWidth<=width);financeLayouts.push({viewport:width,...layout});}

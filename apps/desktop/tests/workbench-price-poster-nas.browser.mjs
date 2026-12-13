@@ -47,7 +47,7 @@ try{
  const target=row('a',4);
  // 让简称和海报显示不同后缀，单改配置名称无法通过下面的界面断言。
  await api.db.query("UPDATE intel_live.configurations SET fields=fields || $2::jsonb WHERE configuration_id=$1",
-  [target,JSON.stringify({shortName:'配置4：相邻简称',posterSubtitle:'配置4：右侧预览'})]);
+  [target,JSON.stringify({shortName:'配置4：相邻简称',posterFields:{name:true,version:false,subtitle:true},posterSubtitle:'配置4：右侧预览'})]);
  await api.db.query("INSERT INTO intel_live.addons(configuration_id,position,fields,items) VALUES($1,1,$2,'[]')",
   [target,JSON.stringify({text:copy,note:'',sourceId:source.sourceId})]);
 
@@ -168,6 +168,7 @@ try{
  const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#download').click()]);
  assert.match(download.suggestedFilename(),/\.png$/);assert.equal(await download.failure(),null);
  await checkDrawing();
+ assert.ok(await page.evaluate(()=>window.posterInk.join('').includes('配置4：右侧预览')),'导出长图仍绘制历史副标题');
  // 定价范围检查需要真实的冷读。显式清除持久详情缓存，保留本浏览器的草稿。
  await page.evaluate(async()=>{const {clearNasDetailCache}=await import('/workbench/nas-detail-cache.js');await clearNasDetailCache();});
  await reloadFixture();
@@ -270,15 +271,23 @@ try{
  assert.deepEqual(await page.evaluate(()=>[...new Set(window.pricePaints)]),[2203]);
  await page.locator(`[data-pp-row="${target}"] [data-pp-pick]`).check();
  await page.locator('#pp-batch').click();
+ await page.locator('#bpp-hold-sales').uncheck();
  await page.locator('#bpp-target').fill('1800');
  await page.locator('#bpp-rows tr').first().waitFor();
- const expectedBatch=Number((await page.locator('#bpp-rows tr').first().locator('td').nth(3).innerText()).replaceAll(',',''));
+ let expectedBatch=Number((await page.locator('#bpp-rows tr').first().locator('td').nth(3).innerText()).replaceAll(',',''));
  await page.locator('#bpp-apply').click();
+ await page.waitForFunction(()=>!document.querySelector('#dialog').open||!document.querySelector('#bpp-apply')?.disabled);
+ if(await dialog.isVisible()&&(await page.locator('#bpp-summary').textContent()).includes('重新预览')){
+  expectedBatch=Number((await page.locator('#bpp-rows tr').first().locator('td').nth(3).innerText()).replaceAll(',',''));
+  await page.locator('#bpp-apply').click();await page.waitForFunction(()=>!document.querySelector('#dialog').open||!document.querySelector('#bpp-apply')?.disabled);
+ }
+ if(await dialog.isVisible())await dialog.press('Escape');
  assert.equal(await page.locator('#pp-save-count').textContent(),'1 套待保存');
  await page.locator('#pp-save').click();
  await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='无待保存');
  assert.equal((await client.detail(target)).document.price,expectedBatch);
- assert.equal(await page.locator('[data-pp-dirty]').count(),0);
+ await page.locator('#pp-loading-progress').waitFor({state:'hidden'});
+ assert.deepEqual(await page.locator('[data-pp-dirty]').evaluateAll(cells=>cells.map(c=>[c.parentElement.dataset.ppRow,c.cellIndex,c.title])),[]);
 
  const openPriceMenu=async()=>{
   if(await page.locator('.pp-menu').getAttribute('open')===null)await page.locator('.pp-menu > summary').click();
@@ -338,14 +347,7 @@ try{
  await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='无待保存');
  assert.equal((await client.quotation(target)).amount_cents,null);
  await returnToConfig();
- await page.locator('.ov-link-more > summary').click();
- await page.getByRole('button',{name:'从维护表重新核价',exact:true}).click();
- await page.locator('#nas-quote-file').click();
- await page.waitForFunction(()=>document.querySelector('#nas-quote-message').textContent.includes('唯一匹配 1 套'));
- await page.locator('#nas-quote-apply').click();
- await page.waitForFunction(()=>document.querySelector('#nas-quote-message').textContent.includes('已确认 1 套'));
- assert.equal((await client.quotation(target)).amount_cents,'222000');
- await dialog.press('Escape');
+ assert.equal(await page.locator('#nas-refresh-link-prices,#poster-title-settings').count(),0);
 
  // 三店均有手动价时，成本表共用基准已一致，零变更也显示所有受保护的价格。
  for(const [i,shop] of ['intel','gigabyte','jonsbo'].entries()){
@@ -353,8 +355,9 @@ try{
    VALUES('9900791',$1,90) ON CONFLICT(goodsid) DO UPDATE SET document=excluded.document,version=excluded.version`,
    [JSON.stringify({goodsId:'9900791',tax:111+i,nasTaxOverride:true,nasManualTax:true})]);
  }
- await page.locator('#workspace-sync').click();await page.waitForFunction(()=>window.workbenchReady===true);
- await page.locator(`[data-product-toggle="${link('a')}"] .link-arrow`).click();
+ const reloadAt=await page.evaluate(()=>performance.timeOrigin);
+ await page.locator('#workspace-sync').click();await page.waitForFunction(at=>performance.timeOrigin!==at&&window.workbenchReady===true,reloadAt);
+ await openLink('a');
  await openRow(target);
  await page.locator('.overview-manual-tax').waitFor();
  assert.match(await page.locator('.overview-manual-tax').textContent(),/同步成本表时保留/);
@@ -371,7 +374,8 @@ try{
  // 成本覆盖仅是显示投影，不应误报未保存；刷新恢复持久草稿后仍对照服务器base。
  await dialog.press('Escape');await page.getByRole('button',{name:'价格',exact:true}).click();
  await page.locator('#pp-expand-links').click();
- assert.equal(await page.locator('[data-pp-dirty]').count(),0);
+ await page.locator('#pp-loading-progress').waitFor({state:'hidden'});
+ assert.deepEqual(await page.locator('[data-pp-dirty]').evaluateAll(cells=>cells.map(c=>[c.parentElement.dataset.ppRow,c.cellIndex,c.title])),[]);
  const originalPrice=(await client.detail(target)).document.price;
  await cell(target).fill(String(originalPrice+10));await cell(target).press('Enter');
  await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='1 套待保存');
@@ -379,7 +383,8 @@ try{
  await page.getByRole('button',{name:'价格',exact:true}).click();await page.locator('#pp-expand-links').click();
  assert.ok(await page.locator(`[data-pp-row="${target}"] [data-pp-dirty]`).count()>0);
  await page.locator('#pp-save').click();await page.waitForFunction(()=>document.querySelector('#pp-save-count').textContent==='无待保存');
- assert.equal(await page.locator('[data-pp-dirty]').count(),0);
+ await page.locator('#pp-loading-progress').waitFor({state:'hidden'});
+ assert.deepEqual(await page.locator('[data-pp-dirty]').evaluateAll(cells=>cells.map(c=>[c.parentElement.dataset.ppRow,c.cellIndex,c.title])),[]);
 
  // P1：跨链接恢复同一配件写回真实合成 NAS，一步撤销后重做恢复仍以服务器为准。
  for(const id of [target,row('b',3)]){
@@ -456,6 +461,6 @@ try{
  console.log(JSON.stringify({通过:true,价格配置:original.length,加载分批:details.slice(start).length,合成资料目录:root}));
 }catch(error){
  console.error(error.stack);
- if(page)console.error(await page.evaluate(()=>({ready:window.workbenchReady,status:document.querySelector('#save-status')?.textContent,pageError:document.querySelector('#editor .error')?.textContent,quoteStatus:document.querySelector('#nas-quote-message')?.textContent,costStatus:document.querySelector('#cost-sync-message')?.textContent})).catch(()=>null));
+ if(page)console.error(await page.evaluate(()=>({ready:window.workbenchReady,status:document.querySelector('#save-status')?.textContent,pageError:document.querySelector('#editor .error')?.textContent,costStatus:document.querySelector('#cost-sync-message')?.textContent})).catch(()=>null));
  process.exitCode=1;
 }finally{await browser?.close();await api.close();}

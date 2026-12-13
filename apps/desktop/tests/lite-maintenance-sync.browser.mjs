@@ -29,7 +29,7 @@ try {
   const baseline=liteWorkbookBaseline(config,'nas');
   window.testDraft=true; window.calls=[]; window.backupExists=true;
   window.fixtureSync=createLiteMaintenanceSync({
-   invoke:async(cmd,{shop,target})=>{
+   invoke:async(cmd,{shop,target,forceRebuild,bytesBase64})=>{
     window.calls.push({cmd,shop,target});
     if (cmd.endsWith('status')) return {shop,path:shop==='intel'?'样表.xlsb':null,exists:shop==='intel',
      backups:shop==='intel'&&window.backupExists?[{name:'备份.xlsb',path:'data/lite-maintenance-backups/备份.xlsb',size:8192,time:'2026-10-02',direction:'表格 → 工作台',summary:'更新价格'}]:[],
@@ -38,6 +38,10 @@ try {
       {time:'2026-10-02',direction:'表格 → 工作台',summary:'更新价格',backup:'备份.xlsb'},
       {time:'2026-10-01',direction:'工作台 → 表格',summary:'导出新表',backup:null}
      ]:[],backupDir:'data/lite-maintenance-backups/'};
+    if(cmd.endsWith('read')&&window.structureError)return {path:'样表.xlsb',fingerprint:'broken',deployment:'test-deployment',structureError:'同步表头重复：SPU（第 CC 列）'};
+    if(cmd.endsWith('publish')&&forceRebuild&&bytesBase64&&window.structureError){
+     window.rebuilt=true;return {path:'样表.xlsb',exists:true,backups:[],syncReport:{updated:4,inserted:1,deleted:2,archived:3,bomAdded:9,bomRemoved:0,userColumns:3,preservedExtraSheets:['分析']}};
+    }
     if (cmd.endsWith('read')) return {path:'样表.xlsb',fingerprint:'one',deployment:'test-deployment',rows:[{row:3,key:'a',link:'link',version:'1',name:config.name,price:5299.49,overviewFeeRate:0.04125,installment:12,feeIsPercent:true,spu:'',sku:'000000000000000000000000000009',spuIsText:true,skuIsText:true,baseline:JSON.stringify(baseline)}]};
     if (!cmd.endsWith('open')) throw Error('未预期的文件或配置写入');
    },
@@ -74,7 +78,7 @@ try {
  await dialog.getByRole('checkbox',{name:'运营费率'}).uncheck();
  assert.equal(await act('确认写回工作台 (2)').isEnabled(),true);
  assert.match(await dialog.locator('.lms-pills').innerText(),/未勾选 3/);
- await act('查看记录').click();
+ await dialog.locator('#lms-tab-history').click();
  assert.equal(await dialog.getByRole('tab',{name:'自动备份记录 (1/3)'}).getAttribute('aria-selected'),'true');
  const records = dialog.locator('.lms-diff-table tbody tr');
  assert.equal(await records.count(),3);
@@ -86,7 +90,7 @@ try {
  await act('打开备份目录').click();
  assert.deepEqual(await page.evaluate(()=>window.calls.filter(c=>c.cmd.endsWith('_open')).map(c=>c.target)),['data/lite-maintenance-backups/备份.xlsb','backupDir']);
  await page.evaluate(()=>window.backupExists=false);
- await act('查看记录').click();
+ await dialog.locator('#lms-tab-history').click();
  assert.equal(await dialog.getByRole('tab',{name:'自动备份记录 (0/3)'}).getAttribute('aria-selected'),'true');
  assert.equal(await act('打开备份').count(),0);
  assert.equal(await records.count(),3);
@@ -98,7 +102,7 @@ try {
  assert.equal(await dialog.locator('.lms-compat-tag').innerText(),'抖音 综合表');
  assert.match(await dialog.locator('.lms-file-path').innerText(),/尚未绑定/);
  assert.equal(await act('打开表格').isDisabled(),true);
- await act('查看记录').click();
+ await dialog.locator('#lms-tab-history').click();
  assert.match(await dialog.locator('.lms-empty').innerText(),/工作台 data\/lite-maintenance-backups\/.*最近三份/);
  assert.equal(await act('打开备份目录').isEnabled(),true);
  await page.setViewportSize({width:700,height:620});
@@ -111,6 +115,17 @@ try {
  assert.equal(await dialog.locator('.lms-shop-picker').isVisible(),false);
  assert.equal(await dialog.locator('.lms-shop-tag').innerText(),'技嘉旗舰店');
  assert.equal(await dialog.locator('.lms-compat-tag').innerText(),'综合表');
+ await page.keyboard.press('Escape');
+ await page.evaluate(async()=>{window.structureError=true;await window.fixtureSync.open('intel',true);});
+ assert.match(await dialog.innerText(),/同步前请先关闭已打开的维护表/);
+ await act('同步配置到表').click();
+ const rebuild=act('备份旧表并重建干净表');
+ await rebuild.waitFor();
+ assert.match(await dialog.locator('.lms-message').innerText(),/第 CC 列/);
+ page.once('dialog',d=>d.dismiss());await rebuild.click();assert.equal(await page.evaluate(()=>!!window.rebuilt),false);
+ page.once('dialog',d=>d.accept());await rebuild.click();
+ await page.waitForFunction(()=>window.rebuilt===true);
+ assert.match(await dialog.locator('.lms-message').innerText(),/原地更新 4 行.*归档保护 3 行.*扩展列 3 列.*额外工作表 1 张/);
  assert.deepEqual(errors,[]);
  console.log('轻量维护表 Edge 交互通过：浅/深色、三店路径、勾选、草稿拦截、防覆盖、备份操作和窄屏。');
 } finally {await browser.close();}

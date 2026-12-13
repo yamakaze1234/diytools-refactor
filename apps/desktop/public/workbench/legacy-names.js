@@ -1,3 +1,4 @@
+import {extractClaimedMemory,resolveConfigMemory} from './memory-consistency.js';
 import {partCapacity,capacityText} from './component-capacity.js';
 /** 配置命名兼容规则：解析旧编号、压缩 CPU/GPU 和容量名称，提供批量命名建议。 */
 // Naming functions extracted read-only from user supplied V5.0 HTML.
@@ -168,5 +169,18 @@ import {partCapacity,capacityText} from './component-capacity.js';
     }
 
 
+// 旧配置名可能自带已过期的内存承诺。自动简称只沿用其编号，避免修复后又把错误容量拼回前缀。
+function automaticPrefix(name,memory){
+ if(memory.status!=='resolved'||!/[0-9０-９]\s*[gGｇＧ]/.test(name))return name;
+ const claim=extractClaimedMemory(name);
+ if(claim.status!=='resolved'||claim.claimedGb===memory.totalGb)return name;
+ return name.trim().match(/^配置(?:[0-9０-９]+|[一二三四五六七八九十]+)/)?.[0]||'配置';
+}
+
 /** 按选定命名格式返回建议名称，不直接覆盖手工名称。 */
-export function suggestedName(c,format="compact") { const parts=Object.fromEntries(c.parts.map(p=>[p.slot,{id:p.goodsId||"0",display:p.name,qty:p.qty,capacityGb:partCapacity(p,p.slot==='内存'?'memoryGb':p.slot==='硬盘'?'storageGb':'vramGb')}])); const g=parts.显卡?.id!=="0" ? gpuInfo(parts.显卡?.display||"") : {model:"无卡",vram:"无"}; const manualGpu=c.parts.find(p=>p.slot==='显卡')?.hardwareOverrides?.gpuName?.trim(); if(manualGpu&&parts.显卡?.id!=="0"){g.model=manualGpu;g.vram="";} if(!manualGpu&&/5060\s*TI/i.test(g.model))g.vram=parts.显卡?.capacityGb===16?'16GB':''; const pkg={name:c.name,version:c.version,parts,cpuShort:(c.parts.find(p=>p.slot==='CPU')?.hardwareOverrides?.cpuName||c.parts.find(p=>p.slot==='CPU')?.hardwareFacts?.cpuName||shortCpu(parts.CPU?.display||"")),gpu:g.model,gpuManual:!!manualGpu,vram:g.vram,erpConfigNameRaw:""}; return format==="compact"?compactErpConfigName(pkg):normalizedErpConfigName(pkg); }
+export function suggestedName(c,format="compact",memory=resolveConfigMemory(c,{side:'display'})) {
+ const parts=Object.fromEntries((c.parts||[]).map(p=>[p.slot,{id:p.goodsId||"0",display:p.name,qty:p.qty,capacityGb:partCapacity(p,p.slot==='内存'?'memoryGb':p.slot==='硬盘'?'storageGb':'vramGb')}]));
+ // 按所有展示行合计一次，不让同名槽或配件列丢失，也不拿多档位的最后一档充当标配。
+ if(memory.status==='resolved')parts.内存={capacityGb:memory.totalGb,qty:1};
+ else delete parts.内存;
+ const g=parts.显卡?.id!=="0" ? gpuInfo(parts.显卡?.display||"") : {model:"无卡",vram:"无"}; const manualGpu=c.parts.find(p=>p.slot==='显卡')?.hardwareOverrides?.gpuName?.trim(); if(manualGpu&&parts.显卡?.id!=="0"){g.model=manualGpu;g.vram="";} if(!manualGpu&&/5060\s*TI/i.test(g.model))g.vram=parts.显卡?.capacityGb===16?'16GB':''; const pkg={name:automaticPrefix(c.name,memory),version:c.version,parts,cpuShort:(c.parts.find(p=>p.slot==='CPU')?.hardwareOverrides?.cpuName||c.parts.find(p=>p.slot==='CPU')?.hardwareFacts?.cpuName||shortCpu(parts.CPU?.display||"")),gpu:g.model,gpuManual:!!manualGpu,vram:g.vram,erpConfigNameRaw:""}; return format==="compact"?compactErpConfigName(pkg):normalizedErpConfigName(pkg); }

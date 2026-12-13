@@ -1,6 +1,6 @@
 //! 三店轻量维护表只使用本机绑定和独立 Excel，状态文件与工作簿均采用同卷原子替换。
-use base64::{Engine, engine::general_purpose::STANDARD};
 use crate::cloud_native::{CloudRuntime, require_lite_maintenance_operator};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,11 +16,11 @@ use tauri::State;
 use tauri_plugin_opener::OpenerExt;
 use tempfile::{NamedTempFile, TempDir};
 
-const BUSY: &str = "请先在 Excel 中保存并关闭表格后再同步";
+const BUSY: &str = "轻量维护表正由其他程序占用，请先保存并关闭后再同步";
 const CHANGED: &str = "表格或绑定路径已更改，请重新读取调价差异";
 const BACKUP_FOLDER: &str = "lite-maintenance-backups";
 #[cfg(all(test, windows))]
-const EXCEL_SCRIPT: &str = include_str!("lite_maintenance_excel.ps1");
+const EXCEL_SCRIPT: &str = include_str!("../../tests/fixtures/lite_maintenance_excel.ps1");
 #[cfg(all(test, windows))]
 use std::process::{Command, Output};
 #[cfg(windows)]
@@ -28,10 +28,15 @@ mod excel_writer;
 #[cfg(not(windows))]
 mod excel_writer {
     use super::*;
+    pub(super) fn publish_inplace(_: &Path, _: &Path, _: &plan::LiteWorkbookPlan) -> Result<Value> {
+        Err("轻量维护表写入需要 Windows 版 Microsoft Excel".into())
+    }
     pub(super) fn publish(_: &Path, _: &Path, _: &str) -> Result<Value> {
         Err("轻量维护表写入需要 Windows 版 Microsoft Excel".into())
     }
 }
+mod plan;
+mod threaded;
 mod xlsb_reader;
 type Result<T> = std::result::Result<T, String>;
 
@@ -187,7 +192,9 @@ fn binding_path(path: &Path, folder: &Path) -> Result<PathBuf> {
     // 解析已存在的父目录，消除相对分量和目录别名；展示时使用 Office 支持的普通 Win32 路径。
     let parent = fs::canonicalize(parent).map_err(file_error)?;
     let in_current_backup_dir = fs::canonicalize(folder.join(BACKUP_FOLDER)).is_ok_and(|dir| {
-        parent.ancestors().any(|path| path.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
+        parent
+            .ancestors()
+            .any(|path| path.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
     });
     // 实际目录也需验证，防止通过目录别名进入备份目录后误绑。
     if in_legacy_backup_folder(&parent) || in_current_backup_dir {
@@ -264,7 +271,8 @@ fn existing_backup(folder: &Path, target: &Path, record: &Backup) -> Result<Path
     io::copy(&mut original, &mut copy).map_err(file_error)?;
     if hash_file(copy.as_file_mut())? == record.digest {
         copy.as_file().sync_all().map_err(file_error)?;
-        copy.persist_noclobber(&file).map_err(|e| file_error(e.error))?;
+        copy.persist_noclobber(&file)
+            .map_err(|e| file_error(e.error))?;
     }
     Ok(file)
 }
@@ -280,6 +288,84 @@ fn digest(path: &Path) -> Result<String> {
     hash_file(&mut File::open(path).map_err(file_error)?)
 }
 
+// 仅查询占用者，不注册关闭回调，不访问用户的 Excel 自动化对象。
+#[cfg(windows)]
+fn detect_locking_process(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::System::RestartManager::*,
+        core::{PCWSTR, PWSTR},
+    };
+    struct Session(u32);
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RmEndSession(self.0);
+            }
+        }
+    }
+    let filename: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut key = [0u16; 33];
+    let mut handle = 0;
+    unsafe {
+        RmStartSession(&mut handle, None, PWSTR(key.as_mut_ptr()))
+            .ok()
+            .ok()?;
+        let session = Session(handle);
+        RmRegisterResources(session.0, Some(&[PCWSTR(filename.as_ptr())]), None, None)
+            .ok()
+            .ok()?;
+        let (mut required, mut count, mut reasons) = (0, 0, 0);
+        let _ = RmGetList(session.0, &mut required, &mut count, None, &mut reasons);
+        if required == 0 || required > 4096 {
+            return None;
+        }
+        count = required;
+        let mut list = vec![RM_PROCESS_INFO::default(); count as usize];
+        RmGetList(
+            session.0,
+            &mut required,
+            &mut count,
+            Some(list.as_mut_ptr()),
+            &mut reasons,
+        )
+        .ok()
+        .ok()?;
+        let mut other = None;
+        for info in list.iter().take(count as usize) {
+            let label = String::from_utf16_lossy(&info.strAppName)
+                .trim_end_matches('\0')
+                .to_owned();
+            if let Some(app) = office_name(&label) {
+                return Some(app.into());
+            }
+            if !label.is_empty() {
+                other = Some(label)
+            }
+        }
+        other
+    }
+}
+
+fn office_name(label: &str) -> Option<&'static str> {
+    let name = label.to_lowercase();
+    if name.contains("excel") {
+        Some("Excel")
+    } else if name.contains("wps") || name.contains("金山") || name == "et.exe" {
+        Some("WPS")
+    } else {
+        None
+    }
+}
+
+fn busy_error(path: &Path) -> String {
+    #[cfg(windows)]
+    if let Some(app) = detect_locking_process(path) {
+        return format!("轻量维护表正由 {app} 打开，请先保存并关闭后再同步");
+    }
+    BUSY.into()
+}
+
 fn guard_file(path: &Path) -> Result<Option<File>> {
     // 仅共享删除以便原子 rename；持有期间 Excel 无法打开读写，已有 Excel 会话则返回占用提示。
     let mut options = OpenOptions::new();
@@ -292,6 +378,7 @@ fn guard_file(path: &Path) -> Result<Option<File>> {
     match options.open(path) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => Err(busy_error(path)),
         Err(e) => Err(file_error(e)),
     }
 }
@@ -312,7 +399,10 @@ impl Runtime {
         let shop = args["shop"].as_str().ok_or("缺少测试店铺")?;
         let name = shop_name(shop)?;
         fs::create_dir_all(directory).map_err(file_error)?;
-        let path = binding_path(&directory.join(format!("{name}--轻量维护表.xlsb")), &self.folder)?;
+        let path = binding_path(
+            &directory.join(format!("{name}--轻量维护表.xlsb")),
+            &self.folder,
+        )?;
         match command {
             "lite_maintenance_pick_file" => {
                 self.bind(shop, &path)?;
@@ -327,11 +417,16 @@ impl Runtime {
                     return self.read(shop, &path);
                 }
                 if command == "lite_maintenance_verify" {
-                    self.verify(shop, &path, args["expectedFingerprint"].as_str().ok_or("缺少文件指纹")?)?;
+                    self.verify(
+                        shop,
+                        &path,
+                        args["expectedFingerprint"].as_str().ok_or("缺少文件指纹")?,
+                    )?;
                     return Ok(json!(true));
                 }
                 let bytes = match args["bytesBase64"].as_str() {
                     Some(data) => STANDARD.decode(data).map_err(|_| "工作簿字节编码无效")?,
+                    None if args["planGzipBase64"].is_string() => vec![],
                     None => {
                         serde_json::from_value(args["bytes"].clone()).map_err(|e| e.to_string())?
                     }
@@ -341,6 +436,8 @@ impl Runtime {
                     &path,
                     args["expectedFingerprint"].as_str(),
                     &bytes,
+                    args["planGzipBase64"].as_str(),
+                    args["forceRebuild"].as_bool().unwrap_or(false),
                     args["direction"].as_str().ok_or("缺少同步方向")?,
                     args["summary"].as_str().ok_or("缺少摘要")?,
                 )
@@ -515,7 +612,7 @@ fn inspect_package(path: &Path, binary: bool) -> Result<()> {
         return Err("工作簿格式与扩展名不匹配".into());
     }
     for i in 0..archive.len() {
-        let mut part = archive.by_index(i).map_err(|e| e.to_string())?;
+        let part = archive.by_index(i).map_err(|e| e.to_string())?;
         let name = part.name().to_ascii_lowercase();
         if [
             "vbaproject",
@@ -533,17 +630,21 @@ fn inspect_package(path: &Path, binary: bool) -> Result<()> {
             return Err("轻量维护表不能包含宏、嵌入对象或外部数据连接".into());
         }
         if name.ends_with(".rels") {
-            let mut xml = String::new();
-            part.read_to_string(&mut xml).map_err(file_error)?;
-            if xml
-                .to_ascii_lowercase()
-                .split_whitespace()
-                .collect::<String>()
-                .replace('\'', "\"")
-                .contains("targetmode=\"external\"")
-            {
-                return Err("轻量维护表不能包含外部链接".into());
+            // 同时限制声明长度和实际解压量，避免损坏的 ZIP 头绕过上限。
+            const LIMIT: u64 = xlsb_reader::REL_LIMIT;
+            let too_big = "轻量维护表关系文件超过 16 MiB，请检查后重试";
+            if part.size() > LIMIT {
+                return Err(too_big.into());
             }
+            let mut xml = String::new();
+            part.take(LIMIT + 1)
+                .read_to_string(&mut xml)
+                .map_err(file_error)?;
+            if xml.len() as u64 > LIMIT {
+                return Err(too_big.into());
+            }
+            // 全部关系文件都用原生读取器的无 DTD 解析器，逐个校验外部关系。
+            xlsb_reader::sheet_targets(xml.as_bytes())?;
         }
     }
     Ok(())
@@ -665,7 +766,11 @@ fn convert_legacy_rows(result: &mut Value, shop: &str) -> Result<()> {
 impl Runtime {
     fn require_read_proof(&self, shop: &str, path: &Path, expected: &str) -> Result<()> {
         let proofs = self.read_proofs.lock().map_err(|_| "同步状态锁异常")?;
-        if proofs.get(&(shop.to_owned(), path.to_owned())).map(String::as_str) != Some(expected) {
+        if proofs
+            .get(&(shop.to_owned(), path.to_owned()))
+            .map(String::as_str)
+            != Some(expected)
+        {
             return Err("请先读取并核验现有轻量表，再执行覆盖".into());
         }
         Ok(())
@@ -676,7 +781,11 @@ impl Runtime {
         let _book_lock = PathLock::acquire(path)?;
         let _state_lock = PathLock::acquire(&self.state_path())?;
         let changed = |err: String| {
-            if err == CHANGED { "绑定路径或表格已变化，请重新读取调价".into() } else { err }
+            if err == CHANGED {
+                "绑定路径或表格已变化，请重新读取调价".into()
+            } else {
+                err
+            }
         };
         self.bound(shop, path).map_err(changed)?;
         verified_file(path, Some(expected)).map_err(changed)?;
@@ -697,16 +806,25 @@ impl Runtime {
         inspect_package(&source, true)?;
         #[cfg(feature = "review-host")]
         let started = std::time::Instant::now();
-        let mut result = xlsb_reader::read(&source, shop)?;
+        let mut result = xlsb_reader::read_for_sync(&source, shop)?;
         #[cfg(feature = "review-host")]
-        { result["nativeReadMs"] = json!(started.elapsed().as_secs_f64() * 1000.0); }
+        {
+            result["nativeReadMs"] = json!(started.elapsed().as_secs_f64() * 1000.0);
+        }
         convert_legacy_rows(&mut result, shop)?;
         verified_file(&path, Some(&fingerprint))?;
         self.bound(shop, &path)?;
         self.read_proofs
             .lock()
             .map_err(|_| "同步状态锁异常")?
-            .insert((shop.into(), path.clone()), fingerprint.clone());
+            .insert(
+                (shop.into(), path.clone()),
+                if result["structureError"].is_string() {
+                    format!("repair:{fingerprint}")
+                } else {
+                    fingerprint.clone()
+                },
+            );
         result["path"] = json!(path);
         result["fingerprint"] = json!(fingerprint);
         Ok(result)
@@ -718,14 +836,23 @@ impl Runtime {
         expected_path: &Path,
         expected: Option<&str>,
         bytes: &[u8],
+        plan_gzip_base64: Option<&str>,
+        force_rebuild: bool,
         direction: &str,
         summary: &str,
     ) -> Result<Value> {
         let path = self.bound(shop, expected_path)?;
         let _book_lock = PathLock::acquire(&path)?;
-        verified_file(&path, expected)?;
+        let mut source = verified_file(&path, expected)?;
         if let Some(expected) = expected {
-            self.require_read_proof(shop, &path, expected)?;
+            if force_rebuild {
+                self.require_read_proof(shop, &path, expected)
+                    .or_else(|_| {
+                        self.require_read_proof(shop, &path, &format!("repair:{expected}"))
+                    })?;
+            } else {
+                self.require_read_proof(shop, &path, expected)?;
+            }
         }
         let stage = tempfile::Builder::new()
             .prefix(".lite-maintenance-")
@@ -733,10 +860,68 @@ impl Runtime {
             .map_err(file_error)?;
         let xlsx = stage.path().join("source.xlsx");
         let xlsb = stage.path().join("result.xlsb");
-        fs::write(&xlsx, bytes).map_err(file_error)?;
-        inspect_package(&xlsx, false)?;
-        let _excel_timings = excel_writer::publish(&xlsx, &xlsb, shop)?;
+        // 仅打开已验证的同卷临时副本。原件在 Excel 重算后再次独占核对，避免覆盖同期保存。
+        let mut previous = None;
+        let base = stage.path().join("base.xlsb");
+        if let Some(file) = source.as_mut() {
+            file.rewind().map_err(file_error)?;
+            io::copy(file, &mut File::create(&base).map_err(file_error)?).map_err(file_error)?;
+            inspect_package(&base, true)?;
+            previous = Some(if force_rebuild {
+                xlsb_reader::read_for_sync(&base, shop)?
+            } else {
+                xlsb_reader::read(&base, shop)?
+            });
+        }
+        drop(source);
+        let mut timings = if let Some(encoded) = plan_gzip_base64 {
+            let mut plan = plan::decode_plan_gzip_base64(encoded)?;
+            let old = previous.as_ref().ok_or(CHANGED)?;
+            if force_rebuild
+                || !bytes.is_empty()
+                || old["schema"] == "lite-maintenance-v1"
+                || plan.shop_id != shop
+                || old["deployment"] != plan.deployment
+                || plan.summary != summary
+                || plan.direction != direction
+            {
+                return Err("维护表计划与原表店铺、部署或同步任务不符".into());
+            }
+            let threads = threaded::Threads::read(&base, shop)?;
+            plan.thread_rows = threads.rows();
+            let mut result = excel_writer::publish_inplace(&base, &xlsb, &plan)?;
+            let moves = serde_json::from_value(result["syncReport"]["threadMoves"].take())
+                .map_err(|_| "无法核对线索批注行序")?;
+            let old_headers: Vec<String> =
+                serde_json::from_value(old["headers"].clone()).map_err(|_| "无法核对原表列序")?;
+            let new_headers: Vec<String> = plan.main_sheet.rows[1]
+                .iter()
+                .map(|v| v.text().into())
+                .collect();
+            threads.reconcile(&xlsb, shop, &moves, &old_headers, &new_headers)?;
+            result["syncReport"]
+                .as_object_mut()
+                .unwrap()
+                .remove("threadMoves");
+            result
+        } else {
+            if !force_rebuild
+                && previous.as_ref().is_some_and(|old| {
+                    old["schema"] != "lite-maintenance-v1"
+                        || old["extraSheets"].as_array().is_some_and(|v| !v.is_empty())
+                })
+            {
+                return Err("请原地更新，或明确确认备份旧表并重建干净表".into());
+            }
+            fs::write(&xlsx, bytes).map_err(file_error)?;
+            inspect_package(&xlsx, false)?;
+            excel_writer::publish(&xlsx, &xlsb, shop)?
+        };
         inspect_package(&xlsb, true)?;
+        let saved = xlsb_reader::read(&xlsb, shop)?;
+        if previous.is_some_and(|old| old["deployment"] != saved["deployment"]) {
+            return Err("维护表部署标识不匹配".into());
+        }
         let new_digest = digest(&xlsb)?;
         {
             let _state_lock = PathLock::acquire(&self.state_path())?;
@@ -799,15 +984,22 @@ impl Runtime {
                     })?;
             }
             drop(original);
-            settle_pending(&self.folder, &path, bindings.histories.get_mut(&path).unwrap())?;
+            settle_pending(
+                &self.folder,
+                &path,
+                bindings.histories.get_mut(&path).unwrap(),
+            )?;
             self.save(&bindings)?;
         }
-        let status = self.status(shop)?;
+        let mut status = self.status(shop)?;
+        if !timings["syncReport"].is_null() {
+            status["syncReport"] = timings["syncReport"].take();
+        }
         #[cfg(all(feature = "review-host", windows))]
         {
             // 验收宿主单独报告 Excel 阶段耗时，便于定位转换开销。
             let mut status = status;
-            status["excelTimings"] = _excel_timings;
+            status["excelTimings"] = timings;
             return Ok(status);
         }
         #[cfg(not(all(feature = "review-host", windows)))]
@@ -852,7 +1044,9 @@ pub async fn lite_maintenance_status(state: State<'_, Runtime>, shop: String) ->
 }
 #[tauri::command]
 pub async fn lite_maintenance_pick_file(
-    state: State<'_, Runtime>, cloud: State<'_, Arc<CloudRuntime>>, shop: String,
+    state: State<'_, Runtime>,
+    cloud: State<'_, Arc<CloudRuntime>>,
+    shop: String,
 ) -> Result<Value> {
     require_lite_maintenance_operator(cloud.inner().clone(), &shop).await?;
     let runtime = state.inner().clone();
@@ -889,10 +1083,17 @@ pub async fn lite_maintenance_read(
 }
 #[tauri::command]
 pub async fn lite_maintenance_verify(
-    state: State<'_, Runtime>, shop: String, expected_path: PathBuf, expected_fingerprint: String,
+    state: State<'_, Runtime>,
+    shop: String,
+    expected_path: PathBuf,
+    expected_fingerprint: String,
 ) -> Result<bool> {
     let runtime = state.inner().clone();
-    blocking(move || { runtime.verify(&shop, &expected_path, &expected_fingerprint)?; Ok(true) }).await
+    blocking(move || {
+        runtime.verify(&shop, &expected_path, &expected_fingerprint)?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -904,6 +1105,8 @@ pub async fn lite_maintenance_publish(
     expected_fingerprint: Option<String>,
     bytes: Option<Vec<u8>>,
     bytes_base64: Option<String>,
+    plan_gzip_base64: Option<String>,
+    force_rebuild: Option<bool>,
     direction: String,
     summary: String,
 ) -> Result<Value> {
@@ -914,6 +1117,7 @@ pub async fn lite_maintenance_publish(
         let bytes = match (bytes, bytes_base64) {
             (Some(data), None) => data,
             (None, Some(encoded)) => STANDARD.decode(encoded).map_err(|_| "工作簿字节编码无效")?,
+            (None, None) if plan_gzip_base64.is_some() => vec![],
             _ => return Err("请提供一份完整工作簿".into()),
         };
         runtime.publish(
@@ -921,6 +1125,8 @@ pub async fn lite_maintenance_publish(
             &expected_path,
             expected_fingerprint.as_deref(),
             &bytes,
+            plan_gzip_base64.as_deref(),
+            force_rebuild.unwrap_or(false),
             &direction,
             &summary,
         )

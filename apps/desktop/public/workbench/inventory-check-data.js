@@ -1,6 +1,7 @@
 /** 库存检查及缺货替换规则：从配置实际用量构造报告，再校验替换计划是否仍可应用。 */
 import {categoryFromErp,categoryFromName,observedErpCategory} from './component-category.js';
 import {latestErpName} from './erp-part-description.js';
+import {syncAutoShortName} from './short-name-poster.js';
 import {actualParts} from './actual-parts.js';
 import {inventoryLinks} from './inventory-export.js';
 import {isSpecialComponent} from './special-components.js';
@@ -141,6 +142,7 @@ export function stockReplacementPlan(configs,costs,catalog,report,key,productIds
     erp:replacementDelta(beforePrice.erp,Number(previous.qty),afterPrice.erp,Number(next.qty)),
     tax:replacementDelta(beforePrice.tax,Number(previous.qty),afterPrice.tax,Number(next.qty))});
   }
+  if(options.syncShortName!==false)syncAutoShortName(after);
   if(JSON.stringify(config)!==JSON.stringify(after)||delta)changes.push({id:config.id,productId:targets[0].productId,product:config.product,name:config.name,before:structuredClone(config),after,comparisons});
  }
  if(!changes.length)throw Error('所选链接没有需要替换的配件');
@@ -167,7 +169,7 @@ export function stockReplacementTasksPlan(configs,costs,catalog,report,tasks){
  if(!report)throw Error('请先重新检查库存');
  const taskPlans=tasks.map((task,index)=>{
   try{
-   const plan=stockReplacementPlan(configs,costs,catalog,report,task.issueKey,task.productIds,task.sourceId,task.displayName,task);
+   const plan=stockReplacementPlan(configs,costs,catalog,report,task.issueKey,task.productIds,task.sourceId,task.displayName,{...task,syncShortName:false});
    if(task.available){
     plan.onlyAvailable=true;
     validateStockReplacement(plan,configs,costs,catalog);
@@ -184,6 +186,8 @@ export function stockReplacementTasksPlan(configs,costs,catalog,report,tasks){
  }
  let skippedPrices=0;
  for(const row of changes.values()){
+  // 按合并后的配件整体重算，子任务不争写简称或海报覆盖。
+  syncAutoShortName(row.after);
   row.comparisons=comparisons.get(row.id);
   const delta=adjustments.get(row.id);if(!delta)continue;
   const price=moneyCents(row.before.price);

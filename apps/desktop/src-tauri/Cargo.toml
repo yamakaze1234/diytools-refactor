@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "0.2.73"
+version = "0.2.74"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -9,7 +9,7 @@ default-run = "desktop"
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 review-host = []
-agent-tools = ["dep:diytools-agent-core", "dep:regex", "dep:icu_normalizer"]
+agent-tools = ["dep:diytools-agent-core", "dep:icu_normalizer"]
 # 独立正式包从程序旁配置直接启动，禁止无配置时退回本机工作区。
 formal-nas-client = []
 # 使用独立目录、合成账号和真实 API 的本机验收包。
@@ -46,7 +46,7 @@ serde_json = "1"
 [dependencies]
 diytools-agent-core = { path = "../../../packages/agent-core", optional = true }
 # 输出源与界面共用同一份分类规则和 NFKC 名称规范。
-regex = { version = "1", optional = true }
+regex = "1"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"], optional = true }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
@@ -70,7 +70,7 @@ tempfile = "3"
 [target.'cfg(windows)'.dependencies]
 # 与 Tauri 已锁定的 WebView2 版本一致；轻量维护表使用 Office 自动化与窗口进程核验。
 webview2-com = "=0.39.1"
-windows = { version = "=0.62.2", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+windows = { version = "=0.62.2", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_System_RestartManager", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
 # 便携程序从资源管理器打开时不一定继承代理环境变量；公共 HTTPS 仍遵循 Windows 当前用户代理设置。
 reqwest = { version = "0.12", default-features = false, features = ["system-proxy"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Security_Credentials"] }

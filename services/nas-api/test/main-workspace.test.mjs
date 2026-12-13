@@ -251,15 +251,16 @@ test('顶部服务端版本不读取配置商务版号，更新时间区分服�
  assert.deepEqual(await main.serverDataTime(),{updatedAt:null,firstImport:false});
 });
 
-test('删除编号回执接续重开后未打开的价格草稿及独立价格表草稿',async()=>{
+test('删除编号回执接续重开后尚未载入的共享配置价格草稿',async()=>{
  const t=fixture(),first=t.build(),view=await attach(first);view.price=123;first.stage(view);
  const newer=t.build();await newer.initialize();
- newer.priceDraft([{id:'c',expected_version:'1',fields:{price:456}}]);
+ // 新版只保留配置草稿，重开后价格页和配置表读取同一份已持久化输入。
+ assert.equal(newer.priceDraft,undefined);
  t.update({...t.remote(),name:'配置1'});
  assert.deepEqual(newer.acceptRenumber([{configuration_id:'c',before:raw.name,name:'配置1',previous_version:'1',version:'2'}]),['c']);
- assert.deepEqual(newer.priceDraft(),[{id:'c',expected_version:'2',fields:{price:456}}]);
- const loaded=await attach(newer);assert.equal(loaded.name,'配置1');assert.equal(loaded.price,123);
- await newer.submit(loaded);assert.equal(t.remote().name,'配置1');assert.equal(t.remote().price,123);
+ const reopened=t.build();await reopened.initialize();
+ const loaded=await attach(reopened);assert.equal(loaded.name,'配置1');assert.equal(loaded.price,123);
+ await reopened.submit(loaded);assert.equal(t.remote().name,'配置1');assert.equal(t.remote().price,123);
 });
 
 // 用真实 API 客户端协议验证工作区所有保存入口共用依赖重试，并保留其它配置草稿。

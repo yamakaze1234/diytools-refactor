@@ -1779,26 +1779,6 @@ mod tests {
     }
 }
 
-#[tauri::command]
-// 把云端阻塞操作移出界面线程，并沿用统一的状态码与 JSON 回执。
-pub async fn cloud_native_request(
-    action: String,
-    payload: Value,
-    store: tauri::State<'_, WorkbenchStore>,
-    runtime: tauri::State<'_, Arc<CloudRuntime>>,
-) -> Result<ApiResponse, String> {
-    let store = store.inner().clone();
-    let runtime = Arc::clone(runtime.inner());
-    tauri::async_runtime::spawn_blocking(move || {
-        match dispatch(&runtime, &store, &action, payload) {
-            Ok(result) => result,
-            Err(message) => response(400, json!({"error":message})),
-        }
-    })
-    .await
-    .map_err(|_| "云同步任务异常，本机数据已保留".into())
-}
-
 /// Large controller documents stay serialized until the blocking thread, keeping
 /// the renderer's main thread free of whole-checkpoint parse/stringify work.
 #[tauri::command]

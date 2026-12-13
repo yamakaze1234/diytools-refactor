@@ -52,12 +52,12 @@ export default function CacheCleanupDialog({onClose,onFreeze,webLite=false}:{onC
    let report:Report;
    try{report=await invoke<Report>('workbench_clear_cache');}
    finally{await reloadWorkbench(workbench);}
-   setFinished(true);setStatus(null);setMessage(`已将 ${report.recycledFiles-report.matchingFiles} 个旧安装包和 ${report.matchingFiles} 份 ERP 匹配回执（${(report.recycledBytes/1048576).toFixed(1)} MB）移入回收站；${report.browserCacheCleared?'浏览器缓存已清理；':''}已重新加载服务端最新资料。${report.retained?`保留 ${report.retained} 个当前版本、更新中或待核对安装包。`:''}${report.warnings.join(' ')}`);
+   setFinished(true);setStatus(null);setMessage(`已将 ${report.recycledFiles-(report.matchingFiles??0)} 个历史更新文件（旧安装包和旧备份）和 ${report.matchingFiles??0} 份 ERP 匹配回执（${(report.recycledBytes/1048576).toFixed(1)} MB）移入回收站；${report.browserCacheCleared?'浏览器缓存已清理；':''}已重新加载服务端最新资料。${report.retained?`保留 ${report.retained} 个当前版本、最新回滚、更新中或待核对目录。`:''}${report.warnings.join(' ')}`);
   }catch(error){setMessage(error instanceof Error?error.message:String(error));try{setStatus(await frame()?.workbenchCacheStatus?.()??null);}catch{/* 保留原错误，不以未知状态继续清理。 */}}
   finally{window.workbenchUpdatePending=false;onFreeze(false);setBusy(false);}
  }
  return <dialog ref={dialog} className="cache-cleanup-dialog" onCancel={e=>{e.preventDefault();if(!busy)onClose();}}>
-  <h2>清理缓存</h2><p>{webLite?'清理当前编辑器缓存，并重新加载服务端资料。':'清理历史更新安装包、浏览器缓存和已完成的本机 ERP 匹配回执，并重新加载最新资料。未完成和待核验的回执会保留。登录、连接设置和本机运行时文件会保留。'}</p>
+  <h2>清理缓存</h2><p>{webLite?'清理当前编辑器缓存，并重新加载服务端资料。':'清理历史更新安装包与旧备份、浏览器缓存和最后修改时间严格超过 7 天且已确认结束的本机 ERP 匹配回执，并重新加载最新资料。最近一次完整回滚备份、未完成和待核验的回执会保留。登录、连接设置和本机运行时文件会保留。'}</p>
   {!!status?.count&&<section aria-label="未保存的配置草稿">
    <p>当前店铺有 {status.count} 份未保存草稿。</p>
    <ul className="cache-config-drafts">{status.drafts.map(row=><li key={row.id}>{row.product&&`${row.product} · `}{row.name||row.id}{row.pending&&'（待确认回执）'}</li>)}</ul>

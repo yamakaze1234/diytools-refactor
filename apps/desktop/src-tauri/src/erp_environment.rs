@@ -20,15 +20,6 @@ pub struct EnvironmentReport {
     pub erp_connected: bool,
 }
 
-#[tauri::command]
-// 在超时限制下运行固定辅助程序的离线检查，只报告环境能力，不尝试成员登录。
-pub async fn check_erp_environment(
-    store: tauri::State<'_, crate::workbench_store::WorkbenchStore>,
-) -> Result<EnvironmentReport, String> {
-    let directory = store.path.parent().ok_or("本机数据目录无效")?;
-    check_erp_environment_at(directory).await
-}
-
 // 环境检查使用同一个本机数据目录，缺运行时返回固定能力错误，不影响本地工作台。
 pub async fn check_erp_environment_at(
     directory: &std::path::Path,

@@ -1,3 +1,4 @@
+import {createMemoryGuard} from '../../public/workbench/memory-consistency-dialog.js';
 import {skuImageConfig} from '../../public/workbench/sku-image-mode.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,6 +11,8 @@ const source=readFileSync(new URL('../../public/workbench/app.js',import.meta.ur
 const body=source.slice(source.indexOf('async function batchExportFull('),source.indexOf('// 使用完整配置和本机成本数据执行利润检查。'));
 const configs=()=>['light','dark'].map((theme,i)=>({id:String(i),name:`配置${i+1}`,productId:'link',product:'测试链接',shopId:'intel',spu:'123',theme,layout:'long',skuMode:i?'padded':'dedicated',palette:{bg:i?'#111111':'#ffffff'}}));
 const run=context=>vm.runInNewContext('var nasMain=false;\n'+body+'\nbatchExportFull()',{
+ // 提供应用模块正常加载时的真实校验依赖，保留原始快照和导图断言。
+ memoryGuard:createMemoryGuard({editable:()=>false}),
  withAddonPackText:config=>config,addonPackDrafts:new Map(),sidebarChosen:context.chosen,...context
 });
 

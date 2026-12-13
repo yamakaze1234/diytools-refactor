@@ -1,6 +1,6 @@
 /** ReUI 隔离验收：真实 React/业务页面，保存接口仅写合成样本。 */
 import assert from 'node:assert/strict';
-import {artifact,configTable,displayText,actualPicker,openAdvanced,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
+import {artifact,configTable,displayText,actualPicker,mainTable,saveUi,undoUi,redoUi,closeUi,textSelection,textOffsets} from './continuous-regression-helper.mjs';
 import fs from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
@@ -41,7 +41,7 @@ try{
  const html=(await fs.readFile(new URL('../public/workbench/index.html',import.meta.url),'utf8')).replace('<script type="module" src="./bootstrap.js"></script>',`<script type="module">import R from '/@react-refresh';R.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>t=>t;window.__vite_plugin_react_preamble_installed__=true;const {createWorkbenchReactRenderer}=await import('/src/legacy/react-workbench.tsx');window.createWorkbenchReactRenderer=createWorkbenchReactRenderer;await import('/workbench/app.js');document.body.classList.remove('login-required');</script>`);
  await page.route('**/workbench/renumber-fixture',r=>r.fulfill({contentType:'text/html',body:html}));
  let source=await fs.readFile(new URL('../public/workbench/app.js',import.meta.url),'utf8');
- source=source.replace('render:(container,model)=>reactWorkbench.continuous(container,model)', 'render:(container,model)=>{window.continuousDraws=(window.continuousDraws||0)+1;const t=performance.now();const result=reactWorkbench.continuous(container,model);(window.renderTimes??=[]).push(performance.now()-t);return result}');
+ source=source.replace('render:(container,model)=>reactWorkbench.continuous(container,model)', 'render:(container,model)=>{window.testContinuousModel=model;window.continuousDraws=(window.continuousDraws||0)+1;const t=performance.now();const result=reactWorkbench.continuous(container,model);(window.renderTimes??=[]).push(performance.now()-t);return result}');
  await page.route('**/workbench/app.js',r=>r.fulfill({contentType:'text/javascript',body:source+`\nwindow.memoryProbe={historyState:()=>({undo:history.length,redo:redoHistory.length,counter:changeCounter}),snapshot:()=>structuredClone(state),redraw:()=>continuousWorkbench.draw(),updateCatalog:()=>{state.sourceCatalog.find(r=>r.sourceId==='perf-42').name='更新后的配件';state.costSource.find(r=>r.goodsId==='50042').stockAvailable=0;continuousWorkbench.draw();},};`}));
  await page.route('**/catalog.json',r=>r.fulfill({json:[]}));
  await page.route('**/api/**',async route=>{
@@ -87,14 +87,18 @@ try{
 
  // 新增行沿用配件选择、复制、撤销和保存；滚动中的表头不得遮挡上一行。
  await locate('c0');const add=page.getByRole('button',{name:'配置1 新增配件',exact:true});
- for(let n=1;n<=8;n++){await add.click();await configTable(page,'c0').getByRole('button',{name:'配件'+n,exact:true}).waitFor();}
+ for(let n=1;n<=8;n++){if(!await configTable(page,'c0').getByRole('button',{name:'配件'+n,exact:true}).count())await add.click();await configTable(page,'c0').getByRole('button',{name:'配件'+n,exact:true}).waitFor();}
  const extraPicker=await actualPicker(page,'c0','配件8');await extraPicker.fill('1002');await page.getByRole('option').filter({hasText:'验收内存'}).click();
  const extraText=displayText(page,'c0','配件8');await extraText.fill('新增配件显示');await extraText.press('Tab');await saveUi(page);
  assert.equal(state.configs.find(c=>c.id==='c0').parts.find(p=>p.slot==='配件8').displayName,'新增配件显示');
  // 基线已取消旧差异过滤开关；现验核算价差异标记，结构变化后新行完整可见。
- const tax=configTable(page,'c0').locator('.ov-tax-input').first();await tax.fill('169.75');await tax.press('Tab');await configTable(page,'c0').locator('.ov-tax-changed').first().waitFor();assert.ok(await configTable(page,'c0').locator('.ov-tax-changed').count()>0);await saveUi(page);await add.click();await configTable(page,'c0').getByRole('button',{name:'配件9',exact:true}).waitFor();assert.equal(await displayText(page,'c0','配件9').count(),1);await undoUi(page);await page.waitForFunction(()=>![...document.querySelectorAll('[data-continuous-config="c0"] [data-row-slot]')].some(n=>n.textContent==='配件9'));
- // 删除通过当前高级编辑入口完成，展示与实际分别操作后回总表核验。
- const removeSlot=async slot=>{let steps=0;for(const tab of ['display','actual']){await openAdvanced(page,tab);const button=page.getByRole('button',{name:'移除'+slot,exact:true});if(await button.count()){await button.click();steps++;}}await mainTable(page);await locate('c0');return steps;};
+ const tax=configTable(page,'c0').locator('.ov-tax-input').first();await tax.fill('169.75');await tax.press('Tab');await configTable(page,'c0').locator('.ov-tax-changed').first().waitFor();assert.ok(await configTable(page,'c0').locator('.ov-tax-changed').count()>0);await saveUi(page);await add.click();await configTable(page,'c0').getByRole('button',{name:'配件9',exact:true}).waitFor();assert.equal(await displayText(page,'c0','配件9').count(),1);await undoUi(page);await locate('c0');await configTable(page,'c0').getByRole('button',{name:'配件9',exact:true}).waitFor({state:'detached'});
+ // 用总表模型删除选定行，覆盖中间槽位删除、原生撤销及 Shift 锚点。
+ const removeSlot=async slot=>{
+  await configTable(page,'c0').getByRole('button',{name:slot,exact:true}).waitFor();
+  await page.evaluate(slot=>window.testContinuousModel.removeRow('c0',slot),slot);
+  await locate('c0');return 1;
+ };
  const removed8=await removeSlot('配件8');await configTable(page,'c0').getByRole('button',{name:'配件8',exact:true}).waitFor({state:'detached'});assert.equal(await configTable(page,'c0').getByRole('button',{name:'配件8',exact:true}).count(),0);
  for(let n=0;n<removed8;n++)await undoUi(page);await locate('c0');await displayText(page,'c0','配件8').waitFor();assert.equal(await displayText(page,'c0','配件8').innerText(),'新增配件显示');
  await configTable(page,'c0').getByRole('button',{name:'配件8',exact:true}).click();await removeSlot('配件6');await configTable(page,'c0').getByRole('button',{name:'配件6',exact:true}).waitFor({state:'detached'});

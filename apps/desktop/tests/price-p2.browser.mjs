@@ -69,11 +69,12 @@ try{
   await route.fulfill({json:value});
  });
  let rejectNextPreview=false,rejectNextPoll=false,legacyClear=false,inFlight=0,maxInFlight=0;
- const matchingActions=[],previewRequests=[];
+ const matchingActions=[],previewRequests=[],executionRequests=[];
  await page.route('**/api/erp-matching',async route=>{
   const input=route.request().postDataJSON();
   matchingActions.push(input.action);
   if(input.action==='match_preview')previewRequests.push(input.payload.items);
+  if(input.action==='match_execute')executionRequests.push(input.payload);
   inFlight++;maxInFlight=Math.max(maxInFlight,inFlight);
   try{
    // 延迟会话请求，保证打开时并发发送的状态查询一定能被观测到。
@@ -178,6 +179,8 @@ try{
  await page.locator('#erp-match-message').getByText('模拟轮询瞬态失败').waitFor();
  await page.waitForFunction(()=>!document.querySelector('#erp-match-message').textContent.includes('模拟轮询瞬态失败'));
  await page.locator('#erp-match-close').click();await toolbar.click();
+ // 即使 ERP 组件支持订单修复，普通新建也只建立套餐和网店 SKU 的关联。
+ await control({orderRepair:true});
  await page.locator('#erp-match-preview.primary').click();
  await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').hidden&&!document.querySelector('#erp-match-execute').disabled);
  assert.equal(previewRequests[0].find(item=>item.configId==='c0').actualParts.some(part=>!part.name&&!part.goodsId&&!part.special),false);
@@ -242,7 +245,9 @@ try{
  assert.match(await toolbar.innerText(),/ERP 勾选匹配 \(2\)/);
  assert.equal(find(await snapshot(),'c0').price,4500);
  assert.equal((await native({action:'match_status'})).result.job,null);
- assert.deepEqual((await fs.readdir(queueRoot)).filter(name=>name.startsWith('job-')),[]);
+ // 清空只影响内存界面，历史终态由 Rust 在七天后筛选回收。
+ const receiptFiles=async()=>Promise.all((await fs.readdir(queueRoot)).filter(name=>/^job-.*[.]json$/.test(name)).map(async name=>JSON.parse(await fs.readFile(join(queueRoot,name),'utf8'))));
+ const completed=(await receiptFiles()).find(job=>job.phase==='done');assert.ok(completed);
  await floating.waitFor({state:'hidden',timeout:6000});
  await toolbar.click();await page.getByText('暂无进行中的匹配任务',{exact:true}).waitFor();
  assert.equal(await page.locator('#erp-match-summary').innerText(),'当前表格已勾选 2 套配置');
@@ -252,7 +257,7 @@ try{
  // 已有关联套餐时读取差异，以全批计数二次确认；取消确认不执行写入。
  await checks('c0').check();await control({adjustMatchedBom:'8000'});await toolbar.click();await page.locator('#erp-match-preview').click();
  await page.waitForFunction(()=>document.querySelectorAll('.erp-badge.update').length===1&&!document.querySelector('#erp-match-execute').disabled);
- assert.match(await page.locator('#erp-match-hint').innerText(),/本批含 1 套将更新原套餐 BOM/);
+ assert.match(await page.locator('#erp-match-hint').innerText(),/仅更新 1 套原套餐的配件和数量，不修复订单/);
  const colors=await page.locator('.erp-badge.update').evaluate(el=>{
   const root=document.documentElement,old=root.dataset.workbenchTheme;
   const light=getComputedStyle(el).backgroundColor;root.dataset.workbenchTheme='dark';
@@ -264,7 +269,7 @@ try{
  if(process.env.ERP_MATCH_SCREENSHOT)await page.locator('#dialog').screenshot({path:process.env.ERP_MATCH_SCREENSHOT});
  const acknowledgment=page.waitForEvent('dialog');
  const tapped=page.locator('#erp-match-execute').click();const confirmation=await acknowledgment;
- assert.match(confirmation.message(),/本批含 1 套将更新原套餐 BOM，确认执行本次快照/);await confirmation.dismiss();await tapped;
+ assert.match(confirmation.message(),/仅更新 1 套原套餐的配件和数量，不修复订单/);await confirmation.dismiss();await tapped;
  assert.equal((await control({})).result.writes.length,12);
  await page.locator('#erp-match-close').click();await checks('c0').uncheck();
  await checks('c2').check();
@@ -321,7 +326,7 @@ try{
  legacyClear=false;
  // 两套更新均需实际写 BOM；停止后当前套核验成功，并且第二套不会开始。
  await control({adjustMatchedBom:'8000'});await control({adjustMatchedBom:'8001'});await control({failWrite:null});
- await page.locator('#erp-match-preview').click();await page.getByRole('button',{name:/确认执行本次快照 \(2\)/}).waitFor();
+ await page.locator('#erp-match-preview').click();await page.getByRole('button',{name:'仅更新原套餐（2 套）'}).waitFor();
  const before=(await control({holdWrite:'save_bom'})).result.writes.length;
  page.once('dialog',dialog=>dialog.accept());await page.locator('#erp-match-execute').click();
  const cancel=page.locator('#erp-match-cancel'),confirmBar=page.locator('#erp-match-cancel-confirm');
@@ -336,7 +341,8 @@ try{
  assert.equal((await native({action:'match_status'})).result.job,null);
  const writes=(await control({})).result.writes.slice(before);
  assert.equal(writes.filter(([op])=>op==='save_bom').length,1);
- assert.deepEqual((await fs.readdir(queueRoot)).filter(name=>name.startsWith('job-')),[]);
+ const kept=await receiptFiles();
+ assert.ok(kept.some(job=>job.id===completed.id));assert.ok(kept.some(job=>job.phase==='stopped'));
  await notice.waitFor({state:'hidden',timeout:6000});
  assert.equal(maxInFlight,1,'打开面板、轮询、登录及主动操作共用同一请求队列');
  assert.ok(matchingActions.includes('match_clear'));
@@ -392,7 +398,7 @@ try{
  const originalC2=await replaceParts('c2',[{slot:'显卡',name:'待修正',goodsId:'',qty:1}]);
  const baseline=(await control({availability:{8000:false},adjustMatchedBom:'8001'})).result;
  await toolbar.click();await previewButton.click();
- const skip=page.getByRole('button',{name:'跳过异常，匹配 1 套'});
+ const skip=page.getByRole('button',{name:'仅更新原套餐（1 套）'});
  await skip.waitFor();
  await page.locator('[data-erp-filter="conflict"]').click();
  await page.waitForFunction(()=>document.querySelectorAll('#erp-match-results .erp-badge.conflict').length===2);
@@ -401,7 +407,7 @@ try{
  assert.deepEqual(mixed.conflictIds,['c0','c2']);
  const scanned=previewRequests.length,reads=(await control({})).result.reads.length;
  const decline=page.waitForEvent('dialog'),attempt=skip.click(),prompt=await decline;
- assert.match(prompt.message(),/跳过 2 套.*\n.*更新原套餐 BOM 1 套/);
+ assert.match(prompt.message(),/跳过 2 套.*\n仅更新 1 套原套餐的配件和数量，不修复订单/);
  await prompt.dismiss();await attempt;
  assert.equal((await control({})).result.writes.length,baseline.writes.length);
  page.once('dialog',dialog=>dialog.accept());await skip.click();
@@ -426,5 +432,34 @@ try{
  await page.waitForFunction(()=>document.querySelector('#erp-match-execute:not([hidden])'));
  assert.deepEqual(previewRequests.at(-1).map(item=>item.configId),['c0']);
  assert.equal((await control({})).result.writes.length,baseline.writes.length+2);
+ // 混合批次即使筛选到复用行，默认仍只更新原套餐。未绑定项须单独确认。
+ const start=(await control({orderRepair:true,adjustMatchedBom:'8000',unlinkSku:'8002'})).result.writes.length;
+ await previewButton.click();
+ const allPackages=page.locator('#erp-match-all');
+ await allPackages.waitFor();await page.locator('[data-erp-filter="reuse"]').click();
+ await page.locator('.erp-badge.reuse').waitFor();
+ const confirmUpdate=page.waitForEvent('dialog'),applyUpdate=skip.click(),updatePrompt=await confirmUpdate;
+ assert.match(updatePrompt.message(),/不修复订单。跳过 1 套待新建或复用的配置/);
+ await updatePrompt.accept();await applyUpdate;
+ await page.getByText(/已跳过 1 套待新建或复用的配置/).waitFor();
+ assert.equal(executionRequests.at(-1).updateOnly,true);
+ assert.deepEqual((await control({})).result.writes.slice(start).map(([op])=>op),['save_bom']);
+ assert.deepEqual((await native({action:'match_status'})).result.job.unfinishedIds,['c2']);
+ await control({adjustMatchedBom:'8000'});await previewButton.click();await allPackages.waitFor();
+ page.once('dialog',d=>d.accept());await allPackages.click();
+ await notice.getByText(/本次 ERP 匹配已全部完成/).waitFor();
+ assert.deepEqual((await control({})).result.writes.slice(start).map(([op])=>op),['save_bom','save_bom','link_sku']);
+ assert.equal(executionRequests.some(payload=>payload.repairOrders),false);
+ assert.equal(executionRequests.filter(payload=>payload.repairOnly).length,1);
+ // 所有套餐已一致时，不引导点击订单修复，重新预览也不能触发写入。
+ const completeWrites=(await control({})).result.writes.length;
+ await previewButton.click();await page.getByText(/原套餐均已一致，无需操作/).waitFor();
+ assert.equal(await executeButton.isVisible(),false);
+ assert.equal((await control({})).result.writes.length,completeWrites);
+ // 完全一致时的单独订单修复走终态清屏路径，必须显示已受理 SKU 数和后续核对位置。
+ page.once('dialog',dialog=>dialog.accept());await page.locator('#erp-match-orders').click();
+ await notice.getByText(/ERP 已受理 3 个 SKU 的订单修复.*ERP 订单页/).waitFor();
+ assert.deepEqual((await control({})).result.writes.slice(completeWrites).map(([op,p])=>[op,p.sku]),[['repair_orders','8000'],['repair_orders','8001'],['repair_orders','8002']]);
+ assert.equal(executionRequests.at(-1).repairOnly,true);
  assert.deepEqual(errors,[]);assert.equal(stderr,'');console.log(JSON.stringify({ok:true,settingsTabs:true,extrasMergedSaved:true,noAutomaticSkuReads:true,backgroundEditing:true,closeConfirmation:true,costLock:true,readRetry:true,unknownWriteReviewed:true,serialRequests:true,inlineCancel:true,autoCleared:true,legacyClearFallback:true,validationRowsAndLocate:true,skipConflicts:true,retryOnlyUnfinished:true,queueRoot}));
 }finally{await browser.close();worker.stdin.end();worker.kill();}

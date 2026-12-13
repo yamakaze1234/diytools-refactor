@@ -2,7 +2,7 @@ import {parseArrival, priceProfitRow} from './price-profit-model.js';
 import {readOverviewFeeRate} from './overview-table-model.js';
 import {readInstallment} from './pricing.js';
 import {shops as workbenchShops} from './shops.js';
-import {buildLiteWorkbook, decodeLiteBaseline, liteConfigVersion, liteProductKey, liteSavedFields} from './lite-maintenance-workbook.js';
+import {buildLiteWorkbook, buildLiteWorkbookPlan, decodeLiteBaseline, liteConfigVersion, liteProductKey, liteSavedFields} from './lite-maintenance-workbook.js';
 import {litePublishedSnapshot,pendingSalesProductIds} from './lite-maintenance-published.js';
 
 const labels = Object.freeze({price:'到手价', overviewFeeRate:'运营费率', installment:'分期',spu:'SPU',skuId:'SKU'});
@@ -276,6 +276,12 @@ function retainedEdits(input, patched, result, latest) {
 }
 
 /** 弹窗和测试使用相同的完整读写顺序，文件内容与绑定路径在覆盖前再次由原生宿主核验。 */
+export function liteSyncSummary(report){
+ if(!report)return '';
+ const {updated,inserted,deleted,archived,bomAdded,bomRemoved,userColumns,preservedExtraSheets}=report;
+ return '原地更新 '+updated+' 行，新增 '+inserted+' 行，删除 '+deleted+' 行，归档保护 '+archived+' 行。BOM 增加 '+bomAdded+' 列、收回 '+bomRemoved+' 列，保留扩展列 '+userColumns+' 列、额外工作表 '+preservedExtraSheets.length+' 张。';
+}
+
 export function createLiteSession(api, shop) {
  const state = {shop, status:null, input:null, selected:[...defaultFields], guard:null, rejected:new Map(), message:''};
  const invoke = (action, args={}) => api.invoke('lite_maintenance_' + action, {shop, ...args});
@@ -283,7 +289,16 @@ export function createLiteSession(api, shop) {
  const requireSaved = async () => {
   if (await api.hasDrafts(shop)) throw Error('工作台有未保存的草稿，请先保存，再同步轻量维护表。');
  };
- const read = path => invoke('read', {expectedPath:path});
+ const read = async path => {
+  const sheet=await invoke('read',{expectedPath:path});
+  state.rebuild=null;
+  const structureError=sheet.structureError||(sheet.schema==='lite-maintenance-v1'&&sheet.extraSheets?.length?'旧版轻量表含额外工作表，升级重建会移除这些页面。':'');
+  if(structureError){
+   state.rebuild={path,fingerprint:sheet.fingerprint};
+   throw Error(structureError+' 请修复原表并重试，或备份旧表并重建干净表。');
+  }
+  return sheet;
+ };
  const preview = () => liteDiff(state.input, state.selected, state.rejected);
  async function load(sheet) {
   const edits = liteSheetEdits(sheet, shop);
@@ -291,13 +306,19 @@ export function createLiteSession(api, shop) {
   state.input = await reviewInput(sheet, snapshot, edits);
   state.rejected.clear();
  }
- async function publish(snapshot, fingerprint, direction, summary, path, pending, savedOnly=false) {
-  const bytes = await buildLiteWorkbook({...litePublishedSnapshot(snapshot), pending, direction, summary});
+ async function publish(snapshot, sheet, direction, summary, path, pending, savedOnly=false,forceRebuild=false) {
+  const inplace=!forceRebuild&&['workbench-lite-maintenance-v2','workbench-lite-maintenance-v3'].includes(sheet?.schema);
+  const options={...litePublishedSnapshot(snapshot),pending,direction,summary,minSlots:sheet?.headers?.includes('配件7_id')?16:14};
+  // 同步、重建与销售端补写共用最终销售快照，校验通过前不生成或替换文件。
+  if(api.checkMemoryConsistency&&!await api.checkMemoryConsistency(options,{direction}))
+   throw Error('已取消写入轻量维护表。如已同步自动简称，请先保存工作台配置再重新同步。');
+  const data=inplace?{planGzipBase64:workbookBase64(await buildLiteWorkbookPlan(options))}:
+   {bytesBase64:workbookBase64(await buildLiteWorkbook(options)),forceRebuild};
   if(!savedOnly)await requireSaved();
-  state.status = await invoke('publish', {expectedPath:path, expectedFingerprint:fingerprint, bytesBase64:workbookBase64(bytes), direction, summary});
+  state.status = await invoke('publish', {expectedPath:path, expectedFingerprint:sheet?.fingerprint??null, ...data, direction, summary});
  }
  function clear() {
-  state.input = null; state.guard = null; state.message = ''; state.rejected.clear();
+  state.rebuild=null; state.input = null; state.guard = null; state.message = ''; state.rejected.clear();
  }
  return {
   state, status, preview,
@@ -326,8 +347,21 @@ export function createLiteSession(api, shop) {
      {code:'LITE_UNSAVED_EDITS'});
    }
    const summary=`销售端同步 · 已确认 ${receipt.productIds.length} 条链接`;
-   await publish(snapshot,sheet?.fingerprint??null,directions.pull,summary,path,undefined,true);
+   await publish(snapshot,sheet,directions.pull,summary,path,undefined,true);
    return state.status;
+  },
+  async rebuild(){
+   const proof=state.rebuild;
+   if(!proof)throw Error('请重新读取原表。');
+   await requireSaved();
+   const {path,exists}=await status();
+   if(!exists||path!==proof.path)throw Error('绑定路径已变化，请重新读取原表。');
+   const sheet=await invoke('read',{expectedPath:path});
+   if(sheet.fingerprint!==proof.fingerprint)throw Error('表格已变化，请重新读取原表。');
+   const snapshot=await api.loadSnapshot(shop);
+   checkDeployment(sheet,snapshot);
+   await publish(snapshot,sheet,directions.pull,'备份旧表并重建干净表',path,undefined,false,true);
+   clear();state.message='已备份原表并重建干净表。';
   },
   async pull(force=false) {
    await requireSaved();
@@ -345,7 +379,7 @@ export function createLiteSession(api, shop) {
     return;
    }
    const summary = '同步 ' + snapshot.configs.length + ' 套配置、实际配件与成本库';
-   await publish(snapshot, sheet?.fingerprint ?? null, directions.pull, summary, path);
+   await publish(snapshot, sheet, directions.pull, summary, path);
    clear();
    state.message = summary;
   },
@@ -388,7 +422,7 @@ export function createLiteSession(api, shop) {
     const frozenEdits=edits.filter(edit=>frozenRows.has(edit.id)||frozenProducts.has(edit.baseline.link));
     for(const edit of frozenEdits)pending.delete(edit.id);
     const summary = '写回 ' + result.applied.length + ' 套配置、' + count + ' 项调价';
-    await publish(latest, sheet.fingerprint, directions.push, summary, path, pending);
+    await publish(latest, sheet, directions.push, summary, path, pending);
     // 未选择、冲突、非法项需要从刚发布的表格回读；全部结清时直接结束预览。
     state.input = null;
     if (pending.size||frozenEdits.length) {
@@ -414,11 +448,11 @@ const modalContent = `
  <div class="lms-body">
   <div class="lms-banner" role="status" hidden><span class="lms-message"></span><div class="lms-banner-actions"></div></div>
   <div class="lms-file-card"><div class="lms-file-info"><div class="lms-file-row"><span class="lms-file-label">本机表格</span><span class="lms-file-path"></span></div>
-   <div class="lms-file-meta"><span data-last-sync></span><span data-backup-count></span><button class="lms-link-btn" data-act="history">查看记录</button></div></div>
+   <div class="lms-file-meta"><span data-last-sync></span><span data-backup-count></span></div></div>
    <div class="lms-file-btns">${button('pick','选择 / 新建路径')}${button('file','打开表格')}</div></div>
   <div class="lms-flow-grid"><section class="lms-card"><div class="lms-card-title"><span class="lms-dir down">工作台 → 表格</span>同步配置到表</div>
    <p class="lms-card-desc">将本店已保存的全部未归档配置、<b>实际配件（BOM）</b>、成本库与店铺参数写入本机 .xlsb，由 Excel 重算。</p>
-   <div class="lms-card-foot"><span class="lms-card-note">覆盖旧表前自动备份</span>${button('pull','同步配置到表')}</div></section>
+   <div class="lms-card-foot"><span class="lms-card-note">同步前请先关闭已打开的维护表。写前自动备份，原地更新保留额外工作表、主表右侧扩展列和批注。</span>${button('pull','同步配置到表')}</div></section>
    <section class="lms-card"><div class="lms-card-title"><span class="lms-dir up">表格 → 工作台</span>读取调价并同步</div>
     <p class="lms-card-desc">按文本粘贴编号。勾选 SPU 或 SKU 后，空白会清除原编号。</p><div class="lms-field-checks">${checks}</div>
     <div class="lms-card-foot"><span class="lms-card-note">确认后写入已保存配置</span>${button('diff','读取表内改价',true)}</div></section></div>
@@ -493,8 +527,8 @@ export function createLiteMaintenanceSync(api) {
   notice.classList.toggle('is-error', !!error);
   notice.classList.toggle('is-success', !!message && !error && !guard);
   find('.lms-message').textContent = error || (guard ? '表内有 ' + guard.count + ' 项本地调价尚未写回。继续覆盖将以工作台配置替换这些修改。' :
-   [message,status?.backupWarning].filter(Boolean).join(' '));
-  find('.lms-banner-actions').innerHTML = guard ? button('diff','先看调价差异') + button('force','备份并强制覆盖') : '';
+   [message,message&&liteSyncSummary(status?.syncReport),status?.backupWarning].filter(Boolean).join(' '));
+  find('.lms-banner-actions').innerHTML = error&&session.state.rebuild ? button('rebuild','备份旧表并重建干净表') : guard ? button('diff','先看调价差异') + button('force','备份并强制覆盖') : '';
   find('#lms-tab-history').textContent = '自动备份记录 (' + backups.length + '/3)';
   for (const el of dialog.querySelectorAll('[role="tab"]')) {
    const active = el.dataset.act === tab;
@@ -581,6 +615,7 @@ export function createLiteMaintenanceSync(api) {
    if (action === 'file' || action === 'backupDir') { void run('正在打开…', () => session.openTarget(action)); return; }
    if (action === 'pick') { void run('请选择本店维护表…', () => session.pick()); return; }
    tab = 'preview'; session.state.message = '';
+   if(action==='rebuild'&&confirm('将先备份旧表，再仅使用工作台已保存配置重建。新表不含自定义页、扩展列、批注和未写回修改。确认继续？'))void run('正在备份并重建…',()=>session.rebuild());
    if (action === 'diff') void run('正在只读核对表格与已保存配置…', () => session.diff());
    if (action === 'pull' || action === 'force') void run('正在核对并同步配置到表…', () => session.pull(action === 'force'));
    if (action === 'push') void run('正在核对版本、写回并刷新本机表格…', () => session.push());

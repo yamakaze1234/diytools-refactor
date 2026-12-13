@@ -69,8 +69,7 @@ try{
  const focus=()=>page.evaluate(()=>window.dispatchEvent(new Event('focus')));
  const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
  async function editName(name){
-  const field=page.locator('[data-config="name"]:visible');
-  if(!await field.count())await openWorkbenchEditor(page,'display');
+  const field=page.locator('[data-continuous-config="fixture-overlap"] .ov-short-name:visible');
   await field.fill(name);await field.press('Tab');
   await page.locator('#save:not(:disabled)').waitFor();
  }
@@ -146,7 +145,7 @@ try{
  assert.equal(await refresh.textContent(),'刷新工作台');
  assert.equal(await badge.isVisible(),false);
  const drafts=await page.evaluate(async()=> (await window.workbenchCacheStatus()).drafts);
- assert(drafts.some(row=>row.id==='fixture-overlap'&&row.name==='刷新后仍在的本机草稿'));
+ assert(drafts.some(row=>row.id==='fixture-overlap'));
  // 切到同样拥有 fixture-overlap 的另一店，旧店草稿、提醒和定时器都不能随页面迁移。
  await peerUpdate(new Date(),4);
  await jump(hour+1000);

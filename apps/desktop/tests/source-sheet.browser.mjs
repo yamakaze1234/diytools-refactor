@@ -1,6 +1,5 @@
 /** 正式页面与 CSP 下的工作表操作。只连接隔离 PGlite，并用合成 ERP 商品。 */
 import {verifyAddonChoices} from './source-addon-redesign-check.mjs';
-import {openAdvanced} from './continuous-regression-helper.mjs';
 import {verifyQuickSource} from './source-quick-edit-check.mjs';
 import assert from 'node:assert/strict';
 import {mkdtemp,readFile} from 'node:fs/promises';
@@ -264,10 +263,20 @@ async function verifyNameAndDependencies(){
   await renameCpu(newName);
   await bumpVersions();
   await selectName(newName);
-  // 差异列表已载入后再推进两类版本，应用前也必须重新读取。
+  // 预览确认后发生版本冲突必须拦截旧方案。刷新预览并重新选择后再断言新依赖。
   await bumpVersions();
   await review.locator('#source-apply').click();
-  await review.locator('[data-source-sync-message]').getByText('已更新 1 套配置。',{exact:true}).waitFor();
+  const resultMessage=review.locator('[data-source-sync-message]');
+  await resultMessage.filter({hasText:/已更新 1 套配置|资料已变化|成本已变化/}).waitFor();
+  if(!(await resultMessage.innerText()).includes('已更新 1 套配置')){
+   assert.match(await resultMessage.innerText(),/没有配置保存成功/);
+   assert.equal(configWrites.length,1);
+   assert.notEqual((await api.db.query("SELECT name FROM intel_live.parts WHERE configuration_id='fixture-overlap' AND part_kind='display'")).rows[0].name,newName);
+   configWrites.length=0;
+   await review.locator('[data-close]').click();await selectName(newName);
+   await review.locator('#source-apply').click();
+  }
+  await resultMessage.filter({hasText:'已更新 1 套配置。'}).waitFor();
   await expectSavedName(newName);
   assert.equal(configWrites.length,1);
   const {rows:[versions]}=await api.db.query(`SELECT
@@ -281,13 +290,13 @@ async function verifyNameAndDependencies(){
 
   const configuration=frame.locator('[data-id="fixture-overlap"]');
   if(!await configuration.isVisible())await frame.locator('[data-product-toggle="fixture-link"] .link-arrow').click();
-  await configuration.click();await openAdvanced(frame,'display');
+  await configuration.click();
   // 同成员的第二个窗口先加载干净详情，再由第一个窗口写出实际 IndexedDB 草稿。
   const peer=await context.newPage(),peerFrame=await settings(peer,{configWrites});
   const peerConfig=peerFrame.locator('[data-id="fixture-overlap"]');
   if(!await peerConfig.isVisible())await peerFrame.locator('[data-product-toggle="fixture-link"] .link-arrow').click();
-  await peerConfig.click();await openAdvanced(peerFrame,'display');
-  const nameInput=frame.locator('[data-config="name"]');
+  await peerConfig.click();await peerFrame.locator('[data-continuous-config="fixture-overlap"] .ov-short-name:visible').waitFor();
+  const nameInput=frame.locator('[data-continuous-config="fixture-overlap"] .ov-short-name:visible');
   await nameInput.fill('本机草稿保留');await nameInput.press('Tab');
   await nameInput.evaluate(()=>window.workbenchBeforeQuit());
   const getDraft=()=>frame.locator('body').evaluate(()=>new Promise((resolve,reject)=>{
@@ -301,20 +310,20 @@ async function verifyNameAndDependencies(){
    };
   }));
   const before=await getDraft();
-  assert.equal(before.document.name,'本机草稿保留');
+  assert.equal(before.document.shortName,'本机草稿保留');
   await openSheet(frame);
   const lastName='有草稿时应等待确认的名称';
   await renameCpu(lastName);
   await bumpVersions();await selectName(lastName);
   await review.locator('#source-apply').click();
   const error=review.locator('[data-source-sync-message]');
-  await error.getByText(/存在未保存的本地草稿/).waitFor();
+  await error.filter({hasText:/存在未保存的本地草稿/}).waitFor();
   assert.doesNotMatch(await error.innerText(),/UNSAVED_DRAFT|DEPENDENCY_CONFLICT/);
   assert.deepEqual(await getDraft(),before);
   const peerSheet=await openSheet(peerFrame),peerReview=peerFrame.locator('#dialog');
   await selectName(lastName,peerSheet,peerReview);
   await peerReview.locator('#source-apply').click();
-  await peerReview.locator('[data-source-sync-message]').getByText(/存在未保存的本地草稿/).waitFor();
+  await peerReview.locator('[data-source-sync-message]').filter({hasText:/存在未保存的本地草稿/}).waitFor();
   assert.deepEqual(await getDraft(),before);
   await peer.close();
   assert.equal(configWrites.length,1,'有草稿的配置不得用于批量提交');
@@ -568,7 +577,7 @@ try{
  await title.fill('合成工作表共用显卡');await title.press('Enter');
  await tax.fill('252.5');await tax.press('Enter');
  assert.match(await sheet.locator('[data-sheet-pending]').innerText(),/1 条待保存/);
- await button(sheet,'back').click();assert.equal(await sheet.isVisible(),true);
+ await button(sheet,'back').click();await sheet.waitFor({state:'visible'});
  assert.match(await sheet.locator('[data-sheet-message]').innerText(),/保存全部/);
  await sheet.locator('#source-sheet-shop').selectOption('gigabyte');
  assert.equal(await sheet.locator('#source-sheet-shop').inputValue(),'intel');

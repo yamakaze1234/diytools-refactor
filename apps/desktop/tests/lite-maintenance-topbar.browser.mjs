@@ -4,6 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {createServer} from 'vite';
+import {clickWorkbenchControl,closeWorkbenchDialog} from './review-frontend-visible-ui.mjs';
 import {blankConfig} from '../public/workbench/core.js';
 import {summaryOf} from '../public/workbench/lazy-workspace.js';
 import {liteWorkbookBaseline} from '../public/workbench/lite-maintenance-workbook.js';
@@ -36,6 +37,10 @@ try{
   page.setDefaultTimeout(10000);
   page.on('pageerror',error=>errors.push(error.message));
   const calls=[];
+  // 旧草稿仅清除当前终端和当前账号的废键，不应误清其他账号。
+  if(nas)await page.addInitScript(deployment=>{
+   for(const uid of ['fixture','other'])localStorage.setItem('diy-nas-price-draft:'+JSON.stringify([deployment+':main',JSON.stringify(['test',uid])]),uid);
+  },deployment);
   if(bridge)await page.exposeFunction('testLiteMaintenance',async(command,{shop})=>{
    calls.push([command,shop]);
    const exists=shop==='intel',path=exists?'合成维护表.xlsb':null;
@@ -61,6 +66,9 @@ try{
     shops:shopIds.map(shop_id=>({shop_id,role:viewer?'viewer':'operations'})),
     shop_capabilities:Object.fromEntries(shopIds.map(shop=>[shop,{data_source:shop+'_live',
      configuration_writes:!viewer,workspace_writes:!viewer}]))}});
+   if(path.endsWith('/workspace/activity'))return reply({page:0,pageSize:30,total:1,
+    rows:[{kind:'quotations',resource_id:'config',created_at:new Date().toISOString(),action:'update'}]});
+   if(path.endsWith('/workspace/quotations/config'))return reply({spu:'001',sku_id:'002',amount_cents:123400,published:true});
    if(path.endsWith('/workspace-index'))return reply({revision:'1',updatedAt:null,
     summaries:holdDetails?[{...summaryOf(config),nasVersion:'1'}]:[]});
    if(path.endsWith('/workspace-catalog'))return reply(metadata);
@@ -138,18 +146,32 @@ try{
  await page.waitForFunction(()=>window.workbenchPriceProfitView.detailsPending());
  assert.equal(await topbar.isDisabled(),true);
  assert.equal(await price.isDisabled(),true);
+ assert.equal(await topbar.isVisible(),false);assert.equal(await page.locator('#save').isVisible(),false);
+ assert.equal(await price.isVisible(),true);
  holdDetails.resolve();
- await page.locator('#topbar-lite-maintenance:enabled').waitFor();
- await topbar.click();await dialog.locator('.lms-close:enabled').waitFor();
- assert.equal(await dialog.evaluate(el=>el===window.openedFromTopbar),true);
- await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'});
  await price.click();await dialog.locator('.lms-close:enabled').waitFor();
  assert.equal(await dialog.evaluate(el=>el===window.openedFromTopbar),true);
  assert.deepEqual(await palette(),dark);
+ await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'});
+ await page.locator('.pp-menu > summary').click();await page.locator('#pp-back').click();await topbar.waitFor();await page.locator('#save').waitFor();
+ // 从真实记录入口定位已确认的历史报价，只允许回读，不能再编辑或发布。
+ assert.deepEqual(await page.evaluate(()=>Object.keys(localStorage).filter(k=>k.startsWith('diy-nas-price-draft:')).map(k=>localStorage[k])),['other']);
+ await clickWorkbenchControl(page,'#logs-open');
+ await page.locator('#activity-list [data-activity-locate]').click();
+ await page.locator('#dialog-title').getByText('维护表报价与销售可见状态').waitFor();
+ assert.match((await page.locator('#dialog-body').innerText()).replaceAll(',',''),/SPU 001 · SKU 002[\s\S]*已确认到手价 ¥1234[\s\S]*已向销售发布/);
+ assert.equal(await page.locator('#dialog-body :is(button,input,select,textarea)').count(),0);
+ await closeWorkbenchDialog(page);
  await page.close();
 
  const holdRead=Promise.withResolvers();
+ async function assertNoPackAction(root){
+  await root.locator('.rail-navigation').getByRole('button',{name:'维护',exact:true}).click();
+  assert.equal(await root.locator('#rail-tool-panel').getByRole('button',{name:'加购包维护'}).count(),0);
+  await root.keyboard.press('Escape');
+ }
  const local=await openWorkbench({holdRead});
+ await assertNoPackAction(local.page);
  await assertIndicatorPair(local.topbar,local.price,'bound');
  await local.topbar.click();await local.dialog.locator('.lms-close:enabled').waitFor();
  await local.dialog.locator('[data-act=diff]').click();
@@ -171,13 +193,31 @@ try{
  await local.page.close();
 
  for(const mode of [{nas:true,viewer:true},{nas:true,webLite:true},{bridge:false}]){
-  const hidden=await openWorkbench(mode);
+  const hidden=await openWorkbench(mode.viewer?{...mode,holdDetails:{promise:Promise.resolve()}}:mode);
+  if(mode.viewer){
+   const root=hidden.page;
+   await assertNoPackAction(root);
+   await root.locator('[data-product-toggle="link"]').first().waitFor();
+   if(!await root.locator('[data-id="config"]').isVisible())await root.locator('[data-product-toggle="link"] .link-arrow').click();
+   await root.locator('[data-id="config"]').click();
+   await root.locator('[data-continuous-config="config"]').waitFor();
+   assert.equal(await root.locator('.heading-actions .ov-link-more').isVisible(),false);
+   assert.equal(await root.locator('#product-panel').evaluate(n=>n.inert),false);
+   assert.equal(await root.locator('.link-batch-menu').isVisible(),false);
+   assert.deepEqual(await root.locator('.product-actions > :visible').evaluateAll(rows=>rows.map(row=>row.id)),['overview','copy-open','product-stock-check']);
+   for(const id of ['overview','copy-open','product-stock-check']){
+    const button=root.locator('#'+id);
+    await button.click();
+    assert.ok((await root.locator('#toast').innerText()).includes('只读账号，'+(await button.innerText()).trim()));
+   }
+   assert.equal(await root.locator('#copy-shop').evaluate(n=>n.hidden),true);
+  }
   assert.equal(await hidden.topbar.isVisible(),false,JSON.stringify(mode));
   assert.deepEqual(hidden.calls,[]);
   await hidden.page.close();
  }
  assert.deepEqual(errors,[]);
- console.log('顶栏轻量维护表 Edge 验收通过：入口位置、可见权限、浅深主题、明细加载、同一弹窗、忙时关闭保护、状态同步与本地切店。');
+ console.log('顶栏轻量维护表 Edge 验收通过：入口位置、可见权限、浅深主题、明细加载、同一弹窗、忙时关闭保护、状态同步、本地切店、历史报价只读、旧草稿清理与加购权限。');
 }finally{
  await browser?.close();
  await server.close();

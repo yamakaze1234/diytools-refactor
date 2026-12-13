@@ -1263,15 +1263,6 @@ export function mountPriceProfit(root,api){
  };
  if(api.nas&&!readOnly){
   saveButton.textContent='保存到服务端';
-  const discard=document.createElement('button');discard.type='button';discard.className=saveButton.className;
-  discard.textContent='处理旧版价格草稿';discard.onclick=()=>{
-   const old=api.oldPriceDraft?.()||[];
-   if(!old.length)return announce('没有未合入的旧版价格草稿。当前编辑可用撤销处理。');
-   api.openDialog('旧版价格利润草稿','<p class="hint">与当前版本一致且无同字段冲突的旧草稿会在手动保存时合入。冲突草稿保留供核对。</p><ul>'+
-    old.map(row=>'<li>'+esc(api.allConfigs().find(c=>c.id===row.id)?.name||row.id)+' · '+esc(JSON.stringify(row.fields))+'</li>').join('')+
-    '</ul><button id="pp-drop-old" type="button">放弃旧版草稿</button>');
-   dialog().querySelector('#pp-drop-old').onclick=()=>{api.discard();api.closeDialog();refresh({force:true});};
-  };$('#pp-status-filter').after(discard);
  }
 
  async function goToConfig(config,linkOnly=false){

@@ -1,5 +1,27 @@
 /** 配置简称与海报标题联动：维护自动简称，同时尊重手工文案。 */
 import {suggestedName} from './legacy-names.js';
+import {resolveConfigMemory} from './memory-consistency.js';
+
+/** 只有明确开启自动跟随且能确定规格时才重算。无关改动保留独立海报摘要。 */
+export function syncAutoShortName(config,{clearPosterOverride=true}={}){
+ const before=config?.shortName??'',unchanged={changed:false,before,after:before};
+ if(config?.shortNameAuto!==true)return unchanged;
+ const memory=resolveConfigMemory(config,{side:'display'});
+ if(memory.status==='unknown')return unchanged;
+ const after=suggestedName(config,config.nameFormat||'compact',memory);
+ if(after===before)return unchanged;
+ config.shortName=after;
+ if(clearPosterOverride)syncPosterShortName(config);
+ return {changed:true,before,after};
+}
+
+/** 批量预览说明使用计划快照，不改动原配置。 */
+export function shortNameDiff({before,after}){
+ if(before.shortName!==after.shortName)return '简称：'+(before.shortName||'空')+' → '+after.shortName;
+ if(after.shortNameAuto!==true&&resolveConfigMemory(before).totalGb!==resolveConfigMemory(after).totalGb)
+  return '内存容量已变化，'+(after.shortNameAuto===false?'手动':'历史')+'简称未自动修改';
+ return '';
+}
 
 /** 计算当前配置用于海报的简称。 */
 export function posterShortName(config){

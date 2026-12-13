@@ -357,6 +357,14 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
   html[data-workbench-design] .sidebar #config-list .editing-product > .compact-link-card { border-left-color: var(--ef-trace) !important; }
   html[data-workbench-design] details > summary { background: var(--ef-paper) !important; color: var(--ef-ink) !important; border-color: var(--ef-rule) !important; border-radius: 0 !important; }
   html[data-workbench-design] details > summary:is(:hover,:focus-visible) { background: var(--ef-chip) !important; }
+  /* 两个链接菜单复用同排按钮的切角、颜色和下方悬停动效。 */
+  html[data-workbench-design] .main :is(.link-batch-menu,.ov-link-more) > summary {
+    clip-path:polygon(0 0,100% 0,100% calc(100% - 5px),calc(100% - 5px) 100%,0 100%);
+    background:var(--ef-chip) !important; border-color:transparent !important;
+  }
+  html[data-workbench-design] .main .action-menu:is(.link-batch-menu,.ov-link-more) > summary:is(:hover,:focus-visible) {
+    background:var(--ef-signal) !important; color:var(--ef-on-signal) !important;
+  }
   html[data-workbench-design] .topbar details > summary { background: #353535 !important; color: #ededed !important; }
   html[data-workbench-design] :is(.preview-side,#preview-scroll,.canvas-tools,.canvas-toolbar,.image-settings,.preview-controls) { border-radius: 0 !important; border-color: var(--ef-rule) !important; box-shadow: none !important; }
   html[data-workbench-design] :is(.canvas-toolbar,.preview-controls) { background: var(--ef-panel) !important; color: var(--ef-ink) !important; }
@@ -413,6 +421,9 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
   html[data-workbench-design] .workspace-resizer::before { background: var(--ef-rule) !important; border-radius: 0 !important; }
   html[data-workbench-design] .workspace-resizer::after { background: var(--ef-chip) !important; border-color: var(--ef-rule) !important; color: var(--ef-ink) !important; border-radius: 0 !important; }
   html[data-workbench-design] #poster { box-shadow: none !important; }
+  /* 旧工作台加载卡片的品牌色写死为深蓝，深色界面改用面板前景色。 */
+  html[data-workbench-theme=dark] #login-screen .login-card .brand,
+  html[data-workbench-theme=dark] #login-screen .login-card .brand span { color:var(--ef-ink) !important; }
   html[data-workbench-design] .startup-login-shell { background: var(--ef-paper) !important; color: var(--ef-ink) !important; }
   html[data-workbench-design] :is(.startup-login-card,.startup-login-platform,.startup-login-error,.link-card-menu,.action-menu-body) { background: var(--ef-panel) !important; color: var(--ef-ink) !important; border: 1px solid var(--ef-rule) !important; border-radius: 0 !important; box-shadow: none !important; }
   html[data-workbench-design] :is(.startup-login-intro,.startup-login-storage,.startup-login-progress,.startup-data-note,.startup-data-choice span) { color: var(--ef-ink-2) !important; }
@@ -425,24 +436,24 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
 /* 短时操作反馈：没有循环、逐行动画、常驻 will-change 或整页截图过渡。 */
 @layer endfield-theme {
  @media(prefers-reduced-motion:no-preference) {
-  html[data-workbench-design] :is(.topbar,.main-actions,.heading-actions,.product-actions,.preview-bottom,.dialog-actions) button:not(:disabled):not([role=checkbox]),
+  html[data-workbench-design] :is(.topbar,.main-actions,.heading-actions,.product-actions,.preview-bottom,.dialog-actions) :is(button,:where(.link-batch-menu,.ov-link-more) > summary):not(:disabled):not([role=checkbox]),
   html[data-workbench-design] button[data-slot=button]:not(:disabled) {
     position: relative; isolation: isolate; overflow: hidden;
     transition: transform 100ms var(--ef-mech) !important;
   }
-  html[data-workbench-design] :is(.topbar,.main-actions,.heading-actions,.product-actions,.preview-bottom,.dialog-actions) button:not(:disabled):not([role=checkbox])::before,
+  html[data-workbench-design] :is(.topbar,.main-actions,.heading-actions,.product-actions,.preview-bottom,.dialog-actions) :is(button,:where(.link-batch-menu,.ov-link-more) > summary):not(:disabled):not([role=checkbox])::before,
   html[data-workbench-design] button[data-slot=button]:not(:disabled)::before {
     content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none;
     background: var(--ef-signal); transform: translateX(-101%);
     transition: transform 280ms var(--ef-mech);
   }
-  html[data-workbench-design] :is(.topbar,.main-actions,.heading-actions,.product-actions,.preview-bottom,.dialog-actions) button:not(:disabled):not([role=checkbox]):is(:hover,:focus-visible)::before,
+  html[data-workbench-design] :is(.topbar,.main-actions,.heading-actions,.product-actions,.preview-bottom,.dialog-actions) :is(button,:where(.link-batch-menu,.ov-link-more) > summary):not(:disabled):not([role=checkbox]):is(:hover,:focus-visible)::before,
   html[data-workbench-design] button[data-slot=button]:not(:disabled):is(:hover,:focus-visible)::before { transform: translateX(0); }
   html[data-workbench-design] :is(.main-actions,.heading-actions,.product-actions,.dialog-actions) button:not(:disabled):hover,
   html[data-workbench-design] button[data-slot=button]:not(:disabled):hover { background-color: var(--ef-chip) !important; color: var(--ef-on-signal) !important; }
   html[data-workbench-design] .topbar button:not(:disabled):hover { background-color: #353535 !important; }
   html[data-workbench-design] .preview-bottom button:not(:disabled):hover { background-color: var(--ef-ink) !important; }
-  html[data-workbench-design] :is(.topbar,.main-actions,.heading-actions,.product-actions,.preview-bottom,.dialog-actions) button:not(:disabled):active,
+  html[data-workbench-design] :is(.topbar,.main-actions,.heading-actions,.product-actions,.preview-bottom,.dialog-actions) :is(button,:where(.link-batch-menu,.ov-link-more) > summary):not(:disabled):active,
   html[data-workbench-design] button[data-slot=button]:not(:disabled):active { transform: translateY(1px); }
   html[data-workbench-design] .reui-rail a { transition: background-color 200ms var(--ef-mech),color 200ms var(--ef-mech); }
   html[data-workbench-design] .sidebar .config-item > div { transition: transform 200ms var(--ef-snap); }
@@ -696,7 +707,7 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
  html[data-workbench-design][data-workbench-theme=dark] { --ef-warning-ink:#e4c36f; --ef-warning-surface:#342d1c; --ef-success-ink:#86d3a7; --ef-success-surface:#203228; --ef-danger-surface:#392421; }
  html[data-workbench-design] :is(.template-library-section,.template-legacy-group,.template-library-entry,.template-edit-card,.template-edit .actions,.template-part-row [data-template-part-search]>.product-results,
  .overview-toolbar,.wps-table,.wps-config-preview,.global-toolbar,.quick-category-editor,.list-actions-menu .config-delete-tools,.addon-audit-controls,.addon-audit-row,
- .inventory-preview,.profit-link,.profit-result,.profit-config-list label,.template-dialog #dialog-body>.actions,.profit-check-dialog .profit-scope+.actions,
+ .inventory-preview,.template-dialog #dialog-body>.actions,
  .standard-row,.cloud-conflict-toolbar,.cloud-conflict-card,.addon-choice,#stock-message,.part-model [data-part-search]>.product-results) {
   background:var(--ef-panel) !important; color:var(--ef-ink) !important; border-color:var(--ef-rule) !important;
  }

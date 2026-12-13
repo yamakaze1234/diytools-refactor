@@ -21,6 +21,7 @@ export function readExportOptions(root){
 export async function exportSourceImages(api,changes,shopId,{layouts,skuMode,scope},status){
  const configs=await api.prepareExport?.(changes,scope,shopId)??api.getConfigs();
  const entries=sourceExportEntries(configs,changes,shopId,scope,skuMode,layouts);
+ if(api.memoryGuard&&!await api.memoryGuard.images(entries))throw Error('已取消导图，请核对内存规格。');
  const task=startImageExportTask({entries,name:`本店输出源更新图片_${Date.now()}`,title:'输出源配置导图',
   renderImage:api.renderImage,saveFolder:api.saveFolder,download:api.download,status});
  return task.done;

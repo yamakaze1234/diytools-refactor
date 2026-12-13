@@ -145,13 +145,6 @@
       "outputSha256": "b303c48c154ecfe534455c188fa4f2bee46778a9b398e82ba7d7a11ed51bc267"
     },
     {
-      "file": "batch-config-cost.js",
-      "sourceSha256": "e77400db9cf191dc06456a7120792353c007cd1639c8164abbbc2cb28c299ad1",
-      "sourceBytes": 6289,
-      "changes": [],
-      "outputSha256": "e77400db9cf191dc06456a7120792353c007cd1639c8164abbbc2cb28c299ad1"
-    },
-    {
       "file": "batch-content.js",
       "sourceSha256": "b98150bb5998f1c867048b9e47603f2787c30313036b341445fe2801bb7e3399",
       "sourceBytes": 446,
@@ -233,13 +226,6 @@
       "sourceBytes": 5442,
       "changes": [],
       "outputSha256": "7d89a50b7cd55620990dfed642c30f581148d60470ffbdb0c3a022c3575edae7"
-    },
-    {
-      "file": "config-drag.js",
-      "sourceSha256": "1146a45b1e585570b9c9ac5a5af6eff120655e4675736d1674f19590c920b2e4",
-      "sourceBytes": 2138,
-      "changes": [],
-      "outputSha256": "1146a45b1e585570b9c9ac5a5af6eff120655e4675736d1674f19590c920b2e4"
     },
     {
       "file": "config-order.js",
@@ -387,13 +373,6 @@
       "outputSha256": "c87bbe4ab88bc6a71259deaa9b5b70256e74569624722a50bf9e65ce83422521"
     },
     {
-      "file": "part-sort.js",
-      "sourceSha256": "d62e961160d47f210ea5db6edf36cad923e30d28af00e3f44cd5c0b5bb44bc29",
-      "sourceBytes": 1697,
-      "changes": [],
-      "outputSha256": "d62e961160d47f210ea5db6edf36cad923e30d28af00e3f44cd5c0b5bb44bc29"
-    },
-    {
       "file": "part-transfer.js",
       "sourceSha256": "42372a71967a8daafa8fa81e6195f9ff2af38f5ed58db07e4668cdf331b5ca69",
       "sourceBytes": 2229,
@@ -508,38 +487,6 @@
       "sourceBytes": 6738,
       "changes": [],
       "outputSha256": "0dba050b4606b5b56d7d9843434ba446bdb6b9d905e13d1914189c74020a867f"
-    },
-    {
-      "file": "product-standard-ui.js",
-      "sourceSha256": "f0ba66e1488258b0ba2246435bd353209061595670b6bd5c6b821bf1946bdd23",
-      "sourceBytes": 11036,
-      "changes": [
-        "offline host adaptation"
-      ],
-      "outputSha256": "f46672967ce97e7ec78fbb6ecd454bafe4f3a53480308b6e8bfaa9e3480c1967"
-    },
-    {
-      "file": "product-standard.js",
-      "sourceSha256": "7c11acf5b6eedcb5567d304adfa613f14b71ee2d2643808ef320c2b3508d21f6",
-      "sourceBytes": 13826,
-      "changes": [],
-      "outputSha256": "7c11acf5b6eedcb5567d304adfa613f14b71ee2d2643808ef320c2b3508d21f6"
-    },
-    {
-      "file": "profit-check-ui.js",
-      "sourceSha256": "ccf3bd0c18af5fc1de04ebf59d237c65ec51d84aed9fbfbfbc883ed25351815c",
-      "sourceBytes": 7667,
-      "changes": [
-        "offline host adaptation"
-      ],
-      "outputSha256": "117d628121e9554df423da800d0bed3b8fa0ee9d872006c7bfc341494f726b25"
-    },
-    {
-      "file": "profit-scope.js",
-      "sourceSha256": "8b2f40841b01d0d67c2ceb6aa5ce24071616d5982e69bf63e5ec03a1c2133c11",
-      "sourceBytes": 3818,
-      "changes": [],
-      "outputSha256": "8b2f40841b01d0d67c2ceb6aa5ce24071616d5982e69bf63e5ec03a1c2133c11"
     },
     {
       "file": "service-promises.js",

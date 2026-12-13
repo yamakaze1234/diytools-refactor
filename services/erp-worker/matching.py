@@ -10,7 +10,7 @@ import re
 import threading
 import time
 import uuid
-from operation_lock import OperationLock, OperationBusy
+from operation_lock import OperationLock, OperationBusy, check_operation_path
 
 SHOPS = {'76', '32', '33'}
 ACTIVE = {'previewing', 'running', 'recovering', 'stopping'}
@@ -130,28 +130,12 @@ class MatchingService:
         self.gateway, self.root, self.owner, self.clock = gateway, Path(root), owner, clock
         self.mutex, self.thread, self.stop = threading.RLock(), None, threading.Event()
         self.job = None
-        self.root.mkdir(parents=True, exist_ok=True)
-        # 本机只保留当前任务。持有跨进程锁后再清理，避免删除另一工作进程的写入回执。
-        self._clear_idle_receipts()
-
-    def _clear_receipts(self):
-        for pattern in ('job-*.json', 'job-*.tmp'):
-            for path in self.root.glob(pattern):
-                if path.is_file() or path.is_symlink():
-                    path.unlink(missing_ok=True)
-
-    def _clear_idle_receipts(self):
-        try:
-            with OperationLock(self.root):
-                self._clear_receipts()
-        except OperationBusy as error:
-            raise MatchError('ERP_OPERATION_BUSY', str(error)) from None
+        # 只读查询和初始化只访问进程内状态。历史回执由宿主统一按期限回收。
 
     def clear(self):
         with self.mutex:
             if self.active():
                 return self.cancel()
-            self._clear_idle_receipts()
             self.job = None
             return {'job': None}
 
@@ -159,10 +143,15 @@ class MatchingService:
         # pendingStep 和完整冻结快照必须先 fsync，再发送唯一一次写请求。
         target = self.root / ('job-' + self.job['id'] + '.json')
         temporary = target.with_suffix('.tmp')
-        with temporary.open('w', encoding='utf-8') as stream:
+        # 临时文件与最终回执均须独立核验，避免覆盖链接指向的其他文件。
+        check_operation_path(target)
+        check_operation_path(temporary)
+        with temporary.open('x', encoding='utf-8') as stream:
             json.dump(self.job, stream, ensure_ascii=False, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
+        check_operation_path(temporary)
+        check_operation_path(target)
         os.replace(temporary, target)
 
     def status(self, offset=0, limit=50, detail=None, action_filter='all'):
@@ -177,6 +166,8 @@ class MatchingService:
                 job['active'] = job['phase'] in ACTIVE
                 # 始终给出全批编号，界面即使停在第二页或只看异常也能核对冻结范围。
                 job['conflictIds']=[row['configId'] for row in items if row.get('action')=='conflict']
+                # 旧组件会忽略陌生的执行参数，桌面端须先确认能按冻结动作排除新建和复用。
+                job['supportsUpdateOnly']=True
                 # 仅配套适配器支持订单修复，旧组件不能宣称已经修复。
                 if getattr(self.gateway,'supports_order_repair',False):
                     job['alreadyIds']=[row['configId'] for row in items if row.get('action')=='already']
@@ -309,7 +300,6 @@ class MatchingService:
             raise MatchError('ERP_OPERATION_BUSY', str(error)) from None
         try:
             if new_job is not None:
-                self._clear_receipts()
                 self.job = new_job
             self.stop.clear()
             self.job['phase'] = phase
@@ -330,18 +320,15 @@ class MatchingService:
                 message = '写入结果未确认，已停止本批剩余写入，可只读核验。' if unknown else (error.message if isinstance(error, MatchError) else '本机匹配任务未完成，请重新预览。')
                 if any((row.get('pendingStep') or {}).get('operation')=='repair_orders' for row in self.job['items']):
                     message='订单修复回执未确认，已停止剩余写入。请核对 ERP 订单，套餐核验不能代替订单确认。'
-            # 发布终态、回执清理和解锁对轮询原子可见，收到终态便可立即清空或重新预览。
+            # 发布终态、回执落盘和解锁对轮询原子可见，收到终态便可立即清空或重新预览。
             with self.mutex:
                 try:
                     if self.stop.is_set() and phase == 'previewing':
-                        # 取消与读取报错同时返回时，预览未写入 ERP，可以直接结束并丢弃快照。
+                        # 取消与读取报错同时返回时，预览未写入 ERP，可以直接结束。
                         final_phase, message = 'stopped', ''
                     self.job['phase'] = final_phase
                     self.job['message'] = message
-                    if final_phase in {'done', 'stopped'}:
-                        self._clear_receipts()
-                    else:
-                        self._save()
+                    self._save()
                 except OSError:
                     self.job['phase'] = 'needs_review' if any(unresolved(row) for row in self.job['items']) else 'failed'
                     self.job['message'] = '本机回执处理失败，请检查本机目录后重试。'
@@ -514,7 +501,11 @@ class MatchingService:
             items = self.job['items']
             blocked = [row for row in items if row['action']=='conflict']
             only=payload.get('repairOnly') is True
-            repair=only or payload.get('repairOrders') is True
+            update_only=payload.get('updateOnly') is True
+            require(type(payload.get('updateOnly',False)) is bool,'仅更新原套餐的标记无效。')
+            require(not (only and (update_only or payload.get('confirmRematch') is True)), '订单修复必须单独确认。')
+            # 旧桌面端可能在重新匹配时附带 repairOrders。重新匹配只操作套餐，不能顺带修复订单。
+            repair=only or (self.job['mode']=='normal' and not payload.get('confirmRematch') and payload.get('repairOrders') is True)
             require(not repair or getattr(self.gateway,'supports_order_repair',False),'请先更新 ERP 匹配组件。')
             if only:
                 require(any(row['action']=='already' for row in items),'没有已一致的套餐可修复。')
@@ -523,6 +514,11 @@ class MatchingService:
                 require(payload.get('skipConflicts') is True, '预览存在冲突，请确认跳过异常配置。')
                 require(any(row['action'] in {'create','reuse','update'} for row in items), '本批没有可执行的匹配。')
             require(only or not any(row['action']=='update' for row in items) or payload.get('confirmRematch') is True, '重新匹配必须明确确认更新原套餐。')
+            if update_only:
+                require(self.job['mode']=='rematch' and any(row['action']=='update' for row in items),'没有需要更新的原套餐。')
+                # 已一致行仍做只读核验，未绑定的 SKU 既不新建也不复用，留在未完成列表。
+                blocked=[row for row in items if row['action'] not in {'update','already'}]
+            self.job['updateOnly']=update_only
             def execute():
                 with self.mutex:
                     for row in blocked:

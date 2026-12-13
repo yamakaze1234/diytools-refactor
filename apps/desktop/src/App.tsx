@@ -9,9 +9,6 @@ import AgentPermissionsMenu from './AgentPermissionsDialog';
 /** 桌面 React 宿主：组织启动登录、工作台导航和更新流程，统一阻止未完成保存时的切换。 */
 import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import ConfigWorkspace from "./ConfigWorkspace";
-import ErpEnvironment from "./ErpEnvironment";
-import LegacyMigration from "./LegacyMigration";
 import LegacyWorkbench from "./LegacyWorkbench";
 import UpdateDialog from "./UpdateDialog";
 import type { UpdateCheck } from './updater-controller';
@@ -21,15 +18,13 @@ import { createStartupLoginController, initialStartupLoginState, trustedWorkbenc
 import type { CloudApiResponse } from './startup-login-controller';
 import "./App.css";
 
-type Page = "workbench" | "configs" | "migration" | "erp";
 /** 根据登录阶段挂载页面，将脏状态与更新冻结状态集中管理。 */
 export default function App() {
   const desktop = isTauri();
   const [login, setLogin] = useState(() => initialStartupLoginState(desktop));
   const loginController = useRef<ReturnType<typeof createStartupLoginController> | null>(null);
-  const [page, setPage] = useState<Page>("workbench");
   const [headerTarget, setHeaderTarget] = useState<HTMLElement|null>(null);
-  const [dirty, setDirty] = useState(false);
+  const [, setDirty] = useState(false);
   const [notice, setNotice] = useState("");
   const [updateOpen, setUpdateOpen] = useState(false);
   const [cacheOpen,setCacheOpen]=useState(false);
@@ -90,7 +85,7 @@ export default function App() {
       if (!trustedWorkbenchSignOut(event, frame, location.origin) || window.workbenchClosePending || window.workbenchUpdatePending) return;
       // The sender has already completed stop/save/logout. Only its own same-origin
       // frame can release this editing surface; incidental session refresh cannot.
-      controller?.signedOut(event.data?.nasLogoutUnconfirmed===true); setPage('workbench'); setDirty(false); setNotice(''); setUpdateOpen(false); setUpdateFrozen(false);
+      controller?.signedOut(event.data?.nasLogoutUnconfirmed===true); setDirty(false); setNotice(''); setUpdateOpen(false); setUpdateFrozen(false);
     };
     window.addEventListener('message', signedOut);
     return () => { disposed=true; controller?.dispose(); window.removeEventListener('message', signedOut); if (loginController.current === controller) loginController.current = null; };
@@ -139,13 +134,6 @@ export default function App() {
     finally{setRuntimeBusy(false);}
   }
   const connectionDialog=connectionOpen?<ConnectionSettings firstUse={connectionRequired} onClose={()=>setConnectionOpen(false)} onSave={saveConnection}/>:null;
-  function navigate(next: Page) {
-    if(nasMain&&next!=='workbench')return;
-    if (next === page) return;
-    const live = document.querySelector<HTMLIFrameElement>('.legacy-workbench-frame')?.contentWindow as (Window & {workbenchHasPendingChanges?:()=>boolean}) | null;
-    if (dirty || window.workbenchClosePending || window.workbenchUpdatePending || live?.workbenchHasPendingChanges?.()) { setNotice("请先保存或放弃当前修改、完成待确认操作，并等待操作结束，再切换页面。"); return; }
-    setNotice(""); setDirty(false); setPage(next);
-  }
   if(connectionRequired)return connectionDialog;
   if (login.phase !== 'ready') return <>{connectionDialog}<StartupLogin desktop={desktop} state={login} nasMain={nasMain}
     onLogin={(username, password, remember) => loginController.current?.login(username, password, remember) ?? Promise.resolve()}
@@ -153,9 +141,6 @@ export default function App() {
     onChooseData={source => loginController.current?.chooseData(source) ?? Promise.resolve()}
     onLogout={() => loginController.current?.logout() ?? Promise.resolve()} onConnectionSettings={nasMain&&!acceptance?()=>setConnectionOpen(true):undefined} /></>;
   const hostHeader = <header ref={header} inert={updateFrozen} className="app-header">
-    <div><strong>DIY Tools</strong><span>配置工作台</span></div>
-    <nav aria-label="主导航"><Button type="button" variant="outline" className={page === "workbench" ? "active" : ""} disabled={dirty && page !== "workbench"} onClick={() => navigate("workbench")}>配置工作台</Button></nav>
-    <span className="sandbox-label">{acceptance?'完整测试版 · 本机测试数据':nasMain?'局域网 · NAS':login.localOnly ? '本机保存' : '团队工作区'}</span>
     <WorkbenchThemeToggle/>
     <details className="app-more"><summary>更多</summary><div className="app-more-menu">
       {nasMain&&!acceptance&&<Button type="button" variant="outline" onClick={event=>{setConnectionOpen(true);event.currentTarget.closest('details')?.removeAttribute('open');}}>连接设置</Button>}
@@ -172,8 +157,8 @@ export default function App() {
       <Button type="button" variant="outline" onClick={event=>{setCacheOpen(true);event.currentTarget.closest('details')?.removeAttribute('open');}}>清理缓存</Button>
     </div></details>
   </header>;
-  return <main className={`app-shell ${page === "workbench" ? "app-shell-workbench" : ""}`}>
-    {page === "workbench" && headerTarget ? createPortal(hostHeader, headerTarget) : hostHeader}
+  return <main className="app-shell app-shell-workbench">
+    {headerTarget ? createPortal(hostHeader, headerTarget) : hostHeader}
     {Boolean(login.migrationMissingImages) && <p className="notice" role="status">旧资料中有 {login.migrationMissingImages} 张原图未找到，配置已保留。云端同步将尝试补齐，仍缺失时请重新选择原图。</p>}
     {runtimeOffer&&!startupRelease&&!updateOpen&&!cacheOpen&&!connectionOpen&&<aside className="notice" aria-live="polite">
       <span>{runtimeMessage||'本机 ERP 匹配组件有新版。'}</span>
@@ -181,7 +166,7 @@ export default function App() {
       <Button type="button" variant="outline" disabled={runtimeBusy} onClick={()=>setRuntimeOffer(false)}>稍后</Button>
     </aside>}
     {notice && <p className="notice" role="alert">{notice}<Button type="button" variant="outline" className="text-button" onClick={() => setNotice("")}>知道了</Button></p>}
-    <div ref={content} inert={updateFrozen} className="app-content">{page === "workbench" ? <LegacyWorkbench nasMain={nasMain} onDirty={setDirty} onHeaderTarget={setHeaderTarget} /> : page === "configs" ? <ConfigWorkspace onDirty={setDirty} /> : page === "migration" ? <LegacyMigration onDirty={setDirty} /> : <ErpEnvironment />}</div>
+    <div ref={content} inert={updateFrozen} className="app-content"><LegacyWorkbench nasMain={nasMain} onDirty={setDirty} onHeaderTarget={setHeaderTarget} /></div>
     {connectionDialog}
     {cacheOpen&&<CacheCleanupDialog onClose={()=>setCacheOpen(false)} onFreeze={freezeForUpdate}/>}
     {startupRelease && !updateOpen && !connectionOpen && (
@@ -191,7 +176,7 @@ export default function App() {
         setUpdateOpen(true);
       }} />
     )}
-    <UpdateDialog open={updateOpen} startupOffer={startupOffer} onClose={() => {setStartupOffer(null);setUpdateOpen(false);}} dirty={page !== "workbench" && dirty} onFreeze={freezeForUpdate}
+    <UpdateDialog open={updateOpen} startupOffer={startupOffer} onClose={() => {setStartupOffer(null);setUpdateOpen(false);}} dirty={false} onFreeze={freezeForUpdate}
       check={async()=>startupChecking.current&&startupCheck.current?startupCheck.current:invoke<UpdateCheck>('updater_check')} />
   </main>;
 }

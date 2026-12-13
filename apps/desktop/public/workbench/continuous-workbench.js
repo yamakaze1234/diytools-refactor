@@ -1,3 +1,4 @@
+import {memoryConsistencyHint} from './memory-consistency-dialog.js';
 import {resetConfigCost} from './config-cost.js';
 import {configHardwareIssues} from './component-hardware.js';
 import {createSourceIndex} from './component-index.js';
@@ -195,7 +196,8 @@ export function createContinuousWorkbench(api){
     row.addonStatus=inspectPartAddonStatus(addons,row.part,row.addonAuto);
    }
   }
-  const value={...view,hardwareIssues:configHardwareIssues(hardwareView),rows,addonAlerts:summarizeConfigAddonAlerts(rows),extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
+  // 总表模式隐藏了基本信息面板，卡片复用相同的非阻断提示和已有投影缓存。
+  const value={...view,memoryHint:memoryConsistencyHint(config),hardwareIssues:configHardwareIssues(hardwareView),rows,addonAlerts:summarizeConfigAddonAlerts(rows),extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
   projections.set(config.id,{version,value});
   return value;
  }
@@ -433,7 +435,7 @@ export function createContinuousWorkbench(api){
   });
  }
  // 加购福利页沿用总表外壳，只展示文字编辑区，不重复出现身份和核算表单。
- async function render(){const hasConfig=!!api.current(),tab=api.tab(),visible=hasConfig&&tab==='parts';document.body.classList.toggle('overview-mode',hasConfig&&(visible||['style','perks','addon-packs','benefits'].includes(tab)));document.body.classList.toggle('continuous-mode',visible);host.hidden=!visible;if(!visible)return;const token=++epoch;loading=configs().some(c=>!find(c.id));lastError='';draw();try{for(const c of configs()){await api.load(c.id);if(token!==epoch||disposed)return;}loading=false;draw();}catch(e){if(token===epoch){loading=false;lastError=api.errorText?.(e)||e.message;draw();}}}
+ async function render(){const hasConfig=!!api.current(),tab=api.tab(),visible=hasConfig&&tab==='parts';document.body.classList.toggle('overview-mode',hasConfig&&(visible||['modules','perks','addon-packs','benefits'].includes(tab)));document.body.classList.toggle('continuous-mode',visible);host.hidden=!visible;if(!visible)return;const token=++epoch;loading=configs().some(c=>!find(c.id));lastError='';draw();try{for(const c of configs()){await api.load(c.id);if(token!==epoch||disposed)return;}loading=false;draw();}catch(e){if(token===epoch){loading=false;lastError=api.errorText?.(e)||e.message;draw();}}}
  const locate=id=>host.dispatchEvent(new CustomEvent('workbench-locate-config',{detail:id}));
  // 单卡与写配置总表共用模型、组件和所有领域写入动作，根由调用方按配置身份释放。
  return {render,draw,syncHistory,locate,host,renderCard:(container,id)=>api.renderCard(container,model(id)),releaseCard:container=>api.release(container),dispose(){disposed=true;epoch++;api.release(host);host.remove();}};

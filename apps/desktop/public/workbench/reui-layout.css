@@ -132,7 +132,6 @@ body .source-item.active { border-color: #b6e3ff; background: var(--ui-soft); }
 /* Native host navigation lives in this toolbar, not a second header. */
 #desktop-host-actions:empty { display: none; }
 #desktop-host-actions .app-header { display: block; padding: 0; height: auto; border: 0; background: none; }
-#desktop-host-actions .app-header > div, #desktop-host-actions .app-header > nav, #desktop-host-actions .sandbox-label { display: none; }
 #desktop-host-actions .app-more { position: relative; margin: 0; padding: 0; border: 0; }
 #desktop-host-actions .app-more > summary { list-style: none; padding: 6px 10px; border: 1px solid var(--ui-line); border-radius: 6px; font-size: 12px; cursor: pointer; }
 #desktop-host-actions .app-more-menu { position: absolute; z-index: 40; right: 0; top: 38px; width: 180px; padding: 6px; border: 1px solid var(--ui-line); border-radius: 6px; background: #fff; box-shadow: 0 8px 24px #1f232826; }
@@ -183,8 +182,7 @@ body.overview-mode .main .page-heading > div:first-child { display: none; }
 body.overview-mode .main #product-panel { margin: 0; padding: 13px var(--ov-gutter) 0; background: var(--ov-sheet); }
 body.overview-mode .main #product-panel:has(.action-menu[open]) { z-index: 4; }
 body.overview-mode .main .product-actions { margin: 0 0 8px; gap: 5px; }
-body.overview-mode .main :is(.product-actions,.heading-actions) button { min-height: 25px; padding: 4px 8px; font-size: 11px; }
-body.overview-mode .main :is(.ov-link-more,.heading-actions .action-menu) > summary { padding: 4px 7px; font-size: 11px; border-radius: 0; }
+body.overview-mode .main :is(.product-actions,.heading-actions) :is(button,.action-menu > summary) { min-height: 25px; padding: 4px 8px; font-size: 11px; }
 body.overview-mode .main .maintenance-tools { margin: 0; padding: 0 var(--ov-gutter); background: var(--ov-sheet); }
 body.overview-mode .main .maintenance-tools > summary { padding: 5px 0; font-size: 11px; }
 body.overview-mode .main > .tabs { padding-inline: var(--ov-gutter); gap: 14px; }
@@ -1097,9 +1095,9 @@ html.dark #image-task-center>div {border-color:#2b2b2b}
 html body.web-lite-mode .workspace { grid-template-columns: var(--sidebar-w) minmax(0,1fr); }
 html body.web-lite-mode :is(
   .preview-side, #preview-toggle, [data-tab="modules"], #batch-style, #erp-sync, .erp-sync-controls,
-  #case-gallery-open, [data-nav="gallery"], [data-nav="exports"], #nas-workspace,
+  #case-gallery-open, [data-nav="gallery"],
   #download, #batch-export, #pp-erp-match, .ss-combo, #source-sheet-erp, #cost-workbook-refresh,
-  #overview-import-price, #poster-title-settings, #add-special-page,
+  #overview-import-price, #add-special-page,
   #link-part-export-panel, .batch-description-export, #global-retry, #upgrade-batch-retry,
   .global-export, label:has(#global-export-scope,#global-sku-mode,#upgrade-batch-export-scope,#upgrade-batch-sku-mode),
   .sd-saved-export, .sd-footer-settings, #diff-export-only-btn, #source-export-retry,
@@ -1140,7 +1138,6 @@ body.overview-mode .main .product-heading small { display: inline; margin: 0; }
 body.overview-mode .main .product-actions { margin: 6px 0 8px; }
 .product-actions > .link-batch-menu { margin: 0; padding: 0; border: 0; background: none; }
 .product-actions > .link-batch-menu > .link-batch-body { left: 0; right: auto; min-width: 190px; }
-body.overview-mode .main .link-batch-menu > summary { padding: 4px 7px; font-size: 11px; border-radius: 0; }
 :is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar { padding-block: 5px; }
 :is(#continuous-workbench,[data-pp-card],#ov-tabs-tools) .ov-toolbar .ov-hint { display: flex; align-items: center; margin: 0 0 0 auto; padding: 0 4px; font-size: 12px; color: var(--ov-muted, #6b7280); white-space: nowrap; cursor: help; border-bottom: 1px dashed currentColor; align-self: center; }
 
@@ -1290,3 +1287,17 @@ html.dark :is(#continuous-workbench,[data-pp-card],#dialog.overview-special-dial
  }
 }
 #dialog.overview-special-dialog [data-special-error]:empty,#dialog.overview-special-dialog [data-special-combinations]:empty {display:none}
+
+/* 总表工具栏已有历史和行操作，预览展开时使用预览头的收起入口。保留原节点供快捷键调用。 */
+body.continuous-mode .heading-actions :is(#undo, #redo, #duplicate, #delete-current),
+body.overview-mode:not(.preview-collapsed) #preview-toggle { display: none; }
+
+/* 只旋转摘要内的箭头，屏蔽通用折叠符及浏览器原生标记。 */
+.main :is(.link-batch-menu,.ov-link-more) > summary { display:block; min-height:32px; line-height:1.4; list-style:none; cursor:pointer; }
+.main :is(.link-batch-menu,.ov-link-more) > summary::-webkit-details-marker { display:none; }
+.main :is(.link-batch-menu,.ov-link-more) > summary::marker,
+.main :is(.link-batch-menu,.ov-link-more) > summary::after { content:none; }
+.main :is(.link-batch-menu,.ov-link-more) > summary > span { display:inline-block; margin:0 0 0 2px; vertical-align:top; color:inherit; font:14px/1 Arial,sans-serif; }
+.main :is(.link-batch-menu,.ov-link-more)[open] > summary > span { transform:rotate(180deg); }
+.main .heading-actions .ov-link-more > summary { border:0; }
+.main .heading-actions .ov-link-more > .action-menu-body { left:auto; right:0; }

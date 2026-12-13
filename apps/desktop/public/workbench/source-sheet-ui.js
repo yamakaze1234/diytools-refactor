@@ -1075,7 +1075,7 @@ const row=views.get(item.id),addons=panel==='addons';
   sync=mountSourceSync(host,{webLite:api.webLite,getRows:api.getReviewRows??(()=>sheetRows()),getConfigs:api.getConfigs,getDraftStates:api.getDraftStates,shopId:api.shopId,isEdited:hasPending,
    flush:async()=>{await api.flush();if(firstRead){await api.refreshAlerts?.();firstRead=false;}},
    saveSkuMode:api.saveSkuMode,apply:api.applySync,holdSales:api.holdSales,validateImage:api.validateImage,download:api.download,capturePreview:api.capturePreview,
-   prepareExport:api.prepareExport,onChanged:api.refreshAlerts,errorText:api.errorText,message,view,deferRefresh:true});
+   memoryGuard:api.memoryGuard,prepareExport:api.prepareExport,onChanged:api.refreshAlerts,errorText:api.errorText,message,view,deferRefresh:true});
   if(view==='automatic')sync.showAutomaticChanges(automatic.records);
   else void sync.refresh();
  }

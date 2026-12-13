@@ -1,4 +1,5 @@
 /** 来源字段跟随规则：区分自动跟随与手工覆盖，避免更新输出源时覆盖配置自定义内容。 */
+import {syncAutoShortName} from './short-name-poster.js';
 import {sourceUpgradeDescription} from './source.js';
 import {selectableComponents} from './component-policy.js';
 
@@ -68,10 +69,11 @@ export function followSourceChanges(configs,beforeRows,afterRows,{captureChanges
  const automatic=new Map();
  for(const config of configs){
   if(config.deletedAt)continue;
+  let nameChanged=false;
   for(const [partIndex,part] of (config.parts||[]).entries()){
    const before=sourceFor(beforeIndex,config,part),after=sourceFor(afterIndex,config,part);if(!before||!after)continue;
    if(['name','upgrade'].every(field=>sourceValue(config,before,field,part)===sourceValue(config,after,field,part)))continue;
-   const previousPart=JSON.stringify(part),tracking=initializePart(config,part,before);
+   const originalName=part.name,previousPart=JSON.stringify(part),tracking=initializePart(config,part,before);
    for(const field of ['name','upgrade']){
     const oldSource=sourceValue(config,before,field,part),target=sourceValue(config,after,field,part),record=tracking[field];
     if(oldSource!==target&&record.mode==='follow'&&!deferText&&!(deferUpgrade&&field==='upgrade')){
@@ -92,7 +94,9 @@ export function followSourceChanges(configs,beforeRows,afterRows,{captureChanges
     part.name=after.name;configIds.add(config.id);
    }
    if(JSON.stringify(part)!==previousPart)configIds.add(config.id);
+   if(part.name!==originalName)nameChanged=true;
   }
+  if(nameChanged)syncAutoShortName(config);
  }
  return {configIds:[...configIds],count,...(captureChanges?{autoChanges:[...automatic.values()]}:{})};
 }
@@ -160,6 +164,9 @@ export function sourceFollowPlan(configs,rows,fields,shopId,options={}){
   else if(action==='unignore')clearIgnore(record);
   else writeFollow(edited,field,target);
  }
+ // 忽略、取消忽略及单独改升级说明均不触发自动简称。
+ if(action==='update')for(const {after,details} of changes.values())
+  if(details.some(d=>d.field==='name'&&!d.ignored))syncAutoShortName(after);
  return {shopId,fields,action,sources:[...sources.values()],changes:[...changes.values()]};
 }
 
