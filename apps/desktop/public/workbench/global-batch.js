@@ -304,7 +304,8 @@ export function openUpgradeDescriptionBatch(api){
   if(!api.render)$('#upgrade-batch-export').closest('label').lastChild.textContent=' 应用后按本次草稿导出图片';
   $('#upgrade-batch-retry').textContent='按本次草稿导出链接图片';
  }
- const appliedLabel=api.draftFirst?'已应用到本机草稿':'已保存';
+ // 重试失败时沿用上次成功应用的去向，避免把服务端回执误报为本机草稿。
+ let appliedLabel='';
  $('#upgrade-batch-query').oninput=()=>listParts();
  if(!isName){$('#upgrade-batch-description-query').oninput=()=>listParts();$('#upgrade-batch-slot').onchange=()=>listParts();}
  if(api.productId)$('#upgrade-batch-scope').onchange=()=>listParts();
@@ -334,13 +335,13 @@ export function openUpgradeDescriptionBatch(api){
  async function execute(server){
   if(!plan||busy)return;
   const approved=plan,auto=!api.webLite&&$('#upgrade-batch-export').checked,holdSales=!!$('#upgrade-batch-hold')?.checked;
-  const label=server?'已保存到服务端':appliedLabel;let saved=false;
+  const label=server?'已保存到服务端':api.draftFirst?'已应用到本机草稿':'已保存';let saved=false;
   try{
    if(auto)exportEntries(api.getConfigs(),changedLinks(approved),'both',exportOptions(approved.changes.map(c=>c.id)));
    validateReplacement(approved,api.getConfigs());lock(true);
    status(`正在${api.draftFirst&&!server?'暂存':'保存'} ${approved.changes.length} 套配置…`);
    const result=await (server?api.saveBatch(approved,{holdSales,summary:tasks.map(task=>`${task.names.join('、')} → ${task.description||'清空'}`).join('；')}):apply(approved));
-   saved=true;draftSnapshots=api.draftFirst?result.configs:null;exportIds=changedLinks(approved);changedConfigIds=approved.changes.map(c=>c.id);
+   saved=true;appliedLabel=label;draftSnapshots=api.draftFirst?result.configs:null;exportIds=changedLinks(approved);changedConfigIds=approved.changes.map(c=>c.id);
    undoRecords=server?null:captureBatchRevert(approved,api.getConfigs());$('#upgrade-batch-undo').classList.toggle('hidden',!undoRecords);
    $('#upgrade-batch-undo').textContent='一键还原本次修改';plan=null;$('#upgrade-batch-retry').classList.remove('hidden');
    if(auto){lock(false);await exportImages();}else status(`${label}${api.draftFirst?' ·':''} ${approved.changes.length} 套配置，可继续修改或导出图片。`);
@@ -595,9 +596,21 @@ export function openGlobalBatch(api){
     esc(batchTextDiff(row,mode,{global:true}))}
    ${row.priceSkipped?'<small>到手价为空，跳过调价</small>':row.before.price!==row.after.price?`<b class="gb-price-change">到手价 ${esc(row.before.price)} → ${esc(row.after.price)} 元</b>`:''}</div>`).join('')}</details>`).join('');
  };
- $('#global-preview').onclick=async()=>{try{
-  previewButtons(false);
-  const rows=tasks.snapshot(),configs=getConfigs();
+ $('#global-preview').onclick=async()=>{if(busy)return;try{
+  plan=null;previewButtons(false);
+  const rows=tasks.snapshot();
+  // 直存后撤销记录可能未能回读详情。再次预览须从完整配件生成变更，不能修改摘要。
+  if(api.loadScope){
+   const links=new Set(rows.flatMap(row=>row.productIds));
+   const missing=getConfigs().filter(c=>links.has(c.productId)&&!hasBatchDetail(c));
+   if(missing.length){
+    lock(true);status('正在补载配件详情…');
+    try{await api.loadScope(missing.map(c=>c.id));}finally{lock(false);}
+    if(!root.isConnected||!dialog.open)return;
+    if(getConfigs().some(c=>links.has(c.productId)&&!hasBatchDetail(c)))throw Error('配置详情未载入，请重新预览。');
+   }
+  }
+  const configs=getConfigs();
   plan=mode==='replace'?replacementTasksPlan(configs,rows):upgradeDescriptionTasksPlan(configs,rows.map(row=>({
    ...row,partKeys:row.partKey?[row.partKey]:[],slot:'',configIds:row.occurrences?.map(item=>item.configId),description:row.texts[mode],
   })),mode);
@@ -662,6 +675,9 @@ function batchTextWarning(prefix,withSource,withBack=false){
   ${withBack?`<button type="button" id="${prefix}-back-replace">返回批量换配件</button>`:''}</div>`;
 }
 
+// NAS 详情进入编辑器时已补齐旧版默认模块；索引中的展示配件不能代替实际 BOM。
+export const hasBatchDetail=c=>Array.isArray(c?.parts)&&Array.isArray(c.actualParts)&&Array.isArray(c.modules);
+
 /** 提交独立快照任务，业务弹窗只订阅文字进度；关闭后任务中心继续保留。 */
 export async function exportBatchImages(api,exportIds,status=()=>{},options={}){
  const active=()=>{if(options.signal?.aborted)throw options.signal.reason||new DOMException('图片导出已取消','AbortError');};
@@ -669,14 +685,25 @@ export async function exportBatchImages(api,exportIds,status=()=>{},options={}){
  // 草稿导图始终使用本次应用的快照，SKU 样式只用于本次图片。
  if(api.draftFirst&&!options.snapshots)throw Error('请先应用修改到本机草稿');
  active();const snapshots=clone(options.snapshots||api.getConfigs());
- if(!options.snapshots&&api.loadExportConfigs){
-  const links=new Set(exportIds),selected=options.configIds==null?null:new Set(options.configIds);
-  const targets=snapshots.filter(row=>!row.deletedAt&&links.has(row.productId)&&(!selected||selected.has(row.id)));
-  const full=new Map((await api.loadExportConfigs(targets.map(row=>row.id))).map(row=>[row.id,row]));
-  if(targets.some(row=>!Array.isArray(full.get(row.id)?.modules)||!Array.isArray(full.get(row.id)?.actualParts)))throw Error('部分配置详情未载入，未生成图片；请重新导出。');
-  // 未导出的摘要保留原有链接编号，只有已读回的完整配置进入渲染。
-  for(const [index,row] of snapshots.entries())if(full.has(row.id))snapshots[index]=clone(full.get(row.id));
+ // 摘要参与整链编号，但只补本次出图的缺项。加载器即使多返回了同 ID 的旧值，也不能覆盖完整草稿。
+ const links=new Set(exportIds),selected=options.configIds==null?null:new Set(options.configIds);
+ const targets=snapshots.filter(c=>!c.deletedAt&&links.has(c.productId)&&(!selected||selected.has(c.id)));
+ if(selected&&new Set(targets.map(c=>c.id)).size!==selected.size)throw Error('部分配置已不在导出范围，未生成图片，请重新预览。');
+ const missing=new Set(targets.filter(c=>!hasBatchDetail(c)));
+ if(missing.size){
+  const message='部分配置详情未载入，未生成图片，请重新导出。';
+  if(!api.loadExportConfigs)throw Error(message);
+  let loaded;
+  try{loaded=await api.loadExportConfigs([...missing].map(c=>c.id));}
+  catch(error){active();throw Error(message,{cause:error});}
   active();
+  if(!Array.isArray(loaded)||loaded.some(c=>!c?.id))throw Error(message);
+  const full=new Map(loaded.map(c=>[c.id,c]));
+  for(const [index,row] of snapshots.entries())if(missing.has(row)){
+   const detail=full.get(row.id);
+   if(!hasBatchDetail(detail)||detail.deletedAt||detail.productId!==row.productId||row.shopId&&detail.shopId!==row.shopId)throw Error(message);
+   snapshots[index]=clone(detail);
+  }
  }
  // 重试保留业务快照，但固定样式采用本次点击时的已保存选择。
  if(!api.draftFirst&&options.snapshots&&api.getSkuModes){const modes=api.getSkuModes();for(const c of snapshots){if(modes.has(c.id))c.skuExportMode=modes.get(c.id);}}

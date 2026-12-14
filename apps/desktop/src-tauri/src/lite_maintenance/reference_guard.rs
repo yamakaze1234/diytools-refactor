@@ -98,7 +98,15 @@ impl References {
             let sheet = pages.item((i as i32).into())?;
             let name = label(&sheet, "Name")?;
             let main = name == plan.main_sheet.name;
-            let extra = !main && !plan.aux().iter().any(|p| p.name == name);
+            // 辅助页受控列右侧同样可能存在用户公式，按实际列边界保护。
+            let controlled = if main {
+                end
+            } else {
+                plan.aux()
+                    .into_iter()
+                    .find(|p| p.name == name)
+                    .map_or(0, |p| p.widths.len())
+            };
             let used = sheet.prop("UsedRange")?;
             let x = used.number("Column")?;
             let y = used.number("Row")?;
@@ -119,7 +127,7 @@ impl References {
                 for (j, row) in formulas.iter().enumerate() {
                     for (k, f) in row.iter().enumerate() {
                         let (r, c) = (first + j, x + k);
-                        let user = extra || (main && c > end);
+                        let user = c > controlled;
                         let formula = f.starts_with('=');
                         let bad = (formula && broken(f), values[j][k] == "#REF!");
                         if (user && formula) || bad.0 || bad.1 {
@@ -143,15 +151,15 @@ impl References {
         &mut self,
         main: &str,
         last: usize,
-        new_right: usize,
-        old_right: usize,
+        removed: &[usize],
         rows: &mut HashSet<usize>,
     ) -> Result<()> {
         for (source, formula, local) in self.dependencies.drain(..) {
             let mut overlap = None;
             dependencies(&formula, local, main, |c, d, r, s| {
-                if new_right < old_right && c < old_right && d >= new_right {
-                    overlap = Some(col(c.max(new_right)));
+                // 按实际收回的字段检查，保留中间插列后右移的扩展配件引用。
+                if let Some(&column) = removed.iter().find(|&&k| c <= k && k <= d) {
+                    overlap = Some(col(column));
                 }
                 // 整列汇总允许正常增删行；指向具体行的引用必须随原行剪切到归档区。
                 if r > 0 {
@@ -245,7 +253,9 @@ mod tests {
             .dependencies
             .push(("核对".into(), "=SUM($H5:H7)+I3".into(), true));
         let mut rows = HashSet::new();
-        guard.protect("综合表", 8, 61, 64, &mut rows).unwrap();
+        guard
+            .protect("综合表", 8, &[61, 62, 63], &mut rows)
+            .unwrap();
         assert_eq!(rows, HashSet::from([3, 5, 6, 7]));
     }
 }

@@ -1,3 +1,4 @@
+import {posterModules} from './core.js';
 /** 海报字体加载：集中解析字体选择并等待内置字体就绪，减少预览与导出差异。 */
 export const POSTER_BODY_FONT='阿里巴巴普惠体';
 export const POSTER_TITLE_FONT='抖音美好体';
@@ -9,7 +10,9 @@ export function posterFontFamily(value,key=''){
 // Resolve legacy fonts on a presentation copy: existing records and sync revisions stay intact.
 /** 生成带统一字体信息的海报渲染配置。 */
 export function withPosterFonts(config){
- const c={...config,fontFamily:posterFontFamily(config.fontFamily),modules:(config.modules||[]).map(m=>({...m,fontFamily:posterFontFamily(m.fontFamily)}))};
+ // 摘要只有展示行，不能套默认模板伪装成完整配置。旧文档缺少模块时沿用店铺默认排版。
+ if(!Array.isArray(config.actualParts)&&('actualGoodsIds' in config||'nasVersion' in config))throw Error('配置详情未载入，无法绘制图片。');
+ const c={...config,fontFamily:posterFontFamily(config.fontFamily),modules:posterModules(config).map(m=>({...m,fontFamily:posterFontFamily(m.fontFamily)}))};
  for(const field of ['textStyles','skuTextStyles']){
   c[field]={};
   for(const [key,style] of Object.entries(config[field]||{}))c[field][key]={...style,fontFamily:posterFontFamily(style.fontFamily,key),...(style.ranges?{ranges:style.ranges.map(r=>({...r,style:{...r.style,...(r.style?.fontFamily?{fontFamily:posterFontFamily(r.style.fontFamily,key)}:{})}}))}:{})};

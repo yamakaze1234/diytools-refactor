@@ -5,49 +5,91 @@ use std::collections::{BTreeMap, HashMap};
 const ARCHIVED: &str = "已归档(保留备注)";
 const SEPARATOR: &str = "已归档／待核对";
 use super::super::xlsb_reader::{ControlledLayout, inspect_controlled_layout};
-fn sync_controlled_columns(
-    sheet: &Object,
-    old: &ControlledLayout,
-    cols: usize,
-    report: &mut SyncReport,
-) -> Result<()> {
-    sheet.set("AutoFilterMode", false.into())?;
-    let columns = sheet.area(1, 1, 1, old.end)?.prop("EntireColumn")?;
-    columns.method("ClearOutline")?;
-    columns.set("Hidden", false.into())?;
-    columns.prop("FormatConditions")?.method("Delete")?;
-    columns.prop("Validation")?.method("Delete")?;
-    let change = |start: usize, count: usize, insert: bool| -> Result<()> {
-        sheet
-            .area(1, start, 1, start + count - 1)?
-            .prop("EntireColumn")?
-            .invoke(
-                if insert { "Insert" } else { "Delete" },
-                DISPATCH_METHOD,
-                &mut [(if insert { -4161 } else { -4159 }).into()],
-            )
-            .map(drop)
-    };
-    // 先从右向左补齐旧表尾列，避免改变后续列操作使用的旧坐标。
-    if !old.archived {
-        change(old.end + 1, 1, true)?
-    }
-    if !old.addons {
-        change(old.right + 11, 3, true)?
-    }
-    let new_right = cols - 19;
-    report.user_columns = old.ext;
-    if old.right < new_right {
-        report.bom_added = new_right - old.right;
-        change(old.right, report.bom_added, true)?
-    }
-    if old.right > new_right {
-        report.bom_removed = old.right - new_right;
-        change(new_right, report.bom_removed, false)?
-    }
-    Ok(())
+// 前十四组固定。配件6/7与扩展组可以同时变化，按字段名找差集，不能只比较总宽。
+struct ColumnChanges {
+    removed: Vec<usize>,
+    added: Vec<usize>,
 }
-
+fn spans(columns: &[usize]) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    for &c in columns {
+        match blocks.last_mut() {
+            Some((_, end)) if *end + 1 == c => *end = c,
+            _ => blocks.push((c, c)),
+        }
+    }
+    blocks
+}
+impl ColumnChanges {
+    fn new(old: &[String], new: &[String]) -> Self {
+        let difference = |a: &[String], b: &[String]| {
+            let keys: HashSet<_> = b[54..].iter().collect();
+            a.iter()
+                .enumerate()
+                .skip(54)
+                .filter_map(|(i, key)| (!keys.contains(key)).then_some(i + 1))
+                .collect()
+        };
+        Self {
+            removed: difference(old, new),
+            added: difference(new, old),
+        }
+    }
+    fn map(&self, c: usize) -> Result<usize> {
+        if self.removed.contains(&c) {
+            return Err(format!(
+                "待收回的 BOM 列 {} 含筛选条件，请先取消该列筛选。",
+                col(c)
+            ));
+        }
+        let mut pos = c - self.removed.partition_point(|&k| k < c);
+        for &i in &self.added {
+            if i <= pos {
+                pos += 1
+            }
+        }
+        Ok(pos)
+    }
+    fn apply(
+        &self,
+        sheet: &Object,
+        main: &MainSheetPlan,
+        old: &ControlledLayout,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let right = main.widths.len() - 19;
+        report.user_columns = old.ext;
+        report.bom_added = self.added.iter().filter(|&&c| c < right).count();
+        report.bom_removed = self.removed.len();
+        for (a, b) in spans(&self.removed).into_iter().rev() {
+            sheet.area(1, a, 1, b)?.prop("EntireColumn")?.invoke(
+                "Delete",
+                DISPATCH_METHOD,
+                &mut [(-4159).into()],
+            )?;
+        }
+        for (a, b) in spans(&self.added) {
+            let range = || sheet.area(1, a, 1, b)?.prop("EntireColumn");
+            range()?.invoke("Insert", DISPATCH_METHOD, &mut [(-4161).into()])?;
+            // 只设新增列宽度与分组，沿用已有 BOM 的展开状态；旧版补加购时建立独立折叠组。
+            for c in a..=b {
+                sheet
+                    .area(1, c, 1, c)?
+                    .set("ColumnWidth", main.widths[c - 1].into())?;
+            }
+            let columns = range()?;
+            if a < right {
+                let left = sheet.area(1, a - 1, 1, a - 1)?.prop("EntireColumn")?;
+                columns.set("OutlineLevel", left.get("OutlineLevel")?)?;
+                columns.set("Hidden", left.get("Hidden")?)?;
+            } else if a == right + 11 {
+                columns.set("OutlineLevel", 2.into())?;
+                columns.set("Hidden", true.into())?;
+            }
+        }
+        Ok(())
+    }
+}
 // Formula 返回公式原文，即使公式结果是空串也属于用户内容，不能随下架删除。
 pub(super) fn matrix(
     range: &Object,
@@ -114,8 +156,7 @@ struct ExistingRowInventory {
 fn protected_rows(
     sheet: &Object,
     threads: &HashSet<usize>,
-    old_right: usize,
-    new_right: usize,
+    removed: &[usize],
 ) -> Result<HashSet<usize>> {
     let mut protected = threads.clone();
     for name in ["Comments", "CommentsThreaded"] {
@@ -140,7 +181,7 @@ fn protected_rows(
             let parent = comment.prop("Parent")?;
             let column = parent.number("Column")?;
             let row = parent.number("Row")?;
-            if (new_right..old_right).contains(&column) {
+            if removed.contains(&column) {
                 return Err(format!(
                     "待收回的 BOM 列 {}{} 含批注，请先将批注移至右侧扩展列，原表未改动。",
                     col(column),
@@ -433,10 +474,6 @@ fn reconcile_and_mutate_rows(
             i += 1
         }
         rows(start + 3, i - start)?.invoke("Insert", DISPATCH_METHOD, &mut [(-4121).into()])?;
-        sheet
-            .area(start + 3, 1, i + 2, end)?
-            .prop("Interior")?
-            .set("ColorIndex", (-4142).into())?;
     }
     Ok((live, last_live))
 }
@@ -456,71 +493,29 @@ fn build_main_row_formulas(row: &mut Row, n: usize, last_live: usize) {
     }
 }
 
-fn write_main_sheet_blocks(
+// Excel 插入会继承相邻行列的直接格式。只给新增交叉区域套用常规样式，
+// 不用 ClearFormats（会连带用户条件格式），也不复制相邻行的个别标记。
+fn seed_data(
     sheet: &Object,
-    main: &MainSheetPlan,
-    targets: Vec<Target>,
-    last_live: usize,
-) -> Result<Vec<String>> {
-    let end = main.widths.len();
+    top: usize,
+    bottom: usize,
+    left: usize,
+    last_col: usize,
+    end: usize,
+) -> Result<()> {
     let right = end - 19;
-    set_widths(sheet, &main.widths)?;
-    let merged = sheet.area(1, 7, 1, 12)?;
-    merged.method("UnMerge")?;
-    let head = sheet.area(1, 1, 2, end)?;
-    head.set("NumberFormat", "General".into())?;
-    write_block(sheet, 1, &main.rows[..2], 1, end, false)?;
-    merged.method("Merge")?;
-    let title = sheet.area(1, 1, 1, end - 6)?;
-    title.set("RowHeight", 27.into())?;
-    title.prop("Interior")?.set("Color", 0xd9d9d9.into())?;
-    sheet
-        .area(1, 6, 1, 6)?
-        .prop("Interior")?
-        .set("Color", 0x00c0ff.into())?;
-    sheet.area(2, 1, 2, end)?.set("RowHeight", 29.into())?;
-    for (a, b, color) in [
-        (1, 6, 0x78542f),
-        (7, 11, 0x784830),
-        (12, 12, 0x695f4e),
-        (13, right - 1, 0x808080),
-        (right, right + 10, 0xa6a6a6),
-        (right + 4, right + 4, 0x00ffff),
-        (right + 8, right + 8, 0xcc00cc),
-        (right + 9, right + 10, 0xc47244),
-        (right + 11, end, 0x595959),
-    ] {
-        header(&sheet.area(2, a, 2, b)?, color)?;
-    }
-    sheet
-        .area(2, right + 4, 2, right + 4)?
-        .prop("Font")?
-        .set("Color", 255.into())?;
-    for c in (13..right).step_by(3) {
-        sheet
-            .area(2, c, 2, c)?
-            .prop("Interior")?
-            .set("Color", rgb_to_excel_color(0, 176, 240).into())?;
-    }
-    let last = targets.len() + 2;
-    if last == 2 {
-        return Ok(vec![]);
-    }
-    let area = sheet.area(3, 1, last, end)?;
-    area.set("RowHeight", 19.5.into())?;
-    area.set("NumberFormat", "General".into())?;
-    area.set("HorizontalAlignment", (-4108).into())?;
-    area.set("VerticalAlignment", (-4108).into())?;
-    let font = area.prop("Font")?;
-    font.set("Name", "微软雅黑".into())?;
-    font.set("Size", 10.into())?;
-    let border = area.prop("Borders")?;
-    border.set("LineStyle", 1.into())?;
-    border.set("Weight", 2.into())?;
-    border.set("Color", 0xbfbfbf.into())?;
+    let area = sheet.area(top, left, bottom, last_col)?;
+    basic_style(&area)?;
+    let format = |a: usize, b: usize, fmt: &str| -> Result<()> {
+        if a <= last_col && b >= left {
+            sheet
+                .area(top, a.max(left), bottom, b.min(last_col))?
+                .set("NumberFormat", fmt.into())?;
+        }
+        Ok(())
+    };
     for (a, b, fmt) in [
-        (4, 5, "@"),
-        (6, 6, "@"),
+        (4, 6, "@"),
         (7, 10, "#,##0"),
         (11, 11, "0.00%"),
         (right, right + 2, "#,##0"),
@@ -533,13 +528,91 @@ fn write_main_sheet_blocks(
         (end - 2, end - 2, "#,##0.00"),
         (end - 1, end, "@"),
     ] {
-        sheet.area(3, a, last, b)?.set("NumberFormat", fmt.into())?;
+        format(a, b, fmt)?;
     }
     for c in (13..right).step_by(3) {
-        sheet
-            .area(3, c, last, c + 1)?
-            .set("NumberFormat", "@".into())?
+        format(c, c + 1, "@")?;
     }
+    Ok(())
+}
+
+fn seed_additions(sheet: &Object, targets: &[Target], added: &[usize], end: usize) -> Result<()> {
+    let right = end - 19;
+    let last = targets.len() + 2;
+    for (a, b) in spans(added) {
+        sheet.area(1, a, 2, b)?.set("Style", "Normal".into())?;
+        sheet
+            .area(1, a, 1, b)?
+            .prop("Interior")?
+            .set("Color", 0xd9d9d9.into())?;
+        header(
+            &sheet.area(2, a, 2, b)?,
+            if a < right { 0x808080 } else { 0x595959 },
+        )?;
+        if a < right {
+            for c in (a..=b).step_by(3) {
+                sheet
+                    .area(2, c, 2, c)?
+                    .prop("Interior")?
+                    .set("Color", rgb_to_excel_color(0, 176, 240).into())?;
+            }
+        }
+        if last >= 3 {
+            seed_data(sheet, 3, last, a, b, end)?;
+            // 旧分隔行只补新增可见字段的交叉格，原列上的个别标记不能随之重刷。
+            if a <= end - 6 {
+                for (i, target) in targets.iter().enumerate() {
+                    if target.old.is_some() && target.cells.len() != end {
+                        let row = i + 3;
+                        let first = sheet.area(row, 1, row, 1)?.prop("Interior")?;
+                        let color = if i32::try_from(&first.get("ColorIndex")?).ok() == Some(-4142)
+                        {
+                            0xa6a6a6
+                        } else {
+                            i32::try_from(&first.get("Color")?).unwrap_or(0xa6a6a6)
+                        };
+                        sheet
+                            .area(row, a, row, b.min(end - 6))?
+                            .prop("Interior")?
+                            .set("Color", color.into())?;
+                    }
+                }
+            }
+        }
+    }
+    let new_rows: Vec<_> = targets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| t.old.is_none().then_some(i + 3))
+        .collect();
+    for (top, bottom) in spans(&new_rows) {
+        seed_data(sheet, top, bottom, 1, end, end)?;
+        sheet
+            .area(top, 1, bottom, end)?
+            .set("RowHeight", 19.5.into())?;
+    }
+    Ok(())
+}
+
+fn write_main_sheet_blocks(
+    sheet: &Object,
+    main: &MainSheetPlan,
+    targets: Vec<Target>,
+    last_live: usize,
+    added: &[usize],
+) -> Result<Vec<String>> {
+    let end = main.widths.len();
+    let right = end - 19;
+    seed_additions(sheet, &targets, added, end)?;
+    // 合并区只写左上角，拆合会丢失边框和对齐。缺失时才补合并。
+    let merged = sheet.area(1, 7, 1, 12)?;
+    if !bool::try_from(&merged.get("MergeCells")?).unwrap_or(false) {
+        merged.method("Merge")?;
+    }
+    for (a, b) in [(1, 6), (7, 7), (13, end)] {
+        write_block(sheet, 1, &main.rows[..1], a, b, false)?;
+    }
+    write_block(sheet, 2, &main.rows[1..2], 1, end, false)?;
     let mut baselines = Vec::new();
     let mut rows = Vec::new();
     for (i, target) in targets.into_iter().enumerate() {
@@ -547,7 +620,7 @@ fn write_main_sheet_blocks(
         if row.len() == end {
             build_main_row_formulas(&mut row, i + 3, last_live);
             baselines.push(row[end - 2].text().to_owned());
-        } else {
+        } else if target.old.is_none() {
             let line = sheet.area(i + 3, 1, i + 3, end - 6)?;
             line.prop("Interior")?.set("Color", 0xa6a6a6.into())?;
             line.set("RowHeight", 19.into())?;
@@ -575,13 +648,129 @@ fn write_main_sheet_blocks(
     Ok(baselines)
 }
 
-fn rebuild_main_table_features(
-    book: &Object,
-    sheet: &Object,
-    end: usize,
-    last: usize,
-    extra: usize,
-) -> Result<()> {
+// 同一字段上的用户规则也要保留。只识别模板的表达式、目标列和数据区，
+// 在结构变动前删除，避免 Excel 剪切时把系统规则拆成多段。
+fn system_formula(expr: &str, column: usize, row: usize, right: usize) -> bool {
+    let compact = expr.trim().trim_start_matches('=').trim();
+    let Some((reference, literal)) = compact.split_once('=') else {
+        return false;
+    };
+    // 固定行会让整列引用同一条配置。亏损跨两列，还必须锁定状态列。
+    let reference = reference.trim().to_ascii_uppercase();
+    match (column, literal.trim()) {
+        (3, "\"INTEL\"" | "\"AMD\"") => {
+            reference == format!("C{row}") || reference == format!("$C{row}")
+        }
+        (9, "\"亏损预警\"") => reference == format!("${}{row}", col(right + 10)),
+        _ => false,
+    }
+}
+// 条件格式未指定的差异属性通常返回 VT_NULL，部分 Excel 版本返回空值或 xlNone。
+fn absent(value: &VARIANT) -> bool {
+    matches!(value.vt().0, 0 | 1)
+}
+fn no_effect(value: &VARIANT) -> bool {
+    absent(value) || i32::try_from(value).ok() == Some(-4142)
+}
+fn template_style(rule: &Object, column: usize, expr: &str) -> Result<bool> {
+    let font = rule.prop("Font")?;
+    let color = if column == 9 {
+        0x06009c
+    } else if expr.contains("INTEL") {
+        0x965430
+    } else {
+        0x1159c6
+    };
+    if !bool::try_from(&font.get("Bold")?).unwrap_or(false)
+        || i32::try_from(&font.get("Color")?).ok() != Some(color)
+        || bool::try_from(&font.get("Italic")?).unwrap_or(false)
+        || bool::try_from(&font.get("Strikethrough")?).unwrap_or(false)
+        || !no_effect(&font.get("Underline")?)
+        || !absent(&rule.get("NumberFormat")?)
+    {
+        return Ok(false);
+    }
+    let fill = rule.prop("Interior")?;
+    let pattern = fill.get("Pattern")?;
+    if column == 9 {
+        // 旧 COM 只写 Color，重开后 Pattern 为空且 ColorIndex 为 38；
+        // 新模板显式指定 xlSolid。带图案或不同底色的规则都归用户。
+        let legacy = absent(&pattern) && i32::try_from(&fill.get("ColorIndex")?).ok() == Some(38);
+        if (!legacy && i32::try_from(&pattern).ok() != Some(1))
+            || i32::try_from(&fill.get("Color")?).ok() != Some(0xcec7ff)
+        {
+            return Ok(false);
+        }
+    } else if !no_effect(&pattern) || !no_effect(&fill.get("ColorIndex")?) {
+        return Ok(false);
+    }
+    let borders = rule.prop("Borders")?;
+    // FormatCondition.Borders 接受 xlLeft / Top / Right / Bottom，而不是 Range 的 xlEdge 索引。
+    for edge in [-4131, -4160, -4152, -4107] {
+        if !no_effect(&borders.item(edge.into())?.get("LineStyle")?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn remove_system_rules(sheet: &Object, right: usize, last: usize) -> Result<bool> {
+    if last < 3 {
+        return Ok(false);
+    }
+    // 原生模板 StopIfTrue 为 false，旧 COM 创建的三条均为 true。
+    // 按覆盖的不同规则种类识别模板组，种类相同时优先取排在用户规则之后的一组。
+    let mut candidates = Vec::new();
+    let mut kinds = [0u8; 2];
+    let mut first = [usize::MAX; 2];
+    for (a, b) in [(3, 3), (9, 10)] {
+        let rules = sheet.area(3, a, last, b)?.prop("FormatConditions")?;
+        for i in (1..=rules.number("Count")?).rev() {
+            let rule = rules.object(
+                "Item",
+                DISPATCH_METHOD | DISPATCH_PROPERTYGET,
+                &mut [(i as i32).into()],
+            )?;
+            if rule.number("Type")? != 2 {
+                continue;
+            }
+            // 原模板是从第三行到原数据末行的单个矩形。单行表也按实际行数比较。
+            let applies = rule.prop("AppliesTo")?;
+            if applies.prop("Areas")?.number("Count")? != 1
+                || applies.number("Row")? != 3
+                || applies.number("Column")? != a
+                || applies.prop("Rows")?.number("Count")? != last - 2
+                || applies.prop("Columns")?.number("Count")? != b - a + 1
+            {
+                continue;
+            }
+            let expr = string_value(&rule.get("Formula1")?).unwrap_or_default();
+            if system_formula(&expr, a, 3, right) && template_style(&rule, a, &expr)? {
+                let stop = bool::try_from(&rule.get("StopIfTrue")?)
+                    .map_err(|_| "无法读取条件格式停止标记")?;
+                let index = usize::from(stop);
+                kinds[index] |= if a == 9 {
+                    4
+                } else if expr.contains("INTEL") {
+                    1
+                } else {
+                    2
+                };
+                first[index] = first[index].min(rule.number("Priority")?);
+                candidates.push((rule, stop));
+            }
+        }
+    }
+    let rank = |i: usize| (kinds[i].count_ones(), first[i]);
+    let stop = rank(1) > rank(0);
+    for (rule, flag) in candidates {
+        if flag == stop {
+            rule.method("Delete")?;
+        }
+    }
+    Ok(stop)
+}
+fn rebuild_main_table_features(sheet: &Object, end: usize, last: usize, stop: bool) -> Result<()> {
     let right = end - 19;
     if last > 2 {
         for (a, b, expr, color) in [
@@ -600,16 +789,22 @@ fn rebuild_main_table_features(
                 DISPATCH_METHOD,
                 &mut [2.into(), 1.into(), expr.as_str().into()],
             )?;
+            rule.set("StopIfTrue", stop.into())?;
+            rule.method("SetLastPriority")?;
             let font = rule.prop("Font")?;
             font.set("Bold", true.into())?;
             font.set("Color", color.into())?;
             if a == 9 {
-                rule.prop("Interior")?.set("Color", 0xcec7ff.into())?
+                let fill = rule.prop("Interior")?;
+                fill.set("Pattern", 1.into())?;
+                fill.set("Color", 0xcec7ff.into())?
             }
         }
         let validation = sheet
             .area(3, right + 4, last, right + 4)?
             .prop("Validation")?;
+        // 分期是唯一受控验证列。
+        validation.method("Delete")?;
         validation.invoke(
             "Add",
             DISPATCH_METHOD,
@@ -617,24 +812,30 @@ fn rebuild_main_table_features(
         )?;
         validation.set("ShowError", true.into())?;
     }
-    sheet
-        .prop("Outline")?
-        .set("SummaryColumn", (-4131).into())?;
-    for (first, last) in [(13, right - 1), (right + 11, right + 13)] {
-        let columns = sheet.area(1, first, 1, last)?.prop("EntireColumn")?;
-        columns.method("Group")?;
-        columns.set("Hidden", true.into())?;
-    }
+    // 不重置窗口冻结、用户分组或手动隐藏。隐藏六列内部键与基线。
     sheet
         .area(1, end - 5, 1, end)?
         .prop("EntireColumn")?
-        .set("Hidden", true.into())?;
-    sheet.area(2, 1, last, end + extra)?.method("AutoFilter")?;
-    let window = book.prop("Windows")?.item(1.into())?;
-    window.set("FreezePanes", false.into())?;
-    window.set("SplitColumn", 6.into())?;
-    window.set("SplitRow", 2.into())?;
-    window.set("FreezePanes", true.into())
+        .set("Hidden", true.into())
+}
+
+// End(xlUp) 会略过手动隐藏行。只分块回读名称和键的实值，忽略远处的格式和扩展内容。
+fn last_main_row(sheet: &Object, key: usize, mut end: usize) -> Result<usize> {
+    while end >= 3 {
+        let start = end.saturating_sub(4095).max(3);
+        let mut last = 0;
+        for c in [6, key] {
+            let values = matrix(&sheet.area(start, c, end, c)?, "Value2", end - start + 1, 1)?;
+            if let Some(i) = values.iter().rposition(|row| !row[0].is_empty()) {
+                last = last.max(start + i);
+            }
+        }
+        if last != 0 {
+            return Ok(last);
+        }
+        end = start - 1;
+    }
+    Ok(2)
 }
 
 pub(super) fn update_main_sheet(
@@ -650,19 +851,21 @@ pub(super) fn update_main_sheet(
     let old = inspect_controlled_layout(&headers[0])?;
     let main = &plan.main_sheet;
     let end = main.widths.len();
-    let projected = inspect_controlled_layout(
-        &main.rows[1]
-            .iter()
-            .map(|v| v.text().to_string())
-            .collect::<Vec<_>>(),
-    )?;
+    let labels: Vec<_> = main.rows[1].iter().map(|v| v.text().to_string()).collect();
+    let projected = inspect_controlled_layout(&labels)?;
     if projected.end != end || !projected.archived || !projected.addons || end + old.ext > 16384 {
         return Err("受控区计划列数异常".into());
     }
-    let mut protected = protected_rows(sheet, &plan.thread_rows, old.right, projected.right)?;
+    let changes = ColumnChanges::new(&headers[0][..old.end], &labels);
+    let mut protected = protected_rows(sheet, &plan.thread_rows, &changes.removed)?;
     let mut guard = reference_guard::References::snapshot(book, plan, old.end)?;
-    guard.protect(&main.name, n, projected.right, old.right, &mut protected)?;
-    sync_controlled_columns(sheet, &old, end, report)?;
+    guard.protect(&main.name, n, &changes.removed, &mut protected)?;
+    let filter = sheet_filter::SheetFilter::take(sheet)?;
+    // 扩展列及远处空白格式可能撑大 UsedRange，旧规则边界只看受控名称和配置键。
+    let key = old.end - 5 + usize::from(!old.archived);
+    let old_last = last_main_row(sheet, key, n)?;
+    let stop = remove_system_rules(sheet, old.right, old_last)?;
+    changes.apply(sheet, main, &old, report)?;
     let inventory = scan_existing_rows(sheet, n, end, old.ext, &protected)?;
     let (targets, last_live) = reconcile_and_mutate_rows(sheet, &inventory, plan, report)?;
     let last = targets.len() + 2;
@@ -677,14 +880,44 @@ pub(super) fn update_main_sheet(
         .filter_map(|(i, t)| t.old.map(|pos| (pos, i + 3)))
         .collect();
     guard.remap(&main.name, old.end, end, &moves);
-    let baselines = write_main_sheet_blocks(sheet, main, targets, last_live)?;
-    rebuild_main_table_features(book, sheet, end, last, old.ext)?;
+    let baselines = write_main_sheet_blocks(sheet, main, targets, last_live, &changes.added)?;
+    rebuild_main_table_features(sheet, end, last, stop)?;
+    filter.restore(sheet, 2, last, end + old.ext, old.end, true, |c| {
+        changes.map(c)
+    })?;
     Ok((baselines, guard))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rules_and_optional_slots_follow_fields() {
+        // 不把另一列、另一行或部分匹配的用户规则视作模板。
+        assert!(system_formula(" = $bm3 = \"亏损预警\" ", 9, 3, 55));
+        assert!(system_formula("=$C3=\"AMD\"", 3, 3, 55));
+        for addr in ["$BM$3", "BM$3", "BM3"] {
+            assert!(!system_formula(&format!("={addr}=\"亏损预警\""), 9, 3, 55));
+        }
+        for addr in ["$C$3", "C$3"] {
+            assert!(!system_formula(&format!("={addr}=\"INTEL\""), 3, 3, 55));
+        }
+        assert!(!system_formula(" = $bm$3 = \"亏损预警\" ", 9, 3, 55));
+        assert!(system_formula("c3=\"INTEL\"", 3, 3, 55));
+        assert!(!system_formula("=C4=\"AMD\"", 3, 3, 55));
+        assert!(!system_formula("=C3=\"AMD \"", 3, 3, 55));
+        assert!(!system_formula("=$BM3=\"亏损预警\"", 9, 3, 61));
+        let mut old = vec![String::new(); 54];
+        old.extend(["扩展配件1", "扩展配件2", "成本"].map(String::from));
+        let mut new = old[..54].to_vec();
+        new.extend(["配件6", "配件7", "扩展配件1", "成本"].map(String::from));
+        let changes = ColumnChanges::new(&old, &new);
+        assert_eq!(spans(&changes.added), [(55, 56)]);
+        assert_eq!(changes.map(55), Ok(57));
+        assert!(changes.map(56).is_err());
+        assert_eq!(changes.map(58), Ok(59));
+    }
+
     #[test]
     fn formula_parity_with_js() {
         // 实际调用同源生成器，逐字符核验行重排时的 14 条公式和绝对引用。

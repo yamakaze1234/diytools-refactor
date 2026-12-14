@@ -188,7 +188,7 @@ function sidebarSearch(groups=productGroups(ordinaryConfigs(available())).filter
 }
 const listedConfigs=()=>sidebarSearch().configs;
 const sidebarChosen=()=>$('#search').value.trim()?listedConfigs().filter(row=>selected.has(row.id)):chosen();
-import {openGlobalBatch,openUpgradeDescriptionBatch,applyReplacement,validateReplacement,exportBatchImages} from './global-batch.js';
+import {openGlobalBatch,openUpgradeDescriptionBatch,applyReplacement,validateReplacement,exportBatchImages,hasBatchDetail} from './global-batch.js';
 import {batchSalesHold,createPendingImageSync,mountPendingImageBar} from './pending-image-bar.js';
 import {createLiteSession} from './lite-maintenance-sync.js';
 import {applyBatchContent} from './batch-content.js';
@@ -938,8 +938,8 @@ async function applyBatchChanges(plan,message,agentOptions=null,{partHistory=nul
 async function applyPartDraftBatch(plan,message){
  if(!nasMain)return applyBatchChanges(plan,message);
  const shop=activeShopId,links=new Set(plan.changes.map(row=>row.before.productId));
- const related=available().filter(c=>links.has(c.productId)).map(c=>c.id);
- await loadNasScope(related);
+ // 未勾选的兄弟配置留到确实导出整链时再取详情。
+ await loadNasScope(plan.changes.map(row=>row.id));
  if(shop!==activeShopId)throw Error('已切换店铺，请重新预览。');
  const ids=applyNasPartDraft(plan,{workspace:nasWorkspace,busy:nasBusy,configs:available(),catalog:currentCatalog(),
   checkpoint:checkpointConfig,remember:rememberDisplayParts,
@@ -947,9 +947,16 @@ async function applyPartDraftBatch(plan,message){
  renderAll(ids);
  if(nasDraftFailure)toast(nasErrorText(nasDraftFailure));
  // 图片与重试使用应用后的草稿副本，包含链接内未更换的配置以保留编号。
- const configs=state.configs.filter(c=>c.shopId===shop&&links.has(c.productId)&&!c.deletedAt);
- if(!webLite)return {configs:clone(configs.map(c=>withAddonPackText(c,false)))};
- return {configs:clone(configs)};
+ const configs=available().filter(c=>links.has(c.productId));
+ return {configs:clone(configs.map(partExportConfig))};
+}
+// 完整配置固定当时的加购文案，摘要只占编号位置，补齐后再投影。
+function partExportConfig(c){
+ return webLite||!hasBatchDetail(c)?c:withAddonPackText(c,false);
+}
+async function loadPartExportConfigs(ids){
+ const configs=await loadNasBatchExportConfigs(ids);
+ return configs.map(partExportConfig);
 }
 // 直接保存使用预览前的整链副本补齐导图范围，确认写入后只取本次已保存内容。
 async function savePartBatch(plan,source,batchLabel,{holdSales,summary}={}){
@@ -960,7 +967,7 @@ async function savePartBatch(plan,source,batchLabel,{holdSales,summary}={}){
   before:nasWorkspace.documentFor(row.before),after:nasWorkspace.documentFor(row.after)}))},[],{onlyChanged:true})};
  const result=await applyBatchChanges(plan,`${batchLabel}：${plan.changes.length} 套配置`,null,{holdSales:hold,partHistory});
  if(nasApplied(result).length!==plan.changes.length)throw Error('换件仅部分确认，请先在「NAS 批量操作」核对回执。');
- return {configs:webLite?configs:configs.map(c=>withAddonPackText(c,false))};
+ return {configs:configs.map(partExportConfig)};
 }
 const batchPriceFields=row=>({price:row.price,
  ...(row.installmentMode!=='keep'?{installment:row.installment}:{}),
@@ -2744,7 +2751,7 @@ function openSourcesFull(options={}){return openSourceMaintenance({...options,sh
 function openUpgradeDescriptionsFull(local=false,field='upgrade'){
  const scope=local?available:ordinaryAvailable,name=field==='displayName'?'配件展示名称':'加购描述';
  const shop=activeShopId,productId=local?currentProduct()?.id:null;
- openUpgradeDescriptionBatch({memoryGuard,webLite,draftFirst:nasMain,errorText:error=>nasErrorText(error,listConfigs()),projectExportConfig:nasMain?null:config=>withAddonPackText(config,false),
+ openUpgradeDescriptionBatch({loadExportConfigs:nasMain?loadPartExportConfigs:null,memoryGuard,webLite,draftFirst:nasMain,errorText:error=>nasErrorText(error,listConfigs()),projectExportConfig:nasMain?null:config=>withAddonPackText(config,false),
   capturePreview:nasMain?captureNasPreview:null,
   refreshPreview:nasMain?async()=>{
    await readNasIndex();
@@ -2772,14 +2779,14 @@ function openLinkPartsDialogFull(){
   },
   exportImages:webLite?null:async(scope,kind,status,{signal,skuMode})=>{
    exportJobs++;clearTimeout(imageTimer);
-   try{return await exportBatchImages({memoryGuard,draftFirst:nasMain,getSkuModes:()=>new Map(ordinaryAvailable().map(c=>[c.id,skuImageMode(c)])),saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:c=>withAddonPackText(c,false),renderImage:(c,width)=>imageRenderGate.run(({beforeDraw})=>drawPoster(c,width,{beforeDraw}))},scope.productIds,status,{imageKind:kind,skuMode,signal,snapshots:scope.snapshots,configIds:scope.exportConfigIds,deduplicateNames:true});}
+   try{return await exportBatchImages({loadExportConfigs:nasMain?loadPartExportConfigs:null,memoryGuard,draftFirst:nasMain,getSkuModes:()=>new Map(ordinaryAvailable().map(c=>[c.id,skuImageMode(c)])),saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:c=>withAddonPackText(c,false),renderImage:(c,width)=>imageRenderGate.run(({beforeDraw})=>drawPoster(c,width,{beforeDraw}))},scope.productIds,status,{imageKind:kind,skuMode,signal,snapshots:scope.snapshots,configIds:scope.exportConfigIds,deduplicateNames:true});}
    finally{exportJobs--;scheduleImageSave();}
   }
  });
 }
 // 跨链接批量更换配件，共用预览、事务应用和冲突保护。
 function openGlobalPartsFull(){
- openGlobalBatch({memoryGuard,webLite,draftFirst:nasMain,shopName:currentShop().name,openSources:()=>{closeDialog();openSources();},openDialog,esc,toast,getConfigs:ordinaryAvailable,getCatalog:currentCatalog,getCosts:()=>state.costSource,save,saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:config=>withAddonPackText(config,false),capturePreview:nasMain?captureNasPreview:null,
+ openGlobalBatch({loadExportConfigs:nasMain?loadPartExportConfigs:null,loadScope:nasMain?loadNasScope:null,memoryGuard,webLite,draftFirst:nasMain,shopName:currentShop().name,openSources:()=>{closeDialog();openSources();},openDialog,esc,toast,getConfigs:ordinaryAvailable,getCatalog:currentCatalog,getCosts:()=>state.costSource,save,saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:config=>withAddonPackText(config,false),capturePreview:nasMain?captureNasPreview:null,
   saveBatch:canHoldSales()?(plan,options)=>savePartBatch(plan,options.mode==='replace'?'global_batch':'text_override',
    options.mode==='replace'?'批量修改配件与导图':options.mode==='upgrade'?'手工覆写加购描述':'手工覆写展示名称',options):null,
   apply:plan=>applyPartDraftBatch(plan,`${plan.undo?'还原跨链接批量配件':'跨链接批量更换配件'}：${plan.changes.length} 套配置`),

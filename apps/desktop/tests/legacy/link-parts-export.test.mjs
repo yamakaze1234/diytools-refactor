@@ -1,4 +1,6 @@
 import test from 'node:test';
+import {withPosterFonts} from '../../public/workbench/poster-fonts.js';
+import {summaryOf} from '../../public/workbench/lazy-workspace.js';
 import assert from 'node:assert/strict';
 import {linkPartsExportScope,createLinkPartsExportSession} from '../../public/workbench/link-parts.js';
 import {applyReplacement,exportBatchImages,exportEntries} from '../../public/workbench/global-batch.js';
@@ -180,4 +182,41 @@ test('链接批量导出再次选择样式传递到实际导出入口',async()=>
  const session=createLinkPartsExportSession({getConfigs:()=>rows,apply:async plan=>applyReplacement(plan,rows),exportImages:async(scope,kind,status,options)=>modes.push(options.skuMode)});
  await session.save(batch(rows));await session.export('both',()=>{},'changed','padded');await session.export('square',()=>{},'all','dedicated');
  assert.deepEqual(modes,['padded','dedicated']);
+});
+
+test('跨链接快照只补导出目标的摘要，回读多出的旧值不能覆盖已应用草稿',async()=>{
+ const snapshots=[summaryOf(config('1')),config('2'),config('3'),summaryOf(config('4','b'))];
+ snapshots[1].parts[0].name='草稿换件';
+ delete snapshots[2].actualParts;
+ const before=structuredClone(snapshots),loads=[],rendered=[];
+ const api={draftFirst:true,loadExportConfigs:async ids=>{
+  loads.push(ids);
+  // 返回乱序并夹带同一 SKU 的服务端旧版本，检查导图仍按索引排号。
+  return [config('3'),config('2'),config('1')];
+ },renderImage:async c=>{rendered.push(c.parts[0].name);return renderer(c);},saveFolder:async()=>({directory:'测试'})};
+ const changed=await exportBatchImages(api,['a'],()=>{},{snapshots,imageKind:'long',configIds:['2']});
+ assert.deepEqual(loads,[]);assert.equal(changed.items[0].name,'2_配置2.png');
+ const all=await exportBatchImages(api,['a'],()=>{},{snapshots,imageKind:'long'});
+ assert.deepEqual(loads,[['1','3']]);
+ assert.deepEqual(all.items.map(row=>row.name),['1_配置1.png','2_配置2.png','3_配置3.png']);
+ assert.deepEqual(rendered,['草稿换件','旧CPU','草稿换件','旧CPU']);
+ assert.deepEqual(snapshots,before);
+});
+
+test('快照补载失败、仍是摘要或店铺链接不符时，整批在首张绘制前中断',async()=>{
+ const snapshots=[config('1'),summaryOf(config('2'))];
+ let draws=0;
+ for(const loadExportConfigs of [null,async()=>[],async()=>[snapshots[1]],async()=>[config('2','b')],
+  async()=>[config('2','a','jonsbo')],async()=>{throw Error('NETWORK_ERROR');}]){
+  await assert.rejects(exportBatchImages({draftFirst:true,loadExportConfigs,renderImage:()=>{draws++;}},['a'],()=>{},{snapshots}),/部分配置详情未载入，未生成图片/);
+ }
+ assert.equal(draws,0);
+});
+
+test('旧配置缺模块时保留默认清单，索引摘要不能仅绘制服务条',()=>{
+ const legacy=config('1');delete legacy.modules;
+ const types=withPosterFonts(legacy).modules.map(m=>m.type);
+ assert.ok(types.includes('header')&&types.includes('parts')&&types.includes('service'));
+ assert.equal(legacy.modules,undefined);
+ assert.throws(()=>withPosterFonts(summaryOf(legacy)),/配置详情未载入/);
 });

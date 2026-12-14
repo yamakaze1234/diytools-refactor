@@ -401,6 +401,7 @@ fn scalar_text(value: &Value) -> String {
 // Excel 有时不为整行/整列格式化后的空单元格存储 Cell 记录。此时按行、列、默认样式回退。
 #[derive(Default)]
 struct SheetFormats {
+    custom_height: bool,
     width: usize,
     row: Option<usize>,
     columns: Vec<usize>,
@@ -460,6 +461,8 @@ fn visit_rows<'a>(
                     visit(n, &cells, &formats)?;
                 }
                 cells.clear();
+                // BrtRowHdr 的手动行高和隐藏位独立于单元格样式。
+                formats.custom_height = rec.get(11).ok_or(INVALID)? & 0x30 != 0;
                 formats.row = if rec.get(11).ok_or(INVALID)? & 0x40 != 0 {
                     Some(dword(rec.get(4..).ok_or(INVALID)?)? as usize)
                 } else {
@@ -489,6 +492,74 @@ fn visit_rows<'a>(
         return Err(INVALID.into());
     }
     Ok(())
+}
+
+// 新增数据可能落在已预设格式的空白区。批读原文件的行、列和空单元格 XF，
+// 用位图记录需跳过的字段，避免逐格 COM 查询，也不把远处扩展内容误当作格式边界。
+#[derive(Default)]
+pub(super) struct AuxFormats {
+    pub columns: u32,
+    pub last_content: usize,
+    pub rows: Vec<(u32, bool)>,
+}
+pub(super) fn aux_formats(
+    source: &Path,
+    plan: &super::plan::LiteWorkbookPlan,
+) -> Result<HashMap<String, AuxFormats>> {
+    let mut zip = ZipArchive::new(File::open(source).map_err(file_error)?).map_err(|_| INVALID)?;
+    let targets = sheet_targets(&part(&mut zip, "xl/_rels/workbook.bin.rels")?)?;
+    let names = sheet_names(&part(&mut zip, "xl/workbook.bin")?, &targets)?;
+    let mut result = HashMap::new();
+    for model in plan.aux() {
+        let Some(path) = names.get(&model.name) else {
+            continue;
+        };
+        let width = model.widths.len();
+        let mut preset = AuxFormats::default();
+        // 先读列格式，即使整张表没有数据行也要保留整列预设。
+        let data = part(&mut zip, path)?;
+        let mut records = data.as_slice();
+        while let Some((id, rec)) = next_record(&mut records)? {
+            if id == 145 {
+                break;
+            }
+            if id == 60 && dword(rec.get(12..).ok_or(INVALID)?)? != 0 {
+                let first = dword(rec)? as usize;
+                let last = dword(rec.get(4..).ok_or(INVALID)?)? as usize;
+                for c in first..=last.min(width - 1) {
+                    preset.columns |= 1 << c;
+                }
+            }
+        }
+        visit_rows(&data, |r, cells, formats| {
+            // BrtCellBlank 只有格式。公式即使显示为空也要清尾，隐藏行同样计入。
+            let occupied = cells
+                .iter()
+                .any(|cell| cell.column < width && cell.kind != 1);
+            if occupied {
+                preset.last_content = r + 1;
+            }
+            if r < model.rows.len() {
+                let mut mask = preset.columns;
+                if formats.row.unwrap_or(0) != 0 {
+                    mask = (1 << width) - 1;
+                }
+                for cell in cells {
+                    if cell.column < width && (cell.style != 0 || cell.kind != 1) {
+                        mask |= 1 << cell.column;
+                    }
+                }
+                let keep_height = formats.custom_height || occupied;
+                if keep_height || mask != preset.columns {
+                    preset.rows.resize(r + 1, (preset.columns, false));
+                    preset.rows[r] = (mask, keep_height);
+                }
+            }
+            Ok(())
+        })?;
+        result.insert(model.name.clone(), preset);
+    }
+    Ok(result)
 }
 
 fn find_cell<'a>(cells: &[Cell<'a>], column: usize) -> Option<Cell<'a>> {

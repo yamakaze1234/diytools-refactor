@@ -8,6 +8,8 @@ mod inplace;
 mod main_sheet_inplace;
 #[path = "reference_guard.rs"]
 mod reference_guard;
+#[path = "sheet_filter.rs"]
+mod sheet_filter;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -341,6 +343,11 @@ fn publish_sta(
     plan: Option<&LiteWorkbookPlan>,
 ) -> Result<Value> {
     let start = Instant::now();
+    // Excel 打开副本前记录原始预设，避免独占锁和插行改变空白区。
+    let presets = plan
+        .map(|p| super::xlsb_reader::aux_formats(source, p))
+        .transpose()?
+        .unwrap_or_default();
     let _apartment = Apartment::new()?;
     let mut excel = Excel::start()?;
     let app = excel.app();
@@ -368,7 +375,7 @@ fn publish_sta(
         let mut references = None;
         if let Some(plan) = plan {
             app.set("Calculation", (-4135).into())?;
-            let (receipt, guard) = inplace::update(&book, plan)?;
+            let (receipt, guard) = inplace::update(&book, plan, &presets)?;
             report = json!(receipt);
             references = Some((guard, plan));
         }
@@ -377,6 +384,16 @@ fn publish_sta(
         app.invoke("CalculateFullRebuild", DISPATCH_METHOD, &mut [])?;
         // 重算才会显露 INDIRECT 等动态断链。任何异常都在保存和替换原表之前返回。
         if let Some((guard, plan)) = references {
+            // 手动计算期间写入的公式没有最终结果，重算后重新应用当前筛选条件。
+            let pages = book.prop("Worksheets")?;
+            for name in std::iter::once(&plan.main_sheet.name).chain(plan.aux().map(|s| &s.name)) {
+                let page = pages.item(name.as_str().into())?;
+                if bool::try_from(&page.get("FilterMode")?).unwrap_or(false)
+                    && bool::try_from(&page.get("AutoFilterMode")?).unwrap_or(false)
+                {
+                    page.prop("AutoFilter")?.method("ApplyFilter")?;
+                }
+            }
             guard.verify(&book, plan)?;
         }
         let saved = Instant::now();

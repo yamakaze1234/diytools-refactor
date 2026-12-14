@@ -79,6 +79,33 @@ fn value(v: &PlanCellValue, formula: bool) -> VARIANT {
         PlanCellValue::Formula(_) => VARIANT::default(),
     }
 }
+// 文本格式的公式单元格会被 Excel 当作字面量。仅暂时切换这些区域，
+// 混合格式二分定位，整块同格式只需一次查询。写入后恢复用户数字格式。
+fn unlock_formula_cells(
+    sheet: &Object,
+    top: usize,
+    left: usize,
+    bottom: usize,
+    right: usize,
+    restore: &mut Vec<Object>,
+) -> Result<()> {
+    let range = sheet.area(top, left, bottom, right)?;
+    if let Some(fmt) = string_value(&range.get("NumberFormat")?) {
+        if fmt == "@" {
+            range.set("NumberFormat", "General".into())?;
+            restore.push(range);
+        }
+    } else if left < right {
+        let mid = (left + right) / 2;
+        unlock_formula_cells(sheet, top, left, bottom, mid, restore)?;
+        unlock_formula_cells(sheet, top, mid + 1, bottom, right, restore)?;
+    } else if top < bottom {
+        let mid = (top + bottom) / 2;
+        unlock_formula_cells(sheet, top, left, mid, right, restore)?;
+        unlock_formula_cells(sheet, mid + 1, left, bottom, right, restore)?;
+    }
+    Ok(())
+}
 pub(super) fn write_block(
     sheet: &Object,
     start: usize,
@@ -99,7 +126,16 @@ pub(super) fn write_block(
         })
     };
     let data = build()?.0;
+    let mut restore = Vec::new();
     if formula {
+        unlock_formula_cells(
+            sheet,
+            start,
+            first,
+            start + rows.len() - 1,
+            last,
+            &mut restore,
+        )?;
         if range.set("Formula2", data).is_err() {
             range.set("Formula", build()?.0)?;
         }
@@ -110,12 +146,29 @@ pub(super) fn write_block(
             for j in first..=last {
                 if let Some(v @ PlanCellValue::Formula(_)) = row.get(j - 1) {
                     let cell = sheet.area(start + i, j, start + i, j)?;
-                    cell.set("NumberFormat", "General".into())?;
+                    unlock_formula_cells(sheet, start + i, j, start + i, j, &mut restore)?;
                     cell.set("Formula", value(v, true))?;
                 }
             }
         }
     }
+    for cell in restore {
+        cell.set("NumberFormat", "@".into())?;
+    }
+    Ok(())
+}
+// 主表和辅助表新增区域共用普通数据样式，不复制已有行。
+pub(super) fn basic_style(area: &Object) -> Result<()> {
+    area.set("Style", "Normal".into())?;
+    area.set("HorizontalAlignment", (-4108).into())?;
+    area.set("VerticalAlignment", (-4108).into())?;
+    let font = area.prop("Font")?;
+    font.set("Name", "微软雅黑".into())?;
+    font.set("Size", 10.into())?;
+    let border = area.prop("Borders")?;
+    border.set("LineStyle", 1.into())?;
+    border.set("Weight", 2.into())?;
+    border.set("Color", 0xbfbfbf.into())?;
     Ok(())
 }
 pub(super) fn set_widths(sheet: &Object, widths: &[f64]) -> Result<()> {

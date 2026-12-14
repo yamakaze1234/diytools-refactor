@@ -488,3 +488,276 @@ fn inspect_package_and_lock_messages() {
         assert!(check(part, "hyperlink", "https://example.org").is_err())
     }
 }
+
+#[test]
+#[ignore = "需要本机 Excel、Node、pwsh 与 Python 3.13，仅使用自建的隔离样本"]
+fn real_excel_preserves_custom_formats() {
+    // 走绑定、读证明、备份、线程批注修复及最终 XLSB 回读完整路径。
+    let desktop = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let base = desktop.parent().unwrap().parent().unwrap().join("sandbox");
+    fs::create_dir_all(&base).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("lite-1b-")
+        .tempdir_in(&base)
+        .unwrap();
+    let dir = root.path();
+    println!("样本 {}", dir.display());
+    let books = dir.join("workbooks");
+    fs::create_dir(&books).unwrap();
+    let file = books.join("英特尔官方旗舰店--轻量维护表.xlsb");
+    let rt = Runtime::new(dir.join("data"));
+    rt.bind("intel", &file).unwrap();
+    let path = rt.load().unwrap().shops["intel"].clone();
+    let run = |cmd: &mut Command| {
+        let out = cmd.current_dir(desktop).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        println!("{}", String::from_utf8_lossy(&out.stdout));
+    };
+    run(Command::new("node").args(["--input-type=module","-e",r#"
+        import {fixture} from './tests/fixtures/lite-workbook-sample.mjs';
+        import {slots} from './public/workbench/core.js';
+        import {buildLiteWorkbook,buildLiteWorkbookPlan} from './public/workbench/lite-maintenance-workbook.js';
+        import {writeFileSync} from 'node:fs';
+        const legacy={...fixture('jonsbo'),direction:'pull',summary:'格式验收'};
+        writeFileSync(process.argv[1]+'/old.xlsx',await buildLiteWorkbook(legacy));
+        writeFileSync(process.argv[1]+'/old.plan',await buildLiteWorkbookPlan(legacy));
+        const data=fixture('intel'), base=data.configs[0],part=base.actualParts[0];
+        data.pending.clear();
+        for(let stage=0;stage<=3;stage++){
+            const keys=[[0,1,2,3,4,5,6],[2,3,4,6,7,8],[2,3,4,6,7,8],[0,2,3,4,5,6,7,8]][stage];
+            data.configs=keys.map(i=>({...base,id:'k'+i,workspaceOrder:i,productId:i===6?'B':i===8?'C':'link-1',
+                product:i===6?'组B':i===8?'组C':'组A',skuId:'000076543210987600'+i,price:1000+stage*100+i,
+                addons:i===2?base.addons:[],actualParts:i===8&&stage<3?[...slots,'配件8'].map((slot,k)=>({...part,slot,goodsId:String(8100+k)})):[part]}));
+            const options={...data,direction:'pull',summary:'格式验收'};
+            writeFileSync(process.argv[1]+'/'+stage,await (stage?buildLiteWorkbookPlan:buildLiteWorkbook)(options));
+        }
+    "#]).arg(dir));
+    let probe = |path: &Path, stage: usize| {
+        run(Command::new("pwsh.exe")
+            .args([
+                "-NoProfile",
+                "-STA",
+                "-File",
+                "tests/fixtures/lite_format_probe.ps1",
+            ])
+            .arg(&path)
+            .arg(stage.to_string()))
+    };
+    let thread = |args: &[&str]| {
+        run(Command::new("py")
+            .args([
+                "-3.13",
+                "-X",
+                "utf8",
+                "-B",
+                "tests/fixtures/lite_threaded_probe.py",
+            ])
+            .arg(&path)
+            .args(args))
+    };
+    rt.publish(
+        "intel",
+        &path,
+        None,
+        &fs::read(dir.join("0")).unwrap(),
+        None,
+        false,
+        "pull",
+        "格式验收",
+    )
+    .unwrap();
+    probe(&path, 0);
+    thread(&["inject"]);
+    for stage in 1..=3 {
+        fs::copy(&path, dir.join(format!("{}.xlsb", stage - 1))).unwrap();
+        let before = rt.read("intel", &path).unwrap();
+        let plan = STANDARD.encode(fs::read(dir.join(stage.to_string())).unwrap());
+        let status = rt
+            .publish(
+                "intel",
+                &path,
+                before["fingerprint"].as_str(),
+                &[],
+                Some(&plan),
+                false,
+                "pull",
+                "格式验收",
+            )
+            .unwrap();
+        println!("第 {stage} 轮 {}", status["syncReport"]);
+        let saved = xlsb_reader::read(&path, "intel").unwrap();
+        let rows = saved["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0]["key"], "k2");
+        assert_eq!(rows[0]["sku"], "0000765432109876002");
+        assert_eq!(rows[0]["price"].as_f64(), Some((1002 + stage * 100) as f64));
+        let row = rows.iter().find(|v| v["key"] == "k5").unwrap();
+        thread(&[
+            "check",
+            &row["row"].to_string(),
+            if stage == 3 { "BY3" } else { "CH3" },
+        ]);
+        probe(&path, stage);
+    }
+    // 缺页和缺列只能从模板新增，不能重刷相邻状态列。
+    let old = books.join("乔思伯官方旗舰店--轻量维护表.xlsb");
+    rt.bind("jonsbo", &old).unwrap();
+    let old = rt.load().unwrap().shops["jonsbo"].clone();
+    rt.publish(
+        "jonsbo",
+        &old,
+        None,
+        &fs::read(dir.join("old.xlsx")).unwrap(),
+        None,
+        false,
+        "pull",
+        "格式验收",
+    )
+    .unwrap();
+    probe(&old, 4);
+    let before = rt.read("jonsbo", &old).unwrap();
+    let plan = STANDARD.encode(fs::read(dir.join("old.plan")).unwrap());
+    rt.publish(
+        "jonsbo",
+        &old,
+        before["fingerprint"].as_str(),
+        &[],
+        Some(&plan),
+        false,
+        "pull",
+        "格式验收",
+    )
+    .unwrap();
+    probe(&old, 5);
+    if std::env::var_os("DIY_KEEP_LITE_SAMPLE").is_some() {
+        let _ = root.keep();
+    }
+}
+
+#[test]
+#[ignore = "独立 Excel 重开，核验用户同公式规则、分隔填充及辅助页新增区域"]
+fn real_excel_rule_ownership_and_sparse_aux() {
+    use std::io::Write;
+    let desktop = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let base = desktop.parent().unwrap().parent().unwrap().join("sandbox");
+    fs::create_dir_all(&base).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("lite-1b-rules-")
+        .tempdir_in(base)
+        .unwrap();
+    let dir = root.path();
+    println!("规则样本 {}", dir.display());
+    let run = |cmd: &mut Command| {
+        let out = cmd.current_dir(desktop).output().unwrap();
+        println!("{}", String::from_utf8_lossy(&out.stdout));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("probe.log"))
+            .unwrap()
+            .write_all(&out.stdout)
+            .unwrap();
+    };
+    // 14 基础槽加两组扩展变为 16 槽加一组扩展。插入同组配置，分隔从 5 移至 6。
+    run(Command::new("node").args(["--input-type=module","-e",r#"
+        import {fixture} from './tests/fixtures/lite-workbook-sample.mjs';
+        import {slots} from './public/workbench/core.js';
+        import {buildLiteWorkbook,buildLiteWorkbookPlan} from './public/workbench/lite-maintenance-workbook.js';
+        import {writeFileSync} from 'node:fs';
+        const data=fixture('intel'),base=data.configs[0],cpu=base.actualParts[0];
+        data.pending.clear();
+        for(const mode of ['single','initial','wide']){
+            const wide=mode==='wide';
+            const names=wide?[...slots,'其他甲']:[...slots.slice(0,14),'其他甲','其他乙'];
+            const parts=names.map((slot,i)=>({...cpu,slot,goodsId:i?String(8100+i):'47538'}));
+            const configs=Array.from({length:mode==='single'?1:wide?4:3},(_,i)=>({...base,
+                id:'audit'+i,workspaceOrder:i,productId:i===2?'link-2':'link-1',product:i===2?'乙组':'甲组',
+                skuId:'000076543210987600'+i,price:i===0?(wide?2600:200):900+i,actualParts:i===1?parts:[cpu],
+                addons:i===0||i===3?base.addons:[]}));
+            const options={...data,configs,direction:'pull',summary:'规则边界'};
+            const path=process.argv[1]+'/'+mode;
+            if(!wide)writeFileSync(path+'.xlsx',await buildLiteWorkbook(options));
+            writeFileSync(path+'.plan',await buildLiteWorkbookPlan(options));
+        }
+    "#]).arg(dir));
+    for (mode, seed, updates) in [
+        ("initial", 6, vec!["initial", "wide", "wide"]),
+        ("single", 11, vec!["single"]),
+        // 各自新建工作簿，分别验收固定行规则、隐藏末条和辅助页隐藏尾行前的空洞。
+        ("initial", 14, vec!["initial", "initial"]),
+        ("initial", 18, vec!["initial", "initial"]),
+        ("initial", 22, vec!["wide", "wide"]),
+    ] {
+        let folder = dir.join(format!("{mode}-{seed}"));
+        let books = folder.join("workbooks");
+        fs::create_dir_all(&books).unwrap();
+        let rt = Runtime::new(folder.join("data"));
+        rt.bind("intel", &books.join("英特尔官方旗舰店--轻量维护表.xlsb"))
+            .unwrap();
+        let path = rt.load().unwrap().shops["intel"].clone();
+        let probe = |stage: usize| {
+            run(Command::new("pwsh.exe")
+                .args([
+                    "-NoProfile",
+                    "-STA",
+                    "-File",
+                    "tests/fixtures/lite_format_probe.ps1",
+                ])
+                .arg(&path)
+                .arg(stage.to_string()));
+            fs::copy(&path, dir.join(format!("stage{stage}.xlsb"))).unwrap();
+        };
+        let bytes = fs::read(dir.join(format!("{mode}.xlsx"))).unwrap();
+        rt.publish(
+            "intel",
+            &path,
+            None,
+            &bytes,
+            None,
+            false,
+            "pull",
+            "规则边界",
+        )
+        .unwrap();
+        probe(seed);
+        probe(seed + 1);
+        for (i, next) in updates.iter().enumerate() {
+            let before = rt.read("intel", &path).unwrap();
+            let plan = STANDARD.encode(fs::read(dir.join(format!("{next}.plan"))).unwrap());
+            rt.publish(
+                "intel",
+                &path,
+                before["fingerprint"].as_str(),
+                &[],
+                Some(&plan),
+                false,
+                "pull",
+                "规则边界",
+            )
+            .unwrap();
+            let saved = xlsb_reader::read(&path, "intel").unwrap();
+            assert_eq!(
+                saved["rows"].as_array().unwrap().len(),
+                match *next {
+                    "single" => 1,
+                    "initial" => 3,
+                    _ => 4,
+                }
+            );
+            probe(seed + 2 + i);
+        }
+    }
+    if std::env::var_os("DIY_KEEP_LITE_SAMPLE").is_some() {
+        let _ = root.keep();
+    }
+}

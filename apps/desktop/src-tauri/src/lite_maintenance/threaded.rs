@@ -138,14 +138,13 @@ impl Threads {
             };
             let expected_col = if *c > before.end {
                 after.end + (*c - before.end)
-            } else if *c >= before.right {
-                new[..after.end]
+            } else if *c >= 55 {
+                // 可选配件6、7插在扩展组之前，按唯一字段名追踪线程批注。
+                new[54..after.end]
                     .iter()
                     .position(|h| h == &old[c - 1])
-                    .ok_or(BAD)?
-                    + 1
-            } else if *c >= after.right {
-                return Err("待收回的 BOM 列含线索批注，请先移至右侧扩展列。".into());
+                    .ok_or("待收回的 BOM 列含线索批注，请先移至右侧扩展列。")?
+                    + 55
             } else {
                 *c
             };

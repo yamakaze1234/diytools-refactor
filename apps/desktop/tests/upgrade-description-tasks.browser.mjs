@@ -1,4 +1,6 @@
 /** 多任务加购描述验收：真实 React/业务页面，接口只使用合成数据。 */
+// 批量入口位于折叠菜单，通过可见控件展开再操作。
+import {clickWorkbenchControl} from './review-frontend-visible-ui.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {createRequire} from 'node:module';
@@ -14,7 +16,7 @@ const configs=Array.from({length:4},(_,i)=>{
 });
 let state=normalizeWorkspaceState({revision:1,updatedAt:new Date().toISOString(),configs,templates:[],sourceCatalog:[],costSource:[],caseGallery:[],shopSettings:{intel:{coupon:0}},logs:[]},[]);
 state.configs.forEach((c,i)=>c.name='配置'+(i+1));
-state.sourceCatalog=[{shopId:'intel',sourceId:'s-cpu',goodsId:'1001',name:'验收CPU',erp:800,tax:850},{shopId:'intel',sourceId:'s-memory',goodsId:'1002',name:'验收内存',erp:220,tax:240}];
+state.sourceCatalog=[{shopId:'intel',sourceId:'s-cpu',goodsId:'1001',name:'验收CPU',erp:800,tax:850},{shopId:'intel',sourceId:'s-memory',goodsId:'1002',name:'验收内存 DDR5 16GB',erp:220,tax:240}];
 state.costSource=state.sourceCatalog.map(p=>({...p,stockAvailable:0}));
 for(const c of state.configs){Object.assign(c.parts[0],state.sourceCatalog[0]);Object.assign(c.actualParts[0],state.sourceCatalog[0]);Object.assign(c.parts[3],state.sourceCatalog[1]);Object.assign(c.actualParts[3],state.sourceCatalog[1]);c.parts[0].upgrade='旧CPU文案';c.parts[3].upgrade='旧内存文案';}
 const errors=[],requests=[],browser=await chromium.launch({channel:'msedge',headless:true});
@@ -43,7 +45,7 @@ try{
  await page.locator('[data-product-toggle="p0"] .link-arrow').click();await page.locator('[data-id="c0"]').click();
 
 
- await page.locator('#link-upgrades').click();await page.locator('#upgrade-batch-add-task').waitFor();
+ await clickWorkbenchControl(page,'#link-upgrades');await page.locator('#upgrade-batch-add-task').waitFor();
  const part=name=>page.locator('#upgrade-batch-candidates label').filter({hasText:name}).locator('input');
  await part('验收CPU').check();await page.locator('#upgrade-batch-text').fill('CPU 新加购说明');
  await page.locator('#upgrade-batch-add-task').click();
@@ -71,7 +73,7 @@ try{
  await page.locator('#upgrade-batch-preview').click();assert.match(await page.locator('#upgrade-batch-status').innerText(),/任务 1.*选择影响的链接/);await page.locator('[data-upgrade-link]').check();
  for(const width of [1300,760]){await page.setViewportSize({width,height:1000});await page.locator('#upgrade-batch-add-task').scrollIntoViewIfNeeded();const box=await page.locator('#upgrade-batch-tasks').boundingBox();assert.ok(box.x>=0&&box.x+box.width<=width+1);}
  await page.setViewportSize({width:1300,height:1000});
- await page.evaluate(()=>window.memoryProbe.close());await page.locator('#link-display-names').click();await page.locator('#upgrade-batch-query').fill('验收CPU');await page.locator('[data-upgrade-part]').click();await page.locator('#upgrade-batch-text').fill('新展示名');await page.locator('#upgrade-batch-preview').click();assert.equal(await page.locator('#upgrade-batch-apply').isDisabled(),false);assert.equal(await page.locator('#upgrade-batch-add-task').count(),1);
+ await page.evaluate(()=>window.memoryProbe.close());await clickWorkbenchControl(page,'#link-display-names');await page.locator('#upgrade-batch-query').fill('验收CPU');await page.locator('[data-upgrade-part]').click();await page.locator('#upgrade-batch-text').fill('新展示名');await page.locator('#upgrade-batch-preview').click();assert.equal(await page.locator('#upgrade-batch-apply').isDisabled(),false);assert.equal(await page.locator('#upgrade-batch-add-task').count(),1);
  await page.locator('#upgrade-batch-add-task').click();await part('验收内存').check();await page.locator('#upgrade-batch-text').fill('新内存展示名');
  await page.locator('[data-upgrade-task="0"]').click();assert.equal(await page.locator('#upgrade-batch-text').inputValue(),'新展示名');
  await page.locator('#upgrade-batch-preview').click();assert.match(await page.locator('#upgrade-batch-diff').innerText(),/新内存展示名/);
@@ -79,7 +81,7 @@ try{
  for(const c of state.configs.slice(0,2)){assert.equal(c.parts[0].displayName,'新展示名');assert.equal(c.parts[3].displayName,'新内存展示名');}
  await page.locator('#upgrade-batch-undo').click();await page.waitForFunction(()=>document.querySelector('#upgrade-batch-status').textContent.startsWith('已还原'));
  await page.evaluate(()=>{window.memoryProbe.close();window.memoryProbe.selectForTest(['c2']);});
- await page.locator('#link-upgrades').click();await part('验收CPU').check();await page.locator('#upgrade-batch-text').fill('当前链接CPU');
+ await clickWorkbenchControl(page,'#link-upgrades');await part('验收CPU').check();await page.locator('#upgrade-batch-text').fill('当前链接CPU');
  await page.locator('#upgrade-batch-add-task').click();await page.locator('#upgrade-batch-scope').selectOption('selected');await part('验收内存').check();await page.locator('#upgrade-batch-text').fill('勾选配置内存');
  assert.equal(await page.locator('[data-upgrade-link]').inputValue(),'p1');
  await page.locator('[data-upgrade-task="0"]').click();assert.equal(await page.locator('#upgrade-batch-scope').inputValue(),'link');
