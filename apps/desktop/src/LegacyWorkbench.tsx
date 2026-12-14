@@ -50,7 +50,8 @@ export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false,pr
    if (event.source !== frame.current?.contentWindow || event.origin !== location.origin) return;
    if (event.data?.type === 'workbench-dirty') onDirty(Boolean(event.data.dirty || window.workbenchClosePending));
    if (event.data?.type === 'workbench-error') setError(String(event.data.message));
-   if (event.data?.type === 'workbench-ready') setError('');
+   // 手动重载时先清除上一轮错误，只有最终失败才显示红条。
+   if (event.data?.type === 'workbench-ready' || event.data?.type === 'workbench-loading') setError('');
   };
   window.addEventListener('message', receive);
   return () => { window.removeEventListener('message', receive); onDirty(false); };

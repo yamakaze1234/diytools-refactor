@@ -8,6 +8,7 @@ use std::io::Read;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 mod session_vault;
+mod nas_startup;
 use session_vault::{SavedSession, SessionVault};
 
 pub const CLOUD_NOT_CONFIGURED: &str = "CLOUD_NOT_CONFIGURED: 本机尚未配置云服务";
@@ -50,6 +51,7 @@ struct State {
 pub struct CloudTransport {
     client: Client,
     nas_client: Option<Client>,
+    startup_client: Option<reqwest::Client>,
     nas_deployment: Option<String>,
     nas_local_auth: bool,
     base: String,
@@ -203,6 +205,7 @@ impl CloudTransport {
         Ok(Self {
             client,
             nas_client: None,
+            startup_client: None,
             nas_deployment: None,
             nas_local_auth: false,
             environment: base.clone(),
@@ -218,11 +221,14 @@ impl CloudTransport {
     // 专用 NAS 根证书仅给 NAS 请求，不进入原账号认证，也不改 Windows 根信任。
     pub fn with_nas_ca(mut self, pem: &[u8]) -> Result<Self,String> {
         self.nas_client=Some(nas_tls_client(pem)?);
+        self.startup_client=Some(nas_startup::client(Some(pem))?);
         Ok(self)
     }
 
     pub fn with_nas_system_ca(mut self)->Result<Self,String>{
-        self.nas_client=Some(nas_system_tls_client()?);Ok(self)
+        self.nas_client=Some(nas_system_tls_client()?);
+        self.startup_client=Some(nas_startup::client(None)?);
+        Ok(self)
     }
 
     pub fn with_nas_deployment(mut self, deployment: String) -> Result<Self,String> {
@@ -253,8 +259,13 @@ impl CloudTransport {
         }
         let mut bytes=Vec::new();
         response.take(4097).read_to_end(&mut bytes).map_err(|_|(503,"NETWORK_OR_RESPONSE_ERROR"))?;
-        if bytes.len()>4096||!serde_json::from_slice::<Value>(&bytes).is_ok_and(|health|
-            health["deployment_id"]==expected.as_str()&&health["ok"]==true&&
+        self.validate_nas_health(expected, &bytes)
+    }
+
+    fn validate_nas_health(&self, expected: &str, bytes: &[u8]) -> Result<(), (u16, &'static str)> {
+        let bad = (409, "NAS_DEPLOYMENT_MISMATCH");
+        if bytes.len()>4096||!serde_json::from_slice::<Value>(bytes).is_ok_and(|health|
+            health["deployment_id"]==expected&&health["ok"]==true&&
                 (!self.nas_local_auth||matches!(health["auth_mode"].as_str(),Some("local"|"migration")))){
             return Err(bad);
         }
@@ -726,6 +737,32 @@ impl CloudTransport {
     ) -> Result<(u16, Value), NasRequestError> {
         self.require_configured().map_err(|_| (401, "UNAUTHENTICATED"))?;
         self.check_nas_deployment(&endpoint)?;
+        let (epoch, access) = self.nas_access(expected)?;
+        let limit=nas_response_limit(&method,endpoint.path());
+        let mut request = self.nas_client.as_ref().unwrap_or(&self.client).request(method, endpoint)
+            .header(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {access}"))
+                .map_err(|_| (401, "UNAUTHENTICATED"))?)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(Duration::from_secs(14));
+        if let Some(deployment)=&self.nas_deployment { request=request.header("x-workbench-deployment",deployment); }
+        if let Some((mime, body)) = body {
+            request = request.header(reqwest::header::CONTENT_TYPE, mime).body(body);
+        }
+        // 不跟随重定向、不自动重新发送任何业务写请求。
+        let reply = request.send().map_err(nas_send_error)?;
+        if let Some(deployment)=&self.nas_deployment{
+            if reply.headers().get("x-workbench-deployment").and_then(|value|value.to_str().ok())!=Some(deployment.as_str()){
+                return Err((409,"NAS_DEPLOYMENT_MISMATCH").into());
+            }
+        }
+        let status = reply.status();
+        if status.is_redirection() { return Err((503, "NETWORK_OR_RESPONSE_ERROR").into()); }
+        let output=read_nas_json(reply,limit)?;
+        self.finish_nas_response(epoch, &access, status, output)
+    }
+
+    // 启动 GET 与普通请求共用身份检查、续期、世代复核和响应脱敏。
+    fn nas_access(&self, expected: Option<(String, String)>) -> Result<(u64, String), NasRequestError> {
         let (epoch, old_access) = {
             let state = self.state().map_err(|_| (401, "UNAUTHENTICATED"))?;
             let session = state.session.as_ref().ok_or((401, "UNAUTHENTICATED"))?;
@@ -739,32 +776,18 @@ impl CloudTransport {
         };
         let access = self.ensure_fresh(epoch, &old_access, false).map_err(|_| (401, "UNAUTHENTICATED"))?;
         self.check_epoch(epoch).map_err(|_| (401, "UNAUTHENTICATED"))?;
-        let limit=nas_response_limit(&method,endpoint.path());
-        let mut request = self.nas_client.as_ref().unwrap_or(&self.client).request(method, endpoint)
-            .header(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {access}"))
-                .map_err(|_| (401, "UNAUTHENTICATED"))?)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(Duration::from_secs(14));
-        if let Some(deployment)=&self.nas_deployment { request=request.header("x-workbench-deployment",deployment); }
-        if let Some((mime, body)) = body {
-            request = request.header(reqwest::header::CONTENT_TYPE, mime).body(body);
-        }
-        // 不跟随重定向、不自动重新发送任何业务写请求。
-        let reply = request.send().map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
-        if let Some(deployment)=&self.nas_deployment{
-            if reply.headers().get("x-workbench-deployment").and_then(|value|value.to_str().ok())!=Some(deployment.as_str()){
-                return Err((409,"NAS_DEPLOYMENT_MISMATCH").into());
-            }
-        }
-        let status = reply.status();
-        if status.is_redirection() { return Err((503, "NETWORK_OR_RESPONSE_ERROR").into()); }
-        let mut output=read_nas_json(reply,limit)?;
+        Ok((epoch, access))
+    }
+
+    fn finish_nas_response(
+        &self, epoch: u64, access: &str, status: reqwest::StatusCode, mut output: Value,
+    ) -> Result<(u16, Value), NasRequestError> {
         let state = self.state().map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
         if state.epoch != epoch {
             return Err((503, "NETWORK_OR_RESPONSE_ERROR").into());
         }
         let session = state.session.as_ref().ok_or((503, "NETWORK_OR_RESPONSE_ERROR"))?;
-        scrub_value(&mut output, &[&access, &session.tokens.access, &session.tokens.refresh]);
+        scrub_value(&mut output, &[access, &session.tokens.access, &session.tokens.refresh]);
         Ok((status.as_u16(), output))
     }
 
@@ -997,6 +1020,27 @@ fn nas_response_limit(method: &reqwest::Method, path: &str) -> usize {
     }
 }
 
+// 只认传输层确认的超时。证书、连接和重定向错误仍按原网络错误处理。
+fn nas_send_error(error: reqwest::Error) -> NasRequestError {
+    if error.is_timeout() {
+        (504, "REQUEST_TIMEOUT").into()
+    } else {
+        (503, "NETWORK_OR_RESPONSE_ERROR").into()
+    }
+}
+
+fn nas_read_error(error: std::io::Error) -> NasRequestError {
+    // blocking::Response 会将正文超时包装为 Other，内部仍保留 reqwest 错误。
+    if error.kind() == std::io::ErrorKind::TimedOut
+        || error.get_ref().and_then(|e| e.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
+    {
+        (504, "REQUEST_TIMEOUT").into()
+    } else {
+        (503, "NETWORK_OR_RESPONSE_ERROR").into()
+    }
+}
+
 fn read_nas_json(mut reply: reqwest::blocking::Response, limit: usize) -> Result<Value, NasRequestError> {
     // 已知的正文长度可提前拒绝，分块、无长度或自动解码后的正文仍按实际读取量限制。
     if reply.content_length().is_some_and(|length| length > limit as u64) {
@@ -1005,14 +1049,13 @@ fn read_nas_json(mut reply: reqwest::blocking::Response, limit: usize) -> Result
     let mut bytes = Vec::new();
     (&mut reply)
         .take(limit as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
+        .read_to_end(&mut bytes).map_err(nas_read_error)?;
     // 另读一字节判定超限，避免为这一字节扩容整个缓冲区。
     if bytes.len() == limit {
         match reply.read_exact(&mut [0]) {
             Ok(()) => return Err(NasRequestError::response_too_large(limit)),
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
-            Err(_) => return Err((503, "NETWORK_OR_RESPONSE_ERROR").into()),
+            Err(error) => return Err(nas_read_error(error)),
         }
     }
     serde_json::from_slice(&bytes).map_err(|_| (503, "INVALID_API_RESPONSE").into())

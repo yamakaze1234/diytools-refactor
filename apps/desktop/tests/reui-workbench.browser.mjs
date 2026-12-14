@@ -129,7 +129,7 @@ try{
  await clickLinkBatch(page,'#ids');await page.locator('#ids-spu').fill('12345678901234567890');await page.locator('#ids-values').fill('98765432109876543210');await page.locator('#ids-apply').click();await saveUi(page);
  assert.equal(state.configs.find(c=>c.id==='c0').skuId,'98765432109876543210');assert.equal(state.configs.find(c=>c.id==='c0').spu,'12345678901234567890');
  await page.locator('.config-item[data-id="c1"]').click();
- await configTable(page,'c1').locator('select[aria-label="配置2版本"]:visible').selectOption('进阶版');await saveUi(page);
+ const versionField=configTable(page,'c1').getByRole('combobox',{name:'配置2版本',exact:true});await versionField.fill('进阶版');await versionField.press('Enter');await saveUi(page);
  await clickLinkBatch(page,'#batch-style');assert.equal(await page.locator('#style-scope').inputValue(),'selected');await page.locator('#style-colors').uncheck();await page.locator('#style-format').uncheck();await page.locator('#style-images').uncheck();await page.locator('#style-version').check();await page.locator('#style-apply').click();await saveUi(page);
  assert.equal(state.configs.find(c=>c.id==='c0').version,'进阶版');assert.equal(state.configs.find(c=>c.id==='c0').skuId,'98765432109876543210');assert.equal(state.configs.find(c=>c.id==='c1').price,5999);
  await page.locator('.tabs [data-tab="perks"]').click();
@@ -163,9 +163,16 @@ try{
  await page.locator('#link-part-new-query').fill('验收内存');await page.locator('[data-product-id="s-memory"]').click();
  await page.locator('#link-part-add-new').click();assert.equal(await page.locator('.link-part-rule').count(),2);
  await page.locator('#link-part-new-query-2').fill('验收内存');await page.locator('[data-rule="1"] [data-product-id="s-memory"]').click();await page.locator('#link-part-slot-2').selectOption('配件5');
- await page.locator('#link-part-preview').click();assert.equal(await page.locator('#link-part-apply').isEnabled(),true);
+ // 合成的“验收内存”没有容量，配件5触发内存核对。等待确认完成再检查预览状态。
+ const previewParts=async()=>{
+  await page.locator('#link-part-preview').click();
+  const review=page.locator('dialog.memory-review[open]');
+  await review.getByRole('button',{name:'已人工核对，继续'}).click();
+  await page.locator('#link-part-apply:enabled').waitFor();
+ };
+ await previewParts();assert.equal(await page.locator('#link-part-apply').isEnabled(),true);
  await page.locator('#link-part-qty-2').fill('2');assert.equal(await page.locator('#link-part-apply').isEnabled(),false);
- await page.locator('#link-part-preview').click();await topPage.screenshot({path:artifact('batch-parts.png')});
+ await previewParts();await topPage.screenshot({path:artifact('batch-parts.png')});
  await page.locator('#link-part-apply').click();await page.locator('#link-part-export-panel').waitFor({state:'visible'});
  await page.waitForFunction(()=>document.querySelector('#link-part-status').textContent.startsWith('已保存'));
  const edited=state.configs.find(c=>c.id==='c0');assert.equal(edited.parts[0].goodsId,'1002');assert.equal(edited.parts.find(p=>p.slot==='配件5').qty,2);assert.deepEqual(edited.actualParts,beforeBatch.find(c=>c.id==='c0').actualParts);

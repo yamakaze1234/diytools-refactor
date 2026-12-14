@@ -258,11 +258,6 @@ fn rejects_duplicate_ids_and_truncated_records() {
         sheet_targets(chart).unwrap()["c"],
         "xl/chartsheets/sheet1.bin"
     );
-    assert!(
-        relationship_targets(chart, "/threadedComment", "xl/worksheets")
-            .unwrap()
-            .is_empty()
-    );
     let duplicate = String::from_utf8(r.to_vec()).unwrap().replace(
         "</Relationships>",
         "<Relationship Id='s' Type='/worksheet' Target='sheet2.bin'/></Relationships>",

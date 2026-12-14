@@ -35,7 +35,7 @@ pub fn child_command_allowed(command: &str) -> bool {
     matches!(
         command,
         "price_window_shop" | "focus_main_and_locate" | "price_window_close_reply"
-            | "broadcast_workbench_updated" | "nas_native_request" | "nas_upload_request"
+            | "broadcast_workbench_updated" | "nas_native_request" | "nas_cancel_startup" | "nas_upload_request"
             | "nas_erp_read" | "erp_session_request" | "erp_runtime_check" | "erp_runtime_install"
             | "workbench_save_file" | "workbench_export_folder"
             | "lite_maintenance_status" | "lite_maintenance_pick_file" | "lite_maintenance_read"
@@ -268,7 +268,7 @@ mod tests {
         for permission in ["core:default", "core:window:allow-close", "core:window:allow-destroy", "opener:default"] {
             assert!(cap["permissions"].as_array().unwrap().iter().any(|item| item == permission));
         }
-        for command in ["nas_native_request", "broadcast_workbench_updated", "lite_maintenance_publish", "focus_main_and_locate"] {
+        for command in ["nas_native_request", "nas_cancel_startup", "broadcast_workbench_updated", "lite_maintenance_publish", "focus_main_and_locate"] {
             assert!(child_command_allowed(command));
         }
         for command in ["nas_identity_request", "updater_install", "nas_connection_save", "close_price_profit_window", "workbench_request"] {

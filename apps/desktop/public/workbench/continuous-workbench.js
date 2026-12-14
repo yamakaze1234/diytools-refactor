@@ -287,6 +287,8 @@ export function createContinuousWorkbench(api){
  // 整链取 99：和整链分期一样，一开整个链接的配置都按 99 结尾。
  price99:enabled=>safe(async()=>{await api.loadScope?.([...ids]);return api.updateMany([...ids],c=>{c.overviewPrice99=!!enabled;if(enabled&&c.price!=null&&Number.isFinite(Number(c.price))&&c.price!=='')c.price=snap99(Number(c.price));},enabled?'整链到手价取 99 结尾':'取消整链取 99');}),
  price99On:details.length>0&&details.every(c=>c.overviewPrice99===true),
+ // 版本失焦已写入配置，React 投影可能尚未刷新。按 ID 取同一行的实时简称。
+ readShortName:id=>{const c=find(id);return c&&(c.shortName||c.name);},
  field:(id,key,value)=>safe(()=>{if(!['name','shortName','version','price'].includes(key))throw Error('不支持的配置字段');let next=key==='price'?parseArrival(String(value).replace(/[,，]/g,'')):value;if(key==='price'&&next!=null&&find(id)?.overviewPrice99&&Number.isFinite(Number(next)))next=snap99(Number(next));if(find(id)?.[key]!==next)api.update(id,c=>{c[key]=next;if(key==='shortName')c.shortNameAuto=false;},'连续编辑配置');}),
  partField:(id,slot,actual,key,value)=>safe(()=>{
   const config=find(id);

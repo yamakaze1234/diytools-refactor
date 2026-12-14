@@ -243,7 +243,22 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
           const route = path.slice('/api/native-nas'.length) + url.search;
           const owner = request.headers.get('x-workbench-nas-owner');
           const expectedActor: unknown = owner ? JSON.parse(decodeURIComponent(owner)) : null;
-          result = await invoke<WorkbenchResponse>('nas_native_request', { method: request.method, route, body, expectedActor });
+          const args = { method: request.method, route, body, expectedActor };
+          const startup = (init as RequestInit & {nasStartupRead?: boolean} | undefined)?.nasStartupRead;
+          if (startup && request.method === 'GET' &&
+              /^\/api\/v1\/(me|operations\/workspace-(index|catalog))$/.test(path.slice('/api/native-nas'.length))) {
+            // 每次尝试单独编号。关闭 iframe 或前端超时也要撤销 Rust 正在读取的 HTTP。
+            const startupId = crypto.randomUUID();
+            const cancel = () => { void invoke('nas_cancel_startup', {startupId}).catch(() => {}); };
+            request.signal.addEventListener('abort', cancel, {once:true});
+            try {
+              result = await invoke<WorkbenchResponse>('nas_native_request', {...args, startupId});
+            } finally {
+              request.signal.removeEventListener('abort', cancel);
+            }
+          } else {
+            result = await invoke<WorkbenchResponse>('nas_native_request', args);
+          }
         } else if (cloud) {
           // Large snapshots are parsed by Rust/worker, never by the UI thread.
           result = await trackDiagnostic(cloudDiagnosticStage(cloudAction, body || ''), () => invoke<WorkbenchResponse>('cloud_native_json_request', { action: cloudAction, payloadJson: body || '{}' }));

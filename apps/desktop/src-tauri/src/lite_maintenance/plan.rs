@@ -45,8 +45,6 @@ pub struct MainSheetPlan {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LiteWorkbookPlan {
-    #[serde(skip)]
-    pub thread_rows: std::collections::HashSet<usize>,
     protocol_version: u32,
     pub shop_id: String,
     shop_name: String,
@@ -66,7 +64,6 @@ pub struct LiteWorkbookPlan {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncReport {
-    pub thread_moves: std::collections::HashMap<usize, usize>,
     pub preserved_extra_sheets: Vec<String>,
     pub updated: usize,
     pub inserted: usize,

@@ -18,7 +18,10 @@ use std::{
     time::Duration,
 };
 
+mod startup_reads;
+
 pub struct CloudRuntime {
+    startup_reads: startup_reads::StartupReads,
     transport: Arc<CloudTransport>,
     nas: Option<reqwest::Url>,
     nas_deployment: Option<String>,
@@ -119,6 +122,7 @@ impl CloudRuntime {
         let transport=if cfg!(feature="nas-acceptance") {transport} else {transport.with_persistence(&scope)?};
         Ok(Self {
             transport: Arc::new(transport),
+            startup_reads: Default::default(),
             nas,
             nas_deployment,
             nas_main,
@@ -339,9 +343,38 @@ fn production_nas_endpoint_and_recovery_keys_do_not_overlap_trial() {
     assert_ne!(nas_endpoint_id(&formal,Some("intel-production-v1")),nas_endpoint_id(&trial,None));
 }
 
+// 窗口身份由 Tauri 提供；取消命令不能等待业务请求持有的身份锁。
+#[tauri::command]
+pub fn nas_cancel_startup(
+    window: tauri::WebviewWindow,
+    startup_id: String,
+    runtime: tauri::State<'_, Arc<CloudRuntime>>,
+) {
+    if let Ok(id) = uuid::Uuid::parse_str(&startup_id) {
+        runtime.startup_reads.cancel(window.label(), id);
+    }
+}
+
+fn startup_read_allowed(method: &reqwest::Method, path: &str) -> bool {
+    method == reqwest::Method::GET && matches!(path,
+        "/api/v1/me" | "/api/v1/operations/workspace-index" | "/api/v1/operations/workspace-catalog")
+}
+
+#[test]
+fn nas_startup_only_allows_three_gets() {
+    for path in ["/api/v1/me", "/api/v1/operations/workspace-index", "/api/v1/operations/workspace-catalog"] {
+        assert!(startup_read_allowed(&reqwest::Method::GET, path));
+        assert!(!startup_read_allowed(&reqwest::Method::POST, path));
+    }
+    assert!(!startup_read_allowed(&reqwest::Method::GET, "/api/v1/operations/workspace/activity"));
+    assert!(!startup_read_allowed(&reqwest::Method::PUT, "/api/v1/operations/configurations/1"));
+}
+
 #[tauri::command]
 // 由固定 NAS 入口承接试验配置操作，响应、凭据和异常经过原生边界。
 pub async fn nas_native_request(
+    window: tauri::WebviewWindow,
+    startup_id: Option<String>,
     method: String,
     route: String,
     body: Option<String>,
@@ -349,7 +382,7 @@ pub async fn nas_native_request(
     runtime: tauri::State<'_, Arc<CloudRuntime>>,
 ) -> Result<ApiResponse, String> {
     let runtime = Arc::clone(runtime.inner());
-    if method == "GET" && route == "/settings" {
+    if startup_id.is_none() && method == "GET" && route == "/settings" {
         let endpoint_id = runtime.nas.as_ref().map(|url|nas_endpoint_id(url,runtime.nas_deployment.as_deref()));
         return Ok(response(200, json!({"configured":runtime.nas.is_some(),"endpoint_id":endpoint_id,"main_editor":runtime.nas_main,"deployment_id":runtime.nas_deployment,"acceptance":cfg!(feature="nas-acceptance")})));
     }
@@ -361,11 +394,26 @@ pub async fn nas_native_request(
         (method != reqwest::Method::GET && expected_actor.is_none()) {
         return rejected(400, "INVALID_REQUEST");
     }
+    // 入队前即登记，取消可早于阻塞线程取得身份锁；守卫随线程结束自动释放。
+    let startup = if let Some(id) = startup_id {
+        if !startup_read_allowed(&method, url.path()) { return rejected(400, "INVALID_REQUEST"); }
+        let Ok(id) = uuid::Uuid::parse_str(&id) else { return rejected(400, "INVALID_REQUEST"); };
+        match runtime.startup_reads.register(window.label(), id) {
+            Ok(entry) => Some(entry),
+            Err("REQUEST_CANCELLED") => return rejected(499, "REQUEST_CANCELLED"),
+            Err(code) => return rejected(400, code),
+        }
+    } else { None };
     tauri::async_runtime::spawn_blocking(move || {
         let Ok(_identity) = runtime.identity_gate.read() else {
             return response(503, json!({"ok":false,"error":"NETWORK_OR_RESPONSE_ERROR"}));
         };
-        match runtime.transport.nas_request(url, method, body.map(|s|("application/json".into(),s.into_bytes())), expected_actor) {
+        let result = if let Some((_registration, cancel)) = startup {
+            runtime.transport.nas_startup_get(url, expected_actor, cancel)
+        } else {
+            runtime.transport.nas_request(url, method, body.map(|s|("application/json".into(),s.into_bytes())), expected_actor)
+        };
+        match result {
             Ok((status, value)) => response(status, value),
             Err(error) => {
                 let (status, value) = error.into_response();

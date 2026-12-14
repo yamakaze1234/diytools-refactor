@@ -452,7 +452,7 @@ const modalContent = `
    <div class="lms-file-btns">${button('pick','选择 / 新建路径')}${button('file','打开表格')}</div></div>
   <div class="lms-flow-grid"><section class="lms-card"><div class="lms-card-title"><span class="lms-dir down">工作台 → 表格</span>同步配置到表</div>
    <p class="lms-card-desc">将本店已保存的全部未归档配置、<b>实际配件（BOM）</b>、成本库与店铺参数写入本机 .xlsb，由 Excel 重算。</p>
-   <div class="lms-card-foot"><span class="lms-card-note">同步前请先关闭已打开的维护表。写前自动备份，原地更新保留额外工作表、主表右侧扩展列和批注。</span>${button('pull','同步配置到表')}</div></section>
+   <div class="lms-card-foot"><span class="lms-card-note">同步前请先关闭已打开的维护表。写前自动备份，原地更新保留自定义格式、额外工作表和主表右侧扩展列。</span>${button('pull','同步配置到表')}</div></section>
    <section class="lms-card"><div class="lms-card-title"><span class="lms-dir up">表格 → 工作台</span>读取调价并同步</div>
     <p class="lms-card-desc">按文本粘贴编号。勾选 SPU 或 SKU 后，空白会清除原编号。</p><div class="lms-field-checks">${checks}</div>
     <div class="lms-card-foot"><span class="lms-card-note">确认后写入已保存配置</span>${button('diff','读取表内改价',true)}</div></section></div>
@@ -615,7 +615,7 @@ export function createLiteMaintenanceSync(api) {
    if (action === 'file' || action === 'backupDir') { void run('正在打开…', () => session.openTarget(action)); return; }
    if (action === 'pick') { void run('请选择本店维护表…', () => session.pick()); return; }
    tab = 'preview'; session.state.message = '';
-   if(action==='rebuild'&&confirm('将先备份旧表，再仅使用工作台已保存配置重建。新表不含自定义页、扩展列、批注和未写回修改。确认继续？'))void run('正在备份并重建…',()=>session.rebuild());
+   if(action==='rebuild'&&confirm('将先备份旧表，再仅使用工作台已保存配置重建。新表不含自定义页、扩展列和未写回修改。确认继续？'))void run('正在备份并重建…',()=>session.rebuild());
    if (action === 'diff') void run('正在只读核对表格与已保存配置…', () => session.diff());
    if (action === 'pull' || action === 'force') void run('正在核对并同步配置到表…', () => session.pull(action === 'force'));
    if (action === 'push') void run('正在核对版本、写回并刷新本机表格…', () => session.push());

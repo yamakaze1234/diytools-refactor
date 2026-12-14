@@ -1,6 +1,12 @@
 //! 整行剪切不能在筛选状态下执行。暂存原生条件（含多选数组），按迁移后的字段重新应用。
 use super::*;
 
+// WPS 重开单条件筛选时也会报告 xlAnd，缺失的第二条件可能是空字符串。
+// 原样传回会在 XLSB 中新增“等于空白”，下一轮隐藏所有正数。显式 "=" 仍须保留。
+fn has_second(value: &VARIANT) -> bool {
+    !matches!(value.vt().0, 0 | 1) && string_value(value).as_deref() != Some("")
+}
+
 #[derive(Default)]
 pub(super) struct SheetFilter {
     criteria: Vec<(usize, VARIANT, VARIANT, Option<VARIANT>)>,
@@ -27,9 +33,17 @@ impl SheetFilter {
         for i in 1..=fields.number("Count")? {
             let f = fields.item((i as i32).into())?;
             if bool::try_from(&f.get("On")?).map_err(|_| "读取筛选条件失败")? {
-                let op = f.get("Operator")?;
+                let mut op = f.get("Operator")?;
                 let second = match i32::try_from(&op).unwrap_or_default() {
-                    1 | 2 => Some(f.get("Criteria2")?),
+                    1 | 2 => {
+                        let value = f.get("Criteria2")?;
+                        if has_second(&value) {
+                            Some(value)
+                        } else {
+                            op = 0.into();
+                            None
+                        }
+                    }
                     _ => None,
                 };
                 saved
@@ -73,5 +87,20 @@ impl SheetFilter {
             area.invoke("AutoFilter", DISPATCH_METHOD, &mut args)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_second_is_not_an_explicit_blank_filter() {
+        assert!(!has_second(&VARIANT::default()));
+        assert!(!has_second(&"".into()));
+        for condition in ["=", "<>", "<25"] {
+            assert!(has_second(&condition.into()));
+        }
+        assert!(has_second(&0.into()));
     }
 }

@@ -84,7 +84,7 @@ fn rich(data: &[u8]) -> Result<String> {
     wide(&mut data.get(1..).ok_or(INVALID)?)
 }
 
-// 所有入口（含批注关系和工作簿索引）共用相同的解压上限。
+// 所有入口（含工作簿索引）共用相同的解压上限。
 pub(super) const REL_LIMIT: u64 = 16 * 1024 * 1024;
 pub(super) fn part(archive: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
     let entry = archive
@@ -140,13 +140,6 @@ fn xml_value(raw: &str) -> Result<String> {
 // OPC 的关系部件是一个仅含 Relationship 子元素的 XML 文档。仅解析包内目标，
 // 不解析 DTD、不加载外部实体，也不把目标字符串作为操作系统路径。
 pub(super) fn sheet_targets(bytes: &[u8]) -> Result<HashMap<String, String>> {
-    relationship_targets(bytes, "/worksheet", "xl")
-}
-pub(super) fn relationship_targets(
-    bytes: &[u8],
-    suffix: &str,
-    parent: &str,
-) -> Result<HashMap<String, String>> {
     let mut xml = std::str::from_utf8(bytes)
         .map_err(|_| INVALID)?
         .trim_start_matches('\u{feff}');
@@ -240,9 +233,10 @@ pub(super) fn relationship_targets(
             return Err("轻量维护表不能包含外部链接".into());
         }
         // 独立图表页也属于用户工作表。v1 升级前必须识别它，不能把只含图表的工作簿视为干净底板。
-        if !attrs.get("Type").is_some_and(|s| {
-            s.ends_with(suffix) || (suffix == "/worksheet" && s.ends_with("/chartsheet"))
-        }) {
+        if !attrs
+            .get("Type")
+            .is_some_and(|s| s.ends_with("/worksheet") || s.ends_with("/chartsheet"))
+        {
             continue;
         }
         let id = attrs.remove("Id").ok_or(INVALID)?;
@@ -250,7 +244,7 @@ pub(super) fn relationship_targets(
         let mut segments = if target.starts_with('/') {
             vec![]
         } else {
-            parent.split('/').collect()
+            vec!["xl"]
         };
         for seg in target.split('/') {
             match seg {
@@ -272,7 +266,7 @@ pub(super) fn relationship_targets(
     Ok(targets)
 }
 
-pub(super) fn sheet_names(
+fn sheet_names(
     mut data: &[u8],
     targets: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>> {

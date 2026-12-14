@@ -36,7 +36,6 @@ mod excel_writer {
     }
 }
 mod plan;
-mod threaded;
 mod xlsb_reader;
 type Result<T> = std::result::Result<T, String>;
 
@@ -875,7 +874,7 @@ impl Runtime {
         }
         drop(source);
         let mut timings = if let Some(encoded) = plan_gzip_base64 {
-            let mut plan = plan::decode_plan_gzip_base64(encoded)?;
+            let plan = plan::decode_plan_gzip_base64(encoded)?;
             let old = previous.as_ref().ok_or(CHANGED)?;
             if force_rebuild
                 || !bytes.is_empty()
@@ -887,23 +886,7 @@ impl Runtime {
             {
                 return Err("维护表计划与原表店铺、部署或同步任务不符".into());
             }
-            let threads = threaded::Threads::read(&base, shop)?;
-            plan.thread_rows = threads.rows();
-            let mut result = excel_writer::publish_inplace(&base, &xlsb, &plan)?;
-            let moves = serde_json::from_value(result["syncReport"]["threadMoves"].take())
-                .map_err(|_| "无法核对线索批注行序")?;
-            let old_headers: Vec<String> =
-                serde_json::from_value(old["headers"].clone()).map_err(|_| "无法核对原表列序")?;
-            let new_headers: Vec<String> = plan.main_sheet.rows[1]
-                .iter()
-                .map(|v| v.text().into())
-                .collect();
-            threads.reconcile(&xlsb, shop, &moves, &old_headers, &new_headers)?;
-            result["syncReport"]
-                .as_object_mut()
-                .unwrap()
-                .remove("threadMoves");
-            result
+            excel_writer::publish_inplace(&base, &xlsb, &plan)?
         } else {
             if !force_rebuild
                 && previous.as_ref().is_some_and(|old| {

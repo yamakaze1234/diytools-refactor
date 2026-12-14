@@ -139,7 +139,7 @@ fn formal_nas_never_sends_account_headers_to_an_unrecognized_endpoint() {
     let mut transport=account.transport();
     transport.login("synthetic","synthetic-password").unwrap();
     // 本地 HTTP 夹具单独注入测试客户端；正式装配只有专用 CA 的 HTTPS。
-    transport.nas_client=Some(Client::builder().no_proxy().build().unwrap());
+    transport = transport.with_nas_system_ca().unwrap();
     let transport=transport.with_nas_deployment("intel-production-v1".into()).unwrap();
     let hits=Arc::new(AtomicUsize::new(0));let observed=Arc::clone(&hits);
     let legacy=Server::new(move |wire|{
@@ -159,6 +159,15 @@ fn formal_nas_never_sends_account_headers_to_an_unrecognized_endpoint() {
         reply.extra_headers="x-workbench-deployment: intel-production-v1\r\n".into();reply
     });
     assert_eq!(transport.nas_request(reqwest::Url::parse(&format!("{}/api/v1/me",good.url)).unwrap(),reqwest::Method::GET,None,None).unwrap().0,200);
+    // 启动专用路径同样必须先确认部署，且只有通过后才携带账号。
+    let startup = |server: &Server| {
+        let (_hold, cancel) = tokio::sync::oneshot::channel();
+        let url = reqwest::Url::parse(&format!("{}/api/v1/me", server.url)).unwrap();
+        transport.nas_startup_get(url, None, cancel)
+    };
+    assert_eq!(startup(&legacy).unwrap_err().code, "NAS_DEPLOYMENT_MISMATCH");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(startup(&good).unwrap().0, 200);
 }
 
 #[test]
@@ -1085,4 +1094,88 @@ fn local_nas_routes_password_refresh_save_and_logout_to_the_trusted_nas_only() {
     let offline=transport.logout().unwrap();
     assert_eq!(offline["authenticated"],false);
     assert_eq!(offline["nas_session_revoked"],false);
+}
+
+#[test]
+fn nas_timeout_before_headers_during_body_and_at_limit() {
+    // 回环服务分别停在响应头前、正文中、上限探测字节前，客户端返回后才断开。
+    for prefix in [None, Some("{"), Some("{}")] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (done, wait) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert!(read_request(&mut socket).is_some());
+            if let Some(body) = prefix {
+                write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").unwrap();
+            }
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        });
+        let result = Client::builder().no_proxy().build().unwrap()
+            .get(url).timeout(Duration::from_millis(300)).send();
+        let error = match prefix {
+            None => nas_send_error(result.unwrap_err()),
+            Some(_) => read_nas_json(result.unwrap(), 2).unwrap_err(),
+        };
+        drop(done);
+        server.join().unwrap();
+        assert_eq!((error.status, error.code), (504, "REQUEST_TIMEOUT"));
+    }
+    for (kind, expected) in [
+        (std::io::ErrorKind::TimedOut, (504, "REQUEST_TIMEOUT")),
+        (std::io::ErrorKind::ConnectionReset, (503, "NETWORK_OR_RESPONSE_ERROR")),
+    ] {
+        let error = nas_read_error(kind.into());
+        assert_eq!((error.status, error.code), expected);
+    }
+}
+
+#[test]
+fn nas_startup_cancel_closes_socket_before_health_headers_or_body_timeout() {
+    // 服务端不主动结束响应。必须收到 EOF 或连接重置，不能只让 IPC 提前返回。
+    for stage in ["health", "headers", "body"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = reqwest::Url::parse(&format!("{base}/api/v1/me")).unwrap();
+        let mut transport = CloudTransport::build(base, Duration::from_secs(2), MAX_RESPONSE)
+            .unwrap().with_nas_system_ca().unwrap();
+        if stage == "health" {
+            transport = transport.with_nas_deployment("test-deployment".into()).unwrap();
+        }
+        transport.state().unwrap().session = Some(Session {
+            tokens: Tokens {
+                access: "fixture-access".into(),
+                refresh: "fixture-refresh".into(),
+                subject: "fixture".into(),
+                expires: Instant::now() + Duration::from_secs(3600),
+            },
+            member: json!({"workspaceId":"test","uid":"fixture"}),
+        });
+        let (stop, cancel) = tokio::sync::oneshot::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let wire = read_request(&mut socket).unwrap();
+            let authenticated = wire.headers.to_lowercase().contains("authorization: bearer fixture-access");
+            assert_eq!(authenticated, stage != "health");
+            assert_eq!(wire.path, if stage == "health" { "/healthz" } else { "/api/v1/me" });
+            if stage == "body" {
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n{").unwrap();
+                // 让客户端进入正文读取后再取消。
+                thread::sleep(Duration::from_millis(60));
+            }
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let sent = Instant::now();
+            stop.send(()).unwrap();
+            match socket.read(&mut [0]) {
+                Ok(0) => {}
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted) => {}
+                other => panic!("{stage}: 取消后连接仍未关闭 {other:?}"),
+            }
+            assert!(sent.elapsed() < Duration::from_secs(2));
+        });
+        let error = transport.nas_startup_get(endpoint, None, cancel).unwrap_err();
+        server.join().unwrap();
+        assert_eq!((error.status, error.code), (499, "REQUEST_CANCELLED"));
+    }
 }

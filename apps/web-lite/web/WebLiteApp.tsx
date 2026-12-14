@@ -9,7 +9,7 @@ import '../../desktop/src/App.css';
 import '../../desktop/src/StartupLogin.css';
 import '../../desktop/src/LegacyWorkbench.css';
 
-type WorkbenchWindow = Window & {workbenchHasPendingChanges?: () => boolean};
+type WorkbenchWindow = Window & {workbenchHasPendingChanges?: () => boolean; cancelWorkbenchStartup?: () => void};
 type Session = {ok: boolean; authenticated?: boolean; error?: string; nas_session_revoked?: boolean};
 const authErrors: Record<string, string> = {
   INVALID_CREDENTIALS: '账号或密码不正确。',
@@ -53,7 +53,7 @@ export default function WebLiteApp() {
   useEffect(() => {
     const message = (event: MessageEvent) => {
       if (!frame.current || event.source !== frame.current.contentWindow || event.origin !== location.origin) return;
-      if (event.data?.type === 'workbench-ready') setWorkbenchError('');
+      if (event.data?.type === 'workbench-ready' || event.data?.type === 'workbench-loading') setWorkbenchError('');
       if (event.data?.type === 'workbench-error') setWorkbenchError(String(event.data.message));
       if (event.data?.type === 'workbench-signed-out') {
         resetWorkbench(event.data.nasLogoutUnconfirmed === true ? '已退出网页，NAS 会话撤销未确认。' : '');
@@ -99,6 +99,8 @@ export default function WebLiteApp() {
   }
 
   async function logoutAfterLoadError() {
+    // 退出账号时不再接收这一轮店铺初始读取的回包。
+    (frame.current?.contentWindow as WorkbenchWindow | null)?.cancelWorkbenchStartup?.();
     try {
       const session = await auth('logout', {});
       resetWorkbench(session.nas_session_revoked === false ? '已退出网页，NAS 会话撤销未确认。' : '');

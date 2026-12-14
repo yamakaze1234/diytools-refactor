@@ -51,7 +51,7 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   if(typeof value!=='string'||!value||value.length>256||/[\x00-\x1f]/.test(value)||value==='.'||value==='..')throw new NasApiError('INVALID_IDENTIFIER');
   return encodeURIComponent(value);
  };
- const request=async(path,parameters={},method='GET',data,{signal}={})=>{
+ const request=async(path,parameters={},method='GET',data,{signal,nasStartupRead=false}={})=>{
   signal?.throwIfAborted();
   const headers={};
   if(native&&identityHeader&&path!=='me')headers['x-workbench-nas-owner']=identityHeader;
@@ -75,7 +75,8 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   try{
    // 拒绝重定向，避免服务器重定向到其他地址时暴露原账号令牌。
    requestSignal.throwIfAborted();
-   const response=await (native?nativeRequest('/'+route,{...options,signal:requestSignal}):fetchImpl(new URL(route,base),{...options,signal:requestSignal}));
+   // 自定义选项只供桌面桥接识别，不作为 HTTP 请求头发往 NAS。
+   const response=await (native?nativeRequest('/'+route,{...options,signal:requestSignal,...(nasStartupRead?{nasStartupRead:true}:{})}):fetchImpl(new URL(route,base),{...options,signal:requestSignal}));
    const body=await response.json();
    requestSignal.throwIfAborted();
    if(!response.ok||body?.ok!==true){
@@ -97,25 +98,33 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    throw new NasApiError(write?'SAVE_STATUS_UNKNOWN':controller.signal.aborted?'REQUEST_TIMEOUT':'NETWORK_OR_RESPONSE_ERROR');
   }finally{clearTimeout(timer);if(commit)pendingCommits--;}
  };
- async function workspaceIndex({signal}={}){
+ // 仅首屏三类 GET 接入退避；每页独立处理，避免重读前面已成功的分页。
+ const readOnce=task=>task();
+ async function workspaceIndex({signal,startupRead=readOnce}={}){
   const expectedOwner=identityHeader;
   const path='operations/workspace-index',parameters={shop_id:shopId,index_format:'page-v1'};
   const read=async params=>{
    if(identityHeader!==expectedOwner)throw new NasApiError('MEMBER_CHANGED',403);
-   const {data}=await request(path,params,'GET',undefined,{signal});
+   const {data}=await request(path,params,'GET',undefined,{signal,nasStartupRead:startupRead!==readOnce});
    if(identityHeader!==expectedOwner)throw new NasApiError('MEMBER_CHANGED',403);
    if(typeof data?.revision!=='string'||!Array.isArray(data.summaries))throw new NasApiError('INVALID_API_RESPONSE',0,{field:'workspaceIndex'});
    return data;
   };
-  let first;
-  try{first=await read(parameters);}
-  catch(error){
-   // 旧服务拒绝未知查询参数。鉴权、超限、快照变化与后续页错误都按真实失败处理。
-   if(error.status!==400||error.code!=='INVALID_REQUEST')throw error;
+  // 首页协议协商共用一次重试预算。旧服务拒绝分页参数时立即回读，
+  // 本次加载剩余尝试只用旧协议，不再探测分页，也不重新开始退避。
+  let legacyMode=false;
+  const first=await startupRead(async()=>{
+   if(!legacyMode){
+    try{return await read(parameters);}
+    catch(error){
+     if(error.status!==400||error.code!=='INVALID_REQUEST')throw error;
+     legacyMode=true;
+    }
+   }
    const legacy=await read({shop_id:shopId});
    if(Object.hasOwn(legacy,'indexPage'))throw new NasApiError('INVALID_API_RESPONSE',0,{field:'workspaceIndex'});
    return legacy;
-  }
+  });
   if(!Object.hasOwn(first,'indexPage'))return first;
   const head={...first},snapshot=first.indexPage?.snapshot,total=first.indexPage?.total;
   delete head.summaries;delete head.indexPage;
@@ -140,7 +149,8 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    }
    // 只在完整校验后发布索引，任何旧页、取消或身份错误都不会替换 UI 中的现有目录。
    if(indexPage.next===null)return {...head,summaries:rows};
-   data=await read({...parameters,index_offset:indexPage.next,index_snapshot:snapshot});
+   // 后续页按当前快照和偏移量单独重试，不能回退协议或重读首页。
+   data=await startupRead(()=>read({...parameters,index_offset:indexPage.next,index_snapshot:snapshot}));
   }
  }
  const scope=(role,shop)=>{
@@ -155,9 +165,11 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    segment(workspace);segment(uid);
    identityHeader=encodeURIComponent(JSON.stringify([workspace,uid]));
   },
-  me:()=>request('me'),
+  me:({signal,startupRead=readOnce}={})=>startupRead(()=>request('me',{},'GET',undefined,{signal,nasStartupRead:startupRead!==readOnce})),
   workspaceIndex,
-  async workspaceCatalog(){return (await request('operations/workspace-catalog',{shop_id:shopId})).data;},
+  async workspaceCatalog({signal,startupRead=readOnce}={}){
+   return (await startupRead(()=>request('operations/workspace-catalog',{shop_id:shopId},'GET',undefined,{signal,nasStartupRead:startupRead!==readOnce}))).data;
+  },
   async costSyncSnapshot(){return (await request('operations/workspace/costs/sync-preview',{shop_id:shopId})).data;},
   async workspaceWrite(kind,body){
    if(!['configurations','link-zone','sales-publish','costs','settings','quotations'].includes(kind))throw new NasApiError('INVALID_RESOURCE');

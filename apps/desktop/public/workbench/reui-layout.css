@@ -256,7 +256,24 @@ html.dark body :is(#continuous-workbench,[data-pp-card]) .ov-title-bar .ov-short
 :is(#continuous-workbench,[data-pp-card]) .ov-line-calc > :first-child { padding-inline:2px; }
 html.dark :is(#continuous-workbench,[data-pp-card]) .ov-line-calc { color:#e1bd95; }
 :is(#continuous-workbench,[data-pp-card]) .ov-config-badge label { display: flex; justify-content: center; align-items: center; gap: 3px; }
-:is(#continuous-workbench,[data-pp-card]) .ov-config-badge select { min-width: 0; max-width: 100%; color: inherit; background: transparent; padding: 0 2px; min-height: 16px; font-size: 12px; }
+/* 组合框只占原黄标第二行，列表由所属文档的 body 承载。 */
+.ov-config-badge .ov-version { display:flex; width:96px; border:1px solid #787716; border-radius:4px; overflow:hidden; background:#fff9; }
+.ov-config-badge .ov-version:focus-within { outline:2px solid #275a99; }
+@layer workbench-interaction {
+html body :is(#continuous-workbench,[data-pp-card]) .ov-config-badge .ov-version :is(input,button) {
+ min-width:0!important; min-height:0!important; height:20px!important; padding:0 3px!important;
+ color:inherit!important; background:transparent!important; border:none!important; border-radius:0!important;
+ outline:none!important; box-shadow:none!important; text-align:center; font-weight:600; line-height:20px;
+}
+html body .ov-config-badge .ov-version input { flex:1; width:0; font-size:13px!important; }
+html body .ov-config-badge .ov-version button { flex:0 0 20px; cursor:pointer; }
+}
+.ov-version-menu { position:fixed; z-index:100000; width:min(148px,calc(100vw - 8px)); overflow:auto; overscroll-behavior:contain;
+ padding:4px; border:1px solid #aaa778; border-radius:6px; background:#fff; color:#20211a; box-shadow:0 5px 18px #0003; font-size:14px; }
+.ov-version-menu [role=option] { padding:5px 8px; line-height:20px; border-radius:3px; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ov-version-menu [aria-selected=true] { background:#fff692; font-weight:700; }
+.ov-version-menu [data-active=true] { outline:2px solid #41658c; outline-offset:-2px; }
+.ov-version-menu [role=option]:hover { background:#e0ecfc; }
 :is(#continuous-workbench,[data-pp-card]) .ov-controls { padding: 4px 6px; color: #e6eae4; font-size: 11px; }
 :is(#continuous-workbench,[data-pp-card]) .ov-controls > div { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 :is(#continuous-workbench,[data-pp-card]) .ov-controls label { white-space: nowrap; }
@@ -695,7 +712,10 @@ html.ui-font-system :is(#continuous-workbench,[data-pp-card]) :is(.ov-number,.ov
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-sum.ov-price{background:var(--ef-chip)!important;color:var(--ef-signal)!important;}
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-dark{background:var(--ef-paper)!important;color:var(--ef-ink)!important;}
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-config-badge{background:var(--ef-chip)!important;color:var(--ef-ink)!important;border-left:3px solid var(--ef-signal)!important;}
- html.dark :is(#continuous-workbench,[data-pp-card]) .ov-config-badge select{background:var(--ef-panel)!important;color:var(--ef-ink)!important;border-color:var(--ef-rule)!important;}
+ html.dark .ov-config-badge .ov-version,html.dark .ov-version-menu { background:#23272c!important; color:#f6f7fa!important; border-color:#929da9!important; }
+ html.dark .ov-config-badge .ov-version:focus-within,html.dark .ov-version-menu [data-active=true] { outline-color:#ffea66!important; }
+ html.dark .ov-version-menu [aria-selected=true] { background:#645820!important; color:#fff9c2!important; }
+ html.dark .ov-version-menu [role=option]:hover { background:#405a76!important; color:#fff!important; }
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-title-bar h2{color:var(--ef-ink)!important;}
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-rate{background:var(--ef-panel)!important;color:var(--ef-ink)!important;border:1px solid var(--ef-rule)!important;}
  html.dark :is(#continuous-workbench,[data-pp-card]) .ov-controls button{background:var(--ef-chip)!important;color:var(--ef-ink)!important;border-color:var(--ef-rule)!important;}

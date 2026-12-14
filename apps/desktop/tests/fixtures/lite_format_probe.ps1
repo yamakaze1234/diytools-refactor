@@ -97,6 +97,8 @@ try{
         $main.Range('BW4').Value2='保留备注'
         $main.Range('BX3').Formula='=H3*2'
         [void]$main.Range('H4').AddComment('归档批注')
+        # k1 只有传统批注，k5 只有线程批注，二者下架均不归档。
+        [void]$main.Range('H5').AddComment('仅传统批注')
         # 线程批注夹具固定注入 sheet1，新增页放到末尾。
         $extra=$book.Worksheets.Add([Type]::Missing,$book.Worksheets.Item($book.Worksheets.Count))
         $extra.Name='自建'

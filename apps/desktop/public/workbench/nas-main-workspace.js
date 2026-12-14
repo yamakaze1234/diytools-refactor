@@ -130,7 +130,37 @@ export async function submitNasDraftSet(rows,{submit,isPending,onProgress=()=>{}
  return results;
 }
 
-export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,editorWindow=null,onDraftStorageError=null,onSaved,webLite=false,detailCache=webLite?null:createNasDetailCache(),createClient=createNasApiClient,planStorage=nasPlanStorage(),requestedShop=null}){
+// 每个首屏读取最多尝试三次，首页协议协商属于同一次尝试。
+// 原生桥接撤销在途读取后，仍由当前世代确认返回值，防止迟到回包覆盖新店铺。
+function startupOptions(signal,onProgress,subject){
+ return {signal,async startupRead(read){
+  for(let attempt=1;;attempt++){
+   signal.throwIfAborted();
+   try{
+    const value=await read();
+    signal.throwIfAborted();
+    return value;
+   }catch(error){
+    signal.throwIfAborted();
+    const transient=error instanceof NasApiError&&(
+     error.code==='REQUEST_TIMEOUT'&&(error.status===0||error.status===504)||
+     error.code==='SERVICE_UNAVAILABLE'&&error.status===503);
+    if(!transient||attempt>=3)throw error;
+    onProgress?.(`${subject}${error.code==='REQUEST_TIMEOUT'?'读取超时':'服务暂不可用'}，${attempt} 秒后重试（${attempt+1}/3）…`);
+    await new Promise((resolve,reject)=>{
+     signal.throwIfAborted();
+     const timer=setTimeout(()=>{signal.removeEventListener('abort',cancel);resolve();},attempt*1000);
+     function cancel(){clearTimeout(timer);reject(signal.reason);}
+     signal.addEventListener('abort',cancel,{once:true});
+    });
+    signal.throwIfAborted();
+    onProgress?.(`正在重新读取${subject}（${attempt+1}/3）…`);
+   }
+  }
+ }};
+}
+
+export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,editorWindow=null,onDraftStorageError=null,onSaved,onStartupProgress,webLite=false,detailCache=webLite?null:createNasDetailCache(),createClient=createNasApiClient,planStorage=nasPlanStorage(),requestedShop=null}){
  let member=null,endpoint=null,catalogScope=null,identity=null,lookup=null,index=null,meta=null,closed=false,begin=null,catalogController=null;
  let queue=null,shopId=null,availableShops=[],capability=null;
  let client=createClient({nativeRequest,onSaved:recordSave});
@@ -227,12 +257,18 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  const controllers=new Map(),openings=new Map(),editors=new Map();
  const validate=()=>{if(closed)throw new NasApiError('MEMBER_CHANGED',403);};
  const ready=()=>{validate();if(!member)throw new NasApiError('UNAUTHENTICATED',401);return member;};
+ let startup=new AbortController();
  async function initialize(){
+  validate();
   if(begin)return begin;
-  begin=(async()=>{
-   const response=await nativeRequest('/settings',{method:'GET'}),settings=await response.json();
+  const {signal}=startup;
+  const pending=(async()=>{
+   const response=await nativeRequest('/settings',{method:'GET',signal}),settings=await response.json();
+   signal.throwIfAborted();
+   if(!response.ok&&settings?.error)throw new NasApiError(settings.error,response.status);
    guard('NAS_NOT_CONFIGURED',response.ok&&settings.configured&&settings.main_editor&&typeof settings.endpoint_id==='string');
-   const me=await client.me();validate();
+   const me=await client.me(startupOptions(signal,onStartupProgress,'账号信息'));
+   signal.throwIfAborted();validate();
    if(typeof settings.deployment_id==='string'&&me.deployment_id!==settings.deployment_id)
     throw new NasApiError('NAS_DEPLOYMENT_MISMATCH',409);
    availableShops=nasShopIds.filter(shop=>nasWorkbenchCapability(me,shop));
@@ -254,8 +290,10 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    catalogController=createNasCatalogController({client:owned,storage,scope:[endpoint,me.workspace_id,me.uid],shopId});
    queue=createNasOperationQueue({client:owned,storage:planStorage,key:JSON.stringify([endpoint,me.workspace_id,me.uid]),shopId});
    await lookup.verify({verified:me});
+   signal.throwIfAborted();
    return member;
-  })().catch(error=>{begin=null;throw error;});
+  })().catch(error=>{if(begin===pending)begin=null;throw error;});
+  begin=pending;
   return begin;
  }
  async function call(fn){
@@ -459,15 +497,22 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   }finally{await ctx.stop();}
  }
  async function refresh(){
+  validate();
   const generation=++refreshSequence;
-  indexRefresh?.abort();
-  const controller=new AbortController();
+  if(indexRefresh){
+   indexRefresh.abort();
+   if(!index){startup=new AbortController();begin=null;}
+  }
+  const initial=!index;
+  const controller=initial?startup:new AbortController();
+  const options=subject=>initial?startupOptions(controller.signal,onStartupProgress,subject):{signal:controller.signal};
   indexRefresh=controller;
   try{
    await initialize();
+   controller.signal.throwIfAborted();
    const ticket=await detailCache?.beginCatalogRead?.(cacheScope()).catch(()=>undefined);
    controller.signal.throwIfAborted();
-   const [head,catalog]=await Promise.all([call(()=>client.workspaceIndex({signal:controller.signal})),call(()=>client.workspaceCatalog())]);
+   const [head,catalog]=await Promise.all([call(()=>client.workspaceIndex(options('配置索引'))),call(()=>client.workspaceCatalog(options('店铺目录')))]);
    guard('INVALID_API_RESPONSE',typeof head?.revision==='string'&&Array.isArray(head.summaries)&&
      head.summaries.every(c=>c?.shopId===shopId&&typeof c.id==='string'&&Array.isArray(c.parts))&&
      new Set(head.summaries.map(row=>row.id)).size===head.summaries.length,{field:'workspaceIndex'});
@@ -485,7 +530,10 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   }finally{
    // 目录读取失败或退出时，停止请求尚未读取的索引页。
    controller.abort();
-   if(indexRefresh===controller)indexRefresh=null;
+   if(indexRefresh===controller){
+    indexRefresh=null;
+    if(initial&&!index){startup=new AbortController();begin=null;}
+   }
   }
  }
  // 依赖自动刷新后只重读目录；不重开详情、不覆盖其它配置的显示态和持久草稿。
@@ -660,7 +708,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   });
  }
  const release=id=>{if(!openings.has(id)){editors.delete(id);controllers.delete(id);}};
- const close=()=>{closed=true;indexRefresh?.abort();editors.clear();controllers.clear();openings.clear();};
+ const close=()=>{closed=true;startup.abort();indexRefresh?.abort();editors.clear();controllers.clear();openings.clear();};
  function documentFor(config){
   const row=editors.get(config.id);
   if(!row?.visible)throw new NasApiError('INVALID_DRAFT');
@@ -1049,6 +1097,12 @@ export const nasErrorText=(error,configs=[],{draft=false,subject='',loading=fals
   return `原批量计划记录删除失败。原计划已确认 ${confirmed} / ${total} 项保存。${pending}原计划仍留在本机。${progress?.unknown?queryPlan:'请打开顶栏「NAS 批量操作」核对原回执，或点击「结束计划」。'}`;
  }
  const reasons={
+  SERVICE_UNAVAILABLE:['NAS 服务暂时不可用',loading?'请稍后点击「重新载入」。':'请稍后重试读取，已提交的操作请先查询原回执。'],
+  AUTH_UNAVAILABLE:['NAS 登录验证服务暂时不可用','请稍后重新连接。'],
+  NAS_UNAVAILABLE:['无法连接 NAS 服务','请检查网络连接和服务状态。'],
+  INVALID_REQUEST:['NAS 无法识别本次请求','请检查工作台与服务端版本是否兼容。'],
+  TLS_ERROR:['无法验证 NAS 安全连接','请联系管理员检查 HTTPS 证书。'],
+  CERTIFICATE_ERROR:['NAS 证书验证失败','请联系管理员检查 HTTPS 证书。'],
   DEPENDENCY_CONFLICT:[({costs:'预览使用的配件成本已变化',sources:'预览使用的配件来源资料已变化',
    candidates:'同货号的配件来源候选已变化',settings:'预览使用的店铺设置已变化',salesReview:'销售复核使用的来源或本链接加购包已变化'})[field]??'预览使用的配件资料已变化','请刷新相关资料并重新预览，再提交。'],
   VERSION_CONFLICT:[field==='coverage'?'符合批量改价条件的配置范围已变化':'已保存版本发生变化','请刷新并核对服务端版本，再提交。'],
@@ -1103,8 +1157,8 @@ export const nasErrorText=(error,configs=[],{draft=false,subject='',loading=fals
  RECEIPT_NOT_FOUND:'暂未查到回执。请求可能仍在途中；可以稍后查询，或使用原编号重试。',
  NO_CHANGES:'当前配置没有需要提交的修改。',INVALID_DRAFT:'这份本机草稿无法按原版本提交，请保留后核对。',
  DRAFT_STORAGE_UNAVAILABLE:'本机草稿未能写入，请保留窗口并重试。',
- REQUEST_TIMEOUT:'连接 NAS 超时，请检查连接后查询原回执或重试读取。',NETWORK_OR_RESPONSE_ERROR:'暂时无法连接 NAS，请检查连接后重试。',
- VALIDATION_FAILED:'请检查要保存的配置内容。',
+ REQUEST_TIMEOUT:loading?'读取 NAS 数据超时，请检查连接后点击「重新载入」。':'连接 NAS 超时，请检查连接后查询原回执或重试读取。',NETWORK_OR_RESPONSE_ERROR:'暂时无法连接 NAS，请检查连接后重试。',
+ VALIDATION_FAILED:loading?'工作台启动数据未通过校验，请联系管理员检查店铺资料。':'请检查要保存的配置内容。',
  CATALOG_SHARED_READ_ONLY:'此资料为共享或其他店铺所有，当前账号只能查看。',
  SHARED_SOURCE_VALUE_REQUIRED:'该字段还没有三店共用值。请先维护共用值。',
  SHARED_SOURCE_EDITOR_REQUIRED:'请使用新版输出源维护窗口。',
@@ -1129,5 +1183,6 @@ export const nasErrorText=(error,configs=[],{draft=false,subject='',loading=fals
  GROUP_PLAN_TOO_LARGE:'商品链接超出单笔原子变更上限，请缩小操作范围。',
  QUOTATION_NOT_AVAILABLE:'未确认维护表到手价，或缺少准确的 SPU/SKU。未发布给销售。',
  QUOTATION_IDENTITY_MISMATCH:'维护表行的 SPU / SKU 和当前配置不一致。',
- })[code]||(raw&&(!code||literal!==code)?raw:`${object}未完成，NAS 未返回可读原因。请刷新后重试或查询原回执。${state}`);
+ })[code]||(loading?`工作台载入失败，请检查连接后重新载入。${/^[A-Z_]{1,64}$/.test(code)?'错误代码：'+code:''}`:
+  raw&&(!code||literal!==code)?raw:`${object}未完成，NAS 未返回可读原因。请刷新后重试或查询原回执。${state}`);
 };

@@ -35,6 +35,6 @@ export function matchSidebarSearch(groups,input,{documents=new Map(),drafts=new 
   if(matches.length)return make(query,matches);
  }
  return make(null,filter(group=>[group.name,group.url,group.spu].join(' ').toLowerCase().includes(query)?group.configs:
-  group.configs.filter(row=>[row.product,row.productUrl,row.spu,row.name,row.shortName,row.skuId,...(row.parts??[]).map(part=>part.name)]
+  group.configs.filter(row=>[row.product,row.productUrl,row.spu,row.name,row.version,row.shortName,row.skuId,...(row.parts??[]).map(part=>part.name)]
    .join(' ').toLowerCase().includes(query))));
 }

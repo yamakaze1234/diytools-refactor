@@ -96,7 +96,7 @@ fn refresh_aux(
     let last = rows.len();
     let kind = model.name.as_str();
     let filter = sheet_filter::SheetFilter::take(sheet)?;
-    // 格式和批注可能延伸到末尾之外。只查受控列的内容边界，扩展列不参与清尾。
+    // 格式可能延伸到末尾之外。只查受控列的内容边界，扩展列不参与清尾。
     if fresh {
         set_widths(sheet, &model.widths)?;
     } else if preset.last_content > last {
@@ -168,14 +168,14 @@ pub(super) fn update(
     book: &Object,
     plan: &LiteWorkbookPlan,
     presets: &HashMap<String, AuxFormats>,
-) -> Result<(SyncReport, reference_guard::References)> {
+) -> Result<(SyncReport, reference_guard::References, SelectionLimits)> {
     let mut report = SyncReport::default();
     let (sheets, existing) = ensure_controlled_sheets(book, plan, &mut report)?;
     let main = &plan.main_sheet;
     let sheet = sheets.item(main.name.as_str().into())?;
     sheet.method("Activate")?;
     // 在任何整行、整列操作及辅助页刷新前记录原引用。
-    let (baselines, guard) =
+    let (baselines, guard, selection_limits) =
         main_sheet_inplace::update_main_sheet(book, &sheet, plan, &mut report)?;
     for model in plan.aux() {
         let page = sheets.item(model.name.as_str().into())?;
@@ -197,5 +197,113 @@ pub(super) fn update(
         .area(19, 2, 19, 2)?
         .set("Value2", format!("'{digest}").as_str().into())?;
     let _ = refresh_pivots(book);
-    Ok((report, guard))
+    Ok((report, guard, selection_limits))
+}
+
+#[derive(Default)]
+pub(super) struct SelectionLimits {
+    pub(super) row: Option<usize>,
+    pub(super) column: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct CellPosition {
+    row: usize,
+    column: usize,
+}
+
+impl CellPosition {
+    fn read(range: &Object) -> Result<Self> {
+        Ok(Self {
+            row: range.number("Row")?,
+            column: range.number("Column")?,
+        })
+    }
+
+    fn bounded(self, limits: &SelectionLimits) -> Self {
+        Self {
+            row: self.row.min(limits.row.unwrap_or(self.row)),
+            column: self.column.min(limits.column.unwrap_or(self.column)),
+        }
+    }
+}
+
+struct RangeSelection {
+    first: CellPosition,
+    last: CellPosition,
+    active: Option<CellPosition>,
+}
+
+impl RangeSelection {
+    fn capture(app: &Object) -> Result<Self> {
+        let selection = app.prop("Selection")?;
+        // 图形、图表等对象和多区域选区没有单一可重建的矩形，保留原活动页即可。
+        if selection.prop("Areas")?.number("Count")? != 1 {
+            return Err("选区不是单一矩形".into());
+        }
+        let first = CellPosition::read(&selection)?;
+        let last = CellPosition {
+            row: first.row + selection.prop("Rows")?.number("Count")? - 1,
+            column: first.column + selection.prop("Columns")?.number("Count")? - 1,
+        };
+        let active = app
+            .prop("ActiveCell")
+            .and_then(|r| CellPosition::read(&r))
+            .ok();
+        Ok(Self {
+            first,
+            last,
+            active: active.filter(|cell| {
+                (first.row..=last.row).contains(&cell.row)
+                    && (first.column..=last.column).contains(&cell.column)
+            }),
+        })
+    }
+
+    fn restore(self, sheet: &Object, limits: &SelectionLimits) -> Result<()> {
+        // 同步后按原坐标恢复，缩减时夹到有效边界。保存坐标可避开 COM Range 随行列删除漂移。
+        let first = self.first.bounded(limits);
+        let last = self.last.bounded(limits);
+        sheet
+            .area(first.row, first.column, last.row, last.column)?
+            .method("Select")?;
+        if let Some(cell) = self.active {
+            // Activate 只移动矩形内的活动格。再次 Select 会把多格选区缩成一格。
+            let cell = cell.bounded(limits);
+            sheet
+                .area(cell.row, cell.column, cell.row, cell.column)?
+                .method("Activate")?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct SheetCursor {
+    sheet: Object,
+    selection: Option<RangeSelection>,
+}
+
+impl SheetCursor {
+    pub(super) fn capture(app: &Object) -> Option<Self> {
+        Some(Self {
+            sheet: app.prop("ActiveSheet").ok()?,
+            selection: RangeSelection::capture(app).ok(),
+        })
+    }
+
+    pub(super) fn restore(self, main: &str, limits: SelectionLimits) {
+        // 恢复视图属于尽力操作。原页无法激活时不在别的页应用它的选区。
+        if self.sheet.method("Activate").is_err() {
+            return;
+        }
+        if let Some(selection) = self.selection {
+            let name = self.sheet.get("Name").ok().and_then(|v| string_value(&v));
+            let limits = if name.as_deref() == Some(main) {
+                limits
+            } else {
+                SelectionLimits::default()
+            };
+            let _ = selection.restore(&self.sheet, &limits);
+        }
+    }
 }

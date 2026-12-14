@@ -477,7 +477,7 @@ export function buildLiteWorkbookModel({plan=false,minSlots=14,shopId,configs,se
   ['工作台 → 表格','成本明细按实际 BOM 逐行核算，每条配置的独享含税价只影响本行。'],
   ['表格 → 工作台','改价请修改「到手价」（售价由公式自动计算，勿直接改售价）。也可同步运营费率、分期、SPU 和 SKU。运营费率输入百分数，例如 4.00%。SPU / SKU 请按文本粘贴完整编号，保留前导零；支持 1–30 位数字，清空单元格表示清除编号。'],
   ['销售加购','在主表「状态」列旁点击 [+] 展开加购摘要。「加购明细」记录同销售接口的可兑现加购项和加购包，供销售数据源读取，表内修改不会回写。长 JSON 按配置键、类型和加购标识归组，依片段序号连接 json_fragment 再解析。'],
-  ['原地更新','同步前请先关闭已打开的维护表。自定义列请加在主表最右侧，同步保留右侧扩展列、批注和额外工作表。'],
+  ['原地更新','同步前请先关闭已打开的维护表。自定义列请加在主表最右侧，同步保留自定义格式、右侧扩展列和额外工作表。'],
   ['自动备份','覆盖前备份至工作台 data/lite-maintenance-backups/，每份绑定表保留最近三份。']];
  const sheets=[
   {name:shopId==='jonsbo'?'抖音 综合表':'综合表',xml:sheet(rows,widths,{options,view,after:mainExtras(rows.length,address.get('分期'),address.get('状态'),headers.length)})},

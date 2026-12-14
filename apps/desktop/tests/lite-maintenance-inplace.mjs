@@ -143,33 +143,23 @@ async function rowScenarios(){
  data.configs.push(added);
  const first=await publish(data,before);
  assert.equal(first.syncReport.preservedExtraSheets.length,2);
- assert.deepEqual([first.syncReport.bomAdded,first.syncReport.userColumns,first.syncReport.archived,first.syncReport.deleted,first.syncReport.inserted],[9,3,threads?4:3,1,3]);
+ assert.deepEqual([first.syncReport.bomAdded,first.syncReport.userColumns,first.syncReport.archived,first.syncReport.deleted,first.syncReport.inserted],[9,3,2,threads?3:2,3]);
  probe(file,'expanded');
  const after=await read();
  assert.deepEqual(liteSheetEdits(after,'intel'),[]);
- if(threads){
-  assert.equal(after.rows.at(-1).key,'row-5');
-  threadProbe('check',String(after.rows.at(-1).row),'CH3');
-  data.configs.pop();
-  await publish(data,after);
-  const shrunk=await read();
-  threadProbe('check',String(shrunk.rows.at(-1).row),'CE3');
-  console.log('PASS 线索批注跨行归档和扩展列双向移位');
-  return;
- }
- assert.deepEqual(after.rows.slice(-6).map(r=>r.key),['row-499','row-502','row-503','row-0','row-3','row-4']);
+ // 批注不负责保留下架行，扩展列中的文本和空串公式仍需归档。
+ assert.ok(!after.rows.some(r=>r.key==='row-4'||(threads&&r.key==='row-5')));
+ assert.ok(!Object.hasOwn(first.syncReport,'threadMoves'));
+ assert.deepEqual(after.rows.slice(-5).map(r=>r.key),['row-499','row-502','row-503','row-0','row-3']);
  assert.equal(after.rows.find(r=>r.key==='row-501').row,after.rows.find(r=>r.key==='row-249').row+1);
  data.configs.pop();
  probe(file,'noteOnBom');
- const noted=await read();
- await assert.rejects(publish(data,noted),/待收回的 BOM 列.*含批注/);
- assert.equal((await read()).fingerprint,noted.fingerprint);
- probe(file,'clearBomNote');
+ // 回收无用配件列时不访问批注，也不要求用户先清除。
  assert.equal((await publish(data,await read())).syncReport.bomRemoved,3);
  probe(file,'shrunk');probe(file,'clean');
- assert.equal((await publish(data,await read())).syncReport.deleted,3);
+ assert.equal((await publish(data,await read())).syncReport.deleted,2);
  const clean=await read();
- assert.equal(clean.rows.length,498);assert.deepEqual(liteSheetEdits(clean,'intel'),[]);
+ assert.equal(clean.rows.length,threads?497:498);assert.deepEqual(liteSheetEdits(clean,'intel'),[]);
  console.log('T4-T6 500 rows PASS');
  for(const [mode,pattern] of [['insert',/E 列.*误插/],['duplicate',/SPU.*CC 列/]]){
   probe(file,mode);
@@ -181,7 +171,7 @@ async function rowScenarios(){
   if(mode==='duplicate'){
    const rebuilt=await publish(data,bad,true);assert.equal(rebuilt.backups.length,3);
    const fixed=await read();
-   assert.equal(fixed.headers.length,74);assert.equal(fixed.rows.length,498);
+   assert.equal(fixed.headers.length,74);assert.equal(fixed.rows.length,threads?497:498);
   }
  }
  console.log('T7 structure, backup and atomic replacement PASS');

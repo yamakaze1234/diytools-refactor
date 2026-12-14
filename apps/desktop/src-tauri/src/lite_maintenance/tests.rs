@@ -492,7 +492,7 @@ fn inspect_package_and_lock_messages() {
 #[test]
 #[ignore = "需要本机 Excel、Node、pwsh 与 Python 3.13，仅使用自建的隔离样本"]
 fn real_excel_preserves_custom_formats() {
-    // 走绑定、读证明、备份、线程批注修复及最终 XLSB 回读完整路径。
+    // 走绑定、读证明、备份及最终 XLSB 回读完整路径。
     let desktop = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let base = desktop.parent().unwrap().parent().unwrap().join("sandbox");
     fs::create_dir_all(&base).unwrap();
@@ -548,7 +548,7 @@ fn real_excel_preserves_custom_formats() {
             .arg(&path)
             .arg(stage.to_string()))
     };
-    let thread = |args: &[&str]| {
+    let inject_threads = || {
         run(Command::new("py")
             .args([
                 "-3.13",
@@ -558,7 +558,7 @@ fn real_excel_preserves_custom_formats() {
                 "tests/fixtures/lite_threaded_probe.py",
             ])
             .arg(&path)
-            .args(args))
+            .arg("inject"))
     };
     rt.publish(
         "intel",
@@ -572,7 +572,7 @@ fn real_excel_preserves_custom_formats() {
     )
     .unwrap();
     probe(&path, 0);
-    thread(&["inject"]);
+    inject_threads();
     for stage in 1..=3 {
         fs::copy(&path, dir.join(format!("{}.xlsb", stage - 1))).unwrap();
         let before = rt.read("intel", &path).unwrap();
@@ -592,16 +592,16 @@ fn real_excel_preserves_custom_formats() {
         println!("第 {stage} 轮 {}", status["syncReport"]);
         let saved = xlsb_reader::read(&path, "intel").unwrap();
         let rows = saved["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 8);
+        assert_eq!(rows.len(), if stage == 3 { 8 } else { 7 });
         assert_eq!(rows[0]["key"], "k2");
         assert_eq!(rows[0]["sku"], "0000765432109876002");
         assert_eq!(rows[0]["price"].as_f64(), Some((1002 + stage * 100) as f64));
-        let row = rows.iter().find(|v| v["key"] == "k5").unwrap();
-        thread(&[
-            "check",
-            &row["row"].to_string(),
-            if stage == 3 { "BY3" } else { "CH3" },
-        ]);
+        // 仅含传统或线程批注的下架行不归档，也不产生迁移报告。
+        assert!(!rows.iter().any(|v| v["key"] == "k1"));
+        // 第三轮计划重新上架 k5，此时应按新配置插入一次。
+        assert_eq!(rows.iter().any(|v| v["key"] == "k5"), stage == 3);
+        assert_eq!(status["syncReport"]["archived"], usize::from(stage < 3));
+        assert!(status["syncReport"].get("threadMoves").is_none());
         probe(&path, stage);
     }
     // 缺页和缺列只能从模板新增，不能重刷相邻状态列。

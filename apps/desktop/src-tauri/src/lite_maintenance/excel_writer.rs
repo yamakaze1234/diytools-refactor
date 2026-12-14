@@ -374,16 +374,18 @@ fn publish_sta(
         check_workbook(&book, shop)?;
         let mut references = None;
         if let Some(plan) = plan {
+            // 必须在激活主表及修改行列前，读取用户保存的工作簿视图。
+            let cursor = inplace::SheetCursor::capture(app);
             app.set("Calculation", (-4135).into())?;
-            let (receipt, guard) = inplace::update(&book, plan, &presets)?;
+            let (receipt, guard, selection_limits) = inplace::update(&book, plan, &presets)?;
             report = json!(receipt);
-            references = Some((guard, plan));
+            references = Some((guard, plan, cursor, selection_limits));
         }
         let calculated = Instant::now();
         app.set("Calculation", (-4105).into())?;
         app.invoke("CalculateFullRebuild", DISPATCH_METHOD, &mut [])?;
         // 重算才会显露 INDIRECT 等动态断链。任何异常都在保存和替换原表之前返回。
-        if let Some((guard, plan)) = references {
+        if let Some((guard, plan, cursor, selection_limits)) = references {
             // 手动计算期间写入的公式没有最终结果，重算后重新应用当前筛选条件。
             let pages = book.prop("Worksheets")?;
             for name in std::iter::once(&plan.main_sheet.name).chain(plan.aux().map(|s| &s.name)) {
@@ -395,6 +397,10 @@ fn publish_sta(
                 }
             }
             guard.verify(&book, plan)?;
+            // 全部工作表刷新、重算及筛选恢复后再切回原页，避免后续操作覆盖选区。
+            if let Some(cursor) = cursor {
+                cursor.restore(&plan.main_sheet.name, selection_limits);
+            }
         }
         let saved = Instant::now();
         book.invoke(

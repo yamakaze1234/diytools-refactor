@@ -232,6 +232,7 @@ pub fn run() {
             nas_connection::nas_connection_save,
             nas_connection::nas_connection_restart,
             cloud_native::nas_native_request,
+            cloud_native::nas_cancel_startup,
             cloud_native::nas_upload_request,
             cloud_native::nas_identity_request,
             cloud_native::nas_erp_read,

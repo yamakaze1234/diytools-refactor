@@ -39,6 +39,7 @@ const configDraftStorage=globalThis.indexedDB?createNasDraftStorage({legacyStora
 const nasUpdateHint=nasMain?createNasUpdateHint():null;
 let stopNasUpdateWatch=null,nasPollDue=false;
 const nasWorkspace=nasMain?createNasMainWorkspace({nativeRequest:(path,options)=>fetch('/api/native-nas'+path,options),storage:localStorage,
+ onStartupProgress:message=>window.workbenchStartupProgress?.(message),
  webLite,editorWindow:window.workbenchPriceWindow?(independentPrice?'price-profit':'main'):null,onSaved:(receipt,confirmed)=>{
   nasUpdateHint.saved(receipt);scheduleNasDataTime();
   // 正文仍从 NAS 读取。回执发出的版本用于跨窗口识别过期基线。
@@ -49,6 +50,15 @@ const nasWorkspace=nasMain?createNasMainWorkspace({nativeRequest:(path,options)=
   window.workbenchPriceWindow?.updated({shop:receipt.shop_id,shared,kind,ids:[...new Set(ids)],...confirmed}).catch(()=>{});
  },
  draftStorage:configDraftStorage,onDraftStorageError:reportDraftWrite,requestedShop:new URLSearchParams(location.search).get('nas_shop')}):null;
+// 切店和手动重载都会重建 iframe。离开旧文档时同步撤销读请求和退避。
+if(nasMain){
+ window.cancelWorkbenchStartup=()=>{
+  if(window.workbenchReady)return;
+  window.workbenchStartupCancelled=true;
+  nasWorkspace.close();
+ };
+ window.addEventListener('pagehide',()=>window.cancelWorkbenchStartup(),{once:true});
+}
 async function flushConfigDrafts(){
  try{if(nasWorkspace)await nasWorkspace.flushDrafts();else await configDraftStorage?.flush();}
  catch(error){throw Error(nasErrorText(error));}
@@ -136,6 +146,7 @@ import {overviewProfits} from "./part-transfer.js";
 let previewNavigation;
 import {openActivity} from './activity-ui.js';
 window.workbenchBeforeQuit=async()=>{
+ window.cancelWorkbenchStartup?.();
  // 等待维护表的保存、回读与原子替换结束，避免中途退出 Excel 转换。
  if(window.workbenchPriceProfitView?.sheetBusy?.())throw Error('请等待轻量维护表同步完成再关闭工作台。');
  if(erpMatching&&!await erpMatching.confirmClose())throw Error("已取消关闭，ERP 匹配继续运行。");if(hostTemplateHasDrafts())throw Error('请先保存主机模板或恢复到已保存版本。');if(window.workbenchSourceEditor?.sheet&&window.workbenchSourceEditor.hasPending())throw Error('请先处理输出源工作表的未保存修改。');await flushConfigDrafts();if(nasMain){if(exportJobs)throw Error('请等待图片导出完成再更新或关闭');if(nasBusy)throw Error('请等 NAS 保存或回执查询结束再关闭');if(nasDraftFailure)throw Error(nasErrorText(nasDraftFailure));if(addonPackDrafts?.hasFailure())throw Error('有加购草稿未写入本机，请先保存加购包。');if(window.workbenchSourceEditor?.hasPending())throw Error('请先处理输出源窗口中的未提交修改。');return;}await window.workbenchPauseCloud?.();if(window.workbenchSourceEditor?.hasPending())await window.workbenchSourceEditor.save();try{await save();}catch(error){if(!confirm('当前修改尚未正常保存。是否将草稿保存到本机恢复文件后退出？\n下次可从恢复文件找回修改。'))throw error;const result=await request('/api/recovery-draft',{method:'POST',body:JSON.stringify(await recoverySnapshot())});if(!result.ok)throw Error('恢复草稿保存失败');}};
@@ -761,7 +772,7 @@ function changed(message='编辑配置',ids=[active],imageOnly=false,beforeConfi
  // 价格页拥有展开卡片的渲染，退出时再统一刷新配置工作台和海报。
  if(!priceVisible){
   queueMicrotask(()=>{if(!priceView?.visible())continuousWorkbench?.draw();});
-  if(!imageOnly){updateHeading();updateSummary();if($('#search')?.value?.trim())renderList();else refreshCurrentListPart();}
+  if(!imageOnly){updateHeading();updateSummary();if($('#search')?.value?.trim())renderList();else refreshListParts(ids);}
   if(imageOnly&&imageOnly!=='asset'&&previewResult?.redrawImages&&previewConfigId===active&&!previewBusy&&!previewFrame){
    (imageOnly==='layout'?previewResult.redrawLayout:previewResult.redrawImages)(current());paintPreview(previewResult);
   }else schedulePreview();
@@ -1777,8 +1788,28 @@ function paintPreview(result){const locked=nasMain&&nasEditorLocked();$('#poster
 async function renderScheduledPreview(token){if(webLite)return;if(!current())return;const c=previewConfigForLayout();previewBusy=true;try{const result=await renderPreviewPoster(c,{exportWidth:defaultPosterWidth(c),displayWidth:posterEditor?.previewWidth()||700,devicePixelRatio:window.devicePixelRatio,geometry:previewConfigId===c.id&&previewResult?.previewLayout===c.layout?previewResult:undefined});if(token!==previewToken){result.canvas.width=0;result.canvas.height=0;return;}if(previewResult?.canvas&&previewResult.canvas!==result.canvas){previewResult.canvas.width=0;previewResult.canvas.height=0;}previewResult=result;previewConfigId=c.id;previewShopId=c.shopId;paintPreview(result);$('#dimensions').textContent=`${result.exportWidth} × ${Math.ceil(result.height*result.exportWidth/result.base)} px · ${c.layout==='long'?'紧凑详情图':(skuImageMode(c)==='padded'?'1:1 详情补白':'1:1 专用 SKU')}`;$('#overflow').classList.toggle('hidden',!result.overflow);$('#overflow').textContent='内容超出画布，请移动或缩小对象，或恢复自动排版后导出。';$('#download').disabled=false;}catch(e){if(token===previewToken){if(!previewResult)releasePreview();$('#overflow').textContent=e.message;$('#overflow').classList.remove('hidden');$('#download').disabled=false;}}finally{previewBusy=false;if(token!==previewToken&&requestedPreviewToken===previewToken&&previewFrame===null)previewFrame=requestAnimationFrame(()=>{previewFrame=null;renderScheduledPreview(previewToken);});}}
 // 切换配置编辑子页并刷新对应控件，不重新加载完整配置数据。
 function switchTab(name){tab=['parts','addon-packs','benefits','perks','modules'].includes(name)?name:'parts';$$('[data-tab]').forEach(b=>{b.classList.toggle('active',b.dataset.tab===tab);b.setAttribute('aria-selected',String(b.dataset.tab===tab));});renderEditor();syncScrollHighlight(current());}
-// 局部刷新当前配置在列表中的展示，保持搜索和展开状态。
-function refreshCurrentListPart(){const c=current();if(!c)return;for(const element of document.querySelectorAll('#config-list .config-item[data-id],[data-template-config-id]')){if((element.dataset.id||element.dataset.templateConfigId)!==c.id)continue;const label=element.querySelector('strong'),detail=element.querySelector('small');if(element.dataset.templateConfigId&&label){label.textContent=templateConfigLabel(c);label.title=label.textContent;}if(detail){if(element.dataset.templateConfigId)detail.textContent=c.parts.find(p=>p.slot==='CPU')?.name||'待配置配件';else{detail.classList.add('config-hardware-summary');detail.textContent=configurationSummaryText(c);detail.title=configurationHardwareSummary(c);detail.setAttribute('aria-label','CPU、显卡、内存、硬盘：'+detail.title);}}}}
+// 连续总表和单卡可能修改非当前配置，按变更 ID 同步已展开行，保留滚动与勾选状态。
+function refreshListParts(ids){
+ const changedIds=new Set(ids),rows=new Map();
+ for(const c of state.configs)if(changedIds.has(c.id))rows.set(c.id,c);
+ for(const element of document.querySelectorAll('#config-list .config-item[data-id],[data-template-config-id]')){
+  const c=rows.get(element.dataset.id||element.dataset.templateConfigId);
+  if(!c)continue;
+  const label=element.querySelector('strong'),detail=element.querySelector('small');
+  if(element.dataset.templateConfigId){
+   if(label){label.textContent=templateConfigLabel(c);label.title=label.textContent;}
+   if(detail)detail.textContent=c.parts.find(p=>p.slot==='CPU')?.name||'待配置配件';
+   continue;
+  }
+  if(label)label.textContent=c.name+' · '+(c.version??'');
+  element.setAttribute('aria-label','打开 '+c.name);
+  element.querySelector('input')?.setAttribute('aria-label','勾选 '+c.name);
+  if(detail){
+   detail.classList.add('config-hardware-summary');detail.textContent=configurationSummaryText(c);
+   detail.title=configurationHardwareSummary(c);detail.setAttribute('aria-label','CPU、显卡、内存、硬盘：'+detail.title);
+  }
+ }
+}
 // 生成当前配置编辑控件并绑定字段修改，所有修改经检查点和 changed 处理。
 function renderEditor(){
  const c=current(),el=$('#editor'),packPage=c&&['addon-packs','benefits'].includes(tab);
@@ -5595,7 +5626,16 @@ continuousWorkbench=reactWorkbench.continuousAvailable?createContinuousWorkbench
  applyGlobalTax:(goodsId,value,name,restore)=>openGlobalTax(goodsId,value,name,restore),
  render:(container,model)=>reactWorkbench.continuous(container,model),renderCard:(container,model)=>reactWorkbench.configCard(container,model),release:container=>reactWorkbench.release(container)
 }):null;
-try{const [index,base,memberSession]=await Promise.all([lazyWorkspace.refresh(),request('/catalog.json'),request('/api/session')]);session=memberSession;operator=localStorage.getItem('diy-operator')||session.defaultOperator;baseCatalog=base;const initialState=await prepareWorkspaceState({...index.metadata,configs:[],revision:index.revision,updatedAt:index.updatedAt},baseCatalog);state=markPartialWorkspace(initialState.state);acceptedState=cloneEditorState(state);catalog=initialState.catalog;const remembered=nasMain?nasWorkspace.shop():localStorage.getItem('diy-active-shop');activeShopId=shops.some(shop=>shop.id===remembered)?remembered:'intel';active=null;selected.clear();productGroups(available()).forEach(p=>collapsedProducts.add(p.id));bind();if(nasMain)bindNasMain();renderAll();
+function checkStartup(){
+ if(window.workbenchStartupCancelled)throw new DOMException('载入已取消','AbortError');
+}
+try{
+ checkStartup();
+ const [index,base,memberSession]=await Promise.all([lazyWorkspace.refresh(),request('/catalog.json'),request('/api/session')]);
+ checkStartup();
+ session=memberSession;operator=localStorage.getItem('diy-operator')||session.defaultOperator;baseCatalog=base;const initialState=await prepareWorkspaceState({...index.metadata,configs:[],revision:index.revision,updatedAt:index.updatedAt},baseCatalog);
+ checkStartup();
+ state=markPartialWorkspace(initialState.state);acceptedState=cloneEditorState(state);catalog=initialState.catalog;const remembered=nasMain?nasWorkspace.shop():localStorage.getItem('diy-active-shop');activeShopId=shops.some(shop=>shop.id===remembered)?remembered:'intel';active=null;selected.clear();productGroups(available()).forEach(p=>collapsedProducts.add(p.id));bind();if(nasMain)bindNasMain();renderAll();
  if(webLite){
   // 直接打开总表。重载时优先定位当前店铺有暂存草稿的配置。
   document.querySelector('.link-batch-menu').open=false;
@@ -5603,6 +5643,7 @@ try{const [index,base,memberSession]=await Promise.all([lazyWorkspace.refresh(),
   const first=draft?.id??rows[0]?.id;
   if(first)await activate(first);
  }
+ checkStartup();
  window.workbenchReady=true;
  if(independentPrice)globalThis.workbenchPriceProfitView?.show();
  if(nasMain&&!webLite&&!independentPrice){
@@ -5615,6 +5656,8 @@ try{const [index,base,memberSession]=await Promise.all([lazyWorkspace.refresh(),
    try{await window.workbenchLocatePrice(JSON.parse(target));}catch{toast('定位目标无效。');}}
  }
  installColorPicker({current,checkpoint:()=>checkpointConfig()});if(!nasMain)workspaceSyncUi=await bindWorkspaceSync({renderPanel:model=>reactWorkbench.dialog($('#dialog-body'),'workspace-sync',model),getState:()=>state,flush:save,openDialog,esc,toast,onMember:member=>{if(member){operator=member.name;$('#operator-open').textContent='成员：'+operator;$('#operator-open').disabled=false;$('#operator-open').title='账号管理：切换账号或退出登录';}else {$('#operator-open').textContent='请登录';$('#operator-open').disabled=false;}},receive:async()=>{if(!fullWorkspace)return refreshCompactWorkspace();if(dirty||savePromise||hasDraftDialog()||document.activeElement?.matches('input,textarea,select'))return false;const counter=changeCounter;const next=await request('/api/state?logs=none');if(counter!==changeCounter||dirty||savePromise)return false;if(next.revision===state.revision)return;const prepared=await prepareWorkspaceState(next,baseCatalog);if(counter!==changeCounter||dirty||savePromise||hasDraftDialog()||document.activeElement?.matches('input,textarea,select'))return false;state=prepared.state;acceptedState=next;catalog=prepared.catalog;if(!current())active=ordinaryConfigs(available())[0]?.id||null;selected=new Set([...selected].filter(id=>available().some(c=>c.id===id)));history=[];redoHistory=[];syncHistoryButtons();renderAll();}});if(nasMain)syncNasControls();else $('#save-status').textContent=state.updatedAt?'已载入本地保存':'已载入本机配置';pollDerivedStatus().catch(()=>{});}catch(error){
+ if(window.workbenchStartupCancelled)throw error;
+ window.workbenchReady=false;
  const localRestart=!nasMain&&error.status===404;
  $('#save-status').textContent=localRestart?'需要重启工作台服务':'载入失败';
  if(localRestart)$('#config-heading').textContent='请重启工作台以完成更新';

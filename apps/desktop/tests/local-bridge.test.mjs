@@ -313,3 +313,53 @@ test('save timeout records frontend wait separately from a late native save rece
  assert.equal(entries.findLast(e=>e.stage==='local-save').phase,'ok');
  assert.equal(entries.findLast(e=>e.stage==='local-save-wait').code,'TIMEOUT');
 });
+
+test('NAS 启动取消发送同一编号，迟到回包不能覆盖新请求',async()=>{
+ const target=frame(),controller=new AbortController();
+ const started=Promise.withResolvers(),late=Promise.withResolvers();
+ const calls=[];
+ await installWorkbenchBridge(target,{nasMain:true,invoke:async(command,args)=>{
+  calls.push({command,args});
+  if(calls.length===1){started.resolve();return late.promise;}
+  return {status:200,body:'{"ok":true}'};
+ }});
+ const path='/api/native-nas/api/v1/me';
+ const previous=assert.rejects(target.fetch(path,{signal:controller.signal,nasStartupRead:true}),{name:'AbortError'});
+ await started.promise;
+ controller.abort();
+ await previous;
+ const second=new AbortController();
+ const next=await target.fetch(path,{signal:second.signal,nasStartupRead:true});
+ second.abort();
+ late.resolve({status:401,body:'{"ok":false,"error":"UNAUTHENTICATED"}'});
+ assert.deepEqual(await next.json(),{ok:true});
+ assert.deepEqual(calls.map(c=>c.command),['nas_native_request','nas_cancel_startup','nas_native_request']);
+ assert.match(calls[0].args.startupId,/^[a-f0-9-]{36}$/);
+ assert.deepEqual(calls[1].args,{startupId:calls[0].args.startupId});
+ assert.notEqual(calls[0].args.startupId,calls[2].args.startupId);
+});
+
+test('普通读取和写入不接入启动取消通道',async()=>{
+ const calls=[],target=frame();
+ await installWorkbenchBridge(target,{nasMain:true,invoke:async(command,args)=>{
+  calls.push({command,args});
+  return {status:200,body:'{}'};
+ }});
+ for(const [route,method,nasStartupRead] of [['me','GET',false],['operations/workspace/activity','GET',true],
+  ['operations/workspace/configurations','POST',true]]){
+  await target.fetch('/api/native-nas/api/v1/'+route,{method,nasStartupRead,...(method==='POST'?{body:'{}'}:{})});
+ }
+ assert.equal(calls.length,3);
+ assert.ok(calls.every(c=>c.command==='nas_native_request'&&!Object.hasOwn(c.args,'startupId')));
+});
+
+test('轻量维护表发布和 ERP 写入或同步超时只下发一次原生命令',async()=>{
+ const target=frame(),calls=[];
+ await installWorkbenchBridge(target,{nasMain:true,invoke:async(command,args)=>{
+  calls.push([command,args.input?.action]);
+  throw Error('REQUEST_TIMEOUT');
+ }});
+ await assert.rejects(target.workbenchLiteMaintenance('lite_maintenance_publish',{}),/REQUEST_TIMEOUT/);
+ for(const action of ['match_execute','query_goods'])await assert.rejects(target.workbenchErpRequest({action}),/REQUEST_TIMEOUT/);
+ assert.deepEqual(calls,[['lite_maintenance_publish',undefined],['erp_session_request','match_execute'],['erp_session_request','query_goods']]);
+});

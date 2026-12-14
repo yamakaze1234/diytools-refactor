@@ -40,5 +40,9 @@ export function syncPosterShortName(config){
 
 /** 自动简称按当前配置生成；手动填写的简称直接使用原值。 */
 export function maintenanceShortName(config){
- return config.shortNameAuto===true?suggestedName(config,config.nameFormat||'compact'):config.shortName;
+ if(config.shortNameAuto!==true)return config.shortName;
+ const memory=resolveConfigMemory(config,{side:'display'});
+ // 容量不明确时与自动联动保持一致，维护表复制也沿用受保护的已有简称。
+ if(memory.status==='unknown'&&String(config.shortName??'').trim())return config.shortName;
+ return suggestedName(config,config.nameFormat||'compact',memory);
 }

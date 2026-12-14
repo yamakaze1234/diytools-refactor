@@ -1,3 +1,4 @@
+import {VersionCombo} from './version-combo';
 import {memo,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type ClipboardEvent,type KeyboardEvent,type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
 import {useVirtualizer,defaultRangeExtractor} from '@tanstack/react-virtual';
@@ -35,14 +36,21 @@ function singleLine(el:HTMLTextAreaElement|HTMLInputElement){
 }
 
 /** 编辑以回车或失焦提交，取消或无效输入恢复最后一次已确认的值。 */
-function CommitInput({value,label,className='',fallback='',numeric=false,onCommit,onDraft,onAdvance,fit=false}:
- {value:unknown;label:string;className?:string;fallback?:string;numeric?:boolean;onCommit:(value:string)=>unknown;onDraft?:(value:number|null)=>void;onAdvance?:(direction:number)=>void;fit?:boolean}){
+function CommitInput({value,label,className='',fallback='',numeric=false,onCommit,onDraft,onAdvance,fit=false,readLatest}:
+ {value:unknown;label:string;className?:string;fallback?:string;numeric?:boolean;onCommit:(value:string)=>unknown;onDraft?:(value:number|null)=>void;onAdvance?:(direction:number)=>void;fit?:boolean;readLatest?:()=>string|undefined}){
  const node=useRef<HTMLInputElement&HTMLTextAreaElement>(null),before=useRef(''),cancelled=useRef(false),mouseSelect=useRef(false);
  const text=String(value??'');
- const advance=useRef(0);
+ const advance=useRef(0),composing=useRef(false);
  const displayed=numeric?(value==null?'':amount(Number(value))):text;
  const latestDisplay=useRef(displayed);latestDisplay.current=displayed;
- useLayoutEffect(()=>{if(node.current&&node.current!==node.current.ownerDocument.activeElement)node.current.value=displayed;},[displayed]);
+ // 同步读取后，迟到的相同投影不能重新全选，避免用户按 End 后追加变成整段替换。
+ useLayoutEffect(()=>{
+  const el=node.current;if(!el)return;
+  if(el!==el.ownerDocument.activeElement)el.value=displayed;
+  else if(fit&&text!==before.current&&el.value===before.current&&!composing.current){
+   before.current=text;el.value=text;el.select();
+  }
+ },[displayed,fit,text]);
  // fit：字太长就按框的实际宽度缩小字号；框变宽变窄（窗口缩放、侧栏开合）也跟着重算，整句始终在框里。
  useLayoutEffect(()=>{
   const el=node.current;if(!fit||!el)return;
@@ -53,10 +61,14 @@ function CommitInput({value,label,className='',fallback='',numeric=false,onCommi
   ro.observe(el);return()=>ro.disconnect();
  },[fit,displayed]);
  const Field=(fit?'textarea':'input') as 'input';
- return <Field ref={node} className={className} {...(fit?{rows:1}:{})} onInput={fit?e=>{singleLine(e.currentTarget);fitWidth(e.currentTarget);}:undefined} aria-label={label} placeholder={fallback} inputMode={numeric?'decimal':undefined} defaultValue={displayed} data-ov-input-baseline={text}
+ return <Field ref={node} onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={()=>{composing.current=false;}} className={className} {...(fit?{rows:1}:{})} onInput={fit?e=>{singleLine(e.currentTarget);fitWidth(e.currentTarget);}:undefined} aria-label={label} placeholder={fallback} inputMode={numeric?'decimal':undefined} defaultValue={displayed} data-ov-input-baseline={text}
   onPointerDown={e=>{mouseSelect.current=e.currentTarget!==e.currentTarget.ownerDocument.activeElement;}}
   onMouseUp={e=>{if(mouseSelect.current){e.preventDefault();e.currentTarget.select();mouseSelect.current=false;}}}
-  onFocus={e=>{cancelled.current=false;before.current=text;e.currentTarget.value=text;e.currentTarget.select();}}
+  onFocus={e=>{
+   // Tab 会在下一帧前把焦点交给简称框，初始文字和提交基线必须来自同一次读取。
+   const current=readLatest?.()??text;
+   cancelled.current=false;before.current=current;e.currentTarget.value=current;e.currentTarget.select();
+  }}
   onChange={e=>{const changed=normalize(e.currentTarget.value);onDraft?.(/^\d+(?:\.\d*)?$|^\.\d+$/.test(changed)&&Number.isFinite(Number(changed))?Number(changed):null);}}
   onKeyDown={e=>{if(e.nativeEvent.isComposing||!['Enter','Escape'].includes(e.key))return;e.preventDefault();cancelled.current=e.key==='Escape';advance.current=e.key==='Enter'?(e.shiftKey?-1:1):0;e.currentTarget.blur();}}
   onBlur={async e=>{const input=e.currentTarget,next=(fit?input.value.replace(/\s*[\r\n]+\s*/g,' '):input.value).trim(),direction=advance.current;advance.current=0;onDraft?.(null);
@@ -66,7 +78,7 @@ function CommitInput({value,label,className='',fallback='',numeric=false,onCommi
     try{result=await onCommit(numeric?normalize(next):next);}
     finally{input.removeAttribute('data-ov-commit-pending');}
    }
-   input.value=latestDisplay.current;if(fit)fitWidth(input);
+   input.value=readLatest?.()??latestDisplay.current;if(fit)fitWidth(input);
    // 等异步写入和 React 局部绘制完成后，再进入同列下一条普通配件。
    if(result!==false&&direction&&onAdvance)requestAnimationFrame(()=>onAdvance(direction));
   }} />;
@@ -252,12 +264,9 @@ function HeadLine({c,model,draft,onDraft,actual,addons,view,mobile=false}:{c:Row
   {/* 分期手续费跟在「应用全部」右边，开分期时表头不再多出一行。 */}
   {terms&&<small className="ov-interest">分期手续费 −{amount(current.interest)}</small>}</div>
   {toggles}</div>;
- const versions=Array.from(new Set([String(c.version||''),'标准版','进阶版','豪华版'].filter(Boolean)));
  const titleBar=<div className="ov-title-bar">{!actual&&!mobile&&controls}
     <div className="ov-config-badge"><label><input type="checkbox" aria-label={'选择'+c.name} checked={c.selected} onChange={e=>model.select(c.id,e.currentTarget.checked)}/>{c.name}</label>
-    <select aria-label={c.name+'版本'} value={c.version||''} onChange={e=>model.field(c.id,'version',e.currentTarget.value)}>
-     {!c.version&&<option value="">未设置</option>}{versions.map(version=><option key={version}>{version}</option>)}
-    </select></div><CommitInput value={c.shortName||c.name} label={c.name+'简称'} className="ov-short-name" fit onCommit={value=>model.field(c.id,'shortName',value)}/>
+    <VersionCombo key={c.id} c={c} model={model}/></div><CommitInput value={c.shortName||c.name} label={c.name+'简称'} className="ov-short-name" fit readLatest={()=>model.readShortName(c.id)} onCommit={value=>model.field(c.id,'shortName',value)}/>
     {c.memoryHint&&<strong className="memory-hint" title={c.memoryHint}>⚠ {c.memoryHint}</strong>}
    </div>;
  const priceLabel=<>到手价<span className="ov-price-tags">{terms?' · 分期':''}{c.overviewPrice99?' · 99':''}</span></>;
@@ -622,7 +631,7 @@ export function ContinuousWorkbench({model}:{model:Row}){
    <div className="ov-search"><input type="search" aria-label="筛选当前链接配置" placeholder="搜索当前链接配置 / 配件名称" value={query} onChange={e=>setQuery(e.currentTarget.value)}/></div>
    {!model.viewer&&<><div className="ov-history" role="group" aria-label="配置总表编辑记录">
     <button type="button" title="撤销（Ctrl / ⌘ + Z）" aria-keyshortcuts="Control+Z Meta+Z" disabled={!model.canUndo} onClick={model.undo}>撤销</button>
-    <button type="button" aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z" disabled={!model.canRedo} onClick={model.redo}>重做</button>
+    <button type="button" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" disabled={!model.canRedo} onClick={model.redo}>重做</button>
    </div>
    {/* 操作说明原来单独占一行，收成提示图标，鼠标停留显示。 */}
    <span className="ov-hint" tabIndex={0} role="note" aria-label="总表快捷操作说明">快捷操作 ?<span className="ov-hint-pop">
@@ -636,13 +645,13 @@ export function ContinuousWorkbench({model}:{model:Row}){
  </>;
  return <div className="reui-continuous" onKeyDown={event=>{
   // 表内快捷键复用配置撤销，输入框和可编辑文字保留浏览器自己的撤销。
-  if(event.defaultPrevented||event.nativeEvent.isComposing||!(event.ctrlKey||event.metaKey)||event.altKey||event.key.toLowerCase()!=='z')return;
+  if(event.defaultPrevented||event.nativeEvent.isComposing||!(event.ctrlKey||event.metaKey)||event.altKey||!['z','y'].includes(event.key.toLowerCase()))return;
   // React 宿主与表格在不同窗口，使用表格自身的 HTMLElement 类型。
   const target=event.target,frame=event.currentTarget.ownerDocument.defaultView;
   if(!frame||!(target instanceof frame.HTMLElement)||target.isContentEditable||target.closest('input, textarea, select'))return;
   event.preventDefault();
   if(event.repeat)return;
-  if(event.shiftKey){if(model.canRedo)model.redo();}
+  if(event.shiftKey||event.key.toLowerCase()==='y'){if(model.canRedo)model.redo();}
   else if(model.canUndo)model.undo();
  }}>
   {tabsSlot?createPortal(toolbarContent,tabsSlot):toolbarContent}

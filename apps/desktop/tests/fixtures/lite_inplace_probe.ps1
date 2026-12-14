@@ -115,18 +115,13 @@ try{
      !$sheet.Cells.Item($row,$c-1).Value2 -or $sheet.Cells.Item($row,8).Comment.Text() -ne '归档批注' -or
      $sheet.Cells.Item($row,$c-10).Value2 -ne '已归档(保留备注)'){throw "下架保护异常 $row"}
    if($Mode -eq 'clean'){
-     $sheet.Range($sheet.Cells.Item($row,$c),$sheet.Cells.Item($row+2,$c+2)).ClearContents()
-     $sheet.Range("H$row", "H$($row+2)").ClearComments()
+     $sheet.Range($sheet.Cells.Item($row,$c),$sheet.Cells.Item($row+1,$c+2)).ClearContents()
      $book.Save()
    }
- }elseif($Mode -in 'noteOnBom','clearBomNote'){
-   # 闲置槽位仍有用户批注时禁止回收，用户自行移走后才可安全压缩。
+ }elseif($Mode -eq 'noteOnBom'){
+   # 只给待收回列加批注，验证缩列不会因此阻断。
    $cell=$sheet.Cells.Item(3,($sheet.Rows.Item(2).Find('含税成本').Column-1))
-   if($Mode -eq 'noteOnBom'){[void]$cell.AddComment('待保留配件备注')}
-   else{
-     if($cell.Comment.Text() -ne '待保留配件备注'){throw '缩列保护丢失批注'}
-     $cell.ClearComments()
-   }
+   [void]$cell.AddComment('闲置配件')
    $book.Save()
  }elseif($Mode -eq 'triple'){
    [void]$sheet.Range('P:R').Insert(-4161)

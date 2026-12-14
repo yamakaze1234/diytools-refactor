@@ -4,10 +4,31 @@ observeEmptyErrors(document.body);
 // The React host installs the local Tauri adapter before any workbench module runs.
 /** 初始化桥接和工作台模块；启动失败时在页面提供可见错误。 */
 async function start(){
+ const nas=new URLSearchParams(location.search).get('workspace')==='nas';
+ const message=document.querySelector('#login-message');
+ if(nas){
+  document.querySelector('#login-title').textContent='正在打开 NAS 工作台';
+  document.querySelector('#login-screen .hint').textContent='正在获取账号权限和店铺资料。';
+  window.workbenchStartupProgress=text=>{if(!window.workbenchStartupCancelled)message.textContent=text;};
+  window.workbenchStartupProgress('正在连接 NAS…');
+  window.parent.postMessage({type:'workbench-loading'},location.origin);
+  // 只重载工作台子页面，保留宿主登录状态；新文档拥有独立的请求和计时器。
+  const retry=document.createElement('button');
+  retry.type='button';retry.textContent='重新载入';
+  retry.onclick=()=>{
+   retry.disabled=true;
+   window.cancelWorkbenchStartup?.();
+   window.workbenchStartupCancelled=true;
+   location.reload();
+  };
+  message.after(retry);
+ }
  try{
   if(window.parent===window||typeof window.parent.installWorkbenchBridge!=='function')throw Error('请从 DIY Tools 桌面工作台打开此页面');
   await window.parent.installWorkbenchBridge(window);
+  if(window.workbenchStartupCancelled)return;
   await import('./app.js');
+  if(window.workbenchStartupCancelled)return;
   if(!window.workbenchReady)throw Error(document.querySelector('#editor .error')?.textContent||'本机工作台载入失败');
   document.body.classList.remove('login-required');
   window.parent.postMessage({type:'workbench-ready'},location.origin);
@@ -15,7 +36,8 @@ async function start(){
   const check=()=>{const dirty=Boolean(window.workbenchHasPendingChanges?.());if(dirty!==previous){previous=dirty;window.parent.postMessage({type:'workbench-dirty',dirty},location.origin);}};
   check();setInterval(check,250);
  }catch(error){
-  document.querySelector('#login-message').textContent=error.message;
+  if(window.workbenchStartupCancelled)return;
+  message.textContent=error.message;
   window.parent.postMessage({type:'workbench-error',message:error.message},location.origin);
  }
 }

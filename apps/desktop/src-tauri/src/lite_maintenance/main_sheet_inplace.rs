@@ -1,4 +1,4 @@
-//! 主表只覆盖工作台拥有的列。列移位、行插入、迁移均交给 Excel，保留原生引用、批注和格式。
+//! 主表只覆盖工作台拥有的列。列移位、行插入、迁移均交给 Excel，保留原生引用和格式。
 use super::{com_array::*, *};
 use PlanCellValue::{self as Cell, Empty, Num, Str};
 use std::collections::{BTreeMap, HashMap};
@@ -77,18 +77,55 @@ impl ColumnChanges {
                     .area(1, c, 1, c)?
                     .set("ColumnWidth", main.widths[c - 1].into())?;
             }
-            let columns = range()?;
             if a < right {
                 let left = sheet.area(1, a - 1, 1, a - 1)?.prop("EntireColumn")?;
-                columns.set("OutlineLevel", left.get("OutlineLevel")?)?;
-                columns.set("Hidden", left.get("Hidden")?)?;
+                let hidden = bool::try_from(&left.get("Hidden")?)
+                    .map_err(|_| "无法读取相邻 BOM 列的隐藏状态")?;
+                restore_column_outline(sheet, a, b, left.number("OutlineLevel")?, hidden)?;
             } else if a == right + 11 {
-                columns.set("OutlineLevel", 2.into())?;
-                columns.set("Hidden", true.into())?;
+                restore_column_outline(sheet, a, b, 2, true)?;
             }
         }
         Ok(())
     }
+}
+
+fn restore_column_outline(
+    sheet: &Object,
+    first: usize,
+    last: usize,
+    target_level: usize,
+    hidden: bool,
+) -> Result<()> {
+    let columns = |a, b| sheet.area(1, a, 1, b)?.prop("EntireColumn");
+    let read_level = |c| columns(c, c)?.number("OutlineLevel");
+    // 插列可能已继承分组。WPS 拒绝直接赋值 OutlineLevel，只对需要调整的新列按原生方法逐级分组。
+    let levels = (first..=last).map(read_level).collect::<Result<Vec<_>>>()?;
+    let mut start = first;
+    for run in levels.chunk_by(|left, right| left == right) {
+        let end = start + run.len() - 1;
+        let current = run[0];
+        if current != target_level {
+            let block = columns(start, end)?;
+            let (method, steps) = if current < target_level {
+                ("Group", target_level - current)
+            } else {
+                ("Ungroup", current - target_level)
+            };
+            for _ in 0..steps {
+                block.method(method)?;
+            }
+        }
+        start = end + 1;
+    }
+    // 先核对分组真实生效，再恢复隐藏状态，避免把仅隐藏的列误当作已分组。
+    for c in first..=last {
+        if read_level(c)? != target_level {
+            return Err(format!("新增列 {} 的分组层级未应用", col(c)));
+        }
+    }
+    columns(first, last)?.set("Hidden", hidden.into())?;
+    Ok(())
 }
 // Formula 返回公式原文，即使公式结果是空串也属于用户内容，不能随下架删除。
 pub(super) fn matrix(
@@ -152,48 +189,6 @@ struct ExistingRowInventory {
     protected: bool,
     archived: bool,
 }
-// 必须先检查旧坐标。先删列再枚举会漏掉失去宿主单元格的传统批注。
-fn protected_rows(
-    sheet: &Object,
-    threads: &HashSet<usize>,
-    removed: &[usize],
-) -> Result<HashSet<usize>> {
-    let mut protected = threads.clone();
-    for name in ["Comments", "CommentsThreaded"] {
-        let collection = match sheet.prop(name) {
-            Ok(v) => v,
-            Err(e)
-                if name == "CommentsThreaded"
-                    && (e.contains("0x80020006")
-                        || e.contains("不支持")
-                        || e.contains("not support")) =>
-            {
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        for i in 1..=collection.number("Count")? {
-            let comment = collection.object(
-                "Item",
-                DISPATCH_METHOD | DISPATCH_PROPERTYGET,
-                &mut [(i as i32).into()],
-            )?;
-            let parent = comment.prop("Parent")?;
-            let column = parent.number("Column")?;
-            let row = parent.number("Row")?;
-            if removed.contains(&column) {
-                return Err(format!(
-                    "待收回的 BOM 列 {}{} 含批注，请先将批注移至右侧扩展列，原表未改动。",
-                    col(column),
-                    row
-                ));
-            }
-            protected.insert(row);
-        }
-    }
-    Ok(protected)
-}
-
 fn scan_existing_rows(
     sheet: &Object,
     n: usize,
@@ -443,7 +438,7 @@ fn reconcile_and_mutate_rows(
         }
         rows(i + 3, last - i)?.invoke("Delete", DISPATCH_METHOD, &mut [(-4162).into()])?;
     }
-    // 成段迁移，整行剪切插入让 Excel 跟踪批注、跨工作表引用和用户公式。
+    // 成段迁移，整行剪切插入让 Excel 跟踪跨工作表引用和用户公式。
     let mut i = 0;
     while i < desired.len() {
         if current[i] == desired[i] {
@@ -681,12 +676,14 @@ fn template_style(rule: &Object, column: usize, expr: &str) -> Result<bool> {
     } else {
         0x1159c6
     };
+    // WPS 对未设置的规则数字格式返回空 BSTR，非空格式仍属于用户。
+    let number_format = rule.get("NumberFormat")?;
     if !bool::try_from(&font.get("Bold")?).unwrap_or(false)
         || i32::try_from(&font.get("Color")?).ok() != Some(color)
         || bool::try_from(&font.get("Italic")?).unwrap_or(false)
         || bool::try_from(&font.get("Strikethrough")?).unwrap_or(false)
         || !no_effect(&font.get("Underline")?)
-        || !absent(&rule.get("NumberFormat")?)
+        || (!absent(&number_format) && string_value(&number_format).as_deref() != Some(""))
     {
         return Ok(false);
     }
@@ -784,11 +781,27 @@ fn rebuild_main_table_features(sheet: &Object, end: usize, last: usize, stop: bo
             (3, 3, "=C3=\"AMD\"".into(), 0x1159c6),
         ] {
             let rules = sheet.area(3, a, last, b)?.prop("FormatConditions")?;
-            let rule = rules.object(
-                "Add",
-                DISPATCH_METHOD,
-                &mut [2.into(), 1.into(), expr.as_str().into()],
-            )?;
+            let add = || {
+                rules.object(
+                    "Add",
+                    DISPATCH_METHOD,
+                    &mut [2.into(), 1.into(), expr.as_str().into()],
+                )
+            };
+            let mut rule = add()?;
+            // WPS 可能按活动格偏移相对引用。只重建本次写歪的规则，
+            // 以目标区域左上角重试，工作簿视图统一在保存前恢复。
+            let matches = |rule: &Object| -> Result<bool> {
+                Ok(string_value(&rule.get("Formula1")?).as_deref() == Some(expr.as_str()))
+            };
+            if !matches(&rule)? {
+                rule.method("Delete")?;
+                sheet.area(3, a, 3, a)?.method("Select")?;
+                rule = add()?;
+                if !matches(&rule)? {
+                    return Err("条件格式引用位置异常，未替换原表。".into());
+                }
+            }
             rule.set("StopIfTrue", stop.into())?;
             rule.method("SetLastPriority")?;
             let font = rule.prop("Font")?;
@@ -843,7 +856,11 @@ pub(super) fn update_main_sheet(
     sheet: &Object,
     plan: &LiteWorkbookPlan,
     report: &mut SyncReport,
-) -> Result<(Vec<String>, reference_guard::References)> {
+) -> Result<(
+    Vec<String>,
+    reference_guard::References,
+    inplace::SelectionLimits,
+)> {
     let used = sheet.prop("UsedRange")?;
     let n = used.number("Row")? + used.prop("Rows")?.number("Count")? - 1;
     let cols = used.number("Column")? + used.prop("Columns")?.number("Count")? - 1;
@@ -857,7 +874,8 @@ pub(super) fn update_main_sheet(
         return Err("受控区计划列数异常".into());
     }
     let changes = ColumnChanges::new(&headers[0][..old.end], &labels);
-    let mut protected = protected_rows(sheet, &plan.thread_rows, &changes.removed)?;
+    // 仅由公式引用补充保护行，扩展列内容在扫描旧行时单独判断。
+    let mut protected = HashSet::new();
     let mut guard = reference_guard::References::snapshot(book, plan, old.end)?;
     guard.protect(&main.name, n, &changes.removed, &mut protected)?;
     let filter = sheet_filter::SheetFilter::take(sheet)?;
@@ -869,11 +887,6 @@ pub(super) fn update_main_sheet(
     let inventory = scan_existing_rows(sheet, n, end, old.ext, &protected)?;
     let (targets, last_live) = reconcile_and_mutate_rows(sheet, &inventory, plan, report)?;
     let last = targets.len() + 2;
-    for (i, target) in targets.iter().enumerate() {
-        if let Some(pos) = target.old.filter(|p| plan.thread_rows.contains(p)) {
-            report.thread_moves.insert(pos, i + 3);
-        }
-    }
     let moves = targets
         .iter()
         .enumerate()
@@ -885,7 +898,12 @@ pub(super) fn update_main_sheet(
     filter.restore(sheet, 2, last, end + old.ext, old.end, true, |c| {
         changes.map(c)
     })?;
-    Ok((baselines, guard))
+    // 缩减的轴用同步后的边界约束选区。列边界包括仍保留的用户扩展列。
+    let selection_limits = inplace::SelectionLimits {
+        row: (last < old_last).then_some(last),
+        column: (end < old.end).then_some(end + old.ext),
+    };
+    Ok((baselines, guard, selection_limits))
 }
 
 #[cfg(test)]
