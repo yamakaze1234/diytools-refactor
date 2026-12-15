@@ -4,7 +4,11 @@ import {isMemoryPart,parsePartMemoryGb,resolveConfigMemory,extractClaimedMemory,
  checkConfigMemoryConsistency,checkConfigsMemoryConsistency} from '../public/workbench/memory-consistency.js';
 import {adoptAutomaticName,memoryReviewKey,renderMemoryConsistencyHint,sheetMemoryRows} from '../public/workbench/memory-consistency-dialog.js';
 import {batchTextDiff} from '../public/workbench/global-batch.js';
-import {maintenanceShortName} from '../public/workbench/short-name-poster.js';
+import {maintenanceShortName,syncAutoShortName} from '../public/workbench/short-name-poster.js';
+import {suggestedName} from '../public/workbench/legacy-names.js';
+import {applyConfigRenumber,planConfigRenumber} from '../public/workbench/config-order.js';
+import {applyNameFormatPlan,nameFormatPlan} from '../public/workbench/name-format-batch.js';
+import {bindSources,sourcePart} from '../public/workbench/source.js';
 
 // 仅使用合成配置，复现 EX5 的货号、数量与标称差异。
 const memory=(name,qty=1)=>({slot:'内存',goodsId:'387699',name,qty});
@@ -58,6 +62,114 @@ test('重复部位和 WPS 配件列汇总，排除特殊项和其他硬件',()=>
  for(const second of [memory('16G'),extra('16G DDR5 6000'),{...extra('16G'),erpCategory:'内存'}])
   assert.equal(resolveConfigMemory({parts:[memory('16G'),second]}).totalGb,32);
  assert.equal(resolveConfigMemory({parts:[memory('24G'),extra('24G DDR5 6000')]}).totalGb,48);
+});
+
+test('配件槽优先使用明确的 ERP 大类，未归类时识别主板、定制马甲与转接件',()=>{
+ const slot='配件1';
+ for(const erpCategory of ['其他配件','主板','散热风扇','线材']){
+  assert.equal(isMemoryPart({slot,erpCategory,name:'DDR5 6000'}),false,erpCategory);
+ }
+ assert.equal(isMemoryPart({slot,erpCategory:'内存',name:'标配 16G'}),true);
+ for(const erpCategory of [undefined,null,'待归类']){
+  for(const name of ['B760M GAMING DDR4 Gen5 定制马甲','装机 DDR5 定制白色马甲',
+   'B760M GAMING DDR4','B850M PRO DDR5','ARGB DDR5 控制器','DDR4 转接器']){
+   assert.equal(isMemoryPart({slot,erpCategory,name}),false,name);
+  }
+ }
+});
+
+test('WPS 配件槽的真实内存照常计入，套条和无容量内存仍提示核对',()=>{
+ const accessoryMemory=(name,erpCategory,qty=1)=>({...memory(name,qty),slot:'配件2',erpCategory});
+ for(const erpCategory of ['内存',undefined]){
+  for(const name of ['DDR4 3200 16G','DDR5 6000 16G','示例品牌 白羊座 3200C18 白甲 16G',
+   '示例品牌 3600 CL18 黑甲 16G','示例品牌 DDR5 16G 马甲版']){
+   assert.equal(resolveConfigMemory({parts:[memory('16G'),accessoryMemory(name,erpCategory)]}).totalGb,32,name);
+  }
+  const kit={parts:[accessoryMemory('DDR5 16G×2',erpCategory,2)]};
+  const kitMemory=resolveConfigMemory(kit);
+  assert.equal(kitMemory.totalGb,64);
+  assert.equal(kitMemory.rows[0].kitMultipliedByQty,true);
+  assert.deepEqual(issues(kit).map(i=>i.code),['MEMORY_CAPACITY_AMBIGUOUS']);
+  const unknown={parts:[memory('16G'),accessoryMemory('DDR4 3200 白甲',erpCategory)]};
+  assert.equal(resolveConfigMemory(unknown).status,'unknown');
+  assert.deepEqual(issues(unknown).map(i=>i.code),['MEMORY_CAPACITY_AMBIGUOUS']);
+ }
+});
+
+test('缺分类的 RGB 灯条内存叠加为 32G，自动简称及输出校验一致',()=>{
+ const parts=[memory('DDR5 16G'),{slot:'配件2',name:'DDR5 6000 RGB灯条 16G'}];
+ const c={...sample(),parts,actualParts:structuredClone(parts),shortNameAuto:true,shortName:''};
+ assert.equal(syncAutoShortName(c).changed,true);
+ assert.match(c.shortName,/\+32G\+/);
+ const check=checkConfigMemoryConsistency(c);
+ assert.deepEqual([check.display.totalGb,check.actual.totalGb],[32,32]);
+ assert.deepEqual(check.issues,[]);
+});
+
+test('缺分类的灯条套装和容量不明灯条继续提示核对',()=>{
+ const kit={parts:[{slot:'配件2',name:'DDR5 16G×2 RGB灯条',qty:2}]};
+ const result=resolveConfigMemory(kit);
+ assert.equal(result.totalGb,64);
+ assert.equal(result.rows[0].kitMultipliedByQty,true);
+ assert.deepEqual(issues(kit).map(i=>i.code),['MEMORY_CAPACITY_AMBIGUOUS']);
+ const unknown={parts:[{slot:'配件2',name:'DDR4 RGB灯条'}]};
+ assert.equal(resolveConfigMemory(unknown).status,'unknown');
+ assert.deepEqual(issues(unknown).map(i=>i.code),['MEMORY_CAPACITY_AMBIGUOUS']);
+});
+
+test('配件槽的灯条内存可按规格识别，装饰灯条和其他硬件仍排除',()=>{
+ for(const name of ['3600C18 黑色 RGB灯条 16G','6000C30M RGB灯条 16G','6000C38MG 白甲 16G']){
+  assert.equal(resolveConfigMemory({parts:[{slot:'配件1',name}]}).totalGb,16,name);
+ }
+ for(const name of ['ARGB 磁吸灯条','机箱 RGB灯条','B760M DDR4 灯条','DDR5 灯条控制器',
+  'DDR5 灯条转接器','DDR4 定制马甲 RGB灯条','DDR5 机箱 RGB灯条','6000C38MGA 型号 16G']){
+  assert.equal(isMemoryPart({slot:'配件1',name}),false,name);
+ }
+ assert.equal(isMemoryPart({slot:'配件1',erpCategory:'其他配件',name:'DDR5 6000 RGB灯条 16G'}),false);
+});
+
+test('定制马甲分类有无均可重新生成 32G，保留手工文案并通过输出校验',()=>{
+ // 使用合成货号，按选件和来源绑定路径覆盖历史配件、实际 BOM 及有分类的新配件。
+ for(const erpCategory of ['其他配件',undefined]){
+  const source={shopId:'intel',goodsId:'1002',sourceId:'cover',name:'B760M DDR4 定制马甲',erpCategory};
+  const parts=[
+   {slot:'CPU',goodsId:'1003',name:'i5-14600KF'},
+   {slot:'显卡',goodsId:'1004',name:'RTX 5060'},
+   {slot:'硬盘',goodsId:'1005',name:'1T SSD'},
+   {...memory('DDR4 16G',2),upgrade:'【+799元升级16G*2】'},
+   {...sourcePart(source),slot:'配件1',qty:1},
+  ];
+  const c={shopId:'intel',id:'example',name:'配置5',shortNameAuto:true,parts,actualParts:structuredClone(parts)};
+  for(const part of [c.parts.at(-1),c.actualParts.at(-1)])delete part.erpCategory;
+  bindSources([c],[source]);
+  assert.deepEqual([c.parts.at(-1).erpCategory,c.actualParts.at(-1).erpCategory],[erpCategory,erpCategory]);
+
+  const expected=/\+32G\+/;
+  assert.match(suggestedName(c,'compact'),expected);
+  const [row]=planConfigRenumber([c]);
+  applyConfigRenumber(c,row,suggestedName);
+  assert.match(c.shortName,expected);
+  c.shortName='';
+  applyNameFormatPlan(nameFormatPlan([c],{format:'compact'}),[c]);
+  assert.match(c.shortName,expected);
+  assert.match(maintenanceShortName(c),expected);
+  const check=checkConfigMemoryConsistency(c);
+  assert.deepEqual([check.display.totalGb,check.actual.totalGb],[32,32]);
+  assert.deepEqual(check.issues,[]);
+  assert.deepEqual(sheetMemoryRows({shopId:'intel',configs:[c]})[0].issues,[]);
+
+  for(const shortNameAuto of [false,undefined]){
+   const manual={...c,shortName:'专用简称 32G',shortNameAuto};
+   applyNameFormatPlan(nameFormatPlan([manual],{format:'compact'}),[manual]);
+   applyConfigRenumber(manual,planConfigRenumber([manual])[0],suggestedName);
+   assert.equal(syncAutoShortName(manual).changed,false);
+   assert.equal(manual.shortName,'专用简称 32G');
+  }
+
+  const changed=structuredClone(c);
+  changed.actualParts.at(-1).erpCategory='内存';
+  assert.notEqual(memoryReviewKey(changed),memoryReviewKey(c));
+ }
 });
 
 test('多档位包含标配只警告，不包含则拦截，冲突文案降级',()=>{

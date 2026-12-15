@@ -1,6 +1,6 @@
 /** 仅检查当前配置的标配与实际输出文案，不读升级说明、加购包或福利。 */
 import {actualParts} from './actual-parts.js';
-import {observedErpCategory} from './component-category.js';
+import {categoryFromName,observedErpCategory} from './component-category.js';
 import {isSpecialComponent} from './special-components.js';
 import {maintenanceShortName,posterShortName} from './short-name-poster.js';
 
@@ -24,9 +24,16 @@ export function isMemoryPart(part){
  if(part.slot==='内存')return true;
  // WPS 将重复部位放入配件列，主板的 DDR 支持和显卡的 GDDR 不能计作内存。
  if(!/^配件/.test(part.slot))return false;
- if(observedErpCategory(part.erpCategory)==='内存')return true;
- return !/主板|显卡|显存|GDDR|RTX|GTX|RX\s*\d|固态|硬盘|SSD|NVME|电源|机箱|散热|水冷|风冷|风扇/.test(name)
-  && /DDR[345]|内存|海力士\s*[AM]-?DIE|\d\s*GB?\s+D[45]\b|D(?:4[\s-]*[2-4]\d{3}|5[\s-]*[4-9]\d{3})/.test(name);
+ const erpCategory=observedErpCategory(part.erpCategory);
+ if(erpCategory)return erpCategory==='内存';
+ // 历史配件可能缺少 ERP 分类。沿用共享规则识别带 DDR 字样的定制马甲、主板等。
+ // “灯条”也指 RGB 内存。仅在内存判断中略过该词，其他配件关键词仍由共享规则排除。
+ const nameCategory=categoryFromName(name.replaceAll('灯条',' '));
+ if(nameCategory&&nameCategory!=='内存')return false;
+ if(/主板|显卡|显存|GDDR|RTX|GTX|RX\s*\d|固态|硬盘|SSD|NVME|电源|机箱|散热|水冷|风冷|风扇/.test(name))return false;
+ if(/DDR[345]|内存|海力士\s*[AM]-?DIE|\d\s*GB?\s+D[45]\b|D(?:4[\s-]*[2-4]\d{3}|5[\s-]*[4-9]\d{3})/.test(name))return true;
+ // 部分内存省略代际，时序后可带颗粒或版本后缀，例如 6000C38MG 白甲 16G。
+ return /(?<![A-Z0-9])[2-9]\d{3}\s*CL?\s*\d{2}[A-Z]{0,2}(?![A-Z0-9])/.test(name)&&name.search(capacity)!==-1;
 }
 
 // 只移除有加价或选配语义的子句，普通加号是 CPU+显卡+内存+固态 的分隔符。

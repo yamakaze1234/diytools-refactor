@@ -132,7 +132,7 @@ export function adoptAutomaticName(config){
 export function memoryReviewKey(c){
  return JSON.stringify([c.shopId,c.productId,c.name,c.version,c.spu,c.skuId,c.shortName,c.shortNameAuto,c.nameFormat,
   c.posterSubtitle,c.textStyles?.['header.subtitle']?.text,c.skuTextStyles?.['header.subtitle']?.text,
-  ...[c.parts,c.actualParts??c.parts].map(parts=>parts.map(p=>[p.slot,p.goodsId,p.qty,p.name,p.displayName,p.capacityOverrides?.memoryGb]))]);
+  ...[c.parts,c.actualParts??c.parts].map(parts=>parts.map(p=>[p.slot,p.goodsId,p.qty,p.name,p.displayName,p.capacityOverrides?.memoryGb,p.erpCategory]))]);
 }
 
 /** 空简称只在读取轻量表显示文字时回退配置名，交给定位、快照键和同步的仍是原配置。 */

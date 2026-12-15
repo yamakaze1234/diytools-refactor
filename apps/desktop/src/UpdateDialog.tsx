@@ -10,8 +10,8 @@ import { createUpdaterAccessController, type UpdaterAccessState, type UpdaterAcc
 const initial: UpdateState = { phase: 'idle', release: null, downloaded: null, progress: null, error: '', restartAfterDownload: false };
 
 /** 连接更新控制器与界面，未保存草稿和更新中状态均参与关闭保护。 */
-export default function UpdateDialog({ open, onClose, dirty, onFreeze, startupOffer, check }: {
-  open: boolean; onClose(): void; dirty: boolean; onFreeze(frozen: boolean): void; startupOffer?: UpdateCheck|null; check?():Promise<UpdateCheck>;
+export default function UpdateDialog({ open, onClose, dirty, onFreeze, startupOffer, check, onReserved }: {
+  open: boolean; onClose(): void; dirty: boolean; onFreeze(frozen: boolean): void; startupOffer?: UpdateCheck|null; check?():Promise<UpdateCheck>; onReserved?(reserved: boolean): void;
 }) {
   const [state, setState] = useState(initial);
   const [eventError, setEventError] = useState('');
@@ -44,7 +44,10 @@ export default function UpdateDialog({ open, onClose, dirty, onFreeze, startupOf
       },
       releaseInstall: () => { window.workbenchUpdatePending = false; },
       freeze: frozen => freezeRef.current(frozen),
-      onState: setState,
+      onState: next => {
+        onReserved?.(next.phase === 'downloading' || next.phase === 'installing' || Boolean(next.downloaded));
+        setState(next);
+      },
     });
     controllerRef.current = controller;
     const accessController = createUpdaterAccessController({
@@ -70,9 +73,8 @@ export default function UpdateDialog({ open, onClose, dirty, onFreeze, startupOf
     setToken('');
     const controller=controllerRef.current;
     if(!open||!controller)return;
-    if(startupOffer&&controller.offer(startupOffer)){
-      if(startupOffer.canInstall)void controller.update();
-    }else void controller.check();
+    // 查看只交付已验证版本，下载和重启需在本窗口再次确认。
+    if (!startupOffer || !controller.offer(startupOffer)) void controller.check();
   }, [open,startupOffer]);
   // 离线也能读取上次更新恢复结果，不依赖版本服务器的响应。
   useEffect(() => {

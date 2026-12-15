@@ -7,7 +7,7 @@ import DiagnosticExport from './DiagnosticExport';
 import CacheCleanupDialog from './CacheCleanupDialog';
 import AgentPermissionsMenu from './AgentPermissionsDialog';
 /** 桌面 React 宿主：组织启动登录、工作台导航和更新流程，统一阻止未完成保存时的切换。 */
-import { useEffect, useRef, useState } from "react";
+import { useEffectEvent, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import LegacyWorkbench from "./LegacyWorkbench";
 import UpdateDialog from "./UpdateDialog";
@@ -31,13 +31,15 @@ export default function App() {
   const [startupRelease, setStartupRelease] = useState<UpdateCheck|null>(null);
   const [startupOffer, setStartupOffer] = useState<UpdateCheck|null>(null);
   const startupCheck = useRef<Promise<UpdateCheck>|null>(null);
-  const startupChecking = useRef(false);
+  const handledVersions = useRef(new Set<string>());
+  const updateReserved = useRef(false);
+  const generation = useRef(0);
   const runtimeCheck = useRef<Promise<{status:string;hasLocal:boolean}>|null>(null);
   const [runtimeOffer,setRuntimeOffer]=useState(false);
   const [runtimeBusy,setRuntimeBusy]=useState(false);
   const [runtimeMessage,setRuntimeMessage]=useState('');
 
-  const startupNoticeDismissed = useRef(false);
+
   const [updateFrozen, setUpdateFrozen] = useState(false);
   const [nasMain,setNasMain]=useState(false);
   const [acceptance,setAcceptance]=useState(false);
@@ -56,21 +58,6 @@ export default function App() {
         const useNas=info.main_editor===true;
         setNasMain(useNas);
         setAcceptance(info.acceptance===true);
-        // 检查独立于登录，复用同一次启动的查询，离线时安静退出。
-        if(desktop&&info.acceptance!==true){
-          if(!startupCheck.current){
-            startupChecking.current=true;
-            startupCheck.current=invoke<UpdateCheck>('updater_check').finally(()=>{startupChecking.current=false;});
-          }
-          // 私有组件有独立的签名清单，启动检查只提醒已有组件的用户。
-          runtimeCheck.current??=startupCheck.current.catch(()=>null).then(()=>invoke('erp_runtime_check'));
-          void runtimeCheck.current.then(result=>{
-            if(!disposed&&result?.hasLocal&&result.status==='outdated')setRuntimeOffer(true);
-          },()=>{});
-          void startupCheck.current.then(release=>{
-            if(!disposed&&!startupNoticeDismissed.current&&release.available&&release.version)setStartupRelease(release);
-          },()=>{});
-        }
         if(useNas&&!info.configured){setConnectionRequired(true);setConnectionOpen(true);return;}
         controller=createStartupLoginController({desktop,nasMain:useNas,
           invoke:(command,args)=>invoke<CloudApiResponse>(useNas?'nas_identity_request':command,args),onState:setLogin});
@@ -85,11 +72,51 @@ export default function App() {
       if (!trustedWorkbenchSignOut(event, frame, location.origin) || window.workbenchClosePending || window.workbenchUpdatePending) return;
       // The sender has already completed stop/save/logout. Only its own same-origin
       // frame can release this editing surface; incidental session refresh cannot.
-      controller?.signedOut(event.data?.nasLogoutUnconfirmed===true); setDirty(false); setNotice(''); setUpdateOpen(false); setUpdateFrozen(false);
+      controller?.signedOut(event.data?.nasLogoutUnconfirmed===true); setDirty(false); setNotice(''); setStartupRelease(null); setStartupOffer(null); setUpdateOpen(false); setUpdateFrozen(false);
     };
     window.addEventListener('message', signedOut);
     return () => { disposed=true; controller?.dispose(); window.removeEventListener('message', signedOut); if (loginController.current === controller) loginController.current = null; };
   }, [desktop]);
+  // 手动和定时检查共用原生请求。每次检查都会清空原生待安装包，
+  // 因此下载开始后即使关闭确认窗口，也要暂停后台检查。
+  function checkUpdate() {
+    return startupCheck.current ??= invoke<UpdateCheck>('updater_check')
+      .finally(() => { startupCheck.current = null; });
+  }
+  async function manualCheck() {
+    ++generation.current;
+    const release = await checkUpdate();
+    if (release.available && release.version) handledVersions.current.add(release.version);
+    return release;
+  }
+  const pollUpdate = useEffectEvent(async () => {
+    if (updateOpen || runtimeBusy || updateFrozen || updateReserved.current ||
+        startupCheck.current || window.workbenchClosePending || window.workbenchUpdatePending) return;
+    const ticket = ++generation.current;
+    const request = checkUpdate();
+    // 私有组件仅在首次检查后查询一次，避免与主更新争用原生锁。
+    if (!runtimeCheck.current) {
+      runtimeCheck.current = request.catch(() => null).then(() => invoke('erp_runtime_check'));
+      void runtimeCheck.current.then(result => {
+        if (result?.hasLocal && result.status === 'outdated') setRuntimeOffer(true);
+      }, () => {});
+    }
+    const release = await request.catch(() => null);
+    // 手动接管或退出登录后，迟到的回执不能重新弹出提醒。
+    if (ticket !== generation.current) return;
+    setStartupRelease(release?.available && release.version && !handledVersions.current.has(release.version)
+      ? release : null);
+  });
+  useEffect(() => {
+    if (!desktop || acceptance || login.phase !== 'ready') return;
+    const first = window.setTimeout(() => void pollUpdate(), 0);
+    const timer = window.setInterval(() => void pollUpdate(), 30 * 60_000);
+    return () => {
+      ++generation.current;
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, [desktop, acceptance, login.phase]);
   function freezeForUpdate(frozen: boolean) {
     const frame = document.querySelector<HTMLIFrameElement>('.legacy-workbench-frame');
     if (frozen) {
@@ -119,7 +146,7 @@ export default function App() {
   }
   // 关闭启动提醒只影响本次会话，仍可从更多菜单手动检查。
   function dismissStartupNotice() {
-    startupNoticeDismissed.current = true;
+    if (startupRelease?.version) handledVersions.current.add(startupRelease.version);
     setStartupRelease(null);
   }
   async function installRuntime(){
@@ -169,14 +196,15 @@ export default function App() {
     <div ref={content} inert={updateFrozen} className="app-content"><LegacyWorkbench nasMain={nasMain} onDirty={setDirty} onHeaderTarget={setHeaderTarget} /></div>
     {connectionDialog}
     {cacheOpen&&<CacheCleanupDialog onClose={()=>setCacheOpen(false)} onFreeze={freezeForUpdate}/>}
-    {startupRelease && !updateOpen && !connectionOpen && (
+    {startupRelease && !updateOpen && !connectionOpen && !cacheOpen && !updateFrozen && (
       <StartupUpdateNotice release={startupRelease} onDismiss={dismissStartupNotice} onUpdate={() => {
-        setStartupOffer(startupRelease);
+        // 复查时等待最新结果，避免显示旧版本却下载新版本。
+        setStartupOffer(startupCheck.current ? null : startupRelease);
         dismissStartupNotice();
         setUpdateOpen(true);
       }} />
     )}
     <UpdateDialog open={updateOpen} startupOffer={startupOffer} onClose={() => {setStartupOffer(null);setUpdateOpen(false);}} dirty={false} onFreeze={freezeForUpdate}
-      check={async()=>startupChecking.current&&startupCheck.current?startupCheck.current:invoke<UpdateCheck>('updater_check')} />
+      check={manualCheck} onReserved={reserved => { updateReserved.current = reserved; }} />
   </main>;
 }
