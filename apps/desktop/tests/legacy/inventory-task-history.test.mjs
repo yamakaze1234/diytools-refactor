@@ -17,7 +17,7 @@ test('库存替换记录按店隔离、滚动保留三条并更新导出回执',
 });
 
 test('后台预览只允许完整、无冲突且有更新的快照进入执行判断',()=>{
- const ready={phase:'preview',hasConflicts:false,previewDigest:'receipt',total:3,actionCounts:{already:2,update:1}};
+ const ready={matchingProtocol:2,phase:'preview',hasConflicts:false,previewDigest:'receipt',total:3,actionCounts:{already:2,update:1}};
  assert.equal(safeBackgroundPreview(ready),true);
  for(const patch of [{hasConflicts:true},{hasConflicts:undefined},{previewDigest:''},{total:4},{actionCounts:{already:3}},
   {actionCounts:{already:1,conflict:1,create:1}},{actionCounts:{unexpected:2,create:1}},{phase:'running'}])

@@ -33,7 +33,7 @@ class FakeApi:
 def factories():
     return (lambda **fields: FakeApi("pages/net/getNetGoodsList.htm", **fields),
             lambda **fields: FakeApi("pages/goods/searchGoodsDetail.htm", **fields),
-            lambda **fields: FakeApi("pages/basgoods/searchNetSalesGoodsList.htm", **fields))
+            unittest.mock.Mock(side_effect=AssertionError("不能调用旧 SDK 商品工厂")))
 
 
 # 记录请求并返回预设响应，用于验证重定向、超时和只读路径约束。
@@ -51,7 +51,7 @@ class FakeHttp:
         value = self.payloads.pop(0)
         if isinstance(value, Exception):
             raise value
-        return SimpleNamespace(json=lambda: value)
+        return SimpleNamespace(status_code=200, json=lambda: value)
 
     def close(self):
         self.closed = True
@@ -194,14 +194,40 @@ class SessionTests(unittest.TestCase):
             self.assert_error(code, lambda: session.query_goods("sku1"))
 
     def test_single_product_fallback(self):
-        session, erp = self.make_session([net(exact()), {"data": []}, {"data": [{"id": LONG_ID, "c_sku": "part1"}]}])
-        self.assertEqual(session.query_goods("sku1")["rows"][0]["quantity"], 1)
-        self.assertEqual(erp.client.calls[2][0], DOMAIN + "pages/basgoods/searchNetSalesGoodsList.htm")
+        row = {"id": int(LONG_ID), "c_name": "CPU", "c_bom_type": "part", "n": 18, "goods_id": 2}
+        session, erp = self.make_session([net(exact()), {"data": []}, dict(net(row), code=1)])
+        result = session.query_goods("sku1")["rows"][0]
+        self.assertEqual((result["goods_id"], result["quantity"], result["name"]), (LONG_ID, 1, "CPU"))
+        url, request = erp.client.calls[2]
+        self.assertEqual(url, DOMAIN + "pages/basgoods/searchBasGoodsList.htm")
+        self.assertEqual(request["params"], {"id": LONG_ID, "pageIndex": 0, "pageSize": 2})
+        self.assertFalse(request["follow_redirects"])
 
-    def test_missing_or_different_product_not_fake_success(self):
-        for payload in [{"data": []}, {"data": [{"id": "other"}]}]:
-            session, _ = self.make_session([net(exact()), {"data": []}, payload])
-            self.assert_error("INVALID_RESPONSE", lambda: session.query_goods("sku1"))
+    def test_exact_lookup_rejects_ambiguous_incomplete_and_invalid_products(self):
+        # 不能用列表首行、缺失类型的配件或空明细套餐伪造成功。
+        row = {"id": LONG_ID, "c_name": "CPU", "c_bom_type": "part"}
+        for payload in [net(), net(row, row), net(row, dict(row, id=2)), dict(net(row), total=2),
+                        {"data": [row]}, dict(net(row), total=True), net(dict(row, id=2)),
+                        net(dict(row, id=True)), net(dict(row, c_name=" ")), net(dict(row, c_bom_type=None)),
+                        net(dict(row, c_bom_type="group")), dict(net(row), success=False)]:
+            with self.subTest(payload=payload):
+                session, erp = self.make_session([net(exact()), {"data": []}, payload])
+                self.assert_error("INVALID_RESPONSE", lambda: session.query_goods("sku1"))
+                self.assertEqual(len(erp.client.calls), 3)
+
+    def test_exact_lookup_optional_only_accepts_verified_empty(self):
+        # 数字搜索遇到 404、失效登录或异常响应时，不能按“无精确结果”继续模糊搜索。
+        from session import exact_product
+        client = unittest.mock.Mock()
+        for status, payload, code in [(404, net(), "QUERY_FAILED"), (302, net(), "SESSION_EXPIRED"),
+                                      (200, dict(net(), code=-1), "QUERY_FAILED"),
+                                      (200, dict(net(), code=1), "QUERY_FAILED"),
+                                      (200, dict(net(), code=False), "QUERY_FAILED"),
+                                      (200, {"data": []}, "INVALID_RESPONSE")]:
+            client.post.return_value = SimpleNamespace(status_code=status, json=lambda: payload)
+            self.assert_error(code, lambda: exact_product(client, DOMAIN, "1", optional=True))
+        client.post.return_value = SimpleNamespace(status_code=200, json=lambda: dict(net(), code=0))
+        self.assertIsNone(exact_product(client, DOMAIN, "1", optional=True))
 
     def test_result_limits_and_incomplete_results(self):
         cases = [("TOO_MANY_RESULTS", {"data": [], "total": 501}),

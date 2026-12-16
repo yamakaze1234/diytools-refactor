@@ -274,7 +274,7 @@ try{
  await page.locator('#erp-match-close').click();await checks('c0').uncheck();
  await checks('c2').check();
  // 明确只读失败后重新预览，仍需再次人工确认；没有自动重试写入。
- await control({failReads:3});await page.locator('#pp-erp-match').click();await page.locator('#erp-match-preview').click();
+ await control({failReads:1});await page.locator('#pp-erp-match').click();await page.locator('#erp-match-preview').click();
  await page.waitForFunction(()=>!document.querySelector('#erp-match-retry').hidden);
  await page.locator('#erp-match-retry').click();await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').hidden&&!document.querySelector('#erp-match-execute').disabled);
  page.once('dialog',dialog=>dialog.accept());await page.locator('#erp-match-execute').click();

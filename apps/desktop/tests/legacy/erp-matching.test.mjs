@@ -7,7 +7,7 @@ import {matchingExecutionScope,safeBackgroundPreview} from '../../public/workben
 const config={id:'c',shopId:'intel',name:'配置1',shortName:'简称',spu:'001',skuId:'002',actualParts:[{goodsId:'1',qty:2,name:'CPU'},{specialComponent:true,slot:'显卡',qty:1},{goodsId:'2',qty:1,name:'【写配置用/不会出货】占位'}]};
 
 test('后台重新匹配只更新原套餐，旧组件遇到待新建或复用项时停在预览',()=>{
- const job={phase:'preview',total:2,previewDigest:'d',hasConflicts:false,alreadyIds:[],actionCounts:{update:1,already:1}};
+ const job={matchingProtocol:2,phase:'preview',total:2,previewDigest:'d',hasConflicts:false,alreadyIds:[],actionCounts:{update:1,already:1}};
  assert.equal(safeBackgroundPreview(job),true);
  for(const action of ['create','reuse']){
   const mixed={...job,actionCounts:{update:1,[action]:1}};
@@ -17,7 +17,7 @@ test('后台重新匹配只更新原套餐，旧组件遇到待新建或复用�
  }
 });
 test('仅修复订单时严格限定已一致的 SKU，拒绝异常和旧组件',()=>{
- const ids=['a','b','c'],job={phase:'preview',total:3,previewDigest:'d',hasConflicts:true,conflictIds:['c'],
+ const ids=['a','b','c'],job={matchingProtocol:2,phase:'preview',total:3,previewDigest:'d',hasConflicts:true,conflictIds:['c'],
   actionCounts:{already:1,create:1,conflict:1},alreadyIds:['a']};
  assert.deepEqual(matchingExecutionScope(job,ids,true),['a']);
  for(const alreadyIds of [undefined,['c'],['x'],['a','a']])assert.equal(matchingExecutionScope({...job,alreadyIds},ids,true),null);
@@ -37,7 +37,7 @@ test('只在新组件的混合预览中保留异常行，旧组件和全异常�
 
 test('跨页混合预览使用全批异常编号，不能自动提交或接受缺失、重复、越界的异常名单',()=>{
  const ids=Array.from({length:72},(_,i)=>String(i));
- const job={phase:'preview',previewDigest:'frozen',total:72,hasConflicts:true,conflictIds:['1','71'],
+ const job={matchingProtocol:2,phase:'preview',previewDigest:'frozen',total:72,hasConflicts:true,conflictIds:['1','71'],
   actionCounts:{update:4,create:1,reuse:1,already:64,conflict:2},items:[{configId:'1',action:'conflict'}]};
  assert.deepEqual(matchingExecutionScope(job,ids),ids.filter(id=>!job.conflictIds.includes(id)));
  assert.equal(safeBackgroundPreview(job),false);
@@ -153,4 +153,25 @@ test('汇总所有不合规配置、配件和编号，保留已保存配置身�
   return true;
  });
  assert.throws(()=>matchingSnapshot(first,{}),/槽位「显卡」.*槽位「配件2」/);
+});
+
+test('新动作进入正常匹配，共用项逐条确认，旧组件禁止提交',()=>{
+ const job={matchingProtocol:2,phase:'preview',previewDigest:'d',total:3,hasConflicts:false,
+  actionCounts:{shared:1,updateBind:1,update:1},sharedIds:['b'],supportsUpdateOnly:true};
+ assert.deepEqual(matchingExecutionScope(job,['a','b','c']),['a','c']);
+ assert.equal(safeBackgroundPreview(job),false);
+ assert.equal(matchingExecutionScope({...job,sharedIds:[]},['a','b','c']),null);
+ const old={...job,matchingProtocol:undefined,total:1,sharedIds:[],actionCounts:{update:1}};
+ assert.equal(matchingExecutionScope(old,['a']),null);
+ assert.equal(safeBackgroundPreview(old),false);
+ const snap=matchingSnapshot({...config,shopId:'gigabyte'},{erpDefaultExtras:[{goodsId:'50681',qty:1,name:'自选附加'}]});
+ assert.deepEqual(snap.extras.map(r=>r.goodsId),['50681']);
+});
+
+test('待核实范围的套餐不参与普通批次或后台执行',()=>{
+ const job={matchingProtocol:2,phase:'preview',previewDigest:'d',total:2,hasConflicts:false,
+  actionCounts:{review:1,update:1},reviewIds:['a'],supportsUpdateOnly:true};
+ assert.deepEqual(matchingExecutionScope(job,['a','b']),['b']);
+ assert.equal(safeBackgroundPreview(job),false);
+ assert.equal(matchingExecutionScope({...job,reviewIds:[]},['a','b']),null);
 });

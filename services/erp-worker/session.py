@@ -15,10 +15,11 @@ import threading
 from datetime import datetime, timezone
 
 MAX_ROWS = 500
+GOODS_PATH = "pages/basgoods/searchBasGoodsList.htm"
 READ_PATHS = {
     "pages/net/getNetGoodsList.htm",
     "pages/goods/searchGoodsDetail.htm",
-    "pages/basgoods/searchNetSalesGoodsList.htm",
+    GOODS_PATH,
 }
 
 
@@ -179,6 +180,50 @@ def _identifier(value, *, allow_empty=False):
     return result
 
 
+# 匹配适配器和无 BOM 单品共用精确查号，绕过仍指向旧地址的 SDK 商品工厂。
+def exact_product(client, domain, goods_id, timeout=20, *, optional=False):
+    gid = _identifier(goods_id)
+    if not gid.isascii() or not gid.isdecimal() or gid.startswith("0"):
+        raise WorkerError("INVALID_RESPONSE", "ERP 商品编号无效")
+    # 只接受服务端按 id 返回的完整唯一记录。若接口忽略过滤或截断，禁止猜测商品。
+    params = {"id": gid, "pageIndex": 0, "pageSize": 2}
+    response = client.post(domain.rstrip("/") + "/" + GOODS_PATH, params=params,
+                           timeout=timeout, follow_redirects=False)
+    if response.status_code in (401, 403) or 300 <= response.status_code < 400:
+        raise WorkerError("SESSION_EXPIRED", "ERP 会话已失效，请重新登录")
+    if response.status_code in (405,429):
+        raise WorkerError("ERP_THROTTLED","ERP 返回 405 或限流，已停止查询。")
+    if response.status_code != 200:
+        raise WorkerError("QUERY_FAILED", "ERP 商品查询请求失败")
+    try:
+        value = response.json()
+    except ValueError:
+        raise WorkerError("INVALID_RESPONSE", "ERP 商品查询未返回有效数据") from None
+    if isinstance(value,dict) and (str(value.get('code')) in ('405','429') or
+                                   any(k in str(value.get('msg','')) for k in ('频繁','限流','请求过多'))):
+        raise WorkerError("ERP_THROTTLED","ERP 返回 405 或限流，已停止查询。")
+    if not isinstance(value, dict) or value.get("success") is False or value.get("result") is False:
+        raise WorkerError("INVALID_RESPONSE", "ERP 商品查询返回异常")
+    if "st" in value and (type(value["st"]) not in (str, int) or value["st"] not in (0, "0")):
+        raise WorkerError("QUERY_FAILED", "ERP 拒绝了商品查询")
+    rows, total = value.get("data"), value.get("total")
+    if type(total) is str and total in ("0", "1"):
+        total = int(total)
+    if not isinstance(rows, list) or type(total) is not int or total != len(rows) or total > 1:
+        raise WorkerError("INVALID_RESPONSE", "ERP 商品查询结果不唯一或不完整")
+    # v20261215 商品列表的 code 是总条数，命中时为 1，空集为 0。禁止将错误码当空集。
+    if "code" in value and (type(value["code"]) not in (str, int) or str(value["code"]) != str(total)):
+        raise WorkerError("QUERY_FAILED", "ERP 商品查询计数不一致")
+    if not rows and optional:
+        return None
+    if not rows or not isinstance(rows[0], dict) or _identifier(rows[0].get("id")) != gid:
+        raise WorkerError("INVALID_RESPONSE", "ERP 未返回指定商品")
+    row = rows[0]
+    if not _text(row.get("c_name")).strip() or row.get("c_bom_type") not in ("part", "group"):
+        raise WorkerError("INVALID_RESPONSE", "ERP 商品名称或套餐类型无效")
+    return row
+
+
 # 规范化单条 BOM 配件，数量必须为有限非负数，赠品标记也必须在明确取值内。
 def _row(item, default_id):
     if not isinstance(item, dict):
@@ -286,6 +331,12 @@ class Session:
             # 账号和域名仅作为本机回执归属摘要，不保存密码、Cookie 或登录会话。
             from matching import digest
             service.owner = digest([self._domain,self._erp.user])
+            # 旧桌面无法展示共用范围，旧扩展也没有反查契约，禁止降级写入。
+            if action in ('match_preview','match_execute'):
+                if payload.get('matchingProtocol')!=2:
+                    raise WorkerError('PACKAGE_UNAVAILABLE','请更新工作台桌面后重新匹配。')
+                if getattr(service.gateway,'matching_protocol',None)!=2:
+                    raise WorkerError('PACKAGE_UNAVAILABLE','请更新 ERP 匹配组件及适配器。')
             if action == 'match_preview':return service.preview(payload)
             if action == 'match_execute':return service.execute(payload)
             if action == 'match_recover':return service.recover(payload)
@@ -386,7 +437,7 @@ class Session:
         sku = sku.strip()
         try:
             with silence_sdk():
-                net_factory, detail_factory, info_factory = self._api_factories()
+                net_factory, detail_factory = self._api_factories()[:2]
                 api = net_factory(编码=sku, 维度="SKU")
                 api.pageSize = MAX_ROWS
                 records = self._read(api)
@@ -408,10 +459,11 @@ class Session:
                     if details:
                         rows = [_row(item, goods_id) for item in details]
                     else:
-                        info = self._read(info_factory(goods_id=goods_id))
-                        if len(info) != 1 or _identifier(info[0].get("id") or info[0].get("goods_id")) != goods_id:
-                            raise WorkerError("INVALID_RESPONSE", "ERP 返回的单品信息不完整")
-                        rows = [_row(info[0], goods_id)]
+                        info = exact_product(self._erp.client, self._domain, goods_id)
+                        if info["c_bom_type"] == "group":
+                            raise WorkerError("INVALID_RESPONSE", "ERP 套餐缺少明细")
+                        # 列表的库存数量、关联编号不能当作单品的 BOM 数量和身份。
+                        rows = [_row({**info, "goods_id": goods_id, "n": 1, "b_gift": 0}, goods_id)]
                 return {"sku": sku, "rows": rows, "queried_at": datetime.now(timezone.utc).isoformat()}
         except Exception as error:
             safe = self._safe_error(error)

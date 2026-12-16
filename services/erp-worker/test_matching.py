@@ -19,6 +19,7 @@ def snapshot(sku='100', **changes):
 
 
 class FakeGateway:
+    matching_protocol = 2
     concurrent_reads = True
     sku_package_search = True
     def __init__(self, root, skus=('100',)):
@@ -28,7 +29,7 @@ class FakeGateway:
         self.calls, self.writes, self.fail, self.pause, self.at_step = [], [], None, None, threading.Event()
 
     def package(self, goods='90', name='76-100-AUTO', parts=None):
-        self.products[goods] = {'goodsId':goods,'name':name,'isPackage':True,'bom':parts or {'1':1}}
+        self.products[goods] = {'goodsId':goods,'name':name,'isPackage':True,'code':'AUTO'+goods,'bom':parts or {'1':1}}
 
     def read(self, operation, payload, timeout):
         self.calls.append((operation, copy.deepcopy(payload), timeout))
@@ -36,6 +37,9 @@ class FakeGateway:
         if operation=='platform_goods':
             rows=[r for r in self.platform if r['shopId']==payload['shopId'] and (r['spu']==payload['spu'] if 'spu' in payload else r['sku']==payload['sku'])]
             return {'rows':copy.deepcopy(rows),'total':len(rows)}
+        if operation=='package_links':
+            rows=[{**r,'status':'上架' if r['onSale'] else '下架'} for r in self.platform if r['goodsId']==payload['goodsId']]
+            return {**payload,'rows':rows,'total':len(rows),'complete':True,'allShops':True,'allStatuses':True}
         if operation=='find_packages':
             query = payload.get('sku', payload.get('name'))
             rows=[{'goodsId':r['goodsId'],'name':r['name']} for r in self.products.values() if query in r['name']]
@@ -54,7 +58,7 @@ class FakeGateway:
         result={'confirmed':True}
         if operation=='get_code':result['code']='AUTO-TEST'
         if operation=='create_package':
-            self.products['91']={'goodsId':'91','name':payload['name'],'isPackage':False,'bom':{}}
+            self.products['91']={'goodsId':'91','name':payload['name'],'code':payload['code'],'isPackage':False,'bom':{}}
             result['goodsId']='91'
         if operation=='save_bom':self.products[payload['goodsId']]['bom']={r['goodsId']:r['qty'] for r in payload['items']}
         if operation=='set_bom_type':self.products[payload['goodsId']]['isPackage']=True
@@ -195,17 +199,16 @@ class MatchingTests(unittest.TestCase):
             self.assertEqual(self.wait(service,'done')['orderRepairCount'],0)
             self.assertNotIn('repair_orders',[op for op,*_ in gateway.writes])
 
-    def test_order_repair_after_verified_link_only(self):
-        # 新建与复用必须先验证绑定，订单修复只按店铺和 SKU 发送一次。
+    def test_package_matching_never_repairs_orders(self):
+        # 旧客户端误带订单修复标记时，普通匹配也不能操作订单。
         for reuse in (True,False):
             service,gateway=self.fixture()
             gateway.supports_order_repair=True
             if reuse:gateway.package()
             job=self.preview(service)
             service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'repairOrders':True})
-            self.assertEqual(self.wait(service,'done')['orderRepairCount'],1)
-            self.assertEqual(gateway.writes[-1][:2],('repair_orders',{'shopId':'76','sku':'100'}))
-            self.assertEqual(sum(op=='repair_orders' for op,*_ in gateway.writes),1)
+            self.assertEqual(self.wait(service,'done')['orderRepairCount'],0)
+            self.assertFalse(any(op=='repair_orders' for op,*_ in gateway.writes))
 
     def test_order_only_skips_other_rows_and_never_replays_unknown(self):
         service,gateway=self.fixture(('100','101'))
@@ -337,8 +340,9 @@ class MatchingTests(unittest.TestCase):
         gateway.platform[0]['goodsId']=gateway.platform[1]['goodsId']='90'
         gateway.platform[0]['onSale']=False
         job = self.preview(service,[snapshot(),snapshot('101'),snapshot('102')],'rematch')
-        self.assertEqual(job['conflictIds'],['c100','c101'])
-        self.assertIn('同一套餐', job['items'][1]['reason'])
+        self.assertEqual(job['conflictIds'],['c100'])
+        self.assertEqual(job['sharedIds'],['c101'])
+        self.assertEqual(job['items'][1]['affected'][0]['status'],'下架')
         service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'skipConflicts':True,'confirmRematch':True})
         self.assertEqual(self.wait(service,'partial')['verifiedCount'],1)
         self.assertEqual(gateway.products['90']['bom'],{'1':2})
@@ -500,14 +504,14 @@ class MatchingTests(unittest.TestCase):
         self.assertNotIn('snapshot',job['items'][0]);self.assertNotIn('steps',job['items'][0])
         self.assertEqual(service.status(250)['job']['items'][0]['configId'],'c350')
 
-    def test_only_network_reads_retry_twice_and_live_nonshipping_name_is_excluded(self):
+    def test_network_reads_do_not_retry_and_live_nonshipping_name_is_excluded(self):
         service,gateway=self.fixture();attempts=[];original=gateway.read
         def read(operation,payload,timeout):
             if operation=='refresh_product':
                 attempts.append(timeout)
                 if len(attempts)<3:raise ConnectionError()
             return original(operation,payload,timeout)
-        gateway.read=read;self.preview(service);self.assertEqual(attempts,[120]*3)
+        gateway.read=read;service.preview({'items':[snapshot()]});self.wait(service,'failed');self.assertEqual(attempts,[120])
         service,gateway=self.fixture();gateway.products['1']['name']='【写配置用/不会出货】占位'
         self.assertEqual(self.preview(service)['items'][0]['action'],'conflict');self.assertFalse(gateway.writes)
 
@@ -569,6 +573,196 @@ class MatchingTests(unittest.TestCase):
         job=self.preview(service)
         self.assertEqual(job['items'][0]['action'],'reuse')
         self.assertEqual(sorted(p['name'] for op,p,_ in gateway.calls if op=='find_packages'),['100-AUTO','76-100-AUTO'])
+
+    def test_unlinked_swap_and_partial_recovery(self):
+        # 使用合成编号在内存重放。店铺附加由快照提供，改料成功后只补绑定。
+        sku='80000'
+        service,g=self.fixture((sku,))
+        g.platform[0].update(shopId='32',spu='80001')
+        parts='80004 80005 80006 80007 80008 80009 80010 80011'.split()
+        extras='80012 80013 80014 80015 80016 80017'.split()
+        for gid in parts+extras:
+            g.products[gid]=dict(goodsId=gid,name=gid,isPackage=False,bom={})
+        def rows(ids):
+            return [dict(goodsId=gid,qty=2 if gid=='80008' else 1) for gid in ids]
+        snap=snapshot(sku,shopId='32',spu=g.platform[0]['spu'],actualParts=rows(parts),extras=rows(extras))
+        old={r['goodsId']:r['qty'] for r in rows(parts+extras)}
+        old['80018']=old.pop('80014')
+        g.package('80002',sku+'-AUTO',old)
+        g.products['80002']['code']='AUTO80003'
+        job=self.preview(service,[snap])
+        row=job['items'][0]
+        self.assertEqual((row['action'],row['goodsId'],row['expectedTotal'],sum(row['expected'].values())),('updateBind','80002',14,15))
+        self.assertEqual(row['diff'],[dict(goodsId='80014',before=0,after=1),dict(goodsId='80018',before=1,after=0)])
+        with self.assertRaises(MatchError):self.execute(service,job)
+        g.fail='save_bom'
+        self.assertEqual(self.execute(service,job,True)['phase'],'needs_review')
+        service.recover({'jobId':job['id']})
+        self.wait(service,'partial')
+        job=self.preview(service,[snap])
+        self.assertEqual(job['actionCounts'],{'reuse':1})
+        self.assertEqual(self.execute(service,job)['phase'],'done')
+        self.assertEqual([op for op,_,_ in g.writes],['save_bom','link_sku'])
+        self.assertEqual(g.platform[0]['goodsId'],'80002')
+
+    def test_shared_single_confirmation_and_changed_scope(self):
+        for drift in (False,True):
+            service,g=self.fixture(('100','101'))
+            g.package(parts={'1':2})
+            g.platform.append({**g.platform[0],'shopId':'33','sku':'9001','goodsId':'90','onSale':False})
+            job=self.preview(service,[snapshot(),snapshot('101')])
+            row=job['items'][0]
+            self.assertEqual(row['action'],'shared')
+            request=dict(jobId=job['id'],previewDigest=job['previewDigest'],confirmRematch=True)
+            with self.assertRaises(MatchError):service.execute({**request,'confirmShared':True})
+            if drift:g.platform[-1]['sku']='9002'
+            service.execute({**request,'confirmShared':row['confirmation']})
+            self.wait(service,'failed' if drift else 'partial')
+            self.assertEqual([op for op,_,_ in g.writes],[] if drift else ['save_bom','link_sku'])
+            self.assertEqual(g.platform[-1]['goodsId'],'90')
+
+    def test_reverse_fails_closed_and_limit_stops(self):
+        for patch in [dict(allShops=False),dict(allStatuses=False),dict(complete=False),dict(total=1),dict(goodsId='91')]:
+            service,g=self.fixture()
+            g.package(parts={'1':2})
+            original=g.read
+            def read(op,payload,timeout):
+                result=original(op,payload,timeout)
+                return {**result,**patch} if op=='package_links' else result
+            g.read=read
+            self.assertEqual(self.preview(service)['actionCounts'],{'conflict':1})
+            self.assertFalse(g.writes)
+        for status in (405,429):
+            service,g=self.fixture()
+            def limited(op,payload,timeout):
+                g.calls.append(op)
+                error=ConnectionError()
+                error.status=status
+                raise error
+            g.read=limited
+            service.preview({'items':[snapshot(),snapshot('101',spu='902')]})
+            self.assertIn('停发',self.wait(service,'failed')['message'])
+            self.assertEqual(g.calls,['refresh_product'])
+
+    def test_mixed_bind_and_exact_candidates(self):
+        service,g=self.fixture(('100','101'))
+        g.package(parts={'1':2})
+        g.package('92','101-AUTO',{'1':2})
+        g.platform[0]['goodsId']='90'
+        job=self.preview(service,[snapshot(),snapshot('101')],'rematch')
+        self.assertEqual(job['actionCounts'],dict(update=1,updateBind=1))
+        self.assertEqual(self.execute(service,job,True)['phase'],'done')
+        self.assertEqual([r[0] for r in g.writes],['save_bom','save_bom','link_sku'])
+        service,g=self.fixture()
+        g.package()
+        g.package('92','100-AUTO')
+        self.assertEqual(self.preview(service)['actionCounts'],{'conflict':1})
+        del g.products['92']
+        g.products['90']['isPackage']=False
+        self.assertEqual(self.preview(service)['actionCounts'],{'conflict':1})
+
+    def test_session_requires_new_desktop_and_adapter(self):
+        # 通过真实会话入口确认旧组合不会发出任何读写。
+        from types import SimpleNamespace
+        service,g=self.fixture()
+        session=Session(config={})
+        session._matching=service
+        session._erp=SimpleNamespace(user='offline')
+        with patch.dict(os.environ,{'DIYTOOLS_ERP_OPERATIONS':str(service.root)}):
+            for version,adapter in [(None,2),(2,None)]:
+                g.matching_protocol=adapter
+                for action in ('match_preview','match_execute'):
+                    with self.assertRaises(WorkerError) as caught:
+                        session.handle(dict(id='legacy',action=action,payload=dict(items=[snapshot()],matchingProtocol=version)))
+                    self.assertEqual(caught.exception.code,'PACKAGE_UNAVAILABLE')
+            self.assertFalse(g.calls or g.writes)
+
+    def test_preflight_detects_target_candidate_binding_or_bom_change(self):
+        for drift in ('target','candidate','binding','bom','code'):
+            service,g=self.fixture()
+            g.package(parts={'1':2})
+            job=self.preview(service)
+            if drift=='candidate':g.package('92','100-AUTO')
+            if drift=='binding':g.platform[0]['goodsId']='90'
+            if drift=='target':g.products['1']['name']='【写配置用/不会出货】占位'
+            if drift=='bom':g.products['90']['bom']['1']=3
+            if drift=='code':g.products['90']['code']='changed'
+            self.assertEqual(self.execute(service,job,True)['phase'],'failed')
+            self.assertFalse(g.writes)
+
+    def test_shared_bound_requires_single_confirmation_and_reuses_preview_reads(self):
+        service,g=self.fixture(('100','101'))
+        g.package(parts={'1':2})
+        for r in g.platform:r['goodsId']='90'
+        job=self.preview(service,[snapshot(),snapshot('101')],'rematch')
+        self.assertEqual(job['actionCounts'],{'shared':2})
+        for op in ('package_links','bom'):
+            self.assertEqual(sum(call[0]==op for call in g.calls),1)
+        with self.assertRaises(MatchError):self.execute(service,job,True)
+        service.execute(dict(jobId=job['id'],previewDigest=job['previewDigest'],confirmRematch=True,
+                             confirmShared=job['items'][0]['confirmation']))
+        self.assertEqual(self.wait(service,'partial')['unfinishedIds'],['c101'])
+        self.assertEqual([r[0] for r in g.writes],['save_bom'])
+
+    def test_unknown_link_only_verifies_and_never_replays(self):
+        service,g=self.fixture()
+        g.package(parts={'1':2})
+        job=self.preview(service)
+        g.fail='link_sku'
+        self.assertEqual(self.execute(service,job,True)['phase'],'needs_review')
+        service.recover(dict(jobId=job['id']))
+        self.wait(service,'done')
+        self.assertEqual([r[0] for r in g.writes],['save_bom','link_sku'])
+
+    def test_visible_scope_requires_single_attestation_rechecks_owner_and_impact(self):
+        for scenario in ('unbound','bound','shared','changed','account','mixed','unknown'):
+            service,g=self.fixture(('100','101'))
+            g.package(parts={'1':2})
+            if scenario=='bound':g.platform[0]['goodsId']='90'
+            other={**g.platform[0],'sku':'777','shopId':'33','goodsId':'90','onSale':False}
+            if scenario=='shared':g.platform.append(other)
+            original=g.read
+            def read(op,payload,timeout):
+                result=original(op,payload,timeout)
+                if op=='package_links':
+                    del result['allShops']
+                    if scenario!='unknown':result['coverage']='visible'
+                return result
+            g.read=read
+            snaps=[snapshot(),snapshot('101')] if scenario=='mixed' else [snapshot()]
+            job=self.preview(service,snaps,'rematch')
+            row=job['items'][0]
+            if scenario=='unknown':
+                self.assertEqual(row['action'],'conflict')
+                continue
+            self.assertEqual(row['action'],'shared' if scenario=='shared' else 'review')
+            request=dict(jobId=job['id'],previewDigest=job['previewDigest'],confirmRematch=True)
+            if scenario=='mixed':
+                service.execute(request)
+                self.assertEqual(self.wait(service,'partial')['unfinishedIds'],['c100'])
+                self.assertEqual(g.products['90']['bom'],{'1':2})
+                continue
+            token=row['confirmation']
+            review=dict(confirmation=token,goodsId='90',result='allLinksListed')
+            for invalid in ({},{'confirmShared':token},{'scopeReview':True},{'scopeReview':{**review,'goodsId':'99'}},
+                            {'scopeReview':{**review,'result':'unknown'}},{'scopeReview':review,'updateOnly':True}):
+                with self.assertRaises(MatchError):service.execute({**request,**invalid})
+            self.assertFalse(g.writes)
+            request['scopeReview']=review
+            if scenario=='shared':
+                with self.assertRaises(MatchError):service.execute(request)
+                request['confirmShared']=token
+            if scenario=='changed':g.platform.append(other)
+            if scenario=='account':
+                service.owner='different-user'
+                with self.assertRaises(MatchError):service.execute(request)
+                self.assertFalse(g.writes)
+                continue
+            service.execute(request)
+            self.wait(service,'failed' if scenario=='changed' else 'done')
+            expected=[] if scenario=='changed' else ['save_bom'] if scenario=='bound' else ['save_bom','link_sku']
+            self.assertEqual([r[0] for r in g.writes],expected)
+            self.assertEqual(sum(r[0]=='package_links' for r in g.calls),2)
 
     def test_cost_reader_process_shares_operation_lock(self):
         import os,subprocess,sys

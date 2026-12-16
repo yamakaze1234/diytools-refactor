@@ -51,7 +51,7 @@ try{
    else if(action==='match_preview'){
     // 模拟支持订单修复的新组件，分别覆盖全量更新、未绑定 SKU 和冲突。
     const count=payload.items.length,actions=matchingConflict?{conflict:count}:matchingMixed?{update:count-1,create:1}:{update:count};
-    matchingJob={id:'mock-'+matchingCalls.length,phase:'preview',previewDigest:'sealed',hasConflicts:matchingConflict,total:count,actionCounts:actions,supportsUpdateOnly:true,alreadyIds:[],active:false,items:[]};
+    matchingJob={id:'mock-'+matchingCalls.length,matchingProtocol:2,phase:'preview',previewDigest:'sealed',hasConflicts:matchingConflict,total:count,actionCounts:actions,supportsUpdateOnly:true,alreadyIds:[],active:false,items:[]};
     value={job:matchingJob};
    }else if(action==='match_execute'){
     matchingJob=matchingMixed?{...matchingJob,phase:'partial',finished:1,verifiedCount:1,updateOnly:true,unfinishedIds:['c1']}:

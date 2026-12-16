@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use tempfile::{NamedTempFile, TempDir};
 
 pub(super) const TAG: &str = "erp-runtime-updates";
-pub(super) const MANIFEST_NAME: &str = "diytools-erp-runtime-windows-x86_64.json";
+// 协议 2 单独取清单，旧桌面的启动检查仍只会取得兼容版。
+pub(super) const MANIFEST_NAME: &str = "diytools-erp-runtime-v2-windows-x86_64.json";
 const RECORD: &str = "erp-runtime-manifest.json";
 const MEMBERS: [&str; 4] = [
     "erp-worker.exe",
