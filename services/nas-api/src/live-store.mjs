@@ -4,7 +4,7 @@ import {Fault,requireValue} from './config.mjs';
 import {Store,authorize} from './store.mjs';
 import {CatalogStore} from './catalog-store.mjs';
 import {listSharedSources} from './shared-sources.mjs';
-import {applyLinkZone,applySalesPublish,assertSkuAvailable,currentProductDraft,guardFrozenConfigurationIds,guardFrozenArchives,legacyLinkZone,lockProduct} from './link-zone.mjs';
+import {applyLatestSalesBatch,applyLinkZone,applySalesPublish,assertSkuAvailable,currentProductDraft,guardFrozenConfigurationIds,guardFrozenArchives,legacyLinkZone,lockProduct} from './link-zone.mjs';
 import {designKeys,holdPendingImageProduct,readLinkSalesReviews,readPendingImageFreezes,readSalesReview,salesFreezeInstalled,salesPendingImageInstalled} from './lan-sales-snapshot.mjs';
 import {liveScopes,shopLock} from './shop-scope.mjs';
 import {lockGalleryAsset,sharedGalleryRows} from './shared-gallery.mjs';
@@ -552,7 +552,9 @@ export class LiveStore extends Store{
    const [shopOverride]=this.workspaceWritable?(await db.query('SELECT settings,version::text FROM intel_live.intel_settings_overrides WHERE shop_id=$1',[shop])).rows:[];
    // 摘要与展示的目录在同一只读事务中取得，组长移回时据此核对来源与组合包。
    const review=this.workspaceWritable&&await salesFreezeInstalled(db)?await readSalesReview(db,shop):{};
-   const pendingImageFreezes=this.workspaceWritable&&await salesPendingImageInstalled(db)?await readPendingImageFreezes(db,shop,review):[];
+   const imageInstalled=this.workspaceWritable&&await salesPendingImageInstalled(db);
+   const salesBatchVersion=imageInstalled&&await this.salesRecoveryInstalled(db)?3:0;
+   const pendingImageFreezes=imageInstalled?await readPendingImageFreezes(db,shop,review):[];
    const draftProducts=review.sourceDigest?(await db.query(`SELECT DISTINCT product_id FROM intel_live.configurations
     WHERE shop_id=$1 AND archived_at IS NULL AND fields->'productDraft'='true'::jsonb`,[shop])).rows.map(row=>row.product_id):[];
    const {reviews:linkReviews}=await readLinkSalesReviews(db,shop,[...new Set([...draftProducts,...pendingImageFreezes.map(row=>row.productId)])],
@@ -569,7 +571,8 @@ export class LiveStore extends Store{
      sourceVersions:Object.fromEntries(sources.map(row=>[row.source_id,row.version])),
      sourceArchives:Object.fromEntries(sources.filter(row=>row.archived).map(row=>[row.source_id,true])),
      sourceGoods:Object.fromEntries(sources.map(row=>[row.source_id,row.document.goodsId])),
-     settingsVersion:shopOverride?.version??null,...review,linkReviews:Object.fromEntries(linkReviews),pendingImageFreezes,addonPacksSupported:true}:{})};
+     settingsVersion:shopOverride?.version??null,...review,linkReviews:Object.fromEntries(linkReviews),pendingImageFreezes,
+     salesBatchVersion,addonPacksSupported:true}:{})};
   });
  }
  async configurationChange(db,shop,id,action,body,op,member){
@@ -732,6 +735,12 @@ export class LiveStore extends Store{
     if(prior.request_sha256!==hash||prior.kind!==kind)throw new Fault('OPERATION_REUSED',409);
     return prior.result;
    }
+   if(action==='sales_publish'){
+    const recoveryInstalled=await this.salesRecoveryInstalled(db);
+    if(body.protocol===3)requireValue(recoveryInstalled,'NAS_SALES_RECOVERY_NOT_INSTALLED',503);
+    if(recoveryInstalled&&!(body.protocol===3&&body.mode==='finish')&&await this.salesRecoveryRow(db,actor))
+     throw new Fault('OPERATION_REUSED',409);
+   }
    for(const table of ['save_receipts','catalog_receipts'])
     if((await db.query('SELECT 1 FROM intel_live.'+table+' WHERE workspace_id=$1 AND actor_uid=$2 AND operation_id=$3',actor)).rows.length)
      throw new Fault('OPERATION_REUSED',409);
@@ -764,6 +773,7 @@ export class LiveStore extends Store{
   return this.workspaceOperation(member,shop,'configurations',body,requestId,(db,op)=>applyLinkZone(db,shop,body,op));
  }
  async salesPublish(member,shop,body,requestId){
+  if(plain(body)&&own(body,'mode'))return this.latestSalesBatch(member,shop,body,requestId);
   failure(plain(body)&&Object.keys(body).every(k=>['operation_id','settingsVersion','sourceDigest','products'].includes(k))&&
    Array.isArray(body.products)&&body.products.length>0&&body.products.length<=500,'products');
   failure(salesReviewValid(body.settingsVersion,body.sourceDigest),'salesReview');
@@ -782,6 +792,81 @@ export class LiveStore extends Store{
   });
   return this.workspaceOperation(member,shop,'configurations',body,requestId,
    (db,op)=>applySalesPublish(db,shop,products,op),{action:'sales_publish'});
+ }
+ async latestSalesBatch(member,shop,body,requestId){
+  const {mode,products}=body;
+  failure(body.protocol===3&&Object.keys(body).every(k=>['operation_id','protocol','mode','products'].includes(k))&&['stage','reserve','finish'].includes(mode)&&
+   Array.isArray(products)&&products.length>0&&products.length<=500,'products');
+  const seen=new Set();
+  for(const item of products){
+   failure(plain(item)&&Object.keys(item).length===(mode==='stage'?4:5)&&identity(item.product_id)&&!seen.has(item.product_id)&&
+    operationId(item.freeze_id)&&operationId(item.task_id)&&(mode==='stage'?!own(item,'digest'):/^[a-f0-9]{64}$/.test(item.digest??''))&&
+    Array.isArray(item.members)&&item.members.length>0&&item.members.length<=5000&&
+    item.members.every(row=>plain(row)&&Object.keys(row).length===3&&identity(row.id)&&
+     typeof row.spu==='string'&&row.spu.length<=128&&typeof row.sku==='string'&&row.sku.length<=128)&&
+    new Set(item.members.map(row=>row.id)).size===item.members.length,'products.members');
+   seen.add(item.product_id);
+  }
+  requireValue(this.workspaceWritable,'WRITES_DISABLED',405);
+  failure(shop===this.shopId&&operationId(body.operation_id),'operation_id');
+  // 共用来源写入按固定顺序获取所有店锁。本店短锁足以保护复核与解除冻结。
+  if(mode==='stage')return this.workspaceOperation(member,shop,'configurations',body,requestId,
+   (db,op)=>applyLatestSalesBatch(db,shop,products,op,mode),{action:'sales_publish'});
+  const id=body.operation_id.toLowerCase(),actor=[member.workspaceId,member.uid,id];
+  const hash=sha(canonical({shop,...body,mode:'finish',operation_id:id}));
+  if(mode==='reserve')return this.tx('sales-recovery',async db=>{
+   await this.catalog.bind(db,member);
+   await this.lockSalesRecovery(db,shop,actor);
+   requireValue(!await this.workspaceReceiptRow(db,actor),'OPERATION_REUSED',409);
+   await db.query(`INSERT INTO intel_live.sales_batch_operations(workspace_id,actor_uid,operation_id,shop_id,request_sha256)
+    VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,[...actor,shop,hash]);
+   const row=await this.salesRecoveryRow(db,actor);
+   requireValue(row?.request_sha256===hash&&row.outcome==='prepared','OPERATION_REUSED',409);
+   return {operation_id:id,shop_id:shop,outcome:row.outcome};
+  });
+  return this.workspaceOperation(member,shop,'configurations',body,requestId,async(db,op)=>{
+   const row=await this.salesRecoveryRow(db,actor);
+   requireValue(row?.request_sha256===hash,'SALES_OPERATION_NOT_RESERVED',409);
+   requireValue(row.outcome==='prepared','SALES_OPERATION_RESOLVED',409);
+   const applied=await applyLatestSalesBatch(db,shop,products,op,mode);
+   const outcome=applied.results.every(row=>row.status==='complete')?'complete':'rejected';
+   await this.updateSalesOutcome(db,actor,outcome);
+   return applied;
+  },{action:'sales_publish'});
+ }
+ async salesRecoveryInstalled(db){
+  const {rows:[row]}=await db.query("SELECT to_regclass('intel_live.sales_batch_operations') IS NOT NULL AS installed");
+  return row?.installed===true;
+ }
+ async lockSalesRecovery(db,shop,actor){
+  requireValue(await this.salesRecoveryInstalled(db),'NAS_SALES_RECOVERY_NOT_INSTALLED',503);
+  await shopLock(db,shop,814517,JSON.stringify(actor));
+ }
+ async salesRecoveryRow(db,actor){
+  return (await db.query(`SELECT outcome,request_sha256 FROM intel_live.sales_batch_operations
+   WHERE workspace_id=$1 AND actor_uid=$2 AND operation_id=$3`,actor)).rows[0];
+ }
+ async updateSalesOutcome(db,actor,outcome){
+  const {rows}=await db.query(`UPDATE intel_live.sales_batch_operations SET outcome=$4
+   WHERE workspace_id=$1 AND actor_uid=$2 AND operation_id=$3 AND outcome='prepared' RETURNING outcome`,[...actor,outcome]);
+  requireValue(rows.length===1,'SALES_OPERATION_RESOLVED',409);
+ }
+ async salesRecovery(member,shop,id,{cancel=false}={}){
+  requireValue(this.workspaceWritable&&shop===this.shopId,'FORBIDDEN',403);
+  const actor=[member.workspaceId,member.uid,id];
+  return this.tx(cancel?'sales-recovery':false,async db=>{
+   // 撤权后只能查阅或撤销本人已登记的原操作。该路径不接触任何销售行。
+   await this.catalog.bindIdentity(db,member);
+   if(cancel)await this.lockSalesRecovery(db,shop,actor);
+   else requireValue(await this.salesRecoveryInstalled(db),'NAS_SALES_RECOVERY_NOT_INSTALLED',503);
+   const row=await this.salesRecoveryRow(db,actor);
+   requireValue(row,'NOT_FOUND',404);
+   if(cancel&&row.outcome==='prepared'){
+    await this.updateSalesOutcome(db,actor,'canceled');
+    row.outcome='canceled';
+   }
+   return {operation_id:id,shop_id:shop,outcome:row.outcome};
+  });
  }
  async workspaceBatch(member,shop,body,requestId){
   failure(plain(body)&&Object.keys(body).every(k=>['operation_id','changes','group','hold_sales_products','coverage'].includes(k))&&Array.isArray(body.changes)&&

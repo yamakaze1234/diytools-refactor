@@ -2,6 +2,61 @@ use super::*;
 use std::os::windows::fs::OpenOptionsExt;
 
 #[test]
+fn sales_recovery_only_restores_the_exact_installed_workbook() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(root.path().join("data"));
+    let path = root.path().join("合成维护表.xlsb");
+    rt.bind("intel", &path).unwrap();
+    let path = rt.load().unwrap().shops["intel"].clone();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let name = format!("合成维护表.lite-{}.xlsb", uuid::Uuid::new_v4());
+    let backup = checked_backup_dir(&rt.folder, true).unwrap().join(&name);
+    fs::write(&backup, b"old worksheet").unwrap();
+    fs::write(&path, b"sales candidate").unwrap();
+    let mut bindings = rt.load().unwrap();
+    bindings.histories.entry(path.clone()).or_default().pending = Some(Pending {
+        digest: digest(&path).unwrap(),
+        time: "fixture".into(),
+        direction: "工作台 → 表格".into(),
+        summary: "合成销售核验".into(),
+        backup: Some(Backup {
+            name,
+            digest: digest(&backup).unwrap(),
+            time: "fixture".into(),
+            direction: String::new(),
+            summary: String::new(),
+        }),
+        sales_operation: Some(operation.clone()),
+        sales_scope: None,
+    });
+    rt.save(&bindings).unwrap();
+    assert!(rt.status("intel").unwrap()["lastSync"].is_null());
+    assert_eq!(
+        rt.sales_settle("intel", &operation, "inspect", |_| Ok(())).unwrap()["installed"],
+        true
+    );
+    // 收尾期间原生读锁阻止外部写入。断线释放句柄时保留磁盘恢复记录。
+    assert!(fs::write(&path, b"must stay locked").is_err());
+    assert!(rt.sales_settle("intel", &uuid::Uuid::new_v4().to_string(), "release", |_| Ok(())).is_err());
+    assert!(fs::write(&path, b"must still be locked").is_err());
+    rt.sales_settle("intel", &operation, "release", |_| unreachable!()).unwrap();
+    fs::write(&path, b"changed while confirming").unwrap();
+    drop(rt);
+    let rt = Runtime::new(root.path().join("data"));
+    assert!(rt.sales_settle("intel", &operation, "rollback", |_| Ok(())).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"changed while confirming");
+    fs::write(&path, b"sales candidate").unwrap();
+    assert!(rt.sales_settle("intel", &operation, "rollback", |_| Err("尚无撤销证明".into())).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"sales candidate");
+    rt.sales_settle("intel", &operation, "rollback", |_| Ok(())).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"old worksheet");
+    assert_eq!(
+        rt.sales_settle("intel", &operation, "inspect", |_| Ok(())).unwrap()["pending"],
+        false
+    );
+}
+
+#[test]
 fn v1_checks_original_python_checksum_before_converting_numeric_fields() {
     // 固定摘要来自旧版 Python json.dumps(..., ensure_ascii=False, separators=(',', ':'))。
     let raw = r#"{"fields":{"fee_rate":"4.125","installment":"6","price":"122.00"},"key":"配置①","link":"link","version":"7"}"#;

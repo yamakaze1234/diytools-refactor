@@ -24,7 +24,7 @@ export function inventoryShell({esc,shop,product,fromPrice,holdSales},threshold)
     <button type="button" data-stock-view="current" aria-pressed="true">当前任务 <span id="stock-task-count" class="count-dot">0</span></button>
     <button type="button" id="stock-history-tab" data-stock-view="history" aria-pressed="false">任务记录 <span id="stock-history-count" class="count-dot">0/3</span></button>
    </div><small>只保留近 3 次记录</small></div>
-   <div id="stock-history" hidden></div><div id="stock-task-tabs"></div><div class="stock-editor"><div id="stock-empty"><b>⇄</b><strong>尚未选择替换任务</strong><small>在左侧列表中点击任意「无库存」或「低库存」配件的 <strong>「展示和实际一起替换」</strong>，可在此批量勾选链接、选择有货替代件并一次预览保存。</small></div>
+   <div id="stock-history" role="region" aria-label="批量换件任务记录" tabindex="0" hidden></div><div id="stock-task-tabs"></div><div class="stock-editor"><div id="stock-empty"><b>⇄</b><strong>尚未选择替换任务</strong><small>在左侧列表中点击任意「无库存」或「低库存」配件的 <strong>「展示和实际一起替换」</strong>，可在此批量勾选链接、选择有货替代件并一次预览保存。</small></div>
     <div id="stock-work" hidden><div id="stock-original" class="original-card"></div>
      <section><div class="task-section-title"><strong id="stock-links-title"></strong><span><button class="wb-link" id="stock-select-all">全选</button> <button class="wb-link" id="stock-select-none">清空</button></span></div>
       <div id="stock-links"></div></section>

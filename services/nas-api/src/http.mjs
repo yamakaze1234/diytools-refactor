@@ -145,6 +145,17 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    requireValue(url.searchParams.getAll('shop_id').length<=1);
    const store=shopStores?shopStores.get(shop):defaultStore;
    requireValue(store&&(!live||shopStores||shop==='intel'),'FORBIDDEN',403);
+   const recovery=live&&!sales&&/^\/api\/v1\/operations\/workspace\/sales-recovery\/([^/]+)$/.exec(url.pathname);
+   if(recovery){
+    // 当前会话可核对或撤销本人此前在本店登记的操作，失去运营权限也不能改写销售正文。
+    requireValue(operationId(recovery[1])&&[...url.searchParams.keys()].every(key=>key==='shop_id'));
+    requireValue(method==='GET'||method==='POST','METHOD_NOT_ALLOWED',405);
+    if(method==='POST'){
+     const body=await jsonBody(req,1024);
+     requireValue(body&&typeof body==='object'&&!Array.isArray(body)&&Object.keys(body).length===0);
+    }
+    return send(200,{ok:true,data:await store.salesRecovery(member,shop,recovery[1].toLowerCase(),{cancel:method==='POST'})});
+   }
    const roles=await store.roles(member);
    authorize(roles,shop,sales,live&&method==='GET'&&viewerReadRoutes.test(url.pathname));
    const catalogRoute=live&&!sales&&/^\/api\/v1\/operations\/catalog\/(sources|addons|gallery|templates|assets|receipts|shared-sources)(?:\/([^/]+)(?:\/(archive|restore|copy|apply|purge))?)?$/.exec(url.pathname);

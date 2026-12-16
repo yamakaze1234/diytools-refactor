@@ -39,7 +39,7 @@ pub fn child_command_allowed(command: &str) -> bool {
             | "nas_erp_read" | "erp_session_request" | "erp_runtime_check" | "erp_runtime_install"
             | "workbench_save_file" | "workbench_export_folder"
             | "lite_maintenance_status" | "lite_maintenance_pick_file" | "lite_maintenance_read"
-            | "lite_maintenance_verify" | "lite_maintenance_publish" | "lite_maintenance_open"
+            | "lite_maintenance_verify" | "lite_maintenance_publish" | "lite_maintenance_sales_settle" | "lite_maintenance_open"
     )
 }
 

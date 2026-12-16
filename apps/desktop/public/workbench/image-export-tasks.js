@@ -11,13 +11,39 @@ const emit=()=>{for(const listener of listeners)listener();};
 export const imageExportTasks=()=>[...tasks.values()];
 
 /** 任务只在当前工作台会话保留，不把业务快照或图片写入浏览器存储。 */
-export function startImageExportTask({entries,name,title='批量图片导出',width=1400,renderImage=renderPoster,saveFolder=saveImageFolder,openFolder=saveFolder===saveImageFolder?openImageFolderSession:null,download,status=()=>{},signal,report={}}){
+export function startImageExportTask({entries,name,title='批量图片导出',width=1400,renderImage=renderPoster,saveFolder=saveImageFolder,openFolder=saveFolder===saveImageFolder?openImageFolderSession:null,download,status=()=>{},signal,report={},runAttempt,onReceipt}){
  if(!entries.length)throw Error('本次没有可导出的链接配置');
  const task={id:++serial,title,name,phase:'queued',message:'等待生成',items:entries.map(entry=>({...copy(entry),state:'pending',error:'',bytes:null})),busy:false,attempt:0,controller:null};
  // 后续执行只持有任务自己的副本，不额外延长调用方整批配置的生命周期。
  entries=null;
  const notify=message=>{task.message=message;try{status(message);}catch{/* 旧弹窗已卸载时仍继续任务。 */}emit();};
  const active=()=>{if(task.controller.signal.aborted)throw cancelled();};
+ // 只把交付状态和路径交给记录库，配置和 PNG 不进入回执。
+ const checkpoint=()=>onReceipt?.({phase:task.phase,directory:task.directory,items:task.items.map(
+  ({key,name,state,error,directory})=>({key,name,state,error,directory}))},task);
+ task.abandon=()=>{
+  task.abandoned=true;
+  for(const item of task.items){item.config=null;item.bytes=null;}
+ };
+ task.syncDelivery=(files,phase,directory)=>{
+  if(task.busy)return;
+  const confirmed=new Map(files.filter(delivered).map(file=>[file.key,file]));
+  let changed=false;
+  for(const item of task.items){
+   if(delivered(item)||!confirmed.has(item.key))continue;
+   Object.assign(item,confirmed.get(item.key),{config:null,bytes:null,error:''});
+   changed=true;
+  }
+  const count=task.items.filter(delivered).length;
+  if(phase==='completed'&&count===task.items.length){
+   if(task.phase==='completed'&&!changed)return;
+   task.phase='completed';task.directory=directory;
+   task.message='已交付 '+count+'/'+task.items.length+' 张图片。';
+  }else if(changed){
+   task.message='已交付 '+count+'/'+task.items.length+' 张图片。';
+  }else return;
+  emit();
+ };
  // 原生会话逐张写盘，任务中心只保留失败项的配置快照，不保留 PNG。
  async function stream(selected,session){
   let receipt,failure;
@@ -27,7 +53,10 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
    if(!Array.isArray(result?.files))return;
    const written=new Set(result.files);
    if(written.has(manifestName))manifestSaved=true;
-   for(const item of selected)if(written.has(item.name)){item.state='saved';item.bytes=null;item.config=null;item.error='';}
+   for(const item of selected)if(written.has(item.name)&&!delivered(item)){
+    item.state='saved';item.bytes=null;item.config=null;item.error='';
+    item.directory=result.directory||session.directory;
+   }
   };
   try{
    for(const [index,item] of selected.entries()){
@@ -47,6 +76,7 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
     task.phase='saving';item.state='generated';
     try{
      receipt=await session.append({name:item.name,bytes:item.bytes});reconcile(receipt);
+     if(delivered(item)&&onReceipt)await checkpoint();
      if(!receipt?.ok||!delivered(item))throw Error(receipt?.error||'未收到图片保存确认');
     }finally{item.bytes=null;}
     emit();
@@ -112,7 +142,7 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
    const written=folder&&Array.isArray(folder.files)?new Set(folder.files):null;
    for(const item of ready){
     if(folder&&(written?!written.has(item.name):folder.ok===false)){item.state='failed';item.error=folder.error||'图片未写出';}
-    else{item.state=folder?'saved':'downloaded';item.bytes=null;item.config=null;item.error='';}
+    else{item.state=folder?'saved':'downloaded';item.bytes=null;item.config=null;item.error='';item.directory=folder?.directory;}
    }
    const failed=task.items.filter(item=>item.state==='failed').length,succeeded=ready.filter(delivered).length;
    task.directory=folder?.directory;task.phase=failed?'partial':'completed';
@@ -120,22 +150,39 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
   }catch(error){
    if(task.controller.signal.aborted){for(const item of selected)if(item.state==='rendering')item.state=item.bytes?'generated':'pending';task.phase='cancelled';notify('已取消图片导出，可在任务中心继续未完成项。');throw cancelled();}
    task.phase='failed';notify(error.message);throw error;
-  }finally{task.busy=false;signal?.removeEventListener('abort',abort);emit();}
+  }finally{
+   try{if(onReceipt)await checkpoint();}
+   finally{task.busy=false;signal?.removeEventListener('abort',abort);emit();}
+  }
  }
  task.cancel=()=>{if(task.busy&&task.phase!=='saving')task.controller.abort();};
  // 保存阶段不能打断原生文件写入，以免误报未保存；按钮明确展示此边界。
  task.retryFailed=()=>launch('failed');task.resume=()=>launch('unfinished');
- function launch(mode){task.done=run(mode);task.done.catch(()=>{});return task.done;}
+ let starting=false;
+ function launch(mode){
+  if(starting||task.busy)return task.done;
+  // 即使调用方保留了旧按钮回调，未建批即失效的任务也不能再次启动。
+  if(task.abandoned)return Promise.reject(Error(task.message||'此导出未启动，请重新操作。'));
+  starting=true;
+  let entered=false;
+  const execute=()=>{entered=true;return run(mode);};
+  task.done=(runAttempt?Promise.resolve().then(()=>runAttempt(execute,task)):execute())
+   .catch(error=>{if(!entered){if(task.phase==='queued')task.phase='failed';notify(error.message);}throw error;})
+   .finally(()=>{starting=false;emit();});
+  task.done.catch(()=>{});return task.done;
+ }
  tasks.set(task.id,task);ensureTaskCenter();launch('unfinished');return task;
 }
 
 /** 使用独立的非模态侧面板，关闭或替换业务弹窗不会卸载任务。 */
 function ensureTaskCenter(){
  if(typeof document==='undefined'||document.querySelector('#image-task-center-toggle'))return;
- const toggle=document.createElement('button');toggle.id='image-task-center-toggle';toggle.style.cssText='position:fixed;right:18px;bottom:88px;z-index:10020;padding:10px 16px;border-radius:8px';
- const panel=document.createElement('section');panel.id='image-task-center';panel.setAttribute('aria-label','后台图片任务');panel.style.cssText='position:fixed;right:18px;bottom:134px;width:min(440px,90vw);max-height:min(65vh,calc(100vh - 180px));overflow:auto;z-index:10020;padding:18px;border-radius:10px;box-shadow:0 8px 32px #0003';
+ const toggle=document.createElement('button');toggle.id='image-task-center-toggle';
+ const panel=document.createElement('section');panel.id='image-task-center';panel.setAttribute('aria-label','后台图片任务');
  const hidden=(node,value)=>{node.hidden=value;node.style.display=value?'none':'';};
- toggle.onclick=()=>hidden(panel,!panel.hidden);hidden(panel,true);document.body.append(toggle,panel);
+ toggle.onclick=()=>hidden(panel,!panel.hidden);hidden(panel,true);
+ const host=document.querySelector('#workbench-background-tasks')??document.body;
+ host.append(toggle,panel);
  const draw=()=>{
   const all=imageExportTasks(),needsAttention=all.some(task=>task.busy||task.phase!=='completed');
   // 已完成记录仍可由调用方读取；任务中心只在还有任务需要关注时显示。
@@ -154,8 +201,8 @@ function ensureTaskCenter(){
    const action=(label,run,disabled=false)=>{const button=document.createElement('button');button.textContent=label;button.disabled=disabled;button.onclick=()=>Promise.resolve(run()).catch(()=>{});section.append(button);};
    if(task.busy)action(task.phase==='saving'?'正在保存，等待完成':'取消任务',task.cancel,task.phase==='saving');
    else{
-    if(task.items.some(item=>item.state==='failed'))action('只重试失败项',task.retryFailed);
-    if(task.items.some(item=>!delivered(item)&&item.state!=='failed'))action('继续未完成项',task.resume);
+    if(!task.abandoned&&task.items.some(item=>item.state==='failed'))action('只重试失败项',task.retryFailed);
+    if(!task.abandoned&&task.items.some(item=>!delivered(item)&&item.state!=='failed'))action('继续未完成项',task.resume);
     action('移除记录',()=>{tasks.delete(task.id);emit();});
    }
    const failures=task.items.filter(item=>item.error);if(failures.length){const detail=document.createElement('details'),summary=document.createElement('summary'),text=document.createElement('p');summary.textContent='失败详情';text.textContent=failures.map(item=>`${item.name}：${item.error}`).join('；');detail.append(summary,text);section.append(detail);}

@@ -46,6 +46,14 @@
 .pib-scroll tbody .pib-selected { background:var(--pib-selected); }
 .pib-scroll tbody .pib-conflict { background:var(--pib-red); }
 .pib-scroll .pib-done { color:var(--pib-muted); }
+.startup-sales-recovery-dialog { width:min(460px,calc(100vw - 32px)); padding:20px; }
+.startup-sales-recovery-dialog h2 { margin:0 0 12px; font-size:18px; }
+.startup-sales-recovery-dialog .actions { flex-wrap:wrap; }
+html[data-workbench-design][data-workbench-theme="dark"] .startup-sales-recovery-dialog button[data-apply] {
+ background:var(--ef-signal) !important; color:var(--ef-on-signal) !important;
+}
+.startup-sales-recovery-entry[hidden],
+.startup-sales-recovery-dialog [hidden] { display:none; }
 .pib-mono { font-family:Consolas,monospace; font-variant-numeric:tabular-nums; }
 .pib-truncate { display:block; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pib-spu,.pib-link { display:flex; align-items:center; gap:4px; min-width:0; }

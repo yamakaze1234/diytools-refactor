@@ -35,6 +35,8 @@ pub struct CloudRuntime {
     asset_cancel_epoch: AtomicU64,
     cancelled_assets: Mutex<BTreeSet<String>>,
 }
+
+pub(crate) type NasSalesScope = (String, (String, String));
 struct CachedPlan {
     token: String,
     bytes: Vec<u8>,
@@ -141,8 +143,56 @@ impl CloudRuntime {
 
     #[cfg(feature = "agent-tools")]
     pub(crate) fn nas_agent_scope(&self) -> Option<(String, (String, String))> {
+        self.nas_sales_scope()
+    }
+
+    pub(crate) fn nas_sales_scope(&self) -> Option<NasSalesScope> {
         let url = self.nas.as_ref().filter(|_| self.nas_main)?;
         Some((nas_endpoint_id(url, self.nas_deployment.as_deref()), self.transport.nas_actor()?))
+    }
+
+    pub(crate) fn with_nas_sales_scope<T>(
+        &self, scope: &NasSalesScope, run: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _gate = self.identity_gate.read().map_err(|_| "登录状态异常")?;
+        if self.nas_sales_scope().as_ref() != Some(scope) {
+            return Err("请使用原账号连接原 NAS 服务，核对同店铺的销售操作".into());
+        }
+        run()
+    }
+
+    pub(crate) fn verify_nas_sales_outcome(
+        &self, scope: &NasSalesScope, shop: &str, operation: &str, action: &str, legacy: bool,
+    ) -> Result<(), String> {
+        let route = if legacy { "receipts" } else { "sales-recovery" };
+        let mut url = self.nas.as_ref().ok_or("NAS 地址未配置")?
+            .join(&format!("/api/v1/operations/workspace/{route}/{operation}"))
+            .map_err(|_| "NAS 销售恢复地址无效")?;
+        url.query_pairs_mut().append_pair("shop_id", shop);
+        // 用锁定后的原账号直接查服务端，终态由服务端事务裁决。
+        let unknown = "服务端尚未确认原销售操作状态，已保留维护表，请稍后核对";
+        let (status, body) = self.transport.nas_request(url, reqwest::Method::GET, None, Some(scope.1.clone()))
+            .map_err(|_| unknown)?;
+        let data = &body["data"];
+        if status != 200 || body["ok"] != true || data["operation_id"] != operation || data["shop_id"] != shop {
+            return Err(unknown.into());
+        }
+        let verified = if legacy {
+            data["action"] == "sales_publish" && data["results"].as_array().is_some_and(|rows| {
+                let allowed = |row: &Value| matches!(row["status"].as_str(), Some("ready" | "failed" | "advanced"));
+                !rows.is_empty() && match action {
+                    "commit" => rows.iter().all(|row| row["status"] == "complete"),
+                    "rollback" => rows.iter().all(allowed) && rows.iter().any(|row| row["status"] != "ready"),
+                    _ => false,
+                }
+            })
+        } else {
+            matches!((action, data["outcome"].as_str()),
+                ("inspect" | "publish", Some("prepared")) |
+                ("commit", Some("complete")) |
+                ("rollback", Some("rejected" | "canceled")))
+        };
+        if verified { Ok(()) } else { Err(unknown.into()) }
     }
     #[cfg(feature = "agent-tools")]
     pub(crate) fn nas_agent_with_actor<T>(
@@ -296,7 +346,9 @@ pub(crate) fn nas_route(base: &reqwest::Url, method: &str, route: &str) -> Optio
         ("POST", ["operations", "configurations"]) |
         ("POST", ["operations", "configurations", _, "archive" | "restore"]) |
         ("PUT", ["operations", "configurations", _]) |
-        ("PUT", ["operations", "configurations", _, "design"]));
+        ("PUT", ["operations", "configurations", _, "design"]))
+        || matches!((method, parts.as_slice()), ("GET" | "POST", ["operations", "workspace", "sales-recovery", id])
+            if uuid::Uuid::parse_str(id).is_ok());
     (valid && url.origin() == base.origin() && parts.iter().all(|p| !p.is_empty()))
         .then(|| (reqwest::Method::from_bytes(method.as_bytes()).ok(), url))
         .and_then(|(method,url)| Some((method?,url)))
@@ -320,6 +372,11 @@ fn nas_native_routes_only_allow_configured_https_business_methods() {
     assert!(nas_route(&base, "POST", "/api/v1/operations/workspace/sales-publish?shop_id=intel").is_some());
     assert!(nas_route(&base, "GET", "/api/v1/operations/workspace/sales-publish").is_none());
     assert!(nas_route(&base, "POST", "/api/v1/operations/workspace/sales-publish/extra").is_none());
+    let recovery = "/api/v1/operations/workspace/sales-recovery/12345678-1234-4123-8123-123456789abc?shop_id=intel";
+    assert!(nas_route(&base, "GET", recovery).is_some());
+    assert!(nas_route(&base, "POST", recovery).is_some());
+    assert!(nas_route(&base, "PUT", recovery).is_none());
+    assert!(nas_route(&base, "POST", "/api/v1/operations/workspace/sales-recovery/extra").is_none());
     assert!(nas_route(&base, "POST", "/api/v1/operations/workspace/activity/purge?shop_id=jonsbo").is_some());
     assert!(nas_route(&base, "GET", "/api/v1/operations/workspace/activity/purge").is_none());
     assert!(nas_route(&base, "PUT", "/api/v1/sales/configurations/id").is_none());
@@ -387,11 +444,19 @@ pub async fn nas_native_request(
         return Ok(response(200, json!({"configured":runtime.nas.is_some(),"endpoint_id":endpoint_id,"main_editor":runtime.nas_main,"deployment_id":runtime.nas_deployment,"acceptance":cfg!(feature="nas-acceptance")})));
     }
     let rejected = |status, code| Ok(response(status, json!({"ok":false,"error":code})));
+    if startup_id.is_none() && method == "GET" && route == "/sales-recovery-context" && body.is_none() {
+        // 供启动页定位本人本机记录，不授予店铺权限。查询原操作仍须经 NAS 鉴权。
+        let Some((endpoint_id, actor)) = runtime.nas_sales_scope() else {
+            return rejected(401, "UNAUTHENTICATED");
+        };
+        return Ok(response(200, json!({"endpoint_id":endpoint_id,"deployment_id":runtime.nas_deployment,"actor":actor})));
+    }
     let Some(base) = &runtime.nas else { return rejected(400, "NAS_NOT_CONFIGURED"); };
     let Some((method, url)) = nas_route(base, &method, &route) else { return rejected(400, "INVALID_REQUEST"); };
     if (method == reqwest::Method::GET) != body.is_none() ||
         body.as_ref().is_some_and(|s| s.len() > 1024 * 1024) ||
-        (method != reqwest::Method::GET && expected_actor.is_none()) {
+        ((method != reqwest::Method::GET || url.path().starts_with("/api/v1/operations/workspace/sales-recovery/"))
+            && expected_actor.is_none()) {
         return rejected(400, "INVALID_REQUEST");
     }
     // 入队前即登记，取消可早于阻塞线程取得身份锁；守卫随线程结束自动释放。
@@ -495,7 +560,11 @@ pub async fn nas_identity_request(
                     runtime.check_nas_profile()?;
                     runtime.transport.resume()
                 }
-                "logout"=>runtime.transport.logout(),
+                "logout"=>{
+                    // 等原账号的维护表终态核验完成后再切换会话。
+                    let _gate = runtime.identity_gate.write().map_err(|_|"登录状态异常")?;
+                    runtime.transport.logout()
+                },
                 _=>Err("NAS 模式不允许旧同步操作".into()),
             }
         };
@@ -557,6 +626,14 @@ pub(crate) async fn require_lite_maintenance_operator(runtime: Arc<CloudRuntime>
         verify_nas_operator(runtime,None,Some(shop.to_owned()),true).await?;
     }
     Ok(())
+}
+
+pub(crate) async fn require_lite_sales_operator(
+    runtime: Arc<CloudRuntime>, shop: &str,
+) -> Result<NasSalesScope, String> {
+    let scope = runtime.nas_sales_scope().ok_or("请先登录 NAS 工作台运营账号")?;
+    verify_nas_operator(runtime, Some(scope.1.clone()), Some(shop.to_owned()), true).await?;
+    Ok(scope)
 }
 
 #[tauri::command]

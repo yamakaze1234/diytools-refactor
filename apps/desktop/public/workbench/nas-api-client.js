@@ -5,6 +5,7 @@ export class NasApiError extends Error{
 
 // 固定三个正式店铺；旧正式与试验接口只在没有新能力表时沿用英特尔合同。
 export const nasShopIds=Object.freeze(['intel','gigabyte','jonsbo']);
+export const nasWorkbenchEndpoint=(endpoint,shop)=>endpoint+':main'+(shop==='intel'?'':':'+shop);
 function shopCapability(me,shop){
  if(me.shop_capabilities!==undefined){
   const entry=Object.hasOwn(me.shop_capabilities||{},shop)?me.shop_capabilities[shop]:null;
@@ -32,7 +33,7 @@ export const receiptLookupError=error=>receiptNotFound(error)?new NasApiError('R
 // 重放时鉴权、权限或临时失败不能证明原请求未落库；只有不可通过的原版本条件可结束此次尝试。
 export const originalVersionRejected=error=>error?.status===409&&['VERSION_CONFLICT','DEPENDENCY_CONFLICT','ERP_WORKER_OUTDATED'].includes(error.code);
 // 这些受限接口明确回滚缺少迁移的事务；其它 5xx 仍视为提交结果未知。
-export const migrationNotInstalled=error=>error?.status===503&&['NAS_SALES_FREEZE_NOT_INSTALLED','NAS_SALES_PENDING_IMAGE_NOT_INSTALLED','NAS_GLOBAL_TAX_NOT_INSTALLED','NAS_GLOBAL_UPGRADE_NOT_INSTALLED','NAS_ERP_ADOPTION_NOT_INSTALLED','NAS_COST_SYNC_NOT_INSTALLED','NAS_RETENTION_NOT_INSTALLED','NAS_SOURCE_CREATION_NOT_INSTALLED'].includes(error.code);
+export const migrationNotInstalled=error=>error?.status===503&&['NAS_SALES_FREEZE_NOT_INSTALLED','NAS_SALES_PENDING_IMAGE_NOT_INSTALLED','NAS_SALES_RECOVERY_NOT_INSTALLED','NAS_GLOBAL_TAX_NOT_INSTALLED','NAS_GLOBAL_UPGRADE_NOT_INSTALLED','NAS_ERP_ADOPTION_NOT_INSTALLED','NAS_COST_SYNC_NOT_INSTALLED','NAS_RETENTION_NOT_INSTALLED','NAS_SOURCE_CREATION_NOT_INSTALLED'].includes(error.code);
 
 /** 每次请求读取当前登录令牌；禁止自动重试，避免未来写请求出现重复提交。 */
 export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,timeoutMs=15000,nativeRequest,shopId='intel',onSaved}){
@@ -87,7 +88,8 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    // 顶栏仅排除当前客户端取得的正式回执，不能把同账号在另一台机器上的操作一并忽略。
    const receipt=body.data;
    const confirmedReceipt=method==='GET'&&/^operations\/(?:save-receipts|workspace\/receipts|catalog\/receipts)\//.test(path);
-   if(onSaved&&receipt?.shop_id===shopId&&typeof receipt.operation_id==='string'&&
+   const salesPreparation=path==='operations/workspace/sales-publish'&&['stage','reserve'].includes(data?.mode);
+   if(onSaved&&!salesPreparation&&receipt?.shop_id===shopId&&typeof receipt.operation_id==='string'&&
      (write&&receipt.operation_id===(data?.operation_id??data?.operationId)||confirmedReceipt&&path.endsWith('/'+receipt.operation_id))){
     try{await onSaved(receipt);}catch{/* 本机变更提示失败不能改变一份已确认回执。 */}
    }
@@ -176,6 +178,10 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    return (await request('operations/workspace/'+kind,{shop_id:shopId},'POST',body)).data;
   },
   async salesPublish(body){return (await request('operations/workspace/sales-publish',{shop_id:shopId},'POST',body)).data;},
+  async salesRecovery(op,cancel=false){
+   return (await request('operations/workspace/sales-recovery/'+segment(op),{shop_id:shopId},
+    cancel?'POST':'GET',cancel?{}:undefined)).data;
+  },
   async workspaceReceipt(op){return (await request('operations/workspace/receipts/'+segment(op),{shop_id:shopId})).data;},
   async quotation(id){return (await request('operations/workspace/quotations/'+segment(id),{shop_id:shopId})).data;},
   async activity(){return (await request('operations/workspace/activity',{shop_id:shopId})).data;},

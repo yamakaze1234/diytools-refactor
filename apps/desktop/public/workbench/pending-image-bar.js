@@ -1,8 +1,13 @@
 import {pendingCrossBatchProducts} from './nas-operation-plan.js';
+import {readSalesRecoveryRecord,SALES_PROTOCOL,salesReceiptKey,salesRecoveryOutcome,salesRecoveryStorageKey,salesViewKey} from './sales-recovery-record.js';
+export {salesRecoveryStorageKey};
 
 export const salesSheetPending='销售端接口已更新，轻量维护表待同步';
 export const salesSyncComplete='批量任务已完成，数据已更新至销售端';
 const DAY=24*60*60*1000;
+const MAX_SALES_ATTEMPTS=4;
+const salesProtocolRequired='当前 NAS 服务端尚不支持核验维护表和断线恢复。待办已保留，请配套更新服务端与桌面工作台后再同步。';
+const checkOriginal='原销售操作状态尚未确认，已保留操作号和本机文件。请使用原账号连接原店铺后，再点击「核对并恢复原同步」。';
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const version=value=>typeof value==='string'&&/^[1-9]\d*$/.test(value);
 const safeText=(value,size)=>String(value??'').replaceAll('\u0000','').trim().slice(0,size).toWellFormed();
@@ -29,8 +34,8 @@ export function salesHoldControl(id){
 const selectable=row=>!row.done&&!row.inDraft&&!row.locked&&row.members?.length&&
  row.members.every(member=>version(member.version))&&/^[a-f0-9]{32}$/i.test(row.sourceDigest??'')&&
  (row.settingsVersion===null||version(row.settingsVersion));
-const canDismiss=state=>!state.busy&&!state.pending.size&&!state.receipt&&!state.attempt&&
- (state.complete||state.done.size>0);
+const canDismiss=state=>!state.busy&&!state.pending.size&&!state.receipt&&!state.attempt&&!state.latest&&
+ (state.complete||state.done.size>0||Boolean(state.message));
 
 function conflictText(result,row,errorText){
  const {changedMembers=[],addedIds=[],removedIds=[]}=result.details??{};
@@ -46,39 +51,31 @@ function conflictText(result,row,errorText){
   errorText?.(result)||result.message||'该链接仍待同步，销售端未能确认更新。请刷新后核对链接再重试。';
 }
 
-function publishProduct(row){
- return {
-  product_id:row.productId,settingsVersion:row.linkSourceDigest?null:row.settingsVersion,sourceDigest:row.linkSourceDigest??row.sourceDigest,
-  members:row.members.map(member=>({id:member.id,expected_version:member.version})),
- };
-}
-function publishBody(rows){
- const [{settingsVersion,sourceDigest}]=rows;
- return {operation_id:crypto.randomUUID(),settingsVersion,sourceDigest,products:rows.map(publishProduct)};
+function latestProduct(row){
+ return {product_id:row.productId,freeze_id:row.operationId,task_id:row.taskId,
+  members:row.members.map(member=>({id:member.id,spu:member.spu,sku:member.skuId??''}))};
 }
 
-function publishBatches(rows){
- const batches=[],encoder=new TextEncoder();
- let batch=[],bytes=512;
- for(const row of rows){
-  const length=encoder.encode(JSON.stringify(publishProduct(row))).length+1;
-  if(length+512>1024*1024)throw Error('单条链接成员过多，无法提交销售端发布。');
-  if(batch.length&&(batch.length===500||bytes+length>1024*1024)){batches.push(batch);batch=[];bytes=512;}
-  bytes+=length;batch.push(row);
- }
- if(batch.length)batches.push(batch);
- return batches.map(entries=>({entries,body:publishBody(entries)}));
-}
-
-/** 选择时固定整链版本。保存目录刷新不能替用户确认已勾选版本。 */
-export function createPendingImageSync(api,{shop,deployment,scope=deployment,storage,now=Date.now}){
- const key='diy-sales-sheet-receipt:'+JSON.stringify([scope,deployment,shop]),attemptKey=key+':attempt';
+/** 勾选固定链接身份及待办代次，配置内容由服务端在执行事务中读取。 */
+export function createPendingImageSync(api,{shop,deployment,scope=deployment,storage,viewStorage,actor,now=Date.now}){
+ const key=salesReceiptKey({scope,deployment,shop}),attemptKey=key+':attempt';
+ const viewKey=salesViewKey({scope,deployment,shop,actor}),latestKey=salesRecoveryStorageKey({scope,deployment,shop,actor});
  const state={pending:new Map(),done:new Map(),checked:new Map(),issues:new Map(),confirmed:new Set(),
-  receipt:null,plan:null,locks:new Map(),message:'',tone:'',busy:false,needsBinding:false,complete:false,attempt:null};
+  receipt:null,plan:null,locks:new Map(),message:'',tone:'',busy:false,needsBinding:false,complete:false,attempt:null,latest:null,
+  salesBatchVersion:null};
+ try{
+  const saved=JSON.parse(viewStorage?.getItem(viewKey)??'null');
+  if(saved)Object.assign(state,{...saved,checked:new Map(saved.checked),done:new Map(saved.done),issues:new Map(saved.issues)});
+ }catch{/* 视图缓存失败仍可查阅服务端待办。 */}
+ function saveView(){
+  const {checked,done,issues,message,tone,complete}=state;
+  try{viewStorage?.setItem(viewKey,JSON.stringify({checked:[...checked],done:[...done],issues:[...issues],message,tone,complete}));}
+  catch{/* 服务端待办与本机草稿不依赖展示缓存。 */}
+ }
  function loadReceipt(){
   try{
    const value=JSON.parse(storage?.getItem(key)??'null');
-   if(value?.shop===shop&&value.deployment===deployment&&value.scope===scope&&Array.isArray(value.productIds)&&value.productIds.length)state.receipt=value;
+   state.receipt=value?.shop===shop&&value.deployment===deployment&&value.scope===scope&&Array.isArray(value.productIds)&&value.productIds.length?value:null;
   }catch{/* 内存仍保留已确认回执。 */}
  }
  function saveReceipt(productIds){
@@ -88,26 +85,38 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
  }
  loadReceipt();
  try{state.attempt=JSON.parse(storage?.getItem(attemptKey)??'null');}catch{/* 使用当前会话的提交。 */}
+ const readLatest=()=>readSalesRecoveryRecord(storage,latestKey);
+ try{state.latest=readLatest();}catch(error){state.message=error.message;state.tone='error';}
+ function saveLatest(checkpoint){
+  // 先持久化，再写表或发收尾。原操作号未落盘时不得推进另一端。
+  const current=readLatest()?.body.operation_id;
+  if(current!==state.latest?.body.operation_id||current&&checkpoint&&checkpoint.body.operation_id!==current)
+   throw Error('另一个窗口已登记销售同步，请先核对原操作。');
+  if(checkpoint)storage.setItem(latestKey,JSON.stringify(checkpoint));
+  else storage.removeItem(latestKey);
+  state.latest=checkpoint;
+ }
  function saveAttempt(attempt){
   state.attempt=attempt;
   try{if(attempt)storage?.setItem(attemptKey,JSON.stringify(attempt));else storage?.removeItem(attemptKey);}
   catch{/* 已发送操作仍可以在本会话按原号续接。 */}
  }
- function update(rows,plan=state.plan){
+ function update(rows,plan=state.plan,salesBatchVersion=state.salesBatchVersion){
+  if(!state.busy){
+   try{state.latest=readLatest();}
+   catch(error){message(error.message,'error');}
+  }
   state.plan=plan;
+  state.salesBatchVersion=salesBatchVersion;
   state.locks=pendingCrossBatchProducts(plan,rows,state.confirmed);
   state.pending=new Map(rows.map(row=>[row.productId,{...row,locked:state.locks.get(row.productId)}]));
   for(const id of state.pending.keys())state.done.delete(id);
-  for(const [id,selected] of state.checked){
+  for(const id of state.checked.keys()){
    const row=state.pending.get(id);
    if(!selectable(row??{})){state.checked.delete(id);continue;}
-   const previous=publishProduct(selected),current=publishProduct(row);
-   if(JSON.stringify(previous.members)!==JSON.stringify(current.members))
-    state.issues.set(id,{status:'version_conflict',text:'本链接成员或配置版本已变化。勾选仍保留，请重新核对该链接再同步。'});
-   else if(previous.sourceDigest!==current.sourceDigest||previous.settingsVersion!==current.settingsVersion)
-    state.issues.set(id,{status:'version_conflict',text:'本链接复核使用的来源或加购包已变化。勾选仍保留，请重新核对该链接再同步。'});
   }
-  if(rows.length&&state.complete){state.complete=false;state.message='';state.tone='';}
+  if(rows.length&&state.complete)state.complete=false;
+  saveView();
  }
  function rows(){
   return [...state.pending.values(),...state.done.values()].map(row=>({...row,
@@ -122,18 +131,22 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
     state.issues.delete(id);
    }else if(!checked)state.checked.delete(id);
   }
+  saveView();
  }
  const message=(text,tone='notice')=>{state.message=text;state.tone=tone;};
+ let renderProgress=()=>{};
  function dismiss(){
   // 关闭只清理本轮展示记录，待同步项、补写回执和重试检查点都必须保留。
   if(!canDismiss(state))return;
   state.complete=false;
   state.done.clear();
   message('','');
+  saveView();
  }
  async function refresh(){
-  const {freezes,plan}=await api.refresh();
-  update(freezes,plan);
+  const {freezes,plan,salesBatchVersion}=await api.refresh();
+  update(freezes,plan,salesBatchVersion??0);
+  return state.salesBatchVersion;
  }
  async function unlock(){
   if(state.busy||!state.locks.size)return;
@@ -149,7 +162,13 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
  async function applyBatch(entries,body){
   // 持久检查点只存整链复核所需的数据，不重复写入冻结正文。
   saveAttempt({entries:entries.map(({frozenConfigs,frozenAddons,...row})=>row),body});
-  const result=await api.salesPublish(body);
+  // 旧协议重新提交会直接释放冻结。仅允许读取已发生的旧操作回执，再补写原表。
+  let result;
+  try{result=await api.salesReceipt(body.operation_id);}
+  catch(error){
+   if(error.status===404)throw Error('旧同步尚无可确认的销售回执，已保留原操作和待办。请核对服务端后再处理。');
+   throw error;
+  }
   const results=new Map(result?.results?.map(row=>[row.product_id,row]));
   if(result?.operation_id!==body.operation_id||result.shop_id!==shop||results.size!==entries.length||
     !entries.every(row=>['published','version_conflict','failed'].includes(results.get(row.productId)?.status))){
@@ -167,17 +186,221 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
   saveAttempt(null);
   return published.length;
  }
+ function validateLatest(body,result){
+  const {operation_id,mode,products}=body;
+  const rows=new Map(result?.results?.map(row=>[row.product_id,row]));
+  const ok=mode==='finish'?'complete':'staged';
+  if(result?.operation_id!==operation_id||result.shop_id!==shop||rows.size!==products.length||
+   !products.every(row=>{
+    const value=rows.get(row.product_id);
+    return ['failed','advanced'].includes(value?.status)||(value?.status===ok||mode==='finish'&&value?.status==='ready')&&
+     /^[a-f0-9]{64}$/.test(value.digest)&&Array.isArray(value.members)&&value.members.length===row.members.length&&
+     value.members.every(member=>version(member.version)&&row.members.some(item=>item.id===member.id))&&
+     (mode==='finish'?value.digest===row.digest:Array.isArray(value.addons));
+   }))throw Error('销售端回执无法核验，请刷新待办后再重试。');
+  if(mode==='finish'&&[...rows.values()].some(row=>row.status==='complete')&&
+   ![...rows.values()].every(row=>row.status==='complete'))throw Error('销售端回执部分生效，已保留本机记录，请核对原操作。');
+  if(mode==='finish'&&[...rows.values()].every(row=>row.status==='ready'))
+   throw Error('销售端回执没有最终结果，已保留原操作，请再次核对。');
+  return rows;
+ }
+ async function stageLatest(body){
+  let result;
+  try{result=await api.salesPublish(body);}
+  catch(error){
+   if(error.status>=400&&error.status<500)throw error;
+   result=await api.salesPublish(body);
+  }
+  return validateLatest(body,result);
+ }
+ const requestBody=(mode,products)=>({operation_id:crypto.randomUUID(),protocol:SALES_PROTOCOL,mode,products});
+ const recoveryOutcome=(result,body)=>salesRecoveryOutcome(result,shop,body.operation_id);
+ async function settleSheet(action){
+  saveLatest({...state.latest,phase:action});
+  await api.settleSheet(state.latest.body.operation_id,action);
+  saveLatest(null);
+ }
+ async function releaseSheet(operation){
+  if(state.latest?.body.operation_id!==operation)return;
+  try{await api.settleSheet(operation,'release');}
+  catch{/* 原记录保留，进程退出也会释放文件句柄。 */}
+ }
+ async function resolveLatest({confirmCancel=false}={}){
+  const {body}=state.latest;
+  try{
+   let outcome;
+   try{
+    if(body.protocol===2){
+     // 旧版没有撤销围栏，只接受已经存在并能逐条核验的原收尾回执。
+     const receipt=await api.salesReceipt(body.operation_id);
+     if(receipt?.action!=='sales_publish')throw Error(checkOriginal);
+     const rows=validateLatest(body,receipt);
+     outcome=[...rows.values()].every(row=>row.status==='complete')?'complete':'rejected';
+    }else{
+     outcome=recoveryOutcome(await api.salesRecovery(body.operation_id,false),body);
+    }
+   }catch{throw Error(checkOriginal);}
+   if(outcome==='prepared'){
+    if(confirmCancel&&api.confirmCancel&&!api.confirmCancel()){
+     message('原同步待收尾，已保留原操作和维护表。');
+     return outcome;
+    }
+    try{outcome=recoveryOutcome(await api.salesRecovery(body.operation_id,true),body);}
+    catch{throw Error(checkOriginal);}
+   }
+   if(outcome==='prepared')throw Error(checkOriginal);
+   await settleSheet(outcome==='complete'?'commit':'rollback');
+   return outcome;
+  }finally{await releaseSheet(body.operation_id);}
+ }
+ async function finishLatest(){
+  const {body}=state.latest;
+  try{
+   const probe=await api.settleSheet(body.operation_id,'inspect');
+   if(!probe?.installed)throw Error('绑定表与原销售同步记录不一致，请核对表格后恢复原操作。');
+   saveLatest({...state.latest,phase:'finish'});
+   let results;
+   // 首次收尾只发一次。无法核验时保留同一操作号，由后续的只读查询确认。
+   try{results=validateLatest(body,await api.salesPublish(body));}
+   catch{throw Error(checkOriginal);}
+   await settleSheet([...results.values()].every(row=>row.status==='complete')?'commit':'rollback');
+   return results;
+  }finally{await releaseSheet(body.operation_id);}
+ }
+ async function latestSync(selected){
+  if(await refresh()!==SALES_PROTOCOL)throw Error(salesProtocolRequired);
+  if(!api.publishSheet||!api.settleSheet||!api.salesRecovery)throw Error('请使用支持维护表核验和恢复的桌面工作台同步。');
+  if(selected.length>500)throw Error('单次最多核验 500 条链接，请减少勾选后分批同步。');
+  const entries=new Map(selected.map(row=>[row.productId,row]));
+  const requested=new Map(selected.map(row=>[row.productId,latestProduct(row)]));
+  if([...requested.values()].some(row=>!row.freeze_id||!row.task_id||row.members.some(member=>typeof member.spu!=='string')))
+   throw Error('服务端尚未提供待办版本，请更新工作台服务后再同步。');
+  const eligible=new Set(entries.keys()),attempts=new Map(),proofs=new Map(),confirmed=new Map();
+  let restage=new Set(eligible);
+  const progress=(text)=>{
+   message(text);renderProgress();
+  };
+  const fail=(id,text)=>{
+   eligible.delete(id);proofs.delete(id);confirmed.delete(id);
+   state.issues.set(id,{status:'failed',text});
+  };
+  const reason=error=>error?.message&&!/^[A-Z][A-Z0-9_]+$/.test(error.message)?error.message:
+   api.errorText?.(error)||'该链接同步失败，请核对后重试。';
+  const advanced=error=>['LITE_SALES_ADVANCED','VERSION_CONFLICT'].includes(error?.code);
+  while(eligible.size){
+   for(const id of restage){
+    progress(`正在检查 ${entries.get(id).productName||id} 的最新已保存版本（本批 ${entries.size} 条）。`);
+    const count=attempts.get(id)??0;
+    if(count>=MAX_SALES_ATTEMPTS){
+     fail(id,'链接多次产生新版本，已暂停自动追补。请结束修改后重新勾选并同步。');continue;
+    }
+    attempts.set(id,count+1);confirmed.delete(id);proofs.delete(id);
+    try{
+     const result=(await stageLatest(requestBody('stage',[requested.get(id)]))).get(id);
+     if(result.status==='staged')proofs.set(id,result);
+     else{
+      if(['LINK_IDENTITY_CHANGED','SALES_TASK_CHANGED'].includes(result.code))state.checked.delete(id);
+      fail(id,reason(result));
+     }
+    }catch(error){
+     if([401,403].includes(error.status))throw error;
+     fail(id,reason(error));
+    }
+   }
+   if(!proofs.size)break;
+   const toWrite=[...proofs.values()];
+   const body=requestBody('finish',toWrite.map(proof=>({...requested.get(proof.product_id),digest:proof.digest})));
+   if(new TextEncoder().encode(JSON.stringify(body)).length>1024*1024)
+    throw Error('本批链接成员超过服务端单次核验容量，请减少勾选后分批同步。');
+   // 先登记请求摘要和待收尾状态，再持久化本机操作号并改表。
+   const reserved=recoveryOutcome(await api.salesPublish({...body,mode:'reserve'}),body);
+   if(reserved!=='prepared')throw Error(checkOriginal);
+   saveLatest({body,phase:'workbook'});
+   try{
+    progress(`正在写入并核验本机轻量维护表（本轮 ${toWrite.length} 条）。`);
+    const result=await api.publishSheet({shop,deployment,scope,operationId:body.operation_id,products:toWrite,
+     productIds:toWrite.map(row=>row.product_id)});
+    const verified=new Set(result?.products??[]);
+    const mismatches=toWrite.filter(proof=>!verified.has(proof.product_id)).map(proof=>proof.product_id);
+    if(mismatches.length)throw Object.assign(Error('轻量维护表回读版本与销售候选不一致，请核对绑定表格后重试。'),
+     {code:'LITE_SALES_VERIFY',products:mismatches});
+   }catch(error){
+    const outcome=await resolveLatest();
+    if(outcome==='complete')throw Error('原操作已提交销售端，请刷新并核对原维护表记录。');
+    if([401,403].includes(error.status))throw error;
+    if(advanced(error)){
+     restage=new Set(error.products??toWrite.map(row=>row.product_id));
+     continue;
+    }
+    state.needsBinding=error.code==='LITE_PATH_REQUIRED';
+    const hint=state.needsBinding?'绑定后重新勾选并同步。':'处理后重新勾选并同步。';
+    for(const id of error.products??toWrite.map(proof=>proof.product_id))
+     fail(id,`销售端继续保留冻结版本。${reason(error)} ${hint}`);
+    restage=new Set();
+    continue;
+   }
+   // 一本表对应一个整批收尾事务。只有全部通过，服务端才同时解除冻结。
+   const results=await finishLatest();
+   restage=new Set();
+   for(const [id,result] of results){
+    if(result.status==='complete')confirmed.set(id,result.digest);
+    else if(result.status==='advanced')restage.add(id);
+    else if(result.status==='failed'){
+     if(['LINK_IDENTITY_CHANGED','SALES_TASK_CHANGED'].includes(result.code))state.checked.delete(id);
+     fail(id,reason(result));
+    }
+   }
+   if(confirmed.size)break;
+  }
+  await refresh();
+  for(const [id] of confirmed){
+   if(state.pending.has(id)){fail(id,'该链接已有新保存或新待办，请继续核对并同步。');continue;}
+   state.checked.delete(id);state.done.set(id,{...entries.get(id),done:true});state.issues.delete(id);
+  }
+  const failed=entries.size-confirmed.size;
+  state.complete=!state.pending.size&&!failed&&confirmed.size>0;
+  const missing=[...entries].filter(([id])=>!state.pending.has(id)&&!confirmed.has(id));
+  const details=missing.map(([id,row])=>`${row.productName||id}：${state.issues.get(id)?.text??'请刷新后核对。'}`);
+  message(`已同步 ${confirmed.size} 条链接和本机轻量维护表${failed?`，${failed} 条未完成，请查看行内原因`:''}。${details.join(' ')}`,failed?'error':'success');
+ }
  async function sync(){
-  if(state.busy||!state.checked.size&&!state.receipt&&!state.attempt)return;
+  if(state.busy)return;
   state.busy=true;state.needsBinding=false;state.complete=false;
   const lock=api.lock??(run=>run());
   try{await lock(async()=>{
+   // 等到取得跨窗口锁才读取持久操作。另一个窗口可能刚登记、完成或撤销上一笔。
+   const previous=state.latest;
+   state.latest=readLatest();
+   if(state.latest){
+    const count=state.latest.body.products.length;
+    const outcome=await resolveLatest({confirmCancel:true});
+    if(outcome==='prepared')return;
+    const complete=outcome==='complete';
+    await refresh();
+    // 只读面板只核对本人原操作，不能根据空列表宣布全店待办完成。
+    state.complete=complete&&state.salesBatchVersion===SALES_PROTOCOL&&!state.pending.size;
+    message(complete?`原操作已核验完成，共 ${count} 条链接。`:'原操作未解除冻结，维护表已恢复，请核对待办后重试。',
+     complete?'success':'notice');
+    return;
+   }
+   if(previous){
+    await refresh();
+    message('另一窗口已处理原操作，请核对当前待办后再同步。');
+    return;
+   }
    loadReceipt();
+   state.attempt=JSON.parse(storage?.getItem(attemptKey)??'null');
    let published=0,failed=0;
    // 网络中断时始终复用原操作号和请求正文，避免重复发布。
    const retry=state.attempt;
    const selected=[...state.checked.values()].filter(row=>!retry?.entries.some(entry=>entry.productId===row.productId));
-   const batches=publishBatches(selected);
+   if(!retry&&!state.receipt){
+    if(!selected.length)return;
+    for(const row of selected)state.issues.delete(row.productId);
+    await latestSync(selected);
+    return;
+   }
+   const batches=[];
    if(retry)batches.unshift(retry);
    for(const {entries,body} of batches){
     const count=await applyBatch(entries,body);
@@ -206,15 +429,9 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
   });}catch(error){
    const text=api.errorText?.(error)||error.message;
    message(state.receipt?`${salesSheetPending}。${text}`:text,'error');
-   // 明确拒绝没有写入，允许复核并用新操作提交。未知回执仍保留原请求。
-   if(state.attempt&&['VALIDATION_FAILED','INVALID_REQUEST','PAYLOAD_TOO_LARGE','DEPENDENCY_CONFLICT','VERSION_CONFLICT'].includes(error.code)&&
-    error.status>=400&&error.status<500){
-    for(const row of state.attempt.entries)state.checked.delete(row.productId);
-    saveAttempt(null);
-   }
-  }finally{state.busy=false;}
+  }finally{state.busy=false;saveView();}
  }
- return {state,rows,update,select,unlock,sync,message,dismiss};
+ return {state,rows,update,select,unlock,sync,message,dismiss,onProgress:callback=>renderProgress=callback};
 }
 
 const tabs={pending:'待同步',overdue:'超24h',done:'已同步',all:'全部'};
@@ -262,7 +479,7 @@ export function mountPendingImageBar(root,controller,api,options){
   if(complete&&!wasComplete)expanded=false;
   wasComplete=complete;
   const total=new Set([...rows.map(row=>row.productId),...(receipt?.productIds??[])]).size;
-  root.hidden=!(pending.length||receipt||done.length||state.attempt||state.complete);
+  root.hidden=!(pending.length||receipt||done.length||state.attempt||state.latest||state.complete||state.message);
   if(root.hidden){
    cancelAutoDismiss();
    root.replaceChildren();
@@ -290,7 +507,8 @@ export function mountPendingImageBar(root,controller,api,options){
   const eligible=visible.filter(row=>row.selectable),selected=eligible.filter(row=>row.checked).length;
   const progress=total?Math.round((total-pending.length)*100/total):100;
   const disabled=state.busy||api.blocked?.();
-  const main=checked?`同步至销售端 (${checked})`:state.attempt?'同步至销售端（核对原回执）':
+ const upgrade=state.salesBatchVersion!==null&&state.salesBatchVersion!==SALES_PROTOCOL&&!receipt&&!state.attempt&&!state.latest;
+  const main=state.latest?'核对并恢复原同步':checked?`同步至销售端 (${checked})`:state.attempt?'同步至销售端（核对原回执）':
    receipt?'同步至销售端（补写轻量维护表）':'同步至销售端 (0)';
   root.innerHTML=`<div class="pib-line ${overdue.length?'pib-late':complete?'pib-good':''}">
    <span class="pib-dot"></span><strong>${complete?salesSyncComplete:`批量任务待同步：剩余 ${pending.length} / ${total} 条链接`}</strong>
@@ -300,14 +518,15 @@ export function mountPendingImageBar(root,controller,api,options){
    ${closable?button('dismiss','关闭'):''}</div></div>
    ${state.locks.size?`<div class="pib-notice"><span>${state.locks.size} 条链接跨多批保存待确认</span>
    ${button('unlock','按原操作号查回执解锁',disabled?'disabled':'')}</div>`:''}
-   ${state.message&&!state.complete?`<div class="pib-notice pib-${state.tone}" role="status">${esc(state.message)}
+   ${upgrade&&pending.length&&state.message!==salesProtocolRequired?`<div class="pib-notice" role="status">${esc(salesProtocolRequired)}</div>`:''}
+   ${state.message?`<div class="pib-notice pib-${state.tone}" role="status">${esc(state.message)}
    ${state.needsBinding?button('bind','去绑定路径'):''}</div>`:''}
    ${expanded?`<div class="pib-tools"><nav aria-label="任务状态">${Object.entries(tabs).map(([id,name])=>
     `<button type="button" data-pending-tab="${id}" aria-pressed="${tab===id}">${name} (${counts[id]})</button>`).join('')}</nav>
     <div><select id="pending-image-batch" aria-label="来源批次"><option value="">全部来源批次</option>${[...batches].map(([id,label])=>
      `<option value="${esc(id)}" ${batch===id?'selected':''}>${esc(label)}</option>`).join('')}</select>
     <input id="pending-image-search" type="search" placeholder="搜 SPU / 链接 / 配置 / 摘要" aria-label="筛选任务" value="${esc(query)}">
-    ${button('sync',main,`class="primary" ${disabled||!checked&&!receipt&&!state.attempt?'disabled':''}`)}</div></div>
+    ${button('sync',main,`class="primary" ${disabled||upgrade||!checked&&!receipt&&!state.attempt&&!state.latest?'disabled':''}`)}</div></div>
    <div class="pib-meta"><label><input id="pending-image-all" type="checkbox" ${selected&&selected===eligible.length?'checked':''} ${disabled||!eligible.length?'disabled':''}>
    勾选当前筛选 (${selected}/${eligible.length})</label><span>支持 Shift 连选</span><span class="pib-end">显示 ${visible.length} 条</span></div>
    <div class="pib-scroll"><table><colgroup><col class="pib-select"><col class="pib-order"><col class="pib-spu-col"><col class="pib-name-col"><col class="pib-config-col"><col><col class="pib-time-col"><col class="pib-action-col"></colgroup>
@@ -365,6 +584,7 @@ export function mountPendingImageBar(root,controller,api,options){
    render();await work;render();
   }
  });
+ controller.onProgress(render);
  render();
  let lastBlocked;
  return {render,updateBlocked(){

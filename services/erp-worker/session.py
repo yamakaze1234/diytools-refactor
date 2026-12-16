@@ -270,7 +270,8 @@ class Session:
     def status(self):
         # 新客户端仅在组件明确支持时，才把本地校验失败行随同正常配置送入预览。
         return {"connected": self._erp is not None, "user": self._erp.user if self._erp is not None else None,
-                "domain": self._domain, "package_version": self.version, "supportsSkipConflicts": True}
+                "domain": self._domain, "package_version": self.version, "supportsSkipConflicts": True, "supportsShopMatching": True,
+                "supportsRecordBindingHold": True}
 
     def disconnect(self):
         if self._matching and self._matching.active():
@@ -331,11 +332,12 @@ class Session:
             # 账号和域名仅作为本机回执归属摘要，不保存密码、Cookie 或登录会话。
             from matching import digest
             service.owner = digest([self._domain,self._erp.user])
-            # 旧桌面无法展示共用范围，旧扩展也没有反查契约，禁止降级写入。
+            # 协议 2 的信封继续兼容；适配器必须明确支持单店反查，防止混装后降级。
             if action in ('match_preview','match_execute'):
                 if payload.get('matchingProtocol')!=2:
                     raise WorkerError('PACKAGE_UNAVAILABLE','请更新工作台桌面后重新匹配。')
-                if getattr(service.gateway,'matching_protocol',None)!=2:
+                if (getattr(service.gateway,'matching_protocol',None)!=2
+                        or getattr(service.gateway,'supports_shop_matching',False) is not True):
                     raise WorkerError('PACKAGE_UNAVAILABLE','请更新 ERP 匹配组件及适配器。')
             if action == 'match_preview':return service.preview(payload)
             if action == 'match_execute':return service.execute(payload)

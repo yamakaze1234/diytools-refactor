@@ -277,9 +277,9 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
   // Native batch export preserves the old file contract; a failed native command rejects visibly.
   // Browser preview has no pywebview bridge, so the existing browser ZIP download remains active.
   if (invoke) {
-    // 维护表在桌面 iframe 内沿用当前宿主，只开放这五个固定命令。
+    // 维护表在桌面 iframe 内沿用当前宿主，只开放固定命令。
     // 指纹核验与完整读表分别暴露，写回既有预览时无需重复传输整表。
-    const sheetCommands = new Set(['status', 'pick_file', 'read', 'verify', 'publish', 'open'].map(action => 'lite_maintenance_' + action));
+    const sheetCommands = new Set(['status', 'pick_file', 'read', 'verify', 'publish', 'sales_settle', 'open'].map(action => 'lite_maintenance_' + action));
     targetWindow.workbenchLiteMaintenance = (command, args) => {
       if (!sheetCommands.has(command)) return Promise.reject(Error('未知的轻量维护表操作'));
       return invoke(command, args);

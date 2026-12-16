@@ -113,6 +113,40 @@ test('销售发布、普通拉表和调价写回后刷新共用绑定，余下 2
  assert.deepEqual(model.publications.map(row=>row.expectedPath),['TEST.xlsb','TEST.xlsb','TEST.xlsb']);
 });
 
+test('批量销售写表按服务端候选版本核验，未选行与本机草稿保留',async()=>{
+ const one=config('selected',{nasVersion:'1',productId:'selected-link',spu:'31001',skuId:'41001'});
+ const other=config('other',{nasVersion:'1',productId:'other-link',spu:'31002',skuId:'41002'});
+ const {model,session}=fixture([one,other]);
+ const fresh={...one,nasVersion:'2',price:7200},digest='a'.repeat(64);
+ const newUnselected=config('new',{nasVersion:'1',productId:'new-link',spu:'31003',skuId:'41003'});
+ model.configs=[fresh,other,newUnselected];
+ model.pendingImageFreezes=[{productId:one.productId,frozenConfigs:[one]}];
+ const draft={...fresh,price:9999};
+ model.drafts=true;
+ const receipt={deployment:model.deployment,operationId:'1234',products:[{product_id:one.productId,digest,members:[{id:one.id,version:'2'}]}]};
+ const fields=({key,link,version,baseline,price,spu,sku})=>({key,link,version,baseline,price,spu,sku});
+ const initial=fields(model.sheet.rows[1]);
+ model.publishError='维护表正在使用中，请关闭后重试。';
+ await assert.rejects(session.publishSales(receipt),/请关闭/);
+ assert.equal(model.sheet.rows[0].version,'1');
+ model.publishError=null;
+ assert.deepEqual((await session.publishSales(receipt)).products,[one.productId]);
+ assert.equal(model.sheet.rows[0].price,7200);
+ assert.equal(model.sheet.rows[0].version,'2');
+ assert.deepEqual(model.publications.at(-1).salesCheck.versions,{[one.productId]:{[one.id]:'2'}});
+ assert.deepEqual(fields(model.sheet.rows[1]),initial);
+ assert.equal(model.sheet.rows.length,2);
+ assert.equal(model.drafts,true);
+ assert.equal(draft.price,9999);
+ assert.deepEqual(model.patches,[]);
+ model.configs[1]={...other,nasVersion:'2'};
+ await assert.rejects(session.publishSales(receipt),{code:'LITE_SALES_SCOPE_CHANGED'});
+ model.configs[1]=other;
+ model.configs[0]={...fresh,nasVersion:'3',price:7300};
+ await assert.rejects(session.publishSales(receipt),
+  {code:'LITE_SALES_ADVANCED'});
+});
+
 test('编号默认不勾选，长文本去单引号并保留前导零；数字、公式及非数字不会写回',async()=>{
  const {model,session}=fixture([config('a',{spu:'00001',skuId:'00002'})]),r=model.sheet.rows[0];
  Object.assign(r,{spu:"  '000000000000000000000000000003 ",sku:''});

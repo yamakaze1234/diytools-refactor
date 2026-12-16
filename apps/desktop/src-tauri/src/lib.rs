@@ -209,6 +209,7 @@ pub fn run() {
             lite_maintenance::lite_maintenance_read,
             lite_maintenance::lite_maintenance_verify,
             lite_maintenance::lite_maintenance_publish,
+            lite_maintenance::lite_maintenance_sales_settle,
             lite_maintenance::lite_maintenance_open,
             agent_commands::agent_ui,
             agent_commands::agent_permissions_get,

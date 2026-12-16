@@ -56,3 +56,36 @@ html #dialog.gb-redesign { width:min(1120px,96vw); }
  .gb-grid { grid-template-columns:minmax(0,1fr); }
  .gb-left { border-right:0; border-bottom:1px solid var(--pib-line); }
 }
+/* 记录与明细独立滚动，操作栏始终占据自己的行，避免遮挡最后一套配置。 */
+html dialog.batch-records,html dialog.batch-confirm {
+ width:min(1200px,96vw);max-width:96vw;max-height:94dvh;padding:0;
+ color:var(--pib-ink);background:var(--pib-panel);border:1px solid var(--pib-line);
+ font-size:13px;overflow:auto;overflow-wrap:anywhere;
+}
+html dialog.batch-records[open] {display:grid;height:90dvh;grid-template-rows:auto minmax(120px,1fr) auto}
+.batch-records>header,.batch-records>footer,.batch-records [data-tools],.batch-records [data-stage],.batch-confirm form {
+ display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px;background:var(--pib-paper);
+}
+.batch-records>section {display:grid;grid-template-columns:242px minmax(0,1fr);min-height:0}
+.batch-records aside,.batch-records main {min-width:0;min-height:0;overflow:auto;padding:10px}
+.batch-records aside {border-right:1px solid var(--pib-line)}
+.batch-records nav button,.batch-records aside :is(select,input) {display:block;width:100%;margin-bottom:6px;text-align:left;white-space:normal;height:auto;padding:7px}
+.batch-records nav button[aria-pressed=true] {box-shadow:inset 4px 0 #dbce00;background:var(--pib-paper);font-weight:bold}
+.batch-records [data-stage] b {flex:1 1 150px}
+.batch-records [data-tools] {justify-content:flex-start;background:transparent}
+.batch-records [data-tools] select,.gb-redesign #global-image-kind {width:auto;max-width:100%}
+.batch-records .history-item-box {display:flex;align-items:flex-start;gap:10px;border-top:1px solid var(--pib-line);padding:12px}
+.batch-records details {flex:1;min-width:0}
+.batch-records summary,.batch-confirm summary,.batch-scope summary {cursor:pointer}
+.batch-records pre,.batch-confirm pre {white-space:pre-wrap;font:inherit;line-height:1.7}
+.batch-records footer span {flex:1 1 120px;max-height:15vh;overflow:auto}
+html dialog.batch-confirm {width:min(760px,95vw);padding:16px}
+.batch-confirm>div,.batch-scope {max-height:46vh;overflow:auto}
+.batch-confirm details,.batch-scope details,.batch-scope label {padding:6px;border-top:1px solid var(--pib-line)}
+.batch-scope label {display:block;padding-left:24px}
+.batch-scope [hidden],.batch-records [hidden],#link-part-export[hidden] {display:none!important}
+@media(max-width:760px){
+ .batch-records>section {grid-template-columns:minmax(0,1fr);grid-template-rows:30% minmax(0,1fr)}
+ .batch-records aside {border-bottom:1px solid var(--pib-line)}
+ .batch-records>header,.batch-records>footer {padding:6px}
+}

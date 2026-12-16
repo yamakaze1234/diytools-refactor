@@ -1,3 +1,4 @@
+import {mountRecords} from './batch-records.js';
 import {syncAutoShortName,shortNameDiff} from './short-name-poster.js';
 import {skuImageConfig} from './sku-image-mode.js';
 import {captureBatchRevert,batchRevertPlan} from './batch-revert.js';
@@ -445,7 +446,7 @@ export function openGlobalBatch(api){
     <button type="button" id="global-text-clear">清空（清除/恢复原名）</button>
    </div>
    <div class="gb-card">
-    <label><input id="global-export" type="checkbox" ${api.webLite?'disabled':''}> 保存后按链接导出配置图与 SKU 图（单纯导图仍沿用现有导出流程）</label>
+    <label><input id="global-export" type="checkbox" ${api.webLite?'disabled':''}> 保存后导出图片</label><select id="global-image-kind" aria-label="图片类型"><option value="both">配置图和 SKU 图</option><option value="long">配置图</option><option value="square">SKU 图</option></select>
     <div class="gb-row gb-wrap"><select id="global-export-scope" aria-label="导出范围"><option value="all">所有配置</option><option value="changed">仅变动配置</option></select>
     <select id="global-sku-mode" aria-label="图片样式"><option value="saved">按配置链接样式</option><option value="dedicated">专用 SKU 排版</option><option value="padded">详情图补白 1:1</option></select></div>
     ${api.saveBatch?salesHoldControl('global-hold'):''}
@@ -462,6 +463,12 @@ export function openGlobalBatch(api){
  <button type="button" id="global-undo" class="hidden">一键还原本次修改</button></div>`);
  const $=selector=>document.querySelector(selector),root=$('#global-status'),dialog=root.closest('dialog');
  dialog.classList.add('global-batch-dialog','gb-redesign');
+ const records=mountRecords(api,$('.gb-intro'),row=>replacementDiff({changes:[row]}));
+ if(records&&api.advanced){
+  const advanced=document.createElement('button');advanced.type='button';advanced.textContent='新增 / 删除 / 分开展示与实际配件';
+  advanced.onclick=()=>{if(!tasks.snapshot().some(t=>t.original||t.replacement)||window.confirm('切换到增删换件将清空当前未保存的任务，继续？'))api.advanced();};$('.gb-intro').append(advanced);
+ }
+ let record=null;
  let original=null,groups=[],productIds=new Set(),picker,plan=null,busy=false,mode='replace',priceMode='none',texts={upgrade:'',displayName:''};
  let exportIds=null,changedConfigIds=null,undoRecords=null,draftSnapshots=null,appliedLabel='';
  const controller=new AbortController(),signal=controller.signal;
@@ -474,7 +481,7 @@ export function openGlobalBatch(api){
  const capture=()=>({original,partKey:original?.key,occurrences:original?.occurrences,productIds:chosen().map(row=>row.id),selectedProducts:[...productIds],replacement:picker?.row()||null,
   qty:$('#global-qty').value===''?null:Number($('#global-qty').value),query:$('#global-query').value,slot:$('#global-slot').value,zone:$('#global-zone').value,
   linkQuery:$('#global-link-q').value,pricing:{mode:priceMode,amount:$('#global-fixed').value},texts});
- const exportOptions=ids=>({configIds:$('#global-export-scope').value==='changed'?ids:null,skuMode:$('#global-sku-mode').value});
+ const exportOptions=ids=>({imageKind:$('#global-image-kind').value,configIds:$('#global-export-scope').value==='changed'?ids:null,skuMode:$('#global-sku-mode').value});
  const isDraft=row=>row.configs.some(c=>c.productDraft===true||c.emptyLinkDraft===true);
  const inZone=(row,zone)=>zone==='all'||(zone==='draft')===isDraft(row);
  const chosen=()=>groups.filter(row=>productIds.has(row.id)&&inZone(row,$('#global-zone').value));
@@ -583,7 +590,7 @@ export function openGlobalBatch(api){
  $('#global-qty').oninput=invalidate;$('#global-fixed').oninput=invalidate;
  $('#global-hold')?.addEventListener('change',summary);
  for(const el of dialog.querySelectorAll('[data-global-price]'))el.onclick=()=>{priceMode=el.dataset.globalPrice;invalidate();updateRight();};
- for(const id of ['global-export','global-export-scope','global-sku-mode'])$('#'+id).onchange=invalidate;
+ for(const id of ['global-image-kind','global-export','global-export-scope','global-sku-mode'])$('#'+id).onchange=invalidate;
  const byLink=approved=>{
   const links=new Map();
   for(const change of approved.changes){
@@ -616,11 +623,15 @@ export function openGlobalBatch(api){
   })),mode);
   if(api.capturePreview)plan.nasPreview=api.capturePreview(plan.changes.map(row=>row.before));
   if(mode!=='upgrade'&&api.memoryGuard&&!await api.memoryGuard.preview(plan)){invalidate();status('已取消预览，请核对内存规格。');return;}
-  const images=$('#global-export').checked?exportEntries(configs,plan.productIds,'both',exportOptions(plan.changes.map(c=>c.id))).length:0;
+  const images=$('#global-export').checked?exportEntries(configs,plan.productIds,$('#global-image-kind').value,exportOptions(plan.changes.map(c=>c.id))).length:0;
   $('#global-diff').innerHTML=byLink(plan)||'配置已是所选内容。';previewButtons(plan.changes.length);
   summary();status(`${plan.taskCount} 条任务，将修改 ${plan.changes.length} 套配置${images?`，导出 ${images} 张图片`:''}。请核对明细后应用。`);
  }catch(error){invalidate();status(batchError(api,error));}};
- const exportImages=()=>exportBatchImages(api,exportIds,status,{...exportOptions(changedConfigIds),snapshots:draftSnapshots});
+ const exportImages=()=>{
+  const options=exportOptions(changedConfigIds);
+  return exportBatchImages(api,exportIds,status,{...options,snapshots:draftSnapshots,
+   prepareImageTask:records?.images(record,options)});
+ };
  let lockedControls=[];
  const lock=value=>{
   busy=value;
@@ -632,19 +643,20 @@ export function openGlobalBatch(api){
   const approved=plan,auto=$('#global-export').checked,keep=hold();let saved=false;
   try{
    for(const row of approved.replacements??[])if(JSON.stringify(getCatalog().find(r=>r.sourceId===row.sourceId))!==JSON.stringify(row))throw Error('新配件资料已变化，请重新预览');
-   if(auto)exportEntries(getConfigs(),approved.productIds,'both',exportOptions(approved.changes.map(c=>c.id)));
+   if(auto)exportEntries(getConfigs(),approved.productIds,$('#global-image-kind').value,exportOptions(approved.changes.map(c=>c.id)));
    validateReplacement(approved,getConfigs());lock(true);
    status(`正在${api.draftFirst&&!server?'暂存':'保存'} ${approved.changes.length} 套配置…`);
    const result=await (server?api.saveBatch(approved,{holdSales:keep,mode,summary:tasks.snapshot().map(task=>
     mode==='replace'?`${task.original.name} → ${task.replacement.name} · ${priceModes[task.pricing.mode]}${task.pricing.mode==='fixed'?` ${task.pricing.amount} 元`:''}`:
      `${task.original.name} → ${task.texts[mode]||'清空'}`).join('；')}):apply(approved));
    saved=true;draftSnapshots=api.draftFirst?result.configs:null;exportIds=approved.productIds;changedConfigIds=approved.changes.map(c=>c.id);
+   record=server&&mode==='replace'?await records?.save(approved,result.configs??getConfigs(),exportOptions(changedConfigIds)):null;
    undoRecords=server?null:captureBatchRevert(approved,getConfigs());
    $('#global-undo').classList.toggle('hidden',!undoRecords);$('#global-undo').textContent='一键还原本次修改';$('#global-retry').classList.remove('hidden');
    $('#global-retry').textContent=api.draftFirst&&!server?'按本次草稿导出链接图片':'导出刚修改的链接图片';
    appliedLabel=server?'已保存到服务端':api.draftFirst?'已应用到本机草稿':'已统一修改并保存';
    lock(false);tasks.reset();
-   if(auto)await exportImages();
+   if(auto){lock(true);await exportImages();}
    else status(`${appliedLabel} ${approved.changes.length} 套配置${server&&keep?' · 待同步任务可在顶部清单处理':''}。`);
   }catch(error){const message=batchError(api,error);status((saved?appliedLabel+'，导出未完成：':'修改未完成：')+message);toast?.(message);}
   finally{lock(false);if(root.isConnected){plan=null;previewButtons(false);$('#global-undo').disabled=!undoRecords;}}
@@ -680,6 +692,13 @@ export const hasBatchDetail=c=>Array.isArray(c?.parts)&&Array.isArray(c.actualPa
 
 /** 提交独立快照任务，业务弹窗只订阅文字进度；关闭后任务中心继续保留。 */
 export async function exportBatchImages(api,exportIds,status=()=>{},options={}){
+ function launch(plan){
+  const task=startImageExportTask({...plan,title:'批量修改后导图',renderImage:api.renderImage,saveFolder:api.saveFolder,
+   download:api.download,status,signal:options.signal,...options.prepareImageTask?.(plan)});
+  options.onTask?.(task);return task.done;
+ }
+ // 补缺使用已持久化的渲染输入，跳过读取现用配置、保存配置和重新分配文件名。
+ if(options.preparedImages)return launch(options.preparedImages);
  const active=()=>{if(options.signal?.aborted)throw options.signal.reason||new DOMException('图片导出已取消','AbortError');};
  // 保存可能与继续编辑并行，先固定本次点击的完整输入。
  // 草稿导图始终使用本次应用的快照，SKU 样式只用于本次图片。
@@ -719,6 +738,5 @@ export async function exportBatchImages(api,exportIds,status=()=>{},options={}){
  const directories=[...new Set(entries.map(entry=>entry.name.split('/')[0]))];
  const name=directories.length===1?directories[0]:`批量导出图片_${Date.now()}`;
  if(directories.length===1)for(const entry of entries)entry.name=entry.name.slice(name.length+1);
- const task=startImageExportTask({entries,name,title:'批量修改后导图',renderImage:api.renderImage,saveFolder:api.saveFolder,download:api.download,status,signal:options.signal});
- options.onTask?.(task);return task.done;
+ return launch({name,entries:entries.map(entry=>({...entry,key:JSON.stringify([entry.config.id,entry.config.layout])}))});
 }

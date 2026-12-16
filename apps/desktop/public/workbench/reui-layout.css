@@ -18,7 +18,7 @@ body.has-reui-rail { padding-left: 50px; }
 body .reui-rail { width: 50px; padding: 9px 0 5px; gap: 3px; }
 body .reui-rail strong { margin-bottom: 18px; }
 body .reui-rail :is(a,.rail-nav-button) { width: 49px; min-height: 47px; }
-body .topbar { height: var(--desktop-toolbar-height); min-height: var(--desktop-toolbar-height); position: relative; padding: 8px 16px; flex-wrap: nowrap; background: #f6f8fa; border-bottom: 1px solid var(--ui-line); box-shadow: none; }
+body .topbar { height: var(--desktop-toolbar-layout-height,var(--desktop-toolbar-height)); min-height: var(--desktop-toolbar-height); position: relative; padding: 8px 16px; flex-wrap: nowrap; background: #f6f8fa; border-bottom: 1px solid var(--ui-line); box-shadow: none; }
 body .topbar .brand { display: block; font-size: 15px; }
 body .topbar .brand span { font-size: 12px; }
 body .topbar .top-right { width: auto; margin-left: auto; gap: 8px; flex-wrap: nowrap; }
@@ -130,11 +130,58 @@ body .gallery-path, body .gallery-empty { color: var(--ui-muted); }
 body .source-item.active { border-color: #b6e3ff; background: var(--ui-soft); }
 
 /* Native host navigation lives in this toolbar, not a second header. */
-#desktop-host-actions:empty { display: none; }
-#desktop-host-actions .app-header { display: block; padding: 0; height: auto; border: 0; background: none; }
-#desktop-host-actions .app-more { position: relative; margin: 0; padding: 0; border: 0; }
-#desktop-host-actions .app-more > summary { list-style: none; padding: 6px 10px; border: 1px solid var(--ui-line); border-radius: 6px; font-size: 12px; cursor: pointer; }
-#desktop-host-actions .app-more-menu { position: absolute; z-index: 40; right: 0; top: 38px; width: 180px; padding: 6px; border: 1px solid var(--ui-line); border-radius: 6px; background: #fff; box-shadow: 0 8px 24px #1f232826; }
+/* 宿主入口为一个操作组，宽度不足时整组随顶栏换行。 */
+#desktop-host-actions { flex:none; }
+#desktop-host-actions:empty { display:none; }
+#desktop-host-actions .app-header { display:flex;align-items:center;gap:6px;padding:0;height:auto;border:0;background:none; }
+#desktop-host-actions .app-more { position:relative; flex:none; margin:0; padding:0; border:0; }
+#desktop-host-actions .app-more > summary {
+ display:flex;align-items:center;justify-content:center;gap:8px;height:34px;
+ list-style:none;white-space:nowrap;line-height:1;padding:0 10px;border:1px solid var(--ui-line);
+ border-radius:6px;font-size:12px;cursor:pointer;
+}
+#desktop-host-actions .app-more > summary::after { float:none;flex:none;margin:0;color:inherit; }
+#desktop-host-actions .app-more-menu {
+ position:absolute;z-index:40;right:0;top:calc(100% + 4px);width:180px;max-width:100vw;
+ max-height:45dvh;overflow:auto;padding:6px;border:1px solid var(--ui-line);border-radius:6px;
+ background:#fff;box-shadow:0 8px 24px #1f232826;
+}
+body .topbar:has(#desktop-host-actions .app-more[open]) { z-index:35;overflow:visible; }
+/* 先压缩字体选择和状态文字，给操作按钮留足整行宽度。 */
+@media (max-width:1180px) {
+ body .topbar:has(#workbench-theme-toggle) .top-right { gap:4px 6px; }
+ body .topbar:has(#workbench-theme-toggle) .ui-font-choice { flex:none;margin-inline-end:0; }
+ body .topbar:has(#workbench-theme-toggle) #ui-font-choice { width:clamp(82px,10vw,128px);text-overflow:ellipsis; }
+ body .topbar:has(#workbench-theme-toggle) :is(#save-status,#nas-server-status) { flex:0 1 auto;min-width:0; }
+ body .topbar:has(#workbench-theme-toggle) #nas-server-status { grid-template-columns:minmax(0,1fr); }
+ body .topbar:has(#workbench-theme-toggle) #nas-server-status small { overflow:hidden;text-overflow:ellipsis; }
+ body .topbar:has(#workbench-theme-toggle) :is(.erp-sync-controls,.workspace-sync-controls) { flex:none; }
+}
+/* 配置页的保存状态和字体框按完整宽度参与换行，价格和库存继续使用各自顶栏。 */
+body:has(.topbar #workbench-theme-toggle):not(:has(.workspace:is(.price-profit-active,.source-sheet-active,.inventory-check-active))) {
+ --desktop-toolbar-layout-height:auto;
+ display:flex;flex-direction:column;height:100dvh;
+ & .topbar {flex:none}
+ & .topbar .brand {flex:none;padding-top:0}
+ & .topbar .brand::before {position:static;display:block}
+ & .topbar .top-right {flex-wrap:wrap;justify-content:flex-end}
+ /* 未选配置时状态较长，也要给完整系统字体名和操作留出单行余量。 */
+ @media (1180px < width <= 1440px) {
+  & .topbar {padding-inline:8px;column-gap:4px}
+  & .topbar .top-right {column-gap:3px}
+  & .topbar .ui-font-choice {gap:4px;margin-inline-end:0}
+  & .topbar #ui-font-choice {field-sizing:content;inline-size:auto;min-inline-size:110px}
+ }
+ & .topbar #save-status {flex:none;max-width:min(100%,280px);white-space:normal;overflow-wrap:anywhere}
+ & .topbar #nas-server-status {flex:none;max-width:100%;min-width:0}
+ & .workspace {flex:1;height:auto}
+}
+@media (max-width:800px) {
+ body:has(.topbar #workbench-theme-toggle) { display:flex;flex-direction:column;height:100dvh; }
+ body:has(.topbar #workbench-theme-toggle) .topbar { flex:none;height:auto;padding-inline:8px; }
+ body:has(.topbar #workbench-theme-toggle) .topbar .top-right { flex-wrap:wrap;justify-content:flex-end;gap:4px 8px; }
+ body:has(.topbar #workbench-theme-toggle) .workspace { flex:1;height:auto; }
+}
 #desktop-host-actions .app-more-menu button { display: flex; width: 100%; justify-content: flex-start; margin-bottom: 4px; }
 #preview-close { display: none; }
 body.preview-collapsed .workspace { grid-template-columns: var(--sidebar-w) minmax(0,1fr); }
@@ -1103,8 +1150,8 @@ html body #dialog.activity-dialog .activity-operators button {border-radius:999p
 .activity-empty {padding:12px 8px;color:var(--activity-muted)}
 
 /* 图片任务中心是非模态面板，使用当前工作台的主题色。 */
-#image-task-center-toggle {background:#1769aa;color:white}
-#image-task-center {background:#fff;color:#172b4d;border:1px solid #ccd7e3}
+#image-task-center-toggle {position:fixed;right:18px;bottom:88px;z-index:10020;padding:10px 16px;border-radius:8px;background:#1769aa;color:white}
+#image-task-center {position:fixed;right:18px;bottom:134px;width:min(440px,90vw);max-height:min(65vh,calc(100vh - 180px));overflow:auto;z-index:10020;padding:18px;border-radius:10px;box-shadow:0 8px 32px #0003;background:#fff;color:#172b4d;border:1px solid #ccd7e3}
 #image-task-center>div {border-top:1px solid #e2e8f0;margin-top:12px;padding-top:12px}
 html.dark #image-task-center-toggle {background:#2e2e2e!important;color:#ededed!important;border-color:#3f3f3f!important}
 html.dark #image-task-center {background:#1f1f1f;color:#ededed;border-color:#353535}

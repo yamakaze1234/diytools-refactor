@@ -108,3 +108,30 @@ test('清单写入失败或回执漏报时图片仍记账，但明确提示导�
   await task.done;assert.ok(task.items.every(item=>item.state==='saved'));assert.equal(task.phase,'partial');assert.equal(task.manifestSaved,false);assert.match(task.message,/导出清单未确认保存，本次导出未完整完成/);
  }
 });
+
+test('流式任务在绘下一张前确认逐文件回执，重试保留原成功目录',async()=>{
+ const written=[],receipts=[];
+ let attempts=0;
+ const task=startImageExportTask({entries:entries().map(e=>({...e,key:e.config.id})),name:'receipt',
+  renderImage:async config=>{
+   if(config.id==='b')assert.ok(receipts.some(r=>r.items[0].state==='saved'&&r.items[0].directory==='批次1'));
+   return render(config);
+  },
+  onReceipt:async receipt=>{receipts.push(structuredClone(receipt));},
+  openFolder:async()=>{
+   const attempt=++attempts,files=[];
+   return {directory:'批次'+attempt,append:async file=>{
+    if(attempt===1&&file.name==='b.png')return {ok:false,files,error:'模拟磁盘问题'};
+    files.push(file.name);
+    written.push([attempt,file.name]);
+    return {ok:true,files};
+   },finish:async()=>({ok:true,files})};
+  }
+ });
+ await task.done;assert.equal(receipts.at(-1).phase,'partial');
+ await task.retryFailed();
+ assert.deepEqual(written.filter(([,name])=>name.endsWith('.png')),[[1,'a.png'],[2,'b.png']]);
+ assert.deepEqual(receipts.at(-1).items.map(item=>[item.key,item.state,item.directory]),[
+  ['a','saved','批次1'],['b','saved','批次2']
+ ]);
+});

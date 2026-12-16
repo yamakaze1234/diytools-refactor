@@ -1,7 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import {Fault} from './config.mjs';
 import {shopLock} from './shop-scope.mjs';
-import {clearFreeze,freezeProduct,isLinkSalesReview,isPendingImageFreeze,readLinkSalesReviews,readSalesReview,salesFreezeInstalled,salesPendingImageInstalled,validateThaw} from './lan-sales-snapshot.mjs';
+import {clearFreeze,freezeProduct,isLinkSalesReview,isPendingImageFreeze,readLinkSalesReviews,readSalesReview,reviewFrozenProduct,salesFreezeInstalled,salesPendingImageInstalled,salesTaskId,validateThaw} from './lan-sales-snapshot.mjs';
 
 export async function lockProduct(db,shop,product){
  await shopLock(db,shop,814519,'product:'+product);
@@ -107,6 +107,9 @@ async function publishProduct(db,shop,item,review,validatePublished){
  await lockProduct(db,shop,product);
  if(!await isPendingImageFreeze(db,shop,product))
   return {status:'failed',code:'NOT_FOUND',message:'该链接当前不在待同步清单中'};
+ const {rows:[managed]}=await db.query(`SELECT frozen_meta ? 'image_sync' AS managed FROM intel_live.sales_link_freezes
+  WHERE shop_id=$1 AND product_id=$2`,[shop,product]);
+ if(managed?.managed)return {status:'failed',code:'SALES_BATCH_UPGRADE',message:'该链接需核验维护表，请使用新版工作台同步。'};
  const {rows}=await db.query(`SELECT configuration_id,version::text,name,workbench_price_cents,fields->>'shortName' AS short_name,
   fields->'productDraft'='true'::jsonb AS draft FROM intel_live.configurations
   WHERE shop_id=$1 AND product_id=$2 AND archived_at IS NULL ORDER BY workspace_order,configuration_id FOR UPDATE`,[shop,product]);
@@ -156,6 +159,58 @@ export async function applySalesPublish(db,shop,products,op){
   await db.query('RELEASE SAVEPOINT '+savepoint);
   results.push({product_id:item.product_id,...result});
   for(const {id,version} of result.members??[])changes.push({id,action:'sales_publish',previousVersion:version,
+   result:{configuration_id:id,shop_id:shop,operation_id:op,version,archived:false}});
+ }
+ return {results,changes};
+}
+
+const batchFailure=(code,message,status='failed')=>({status,code,message});
+async function updateSalesBatchProduct(db,shop,item,mode,review){
+ const {product_id:product}=item;
+ await lockProduct(db,shop,product);
+ const {rows:[freeze]}=await db.query(`SELECT operation_id,frozen_meta
+  FROM intel_live.sales_link_freezes WHERE shop_id=$1 AND product_id=$2 AND freeze_kind='pending_image' FOR UPDATE`,[shop,product]);
+ if(!freeze||freeze.operation_id!==item.freeze_id)
+  return batchFailure('LINK_IDENTITY_CHANGED','链接已删除、重建或原待办已被替换，请刷新后核对链接。');
+ if(salesTaskId(freeze.frozen_meta,freeze.operation_id)!==item.task_id)
+  return batchFailure('SALES_TASK_CHANGED','该链接产生了新的待同步任务，已保留，请重新勾选后同步。');
+ const {rows}=await db.query(`SELECT configuration_id AS id,version::text,spu,sku,
+  fields->'productDraft'='true'::jsonb AS draft FROM intel_live.configurations
+  WHERE shop_id=$1 AND product_id=$2 AND archived_at IS NULL ORDER BY configuration_id FOR UPDATE`,[shop,product]);
+ const expected=new Map(item.members.map(row=>[row.id,row]));
+ if(rows.length!==expected.size||rows.some(row=>expected.get(row.id)?.spu!==row.spu||expected.get(row.id)?.sku!==row.sku))
+  return batchFailure('LINK_IDENTITY_CHANGED','链接的配置成员、SPU 或 SKU 身份已变化，请刷新并核对链接后再同步。');
+ if(rows.some(row=>row.draft===true))
+  return batchFailure('LINK_IN_DRAFT','该链接仍在草稿区，请移回链接区后再同步。');
+ await checkThawedSkus(db,shop,product);
+ const {digest,members,addons}=reviewFrozenProduct(review,product,rows);
+ if(mode==='finish')return digest===item.digest?{status:'ready',digest,members}:
+  batchFailure('SALES_VERSION_ADVANCED','已保存版本或销售来源又有变化，正在追补。','advanced');
+ return {status:'staged',digest,members,addons};
+}
+
+export async function applyLatestSalesBatch(db,shop,products,op,mode){
+ if(!await salesPendingImageInstalled(db))throw new Fault('NAS_SALES_PENDING_IMAGE_NOT_INSTALLED',503);
+ const review=await readLinkSalesReviews(db,shop,products.map(item=>item.product_id));
+ const results=[],changes=[];
+ // 收尾与普通保存共用店铺事务锁，本次候选在同一时点完成版本对照。
+ for(const item of products){
+  await db.query('SAVEPOINT latest_sales_link');
+  let result;
+  try{result=await updateSalesBatchProduct(db,shop,item,mode,review);}
+  catch(error){
+   if(!(error instanceof Fault)&&error.code!=='23505')throw error;
+   await db.query('ROLLBACK TO SAVEPOINT latest_sales_link');
+   result={status:'failed',code:error.code==='23505'?'SKU_ALREADY_USED':error.code,details:error.details??null};
+  }
+  await db.query('RELEASE SAVEPOINT latest_sales_link');
+  results.push({product_id:item.product_id,...result});
+ }
+ // 一本绑定表按同一版本集替换。只要其中一条未通过，就不释放任何冻结。
+ if(mode==='finish'&&results.every(row=>row.status==='ready'))for(const row of results){
+  await clearFreeze(db,shop,row.product_id);
+  row.status='complete';
+  for(const {id,version} of row.members)changes.push({id,action:'sales_publish',previousVersion:version,
    result:{configuration_id:id,shop_id:shop,operation_id:op,version,archived:false}});
  }
  return {results,changes};

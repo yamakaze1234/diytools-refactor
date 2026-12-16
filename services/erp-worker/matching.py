@@ -14,8 +14,10 @@ from operation_lock import OperationLock, OperationBusy, check_operation_path
 
 SHOPS = {'76', '32', '33'}
 ACTIVE = {'previewing', 'running', 'recovering', 'stopping'}
+RECORD_BINDING_CAPABILITY = 'supportsRecordBindingHold'
 MARKER = '【写配置用/不会出货】'
-READS = {'package_links','platform_goods', 'refresh_product', 'find_packages', 'product_info', 'bom', 'search_goods'}
+BINDING_CONFLICT = '同店套餐存在其他已知绑定或绑定冲突，请核对关联。'
+READS = {'shop_package_links','platform_goods', 'refresh_product', 'find_packages', 'product_info', 'bom', 'search_goods'}
 WRITES = {'get_code', 'create_package', 'save_bom', 'set_bom_type', 'link_sku', 'repair_link', 'repair_orders'}
 
 
@@ -51,6 +53,86 @@ def bom(items):
         result[goods] = result.get(goods, 0) + count
         require(result[goods] <= 1000000, '合并后的配件数量超出限制。')
     return dict(sorted(result.items(), key=lambda row: int(row[0])))
+
+
+def validate_extent(response, rows, *, raw=False, detail=False, page=None):
+    """检查完整列表或按明确页号读取的单页；只有 BOM 可省略总数。"""
+    require(isinstance(response, dict) and isinstance(rows, list) and (not detail or len(rows) <= 500),
+            'ERP 返回的明细或列表格式无效。', 'INVALID_RESPONSE')
+    code = 'INCOMPLETE_BOM' if detail else 'INCOMPLETE_LIST'
+    message = 'ERP 返回的总数、权限或分页状态无法核实。'
+    flags = {'truncated', 'istruncated', 'partial', 'permissiondenied', 'incomplete', 'ispartial'}
+    forward_flags = {'hasmore', 'hasnext', 'hasnextpage', 'more'}
+    previous_flags = {'hasprevious', 'haspreviouspage'}
+    page_counts = {'pages', 'totalpages', 'pagecount'}
+    sizes = {'pagesize', 'limit'}
+    continuations = {'next', 'nextpage', 'nextcursor', 'cursor', 'prevcursor', 'previouspage'}
+    containers = {'pagination', 'paging', 'page', 'meta', 'pagemeta', 'pageinfo', 'metadata'}
+    total = response.get('total')
+    legacy_total = detail and ('total' not in response or total == '')
+
+    def integer(value, allow_text=True):
+        if allow_text and isinstance(value, str) and re.fullmatch(r'[0-9]{1,12}', value):
+            return int(value)
+        return value if type(value) is int else None
+
+    if detail and raw and isinstance(total, str) and re.fullmatch(r'[+]?[0-9]{1,12}', total.strip()):
+        total = int(total.strip())
+    total = integer(total, raw)
+    page_index, page_size = page if page is not None else (0, None)
+    offset = page_index * page_size if page_size is not None else 0
+    more = False
+    page_count = 1
+    if page_size is None:
+        require(legacy_total or total == len(rows), message, code)
+    else:
+        # 单页长度、累计终点和元数据都须和请求页号一致，不能靠当前行数重造总数。
+        require(total is not None and (page_index == 0 or offset < total)
+                and len(rows) == min(page_size, total - offset), message, code)
+        more = offset + len(rows) < total
+        page_count = max(1, (total + page_size - 1) // page_size)
+    page_numbers = {'pageindex':page_index, 'offset':offset, 'pagenum':page_index+1, 'pageno':page_index+1}
+
+    def check(fields, nested=False):
+        require(not nested or bool(fields), message, code)
+        for field, value in fields.items():
+            key = field.replace('_','').replace('-','').lower()
+            if key in ('result', 'success', 'complete', 'allstatuses'):
+                valid = value is True
+            elif key in flags:
+                valid = value is False
+            elif key in forward_flags:
+                valid = value is more
+            elif key in previous_flags:
+                valid = value is (page_index > 0)
+            elif key == 'total':
+                valid = not nested or (not legacy_total and integer(value, raw) == total)
+            elif key in containers:
+                if isinstance(value, dict):
+                    require(not legacy_total, message, code)
+                    check(value, nested=True)
+                    continue
+                valid = key == 'page' and not legacy_total and (value is None or value == '')
+            elif key in page_numbers:
+                valid = not legacy_total and integer(value) == page_numbers[key]
+            elif key in page_counts:
+                count = integer(value)
+                valid = not legacy_total and (count == page_count or count == total == 0)
+            elif key in sizes:
+                size = integer(value)
+                valid = not legacy_total and size is not None and (
+                    size == page_size if page_size is not None else size >= max(len(rows), 1))
+            elif key in continuations:
+                valid = not legacy_total and (value is None or value == '')
+            else:
+                # 未识别的分页容器成员或分页状态不能证明查询已读完。
+                valid = not nested and not any(mark in key for mark in
+                    ('pag', 'cursor', 'offset', 'limit', 'truncat', 'partial', 'permission', 'hasmore',
+                     'hasnext', 'continuation', 'nexttoken', 'totalcount', 'hasprev'))
+            require(valid, message, code)
+
+    check(response)
+    return rows
 
 
 def blank_part(part):
@@ -107,11 +189,55 @@ def conflict(reason):
     return {'action':'conflict', 'state':'conflict', 'reason':reason, 'diff':[]}
 
 
+class ShopBindingEvidence:
+    """同一批内保留已观察到的绑定，冲突一直有效。"""
+    def __init__(self):
+        self.by_sku = {}
+        self.by_goods = {}
+        self.planned_links = {}
+        self.conflicted_skus = set()
+        self.conflicted_goods = set()
+
+    def observe(self, shop, spu, sku, goods):
+        key = (shop, sku)
+        binding = (spu, goods)
+        previous = self.by_sku.setdefault(key, binding)
+        if previous != binding:
+            # 只有本批已落盘的原目标绑定可从未绑定变为已绑定。
+            if previous == (spu, None) and self.planned_links.get(key) == binding:
+                self.by_sku[key] = binding
+            else:
+                self.conflicted_skus.add(key)
+                self.conflicted_goods.update((shop, gid) for gid in (previous[1], goods) if gid is not None)
+        if goods is not None:
+            package = (shop, goods)
+            owner = (spu, sku)
+            first_owner = self.by_goods.setdefault(package, owner)
+            if first_owner != owner:
+                self.conflicted_goods.add(package)
+                self.conflicted_skus.update(((shop, first_owner[1]), (shop, sku)))
+
+    def allows(self, item, goods):
+        shop, spu, sku = (item[key] for key in ('shopId','spu','sku'))
+        package = (shop, goods)
+        return (package not in self.conflicted_goods and (shop, sku) not in self.conflicted_skus
+                and self.by_goods.get(package, (spu, sku)) == (spu, sku))
+
+    def conflicted(self, item):
+        # 候选套餐可能已在其他 SKU 上；只有真正发生矛盾的绑定才需要中断其他行。
+        return ((item['shopId'], item.get('goodsId')) in self.conflicted_goods
+                or (item['shopId'], item['sku']) in self.conflicted_skus)
+
+
 class MatchingService:
     def __init__(self, gateway, root, owner, clock=time.time):
         self.gateway, self.root, self.owner, self.clock = gateway, Path(root), owner, clock
         self.mutex, self.thread, self.stop = threading.RLock(), None, threading.Event()
         self.job = None
+        self.bindings = ShopBindingEvidence()
+        self.record_blocks_path = None
+        self.saved_record_blocks = None
+        self.record_blocks_failed = False
         self.throttled = threading.Event()
         self.preview_cache = {}
         self.cache_lock = threading.Lock()
@@ -126,18 +252,70 @@ class MatchingService:
 
     def _save(self):
         # pendingStep 和完整冻结快照必须先 fsync，再发送唯一一次写请求。
-        target = self.root / ('job-' + self.job['id'] + '.json')
+        self._write_json(self.root / ('job-' + self.job['id'] + '.json'), self.job)
+
+    @staticmethod
+    def _write_json(target, value):
         temporary = target.with_suffix('.tmp')
         # 临时文件与最终回执均须独立核验，避免覆盖链接指向的其他文件。
         check_operation_path(target)
         check_operation_path(temporary)
         with temporary.open('x', encoding='utf-8') as stream:
-            json.dump(self.job, stream, ensure_ascii=False, allow_nan=False)
+            json.dump(value, stream, ensure_ascii=False, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
         check_operation_path(temporary)
         check_operation_path(target)
         os.replace(temporary, target)
+
+    def _record_blocks(self):
+        return dict(goodsIds=sorted(goods for _,goods in self.bindings.conflicted_goods),
+                    skus=sorted(sku for _,sku in self.bindings.conflicted_skus))
+
+    def _load_record_blocks(self):
+        self.record_blocks_path = None
+        self.saved_record_blocks = dict(goodsIds=[], skus=[])
+        self.record_blocks_failed = False
+        record_id = self.job.get('recordId')
+        if record_id is None:
+            return
+        shop = self.job['items'][0]['shopId']
+        # 同一台机器上的同店原记录共用保护，无论窗口重开还是 ERP 账号重连。
+        self.record_blocks_path = self.root / ('record-binding-' + digest([shop,record_id]) + '.json')
+        check_operation_path(self.record_blocks_path)
+        try:
+            with self.record_blocks_path.open(encoding='utf-8') as stream:
+                value = json.load(stream)
+        except FileNotFoundError:
+            self._persist_record_blocks()
+            return
+        require(isinstance(value,dict) and set(value)=={'goodsIds','skus'}
+                and all(isinstance(values,list) for values in value.values()),
+                '本机原记录阻断信息无效。', 'RECEIPT_INVALID')
+        goods_ids = {identifier(goods) for goods in value['goodsIds']}
+        skus = {identifier(sku, zero=True) for sku in value['skus']}
+        self.saved_record_blocks = dict(goodsIds=sorted(goods_ids), skus=sorted(skus))
+        self.bindings.conflicted_goods.update((shop, goods) for goods in goods_ids)
+        self.bindings.conflicted_skus.update((shop, sku) for sku in skus)
+        self._persist_record_blocks()
+
+    def _persist_record_blocks(self):
+        if self.record_blocks_path is None:
+            return
+        # 只在原记录新增证据时落盘，正常的大页列表无需反复序列化。
+        for key in self.bindings.conflicted_goods:
+            owner = self.bindings.by_goods.get(key)
+            if owner is not None:
+                self.bindings.conflicted_skus.add((key[0], owner[1]))
+        current = self._record_blocks()
+        if current != self.saved_record_blocks:
+            try:
+                self._write_json(self.record_blocks_path, current)
+            except OSError:
+                self.record_blocks_failed = True
+                raise MatchError('RECEIPT_INVALID','本机原记录阻断无法落盘，已停止写入。') from None
+            self.saved_record_blocks = current
+            self.record_blocks_failed = False
 
     def status(self, offset=0, limit=50, detail=None, action_filter='all'):
         with self.mutex:
@@ -154,8 +332,10 @@ class MatchingService:
                 # 旧组件会忽略陌生的执行参数，桌面端须先确认能按冻结动作排除新建和复用。
                 job['supportsUpdateOnly']=True
                 job['matchingProtocol']=2
-                job['reviewIds']=[row['configId'] for row in items if row.get('action')=='review']
-                job['sharedIds']=[row['configId'] for row in items if row.get('action')=='shared']
+                job['supportsShopMatching']=True
+                job[RECORD_BINDING_CAPABILITY]=True
+                if job.get('recordId') is not None:
+                    job['bindingBlocks']=self._record_blocks()
                 # 仅配套适配器支持订单修复，旧组件不能宣称已经修复。
                 if getattr(self.gateway,'supports_order_repair',False):
                     job['alreadyIds']=[row['configId'] for row in items if row.get('action')=='already']
@@ -164,22 +344,19 @@ class MatchingService:
                 job['unfinishedIds']=[row['configId'] for row in items if row['state']!='verified']
                 job['offset']=offset;job['limit']=limit
                 # 筛选在全批回执上执行，维持原排序后再分页。
-                require(action_filter in ('all','already','create','reuse','update','updateBind','shared','review','conflict'), '回执筛选无效。')
+                require(action_filter in ('all','already','create','reuse','update','updateBind','conflict'), '回执筛选无效。')
                 job['actionCounts'] = dict(Counter(row['action'] for row in items if row.get('action')))
                 filtered = items if action_filter == 'all' else [row for row in items if row.get('action') == action_filter]
                 job['filteredTotal'] = len(filtered)
                 visible=[row for row in items if row['configId']==detail] if detail else filtered[offset:offset+limit]
                 job['items']=[]
                 for row in visible:
-                    item={key:copy.deepcopy(value) for key,value in row.items() if key not in {'snapshot','steps','originalBom','pendingStep'}}
+                    item={key:copy.deepcopy(value) for key,value in row.items() if key not in {'snapshot','steps','originalBom','pendingStep','bindingHold'}}
                     for key in ['name','platformName','reason']:
                         if key in item:item[key]=str(item[key])[:200]
                     item['pendingStep']={'operation':row['pendingStep']['operation']} if row.get('pendingStep') else None
                     item['expectedTotal']=len(item['expected']);item['diffTotal']=len(item.get('diff',[]))
                     if not detail:
-                        if len(item.get('affected',[]))>10:
-                            item['affectedTotal']=len(item['affected'])
-                            item['affected']=item['affected'][:10]
                         item['expected']=dict(list(item['expected'].items())[:40]);item['diff']=item.get('diff',[])[:40]
                         if 'componentNames' in item:
                             item['componentNames'] = {gid:item['componentNames'][gid] for gid in item['expected'] if gid in item['componentNames']}
@@ -197,7 +374,7 @@ class MatchingService:
 
     def _read(self, operation, **payload):
         # 同一预览共享相同查询和失败结果。写前、写后、核验绝不复用预览缓存。
-        if not self.job or self.job['phase']!='previewing' or operation not in ('product_info','bom','package_links','find_packages'):
+        if not self.job or self.job['phase']!='previewing' or operation not in ('product_info','bom','shop_package_links','find_packages'):
             return self._request_read(operation,**payload)
         key=(operation,tuple(sorted(payload.items())))
         with self.cache_lock:
@@ -221,7 +398,10 @@ class MatchingService:
         except Exception as error:
             self._check_limit(error)
             stage = {'refresh_product':'平台商品刷新', 'product_info':'配件信息核验', 'platform_goods':'平台 SKU 查询',
-                     'package_links':'跨店全状态关联核验（请检查全店权限）','find_packages':'同名套餐查询', 'bom':'套餐明细查询', 'search_goods':'配件搜索'}[operation]
+                     'shop_package_links':'同店全状态套餐反查','find_packages':'同名套餐查询', 'bom':'套餐明细查询', 'search_goods':'配件搜索'}[operation]
+            # 只透出固定诊断，不转发网关原文。预览、执行前和回读共用此路径。
+            if operation == 'bom' and getattr(error, 'reason', None) == 'bom_incomplete':
+                raise MatchError('INCOMPLETE_BOM', '套餐明细总数无效或存在分页，无法确认完整性。') from None
             category = getattr(error, 'category', None)
             if isinstance(error, (ConnectionError,TimeoutError)):
                 category='连接超时或中断'
@@ -237,45 +417,116 @@ class MatchingService:
             raise MatchError('ERP_THROTTLED','ERP 返回 405 或限流，已停发，请稍后人工核验。') from None
 
     def _rows(self, response):
-        require(isinstance(response, dict) and response.get('hasMore',False) is False and isinstance(response.get('rows'), list) and type(response.get('total')) is int and response['total']==len(response['rows']), 'ERP 返回分页不完整。', 'INVALID_RESPONSE')
-        return response['rows']
+        require(isinstance(response, dict), 'ERP 返回列表无效。', 'INVALID_RESPONSE')
+        return validate_extent(response, response.get('rows'))
 
-    def _platform_rows(self, shop, spu):
-        rows = self._rows(self._read('platform_goods', shopId=shop, spu=spu))
-        require(all(isinstance(row, dict) and str(row.get('shopId')) == shop and str(row.get('spu')) == spu for row in rows),
-                'ERP 返回了其他店铺或 SPU。', 'IDENTITY_CONFLICT')
+    def _platform_goods(self, shop, **criteria):
+        response = self._read('platform_goods', shopId=shop, **criteria)
+        rows = self._rows(response)
+        require(response.get('shopId') == shop and response.get('complete') is True
+                and response.get('allStatuses') is True and response.get('bindingRowsPreserved') is True,
+                '平台商品未确认当前店铺、全部状态、完整分页或原始绑定记录。', 'IDENTITY_CONFLICT')
+        seen = set()
+        duplicate = False
+        wrong_scope = False
+        for row in rows:
+            require(isinstance(row, dict) and str(row.get('shopId')) == shop
+                    and type(row.get('onSale')) is bool and 'goodsId' in row
+                    and type(row['goodsId']) is not bool,
+                    '平台商品的店铺、身份、状态或绑定字段不完整。', 'IDENTITY_CONFLICT')
+            sku = identifier(row.get('sku'), zero=True)
+            spu = identifier(row.get('spu'), zero=True)
+            goods = row['goodsId']
+            gid = identifier(goods) if goods not in (None, '', 0, '0') else None
+            with self.mutex:
+                self.bindings.observe(shop, spu, sku, gid)
+                self._persist_record_blocks()
+            duplicate |= sku in seen
+            wrong_scope |= any(str(row.get(key)) != value for key, value in criteria.items())
+            seen.add(sku)
+        require(not duplicate and not wrong_scope, '平台 SKU 重复或与查询身份不符。', 'IDENTITY_CONFLICT')
         return rows
 
-    def _identity(self, item, preview_rows=None):
-        rows = preview_rows if preview_rows is not None else self._platform_rows(item['shopId'], item['spu'])
-        exact = [row for row in rows if str(row.get('sku')) == item['sku']]
-        # 预览按整页 SPU 唯一命中复用；异常时交叉查询。写前和最终回读始终逐 SKU 独立核验。
-        if preview_rows is None or len(exact) != 1:
-            sku_rows = self._rows(self._read('platform_goods', shopId=item['shopId'], sku=item['sku']))
-            require(len(exact) == 1, '平台 SKU 缺失或重复，无法唯一定位。', 'IDENTITY_CONFLICT')
-            require(len(sku_rows) == 1 and all(str(sku_rows[0].get(k)) == item[k] for k in ('shopId','spu','sku')),
-                    '同店平台 SKU 存在歧义或 SPU 已变化。', 'IDENTITY_CONFLICT')
-            require(sku_rows[0].get('goodsId') == exact[0].get('goodsId') and 'goodsId' in sku_rows[0] and sku_rows[0].get('onSale') is True,
-                    '平台关联或上架状态读取不一致。', 'IDENTITY_CONFLICT')
-        require('goodsId' in exact[0] and type(exact[0]['goodsId']) is not bool,'平台未明确返回绑定字段。')
-        require(exact[0].get('onSale') is True, '平台 SKU 已失效或未上架。', 'SKU_UNAVAILABLE')
+    def _platform_rows(self, shop, spu):
+        return self._platform_goods(shop, spu=spu)
+
+    def _identity(self, item, platform_rows=None):
+        if platform_rows is None:
+            platform_rows = self._platform_rows(item['shopId'], item['spu'])
+        exact = [row for row in platform_rows if str(row['sku']) == item['sku']]
+        require(len(exact) == 1, '平台 SKU 缺失或重复，无法唯一定位。', 'IDENTITY_CONFLICT')
+        # 预览和写前都要求同店 SPU 与精确 SKU 查询一致。
+        sku_rows = self._platform_goods(item['shopId'], sku=item['sku'])
+        require(len(sku_rows) == 1 and str(sku_rows[0]['spu']) == item['spu'],
+                '同店平台 SKU 存在歧义或 SPU 已变化。', 'IDENTITY_CONFLICT')
+        require(sku_rows[0]['goodsId'] == exact[0]['goodsId'] and sku_rows[0]['onSale'] == exact[0]['onSale'],
+                '平台关联或上架状态读取不一致。', 'IDENTITY_CONFLICT')
+        require(exact[0]['onSale'] is True, '平台 SKU 已失效或未上架。', 'SKU_UNAVAILABLE')
         return exact[0]
+
+    def _guard_batch_bindings(self):
+        with self.mutex:
+            require(not self.record_blocks_failed, '本机原记录阻断无法落盘，已停止写入。', 'RECEIPT_INVALID')
+            require(not any(self.bindings.conflicted(row) for row in self.job['items']
+                            if row['state'] != 'skipped'),
+                    BINDING_CONFLICT, 'BINDING_CONFLICT')
+
+    def _keep_binding_holds(self):
+        # 跨项发现共用时，即便该项刚才已经回读成功，也须保留疑点。
+        applied = False
+        for row in self.job['items']:
+            if row['state'] == 'skipped' or not self.bindings.conflicted(row):
+                continue
+            if row.get('steps') or row.get('pendingStep'):
+                row.update(state='needs_review', reason=BINDING_CONFLICT, bindingHold=True, blockCode='BINDING_CONFLICT')
+            else:
+                row.update(state='not_run', reason=BINDING_CONFLICT, blockCode='BINDING_CONFLICT')
+            applied = True
+        return applied
 
     def _product(self, goods):
         info = self._read('product_info', goodsId=goods)
         require(isinstance(info, dict) and str(info.get('goodsId'))==goods and type(info.get('isPackage')) is bool, 'ERP 商品类型无法核验。', 'INVALID_RESPONSE')
         response = self._read('bom', goodsId=goods)
         require(isinstance(response, dict), 'ERP 套餐明细无效。', 'INVALID_RESPONSE')
+        validate_extent(response, response.get('items'), detail=True)
         actual = bom(response.get('items'))
-        require('total' not in response or type(response['total']) is int and response['total']==len(response['items']),
-                '套餐明细返回不完整。')
         # 空明细的单品仅用于冲突判定；不会走直绑单品写入流程。
         if not actual and not info['isPackage']:
             actual = {goods:1}
         return {**info, 'bom':actual}
 
-    def _inspect(self, item, preview_rows=None):
-        remote = self._identity(item, preview_rows)
+    def _verify_shop_links(self, item, product, *, linked):
+        shop, goods, code = item['shopId'], product['goodsId'], product.get('code')
+        require(shop in SHOPS and isinstance(code, str) and code.strip(), '缺少同店反查所需的店铺或商品编码。')
+        result = self._read('shop_package_links', shopId=shop, goodsId=goods, code=code)
+        rows = self._rows(result)
+        require(result.get('shopId') == shop and result.get('goodsId') == goods and result.get('code') == code
+                and result.get('complete') is True and result.get('allStatuses') is True,
+                '反查未确认当前店铺、套餐及全部状态。', 'IDENTITY_CONFLICT')
+        with self.mutex:
+            for row in rows:
+                require(isinstance(row, dict) and row.get('shopId') == shop and row.get('goodsId') == goods
+                        and isinstance(row.get('status'), str) and row['status'].strip(),
+                        '同店反查返回的店铺、套餐或状态不符。', 'IDENTITY_CONFLICT')
+                self.bindings.observe(shop, identifier(row.get('spu'), zero=True),
+                                      identifier(row.get('sku'), zero=True), goods)
+                self._persist_record_blocks()
+            if linked:
+                matches = (len(rows) == 1 and rows[0].get('spu') == item['spu']
+                           and rows[0].get('sku') == item['sku'] and rows[0].get('status') == '上架')
+                if not matches:
+                    self.bindings.conflicted_goods.add((shop, goods))
+            else:
+                matches = not rows and (shop, goods) not in self.bindings.by_goods
+                if not matches and self.record_blocks_path is not None:
+                    self.bindings.conflicted_goods.add((shop, goods))
+                    self.bindings.conflicted_skus.add((shop, item['sku']))
+            self._persist_record_blocks()
+            require(matches and self.bindings.allows(item, goods), BINDING_CONFLICT, 'BINDING_CONFLICT')
+
+    def _inspect(self, item, platform_rows=None):
+        remote = self._identity(item, platform_rows)
         goods = remote.get('goodsId')
         linked = self._product(identifier(goods)) if goods not in (None,'',0,'0') else None
         candidates = []
@@ -306,44 +557,15 @@ class MatchingService:
                 require(product.get('name') == name, '候选套餐名称已变化，请重新预览。', 'PREVIEW_STALE')
                 candidates.append(product)
         decision = decide(item['expected'], linked, candidates, self.job['mode']=='rematch')
-        # 只有唯一同名套餐才可改料。已绑定的重配也必须排除跨店共用。
         product = linked or (candidates[0] if len(candidates)==1 else None)
         if product:
-            decision['code']=product.get('code')
-            decision['productName']=product.get('name')
-        if decision['action']=='update' or (not linked and product and product['isPackage'] and product['bom']!=item['expected']):
-            gid=product['goodsId']
-            code=product.get('code')
-            require(isinstance(code,str) and code.strip(), '缺少 ERP 商品编码，无法核验跨店关联。')
-            result=self._read('package_links',goodsId=gid,code=code,shopId=item['shopId'])
-            rows=self._rows(result)
-            # 仅显式声明已完整读取可见范围的适配器可走人工核实。已知缺权与未知格式均不可放行。
-            visible=result.get('coverage')=='visible' and 'allShops' not in result
-            full=result.get('allShops') is True and result.get('coverage','all')=='all'
-            require((full or visible) and result.get('allStatuses') is True and
-                    not any(result.get(k) for k in ('permissionDenied','partial','truncated')) and
-                    result.get('complete') is True and result.get('code')==code and result.get('goodsId')==gid,
-                    '跨店全状态关联范围不完整，禁止更新套餐。')
-            owners={}
-            for row in rows:
-                require(isinstance(row,dict) and row.get('goodsId')==gid and isinstance(row.get('status'),str)
-                        and row['status'].strip(), '关联返回的商品或状态无效。')
-                key=tuple(identifier(row.get(k),zero=k!='shopId') for k in ('shopId','spu','sku'))
-                require(key not in owners,'跨店关联重复，无法确认完整范围。')
-                owners[key]=row['status']
-            own=(item['shopId'],item['spu'],item['sku'])
-            require((own in owners)==bool(linked) and (not linked or owners[own]=='上架'), '反查结果与原绑定不一致。')
-            owners.pop(own,None)
-            affected=[dict(shopId=k[0],spu=k[1],sku=k[2],status=owners[k]) for k in sorted(owners)]
-            action='update' if linked else 'updateBind'
-            decision.update(action=action,goodsId=gid,code=code,affected=affected,scopeDigest=result.get('scopeDigest'))
-            decision.pop('reason',None)
-            if affected or visible:
-                # 摘要随账号、预览、目标、原料和每个可见关联变化。不可跨任务复用核实结果。
-                token=digest([self.job['id'],self.owner,item['configId'],own,gid,code,action,visible,
-                              result.get('scopeDigest'),affected,product['bom'],item['expected']])
-                decision.update(action='shared' if affected else 'review',sharedAction=action,
-                                needsScopeReview=visible,confirmation=token)
+            decision['code'] = product.get('code')
+            decision['productName'] = product.get('name')
+            if not linked and product['isPackage'] and product['bom'] != item['expected']:
+                decision.update(action='updateBind', goodsId=product['goodsId'])
+                decision.pop('reason', None)
+            if decision['action'] in ('already', 'update', 'updateBind', 'reuse'):
+                self._verify_shop_links(item, product, linked=linked is not None)
         return {**decision,
                 'platformName':str(remote.get('name') or ''), 'nameChanged':str(remote.get('name') or '')!=item['name']}
 
@@ -357,6 +579,9 @@ class MatchingService:
         try:
             if new_job is not None:
                 self.job = new_job
+                self.bindings = ShopBindingEvidence()
+            # 每次拿到操作锁都重读原记录，防止另一会话在预览与执行之间新增阻断。
+            self._load_record_blocks()
             self.stop.clear()
             self.throttled.clear()
             self.job['phase'] = phase
@@ -372,8 +597,11 @@ class MatchingService:
             try:
                 final_phase = function()
             except Exception as error:
-                unknown = any(unresolved(row) for row in self.job['items'])
-                final_phase = 'needs_review' if unknown else 'failed'
+                with self.mutex:
+                    binding_conflict = phase != 'previewing' and self._keep_binding_holds()
+                    unknown = any(unresolved(row) for row in self.job['items'])
+                    verified = any(row['state']=='verified' for row in self.job['items'])
+                final_phase = 'needs_review' if unknown else 'partial' if binding_conflict and verified else 'failed'
                 message = '写入结果未确认，已停止本批剩余写入，可只读核验。' if unknown else (error.message if isinstance(error, MatchError) else '本机匹配任务未完成，请重新预览。')
                 if any((row.get('pendingStep') or {}).get('operation')=='repair_orders' for row in self.job['items']):
                     message='订单修复回执未确认，已停止剩余写入。请核对 ERP 订单，套餐核验不能代替订单确认。'
@@ -389,6 +617,10 @@ class MatchingService:
                         final_phase, message = 'stopped', ''
                     self.preview_cache.clear()
                     self.job['phase'] = final_phase
+                    if final_phase == 'needs_review':
+                        for row in self.job['items']:
+                            if row['state'] == 'running' and unresolved(row):
+                                row['state'] = 'needs_review'
                     self.job['message'] = message
                     self._save()
                 except OSError:
@@ -403,6 +635,9 @@ class MatchingService:
     def preview(self, payload):
         with self.mutex:
             require(not self.active(), '请先完成当前任务。', 'ERP_OPERATION_BUSY')
+            record_id = payload.get('recordId')
+            require('recordId' not in payload or isinstance(record_id, str) and
+                    re.fullmatch(r'[A-Za-z0-9_-]{1,128}', record_id), '原批量记录编号无效。')
             snapshots = payload.get('items')
             require(isinstance(snapshots,list) and 1<=len(snapshots)<=500, '请选择 1–500 套已保存配置。')
             require(payload.get('mode','rematch') in {'normal','rematch'}, '匹配模式无效。')
@@ -414,13 +649,14 @@ class MatchingService:
                 require(snap['configId'] not in config_ids, '同一配置在本批中重复。', 'IDENTITY_CONFLICT')
                 config_ids.add(snap['configId'])
                 # 本地已确认不合规的配置仅携带定位信息，绝不把空 BOM 送进预览或执行。
+                shop = identifier(snap.get('shopId'))
+                require(shop in SHOPS, 'ERP 店铺只能选择已确认的 76 / 32 / 33。')
                 if 'validationIssue' in snap:
                     require(isinstance(snap['validationIssue'],str) and 0<len(snap['validationIssue'])<=200, '配置校验说明无效。')
                     items.append({**{key:str(snap.get(key,''))[:200] for key in ('configId','name','shopId','spu','sku')},
-                                  'expected':{}, **conflict(snap['validationIssue'])})
+                                  'shopId':shop, 'expected':{}, **conflict(snap['validationIssue'])})
                     continue
-                shop, spu, sku = identifier(snap.get('shopId')), identifier(snap.get('spu'),zero=True), identifier(snap.get('sku'),zero=True)
-                require(shop in SHOPS, 'ERP 店铺只能选择已确认的 76 / 32 / 33。')
+                spu, sku = identifier(snap.get('spu'),zero=True), identifier(snap.get('sku'),zero=True)
                 try:
                     expected = build_bom(snap.get('actualParts'),snap.get('extras',[]))
                 except MatchError as error:
@@ -429,6 +665,7 @@ class MatchingService:
                     continue
                 items.append({'configId':str(snap.get('configId','')), 'name':str(snap.get('name','')), 'shopId':shop,'spu':spu,'sku':sku,
                               'snapshot':copy.deepcopy(snap), 'packageName':shop+'-'+sku+'-AUTO', 'expected':expected,'state':'pending','pendingStep':None,'steps':[]})
+            require(len({row['shopId'] for row in items}) == 1, '每次任务只允许处理一个 ERP 店铺。', 'IDENTITY_CONFLICT')
             # 同店重复 SKU 的所有行都阻断，不能因为另一行先被排除就选中剩下的一行。
             identities = Counter((row['shopId'],row['sku']) for row in items)
             for row in items:
@@ -436,6 +673,8 @@ class MatchingService:
                     row.update(conflict('多套配置使用同一店铺 SKU，请先修正。'))
             require(sum(len(row['expected']) for row in items)<=10000, '本批配件明细超过允许范围。')
             new_job = {'format':1,'id':uuid.uuid4().hex,'owner':self.owner,'mode':payload.get('mode','rematch'),'phase':'idle','createdAt':self.clock(),'expiresAt':self.clock()+1800,'items':items,'message':''}
+            if record_id is not None:
+                new_job['recordId'] = record_id
             return self._launch('previewing', self._preview_batch, new_job)
 
     def _component_name(self, gid):
@@ -466,6 +705,9 @@ class MatchingService:
         return {**decision, 'expected':expected, 'componentNames':names}
 
     def _preview_batch(self):
+        for row in self.job['items']:
+            if row['state']=='pending' and self.bindings.conflicted(row):
+                row.update(conflict(BINDING_CONFLICT), blockCode='BINDING_CONFLICT')
         items = [row for row in self.job['items'] if row['state']=='pending']
         groups = list(dict.fromkeys((item['shopId'], item['spu']) for item in items))
         # 刷新会触发 ERP 拉取平台商品，始终串行且在查询前完成。
@@ -513,40 +755,36 @@ class MatchingService:
                     result['state'] = 'conflict' if result['action']=='conflict' else 'previewed'
                 except MatchError as error:
                     result = conflict(error.message)
+                    if error.code == 'BINDING_CONFLICT':
+                        result['blockCode'] = error.code
                 with self.mutex:
                     item.update(result)
         # 预览中间态只用于实时进度；整批结束时一次性冻结快照并持久化。
         with self.mutex:
             if self.stop.is_set():
                 return 'stopped'
-            # 同批平台快照也是独立证据。反查漏掉任何已知绑定就不能更新。
-            known={}
-            for future in platforms.values():
-                if not future.exception():
-                    for remote in future.result() or []:
-                        key=tuple(str(remote.get(k)) for k in ('shopId','spu','sku'))
-                        known.setdefault(str(remote.get('goodsId')),set()).add(key)
+            # 精确 SKU 或其他 SPU 的矛盾，即使来自本身已失败的行，也须影响相关套餐。
             for row in items:
-                if row.get('action') in ('update','updateBind','shared','review'):
-                    owners={(r['shopId'],r['spu'],r['sku']) for r in row['affected']}
-                    if row.get('sharedAction',row['action'])=='update':
-                        owners.add((row['shopId'],row['spu'],row['sku']))
-                    if not known.get(row['goodsId'],set())<=owners:
-                        row.update(conflict('跨店反查缺少已知绑定，请核对权限。'))
-            # 正常批量不可在同一批里先改同一套餐、再按旧内容复用。
-            targets=Counter(row.get('goodsId') for row in items if row.get('action') in ('update','updateBind','reuse'))
+                if row.get('action') != 'conflict' and not self.bindings.allows(row, row.get('goodsId')):
+                    row.update(conflict(BINDING_CONFLICT), blockCode='BINDING_CONFLICT')
+            # 同批任务也不能将一个原套餐分配给多个未绑定 SKU。
+            bind_actions = {'updateBind', 'reuse'}
+            targets = Counter(row.get('goodsId') for row in items if row.get('action') in bind_actions)
             for row in items:
-                if row.get('action') in ('update','updateBind') and targets[row['goodsId']]>1:
-                    row.update(conflict('同一套餐在本批有多项操作，请拆分核对。'))
+                if row.get('action') in bind_actions and targets[row['goodsId']] > 1:
+                    row.update(conflict('同店套餐有多个待绑定 SKU，请核对关联。'))
             self.job['expiresAt'] = self.clock() + 1800
             self.job['previewDigest'] = digest({'items':self.job['items'], 'mode':self.job['mode'], 'expiresAt':self.job['expiresAt']})
             return 'preview'
 
     def _write(self,item,operation,**payload):
+        self._guard_batch_bindings()
         require(operation in WRITES,'不支持的 ERP 写操作。')
         with self.mutex:
             item['pendingStep']={'operation':operation,'payload':payload,'at':self.clock()}
             self._save()
+            if operation == 'link_sku':
+                self.bindings.planned_links[(item['shopId'], item['sku'])] = (item['spu'], item['goodsId'])
         # 此处只能调用一次。任何异常或不明确回执都让 pendingStep 留在磁盘。
         from session import silence_sdk
         with silence_sdk():
@@ -567,19 +805,24 @@ class MatchingService:
         return response
 
     def _verified(self,item):
-        remote=self._identity(item)
-        goods=remote.get('goodsId')
-        if goods in (None,'',0,'0'):return False
-        product=self._product(identifier(goods))
-        return (product['isPackage'] is True and product['bom']==item['expected']
-                and (not item.get('goodsId') or identifier(goods)==item['goodsId'])
-                and (not item.get('productName') or product.get('name')==item['productName'])
-                and (not item.get('code') or product.get('code')==item['code']))
+        remote = self._identity(item)
+        goods = remote.get('goodsId')
+        if goods in (None, '', 0, '0'):
+            return False
+        product = self._product(identifier(goods))
+        matches = (product['isPackage'] is True and product['bom'] == item['expected']
+                   and (not item.get('goodsId') or identifier(goods) == item['goodsId'])
+                   and (not item.get('productName') or product.get('name') == item['productName'])
+                   and (not item.get('code') or product.get('code') == item['code']))
+        if matches:
+            self._verify_shop_links(item, product, linked=True)
+        return matches
 
     def execute(self,payload):
         with self.mutex:
             require(self.job and self.job['phase']=='preview' and payload.get('jobId')==self.job['id'] and payload.get('previewDigest')==self.job.get('previewDigest') and self.clock()<self.job['expiresAt'], '预览已过期或摘要不一致，请重新预览。','PREVIEW_EXPIRED')
-            require(self.job['owner']==self.owner,'ERP 账号已变化，请重新预览。')
+            require(self.job['owner']==self.owner and payload.get('recordId')==self.job.get('recordId'),
+                    'ERP 账号或原批量记录已变化，请重新预览。')
             require(digest({key:self.job[key] for key in ('items','mode','expiresAt')})==self.job['previewDigest'],
                     '冻结目标已变化，请重新预览。','PREVIEW_STALE')
             # 执行范围只取本机已冻结的判定，外部不能用一份自选编号覆盖冲突或注入新配置。
@@ -591,40 +834,20 @@ class MatchingService:
             require(not (only and (update_only or payload.get('confirmRematch') is True)), '订单修复必须单独确认。')
             # 旧桌面端可能在重新匹配时附带 repairOrders。重新匹配只操作套餐，不能顺带修复订单。
             require(not only or getattr(self.gateway,'supports_order_repair',False),'请先更新 ERP 匹配组件。')
-            # 人工核实与同意修改共用套餐是两个独立结论。两者必须命中同一条冻结记录。
-            shared=[row for row in items if row['action'] in ('shared','review')]
-            manual=None
-            if 'confirmShared' in payload or 'scopeReview' in payload:
-                review=payload.get('scopeReview')
-                require('scopeReview' not in payload or isinstance(review,dict),'范围核实结果无效。')
-                token=review.get('confirmation') if review is not None else payload.get('confirmShared')
-                selected=[row for row in shared if row['confirmation']==token]
-                require(len(selected)==1 and not (only or update_only or payload.get('repairOrders') or payload.get('skipConflicts'))
-                        and payload.get('confirmRematch') is True,'必须单独确认一个套餐及其影响范围。')
-                target=selected[0]
-                require((target['action']=='shared' and payload.get('confirmShared')==token)
-                        or (target['action']=='review' and 'confirmShared' not in payload),'请单独确认共用套餐影响。')
-                if target['needsScopeReview']:
-                    require(review==dict(confirmation=token,goodsId=target['goodsId'],result='allLinksListed'),
-                            '请先逐项核实全部店铺及全部状态的关联。')
-                    manual=copy.deepcopy(review)
-                else:
-                    require(review is None,'核实结果与预览不符。')
-                blocked=[row for row in items if row is not target]
-            elif only:
+            require(set(payload) <= {'jobId', 'previewDigest', 'matchingProtocol', 'confirmRematch', 'recordId',
+                                      'updateOnly', 'skipConflicts', 'repairOnly', 'repairOrders'},
+                    '执行请求包含已停用或未知字段，请重新预览。')
+            if only:
                 require(any(row['action']=='already' for row in items),'没有已一致的套餐可修复。')
                 blocked=[row for row in items if row['action']!='already']
-            elif blocked or shared:
-                require(not blocked or payload.get('skipConflicts') is True, '预览存在冲突，请确认跳过异常配置。')
-                blocked+=shared
+            elif blocked:
+                require(payload.get('skipConflicts') is True, '预览存在冲突，请确认跳过异常配置。')
                 require(any(row['action'] in {'create','reuse','update','updateBind'} for row in items), '本批没有可执行的匹配。')
             require(only or not any(row['action'] in ('update','updateBind') for row in items) or payload.get('confirmRematch') is True, '重新匹配必须明确确认更新原套餐。')
             if update_only:
                 require(self.job['mode']=='rematch' and any(row['action']=='update' for row in items),'没有需要更新的原套餐。')
                 # 已一致行仍做只读核验，未绑定的 SKU 既不新建也不复用，留在未完成列表。
                 blocked=[row for row in items if row['action'] not in {'update','already'}]
-            if manual:
-                self.job['scopeReview']={**manual,'at':self.clock(),'owner':self.owner}
             self.job['updateOnly']=update_only
             def execute():
                 with self.mutex:
@@ -635,6 +858,19 @@ class MatchingService:
                         if row['state']!='skipped' and only:
                             row['orderRepair']='pending'
                 names={}
+                groups = list(dict.fromkeys((item['shopId'], item['spu']) for item in items
+                                           if item['state'] != 'skipped'))
+                # 首笔写入前重新核验本批其他已通过预览的同店 SPU，包含本次跳过写入的配置。
+                # 每套写入仍单独读取当前 SPU，避免沿用首笔写入时的同组数据。
+                verified_groups = dict.fromkeys((item['shopId'], item['spu']) for item in items
+                                                if item['action'] != 'conflict')
+                for group in verified_groups:
+                    if not groups or group == groups[0]:
+                        continue
+                    if self.stop.is_set():
+                        return 'stopped'
+                    self._platform_rows(*group)
+                self._guard_batch_bindings()
                 for item in items:
                     if self.stop.is_set():
                         return 'stopped'
@@ -655,10 +891,13 @@ class MatchingService:
                             parts.append({**part,'erpName':names[gid]})
                         resolved.append(parts)
                     require(build_bom(*resolved)==item['expected'],'目标出货明细已变化，请重新预览。','PREVIEW_STALE')
-                    current=self._inspect(item)
-                    require(all(current.get(key)==item.get(key) for key in ['action','goodsId','originalBom','productName','code','affected','scopeDigest','needsScopeReview','confirmation','sharedAction']), '预览后 ERP 状态已变化，已停止本批，请重新预览。','PREVIEW_STALE')
+                    group = (item['shopId'], item['spu'])
+                    platform_rows = self._platform_rows(*group)
+                    current = self._inspect(item, platform_rows)
+                    self._guard_batch_bindings()
+                    require(all(current.get(key)==item.get(key) for key in ['action','goodsId','originalBom','productName','code']), '预览后 ERP 状态已变化，已停止本批，请重新预览。','PREVIEW_STALE')
                     item['state']='running';self._save()
-                    action=item.get('sharedAction',item['action'])
+                    action=item['action']
                     if action=='create':
                         code=self._write(item,'get_code',categoryId=315).get('code')
                         require(isinstance(code,str) and code.strip(), 'ERP 商品编码回执无效。','WRITE_UNKNOWN')
@@ -676,7 +915,11 @@ class MatchingService:
                                     saved.get('name')==item.get('productName',item['packageName']) and
                                     (not item.get('code') or saved.get('code')==item['code']),
                                     '关联前套餐 BOM 或身份已变化。','PREVIEW_STALE')
-                            require(self._identity(item).get('goodsId') in (None,'',0,'0'),'关联前 SKU 已被绑定。','PREVIEW_STALE')
+                            platform_rows = self._platform_rows(*group)
+                            require(self._identity(item, platform_rows).get('goodsId') in (None,'',0,'0'),
+                                    '关联前 SKU 已被绑定。','PREVIEW_STALE')
+                            if action == 'updateBind':
+                                self._verify_shop_links(item, saved, linked=False)
                         self._write(item,'link_sku',shopId=item['shopId'],spu=item['spu'],sku=item['sku'],goodsId=item['goodsId'])
                         if action=='create':self._write(item,'repair_link',shopId=item['shopId'],sku=item['sku'])
                     require(action=='already' or self._verified(item),'平台 SKU 关联或套餐 BOM 回读不一致，请只读核验。','VERIFY_FAILED')
@@ -685,19 +928,22 @@ class MatchingService:
                         item['orderRepair']='confirmed'
                     with self.mutex:
                         item['state']='verified';self._save()
+                    self._guard_batch_bindings()
                 return 'partial' if blocked else 'done'
             return self._launch('running',execute)
 
     def recover(self,payload):
         with self.mutex:
             require(self.job and self.job['phase'] in {'needs_review','failed','stopped','partial'} and payload.get('jobId')==self.job['id'], '没有可核验的回执。')
-            require(self.job['owner']==self.owner,'请使用原 ERP 账号核验回执。')
+            require(self.job['owner']==self.owner and payload.get('recordId')==self.job.get('recordId'),
+                    '请使用原 ERP 账号和原批量记录核验回执。')
             def recover():
                 for item in self.job['items']:
                     if self.stop.is_set():
                         return 'stopped'
                     # 只读核验不能把被跳过的异常配置误报为匹配成功。
-                    if not item.get('action') or item['action']=='conflict' or item['state'] in ('skipped','verified'):
+                    if (not item.get('action') or item['action']=='conflict' or item['state'] in ('skipped','verified')
+                            or item.get('bindingHold') or self.bindings.conflicted(item)):
                         continue
                     if self._verified(item):
                         # 只读回查只能证明套餐正确。订单接口无明确回执时绝不自动重发。
@@ -707,10 +953,10 @@ class MatchingService:
                             self._save()
                             continue
                         item['pendingStep']=None;item['state']='verified'
-                    elif (item.get('sharedAction',item['action']) in ('updateBind','create') and item.get('goodsId')
-                          and (check:=self._inspect(item)).get('action')=='reuse' and check['goodsId']==item['goodsId']
+                    elif (item['action'] in ('updateBind','create') and item.get('goodsId')
                           and (item.get('pendingStep') or {}).get('operation')!='link_sku'
-                          and not any(step['operation']=='link_sku' for step in item['steps'])):
+                          and not any(step['operation']=='link_sku' for step in item['steps'])
+                          and (check:=self._inspect(item)).get('action')=='reuse' and check['goodsId']==item['goodsId']):
                         # 未绑定且同一套餐已是目标明细，重新预览只能走复用，不重发保存。
                         item['state']='not_run'
                         item['pendingStep']=None
@@ -719,5 +965,8 @@ class MatchingService:
                         item['state']='needs_review'
                     else:item['state']='not_run'
                     self._save()
+                with self.mutex:
+                    if self._keep_binding_holds():
+                        self._save()
                 return 'needs_review' if any(row['state']=='needs_review' for row in self.job['items']) else 'done' if all(row['state']=='verified' for row in self.job['items']) else 'partial'
             return self._launch('recovering',recover)

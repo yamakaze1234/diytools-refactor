@@ -30,27 +30,29 @@ pwsh -File tools/build-erp-worker.ps1
 
 价格页只在勾选后由用户触发预览，不在价格主表加载平台 SKU 状态。匹配复用同一内存会话；适配器另提供 `matching_gateway(session, *, domain)`，返回支持 `read(operation, payload, timeout)`、`write(operation, payload, timeout)` 的对象。通用 worker 不包含供应商 SDK、服务地址或供应商 API 参数。缺少此入口或可选包时返回 `PACKAGE_UNAVAILABLE`。
 
-读取操作为 `platform_goods`、`refresh_product`、`find_packages`、`product_info`、`bom`、`package_links`、`search_goods`。平台行含 `shopId/spu/sku/name/onSale/goodsId`；列表含完整 `rows/total`。商品信息含 `goodsId/name/isPackage/code`；BOM 为 `items[{goodsId,qty}]`。适配器须核验全部分页，保留重复和失效 SKU 供通用层阻断；套餐名必须精确筛选。普通读取 20 秒，平台刷新 120 秒，读取和写入均不自动重试，405 或限流停止本批。
+读取操作为 `platform_goods`、`refresh_product`、`find_packages`、`product_info`、`bom`、`shop_package_links`、`search_goods`。平台行含 `shopId/spu/sku/name/onSale/goodsId`，平台列表另返回 `shopId/complete/allStatuses/bindingRowsPreserved` 和完整 `rows/total`。商品信息含 `goodsId/name/isPackage/code`；BOM 为 `items[{goodsId,qty}]`。适配器须核验全部分页，保留重复和失效 SKU 供通用层阻断；套餐名必须精确筛选。普通读取 20 秒，平台刷新 120 秒，读取和写入均不自动重试，405 或限流停止本批。
 
-适配器可声明 `concurrent_reads = True` 和 `sku_package_search = True`。前者允许同一会话最多六个只读请求并发，后者支持 `find_packages({sku})` 跨分类返回候选（包括同名单品），由 worker 精确核对新旧两个名称。未声明按 SKU 搜索的新版适配器按两个全名查询。每次预览共用同店同 SPU 的完整查询，写前检查和写后回读均重新核验平台 SKU 与套餐。
+套餐明细适配器在转换行之前调用 `validate_extent(response, rows, raw=True, detail=True)`。成功的套餐明细响应若省略 `total` 或返回空字符串 `""`，且没有分页或截断信号，直接读取明细行，不生成总数。`null`、纯空白及其他无效值仍阻断。有效总数须与未合并行数一致，核实后以整数传给匹配服务。明示截断、分页未完或分页信息无法核实时均阻断。服务无法还原旧适配器丢弃的原始字段。
 
-桌面 `match_preview` 和 `match_execute` 都传 `matchingProtocol:2`，适配器声明 `matching_protocol = 2`。旧组合须先升级。按店铺、SPU、SKU 核对原绑定。未绑定时对店铺前缀和无前缀两种 AUTO 全名按商品编号去重。无候选新建，唯一同料套餐复用，非套餐或多候选阻断。
+适配器可声明 `concurrent_reads = True` 和 `sku_package_search = True`。前者允许同一会话最多六个只读请求并发，后者支持 `find_packages({sku})` 跨分类返回候选（包括同名单品），由 worker 精确核对新旧两个名称。未声明按 SKU 搜索的新版适配器按两个全名查询。预览共用同店同 SPU 的完整列表，并为每套执行精确 SKU 查询。写前重新比对同店 SPU、精确 SKU 与套餐反查，同批任务中其他已知同店绑定也须一致。适配器在转换 SPU 和 SKU 的原始回执前逐页核对页号、行数、总数及状态。Worker 在同一批内累计 SPU、SKU 和套餐反查的绑定。可见的下架绑定与矛盾回执一律保留，后续正常回包不能解除该批的阻断。同一 SKU 只允许由本次已落盘的绑定操作从未绑定变更为指定套餐。
 
-修改已有套餐前，`package_links({goodsId,code,shopId})` 按 ERP 商品编码反查跨店、全部状态的关联。适配器核对全部分页、权限异常和商品身份后回传 `goodsId/code/rows/total` 及 `complete:true`、`allStatuses:true`。每行包含 `goodsId/shopId/spu/sku/status`。缺权、返回不完整、漏掉已知绑定或接口失败均阻断。
+桌面 `match_preview` 和 `match_execute` 都传 `matchingProtocol:2`，适配器声明 `matching_protocol = 2` 与 `supports_shop_matching = True`。桌面读取 `supportsShopMatching` 确认组件支持单店匹配。按店铺、SPU、SKU 核对原绑定。未绑定时对店铺前缀和无前缀两种 AUTO 全名按商品编号去重。无候选新建，唯一同料套餐复用，非套餐或多候选阻断。
 
-- 有全店权限证据时，适配器返回 `allShops:true`。没有其他关联的已绑定重配只更新 BOM，未绑定的同名异料项为 `updateBind`，先核实保存后的明细再绑定。
-- 只能证明当前账号可见数据完整时，适配器返回 `coverage:"visible"` 并省略 `allShops`。未发现其他关联的行标为 `review`，不推断套餐闲置。运营人员独立核对全店全部状态后，才能逐项提交 `scopeReview`，其中包含 `goodsId`、当前行 `confirmation` 和 `result:"allLinksListed"`。发现遗漏或无法核实时取消。
-- 已知共用项为 `shared`，需提交该行 `confirmShared` 摘要。若同时需要人工核实，还须独立提交 `scopeReview`。两类行均跳过批量和后台执行，单项提交要求 `confirmRematch:true`。执行前重验账号、预览、目标明细、绑定、候选及影响范围。
+英特尔 76、技嘉 32 和乔思伯 33 各按任务所属店铺处理。每批只接收一个店铺。适配器必须为 `shop_package_links({goodsId,code,shopId})` 的 ERP 请求传入该店铺条件，并校验明细行的店铺及套餐。适配器返回 `shopId/goodsId/code/rows/total` 与 `complete:true`、`allStatuses:true`，每行包含 `goodsId/shopId/spu/sku/status`。服务再次校验店铺、页完整性及目标关联。缺少同店条件、缺权、分页未完、未知分页状态、归属冲突或同店套餐已被其他 SKU 使用时阻断。
+
+已绑定套餐须唯一命中当前上架 SKU，重新匹配只更新原套餐 BOM。未绑定且同名的候选套餐须在同店无现存绑定，异料预览为 `updateBind`，保存目标 BOM 并回读后再复核同店关联、绑定原目标 SKU。写前重新执行单店反查。写后回读也重新反查套餐；发现共用或绑定矛盾则停止后续写入，受影响已写项保持 `needs_review`。 `recover` 仅执行只读核验，已发现的批内绑定冲突继续保留。
+
+批量记录调用端先检查会话能力 `supportsRecordBindingHold:true`，预览、执行和恢复均携带同一个 `recordId`。回执同时携带记录编号、累积的 `bindingBlocks.goodsIds/skus`，以及受影响行的 `blockCode:"BINDING_CONFLICT"`。未发出写入的冲突保留 `not_run` 和阻断码，已发出的冲突保留 `needs_review`。Worker 在本机运行目录按店铺和记录编号保存阻断证据，重建会话也会读回。同一记录的其他独立行可继续；共用关系解除后以新记录发起新预览。
 
 预览默认允许更新已关联套餐的 BOM，历史调用可显式传 `mode: "normal"`。快照中有 `update` 或 `updateBind` 时执行必须携带 `confirmRematch: true`。状态支持按动作传入 `filter`，`actionCounts` 统计全批，`filteredTotal` 统计筛选后的总数。
 
-会话声明 `supportsSkipConflicts: true` 时，混合预览可带有 `validationIssue` 的本地异常行，这些行不生成目标 BOM。组件将同店重复 SKU、单个 SPU 刷新失败和巡检发现的冲突按行保留。已知本批多个 SKU 共用同一套餐时，显示所有受影响的店铺和 SKU，反查漏项则阻断。任务状态中的 `conflictIds` 覆盖全批，不受翻页或筛选影响。
+会话声明 `supportsSkipConflicts: true` 时，混合预览可带有 `validationIssue` 的本地异常行，这些行不生成目标 BOM。组件将同店重复 SKU、单个 SPU 刷新失败和巡检发现的冲突按行保留。同店共用转换为异常行，平台快照与反查结果不一致时阻断。任务状态中的 `conflictIds` 覆盖全批，不受翻页或筛选影响。
 
 有冲突时，只有用户明确确认的 `match_execute` 才携带 `skipConflicts: true`。组件核对原任务、摘要、账号、有效期及原套餐更新确认，只处理冻结快照中的非冲突行。完成后返回 `partial`，`verifiedCount` 为已核验数，`skipped` 行保留原原因并计入 `unfinishedIds`。只读核验不会把跳过的配置算作成功。后台预览不得自动跳过冲突。
 
 写操作仅有 `get_code`、`create_package`、`save_bom`、`set_bom_type`、`link_sku`、`repair_link`、`repair_orders`。每步只发一次，适配器必须禁用 HTTP 自动重试和跨来源重定向。回执为 `{confirmed:true}`，获取编码附带 `code`，创建附带 `goodsId`。创建固定使用编码分类 315、套餐分类 406，单件数量 1 也必须创建套餐。更新只保存原套餐 BOM，均须回读关联与 BOM 验收。
 
-预览返回 `supportsUpdateOnly:true` 时，重新匹配可用 `confirmRematch:true` 和 `updateOnly:true` 限定为只更新原套餐明细。已一致行只读核验，全部未绑定和共用行跳过并保留在未完成列表。有异常仍需显式确认 `skipConflicts:true`。旧组件遇到混合批次时不能自动执行。
+预览返回 `supportsUpdateOnly:true` 时，重新匹配可用 `confirmRematch:true` 和 `updateOnly:true` 限定为只更新原套餐明细。已一致行只读核验，未绑定行和已阻断行跳过并保留在未完成列表。有异常仍需显式确认 `skipConflicts:true`。旧组件遇到混合批次时不能自动执行。
 
 桌面端匹配套餐不附带订单修复。普通匹配与重新匹配均忽略旧客户端附带的 `repairOrders:true`。适配器声明 `supports_order_repair` 时，预览返回 `alreadyIds`。单独提交 `repairOnly:true` 仅处理已一致的 SKU，跳过其余配置。`orderRepairCount` 按 ERP 已受理的 SKU 统计。回执不明时停止写入，核验套餐不会确认订单。
 

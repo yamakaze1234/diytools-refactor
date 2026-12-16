@@ -22,8 +22,11 @@ const directory=await fs.mkdtemp(path.join(sandbox,'pending-image-ui-'));
 const fixture=path.join(directory,'fixture'),service=path.join(root,'services/nas-api');
 const toolDir=path.join(root,'services/erp-worker/.venv/Scripts');
 const python=process.env.PYTHON_FOR_TESTS||path.join(toolDir,'python.exe');
+const evidence=process.env.PENDING_IMAGE_EVIDENCE;
 const serviceErrors=[],pageErrors=[],calls=[],sheetCalls=[];
 let api,host,server,browser,page,stopHost,excelLock,bumpCostOnSubmit;
+let blockStage;
+let beforeSalesFinish, beforeSalesRestage;
 const waiting=[];
 const deploy=fixtureDeployment,spu=i=>String(37192840000+i),pid=i=>'round2-link-'+String(i).padStart(3,'0'),cid=i=>'round2-config-'+i;
 const old={sourceId:'round2-cpu-old',goodsId:'908101',name:'Round2 原处理器',slot:'CPU',qty:1,tax:200,erp:180};
@@ -202,6 +205,17 @@ try{
   if(command==='nas_native_request'){
    if(args.route==='/settings')return {status:200,body:JSON.stringify({configured:true,main_editor:true,endpoint_id:'round2-isolated',deployment_id:deploy})};
    if(args.route.startsWith('/api/v1/')){
+    if(blockStage&&args.route.includes('/workspace/sales-publish')&&JSON.parse(args.body).mode==='stage'){
+     const wait=blockStage;blockStage=null;await wait;
+    }
+    if(args.route.includes('/workspace/sales-publish')){
+     const {mode}=JSON.parse(args.body);
+     if(mode==='finish'&&beforeSalesFinish){
+      const check=beforeSalesFinish;beforeSalesFinish=null;await check();
+     }else if(mode==='stage'&&beforeSalesRestage){
+      const check=beforeSalesRestage;beforeSalesRestage=null;await check();
+     }
+    }
     if(bumpCostOnSubmit&&args.method==='POST'&&args.route.includes('/workspace/configurations')){
      const goodsId=bumpCostOnSubmit;bumpCostOnSubmit=null;
      await api.db.query('UPDATE intel_live.costs SET version=version+1,erp=erp+1 WHERE goodsid=$1',[goodsId]);
@@ -224,7 +238,7 @@ try{
  await page.goto(origin+'/workbench/round2-fixture?workspace=nas');
  await page.waitForFunction(()=>window.workbenchReady);
  await ico().waitFor({state:'hidden'});
- const publishCount=()=>calls.filter(call=>call.route.includes('/sales-publish')).length;
+ const publishCount=mode=>calls.filter(call=>call.route.includes('/sales-publish')&&call.body?.mode===mode).length;
  await opens('#global-batch-open');
  const dialog=page.locator('#dialog');
  await dialog.locator('.gb-grid').waitFor();
@@ -256,24 +270,45 @@ try{
  await action('toggle').click();
  await check(0).click();await check(7).click({modifiers:['Shift']});
  assert.equal(await action('sync').textContent(),'同步至销售端 (8)');
+ const switchShop=async shop=>{
+  await page.locator('#shop-picker').selectOption(shop);
+  await page.waitForURL(url=>url.searchParams.get('nas_shop')===shop);
+  await page.waitForFunction(()=>window.workbenchReady);
+ };
+ await switchShop('gigabyte');
+ await ico().waitFor({state:'hidden'});
+ await switchShop('intel');
+ await action('toggle').click();
+ assert.equal(await action('sync').textContent(),'同步至销售端 (8)');
+ let releaseStage;
+ blockStage=new Promise(resolve=>releaseStage=resolve);
  await action('sync').click();
+ try{
+  await ico().getByText(/正在检查/).waitFor();
+  await page.locator('#shop-picker').selectOption('gigabyte');
+  assert.equal(await page.locator('#shop-picker').inputValue(),'intel');
+  assert.match(await page.locator('#toast').textContent(),/先完成当前操作/);
+ }finally{releaseStage();}
  await ico().getByRole('button',{name:'去绑定路径'}).waitFor();
- assert.equal(publishCount(),1);
- const checkSales=async()=>{
+ assert.equal(publishCount('stage'),8);
+ assert.equal(publishCount('finish'),0);
+ const checkSales=async count=>{
   const rows=new Map((await salesRows()).map(row=>[row.configuration_id,row]));
   for(let i=0;i<30;i++){
-   const row=rows.get(cid(i));assert.equal(row.arrival_price_cents,i<8?709900:699900);
-   assert.equal(row.actual_parts[0].goods_id,i<8?next.goodsId:old.goodsId);
+   const row=rows.get(cid(i));assert.equal(row.arrival_price_cents,i<count?709900:699900);
+   assert.equal(row.actual_parts[0].goods_id,i<count?next.goodsId:old.goodsId);
   }
  };
- await checkSales();
+ await checkSales(0);
  await action('bind').click();await sheet().waitFor();
  await sheetAction('pick').click();await sheetSettled();
  const bound=await sheet().locator('.lms-file-path').textContent();
+ await sheetAction('pull').click();await sheetSettled();
  await sheetAction('close').click();
  await action('sync').click();
- await ico().getByText(/已按回执补写轻量维护表/).waitFor({timeout:120000});
- assert.equal(publishCount(),1);assert.equal(workbookFile(),bound);await verifyWorkbook(bound,8);
+ await ico().getByText(/已同步 8 条链接和本机轻量维护表/).waitFor({timeout:120000});
+ assert.equal(publishCount('finish'),1);assert.equal(workbookFile(),bound);await verifyWorkbook(bound,8);
+ await checkSales(8);
 
  await opens('#topbar-lite-maintenance');await sheet().waitFor();
  await sheetAction('pull').click();await sheetSettled();
@@ -293,19 +328,39 @@ try{
  await sheetAction('push').click();await sheetSettled();
  assert.match(await sheet().locator('.lms-message').textContent(),/已刷新本机表格/);
  assert.equal(workbookFile(),bound);await verifyWorkbook(bound,8,7299);
+ assert.equal((await salesRows()).find(row=>row.configuration_id===cid(0)).arrival_price_cents,729900);
+ await savePending(22);
  console.log('通过：30 选 8、普通拉表与试改写回使用同一真实 XLSB');
  assert.equal((await detail(cid(12))).document.price,7099);
  await sheetAction('close').click();
 
  await check(8).click();await check(9).click();
- const conflict=await detail(cid(8));
- await write([operation(conflict,{...conflict.document,price:7199})]);
+ const advanced=await detail(cid(8));
+ await write([operation(advanced,{...advanced.document,price:7199})]);
+ const unselected=await detail(cid(0));
+ await write([operation(unselected,{...unselected.document,price:7399})]);
+ const staleWorkbook=await fs.readFile(bound);
  await action('sync').click();
- await row(8).getByText(/7099 → 7199/).waitFor();
- await ico().getByText(/已同步 1 条链接和本机轻量维护表/).waitFor({timeout:120000});
- assert.equal(await check(8).isChecked(),false);
- assert.equal(publishCount(),2);
+ await row(8).getByText(/未勾选且版本不一致/).waitFor();
+ assert.deepEqual(await fs.readFile(bound),staleWorkbook);
+ assert.equal(publishCount('finish'),1);
+ assert.equal((await salesRows()).find(row=>row.configuration_id===cid(8)).arrival_price_cents,699900);
+ assert.equal((await salesRows()).find(row=>row.configuration_id===cid(0)).arrival_price_cents,739900);
+ await opens('#topbar-lite-maintenance');await sheet().waitFor();
+ await sheetAction('pull').click();await sheetSettled();
+ await sheetAction('close').click();
+ const checkedWorkbook=await fs.readFile(bound);
+ beforeSalesFinish=async()=>{
+  assert.equal((await salesRows()).find(row=>row.configuration_id===cid(8)).arrival_price_cents,699900);
+  const current=await detail(cid(8));
+  await write([operation(current,{...current.document,price:7299})]);
+  beforeSalesRestage=async()=>assert.deepEqual(await fs.readFile(bound),checkedWorkbook);
+ };
+ await action('sync').click();
+ await ico().getByText(/已同步 2 条链接和本机轻量维护表/).waitFor({timeout:120000});
+ assert.equal(publishCount('finish'),3);
  await ico().getByRole('button',{name:/已同步/}).click();
+ await row(8).getByText('已同步',{exact:true}).waitFor();
  await row(9).getByText('已同步',{exact:true}).waitFor();
  await ico().getByRole('button',{name:/待同步 \(/}).click();
 
@@ -313,27 +368,35 @@ try{
  excelLock=openExcelLock(bound);await excelLock.ready;
  await ico().locator('#pending-image-all').check();
  await action('sync').click();
- await ico().getByRole('button',{name:'同步至销售端（补写轻量维护表）'}).waitFor({timeout:120000});
- await ico().locator('.pib-notice').filter({hasText:'销售端接口已更新，轻量维护表待同步'}).waitFor();
+ await ico().locator('.pib-notice').filter({hasText:'20 条未完成'}).waitFor({timeout:120000});
+ await row(29).getByText(/销售端继续保留冻结版本/).waitFor();
  assert.deepEqual(toBytes(await fs.readFile(bound)),beforeLock);
- assert.equal(publishCount(),3);
- await savePending(0);
+ assert.equal(publishCount('finish'),3);
+ await savePending(20);
  await excelLock.close();excelLock=null;
  await page.reload();await page.waitForFunction(()=>window.workbenchReady);
- await ico().getByText('销售端接口已更新，轻量维护表待同步',{exact:true}).waitFor();
  await action('toggle').click();
  await action('sync').click();
- await ico().locator('.pib-good,.pib-notice[role="status"]').first().waitFor({timeout:45000});
+ await completeLine().waitFor({timeout:120000});
  assert.match(await ico().locator('.pib-line').textContent(),/批量任务已完成，数据已更新至销售端/);
  await assertCompletionCollapsed();
+ if(evidence)await page.screenshot({path:path.join(evidence,'native-after-batch.png')});
  await action('dismiss').click();
  await assertPendingBarHidden();
- assert.equal(publishCount(),3);
+ assert.equal(publishCount('finish'),4);
  assert.equal(workbookFile(),bound);
+ if(evidence)await fs.copyFile(bound,path.join(evidence,'native-verified.xlsb'));
  const finished=new Map((await readWorkbook(bound)).map(row=>[row.id,row]));
- assert.equal(finished.get(cid(8)).price,7199);
+ assert.equal(finished.get(cid(0)).price,7399);
+ assert.equal((await salesRows()).find(row=>row.configuration_id===cid(0)).arrival_price_cents,739900);
+ assert.equal(finished.get(cid(8)).price,7299);
  assert.equal(finished.get(cid(29)).goods,next.goodsId);
- console.log('通过：整链版本冲突、Excel 占用及重载后同按钮补写');
+ await switchShop('gigabyte');
+ await ico().waitFor({state:'hidden'});
+ await switchShop('intel');
+ await ico().waitFor({state:'hidden'});
+ console.log('通过：批量前后切店保留各店视图，批量进行中禁止切店');
+ console.log('通过：排队改价自动使用最新版本、Excel 占用保留待办及重载后重试');
 
  async function queueAgentPrice(i,price){
   const agent=await detail(cid(i));
@@ -620,7 +683,7 @@ try{
  await row(100).locator('[data-pending-locate]').click();
  await page.locator(`[data-continuous-config="${cid(100)}"]`).first().waitFor();
  assert.deepEqual(pageErrors,[]);
- console.log(JSON.stringify({passed:['双栏换件与价差/调价','30 选 8 与真实 XLSB','三入口同一工作簿与 22 条旧版','待绑路径','7099→7199 独立冲突','Excel 占用后刷新再补写原表','链接内换件与独立文案','库存换件','输出源确认框及差异页','全店调价与超 10 套草稿','AI 接入','原操作号解锁','128 条布局、主题、SPU 复制与 Shift 连选','完成条自动收起、手动关闭、倒计时与新任务恢复']}));
+ console.log(JSON.stringify({passed:['双栏换件与价差/调价','30 选 8 与真实 XLSB','三入口同一工作簿与 22 条旧版','待绑路径','7099→7199 自动发布最新保存版本','Excel 占用后刷新再补写原表','批量前中后切店隔离','链接内换件与独立文案','库存换件','输出源确认框及差异页','全店调价与超 10 套草稿','AI 接入','原操作号解锁','128 条布局、主题、SPU 复制与 Shift 连选','完成条自动收起、手动关闭、倒计时与新任务恢复']}));
 }catch(error){
  if(page)console.error('页面状态',await page.locator('#save-status').textContent().catch(()=>''),await page.locator('#toast').textContent().catch(()=>''),pageErrors,
   serviceErrors.slice(-3),{bar:await page.locator('.pib-line,.pib-notice').allTextContents().catch(()=>[]),

@@ -1,5 +1,5 @@
 /** 将原主编辑器数据接到 NAS。保留原业务文档，显示兼容值不自动变成保存内容。 */
-import {createNasApiClient,NasApiError,nasShopIds,nasOperationsCapability,nasWorkbenchCapability} from './nas-api-client.js';
+import {createNasApiClient,NasApiError,nasShopIds,nasOperationsCapability,nasWorkbenchCapability,nasWorkbenchEndpoint} from './nas-api-client.js';
 import {createNasDraftController,dependencyParts,ensureNasPartLineIds,nasDependencies} from './nas-draft-controller.js';
 import {createNasDetailCache,nasVersionNumber as versionNumber,newerNasVersion as newer} from './nas-detail-cache.js';
 import {effectiveNasAddons} from './addon-data.js';
@@ -281,7 +281,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    if(shopId!=='intel')client=createClient({nativeRequest,shopId,onSaved:recordSave});
    // 保留原英特尔的持久草稿键；新店采用各自键，重叠 ID 不会串店。
    catalogScope=settings.endpoint_id;
-   endpoint=settings.endpoint_id+':main'+(shopId==='intel'?'':':'+shopId);
+   endpoint=nasWorkbenchEndpoint(settings.endpoint_id,shopId);
    identity=JSON.stringify([me.workspace_id,me.uid]);
    // 仅清除当前端点和成员的废键，存储不可用不影响登录。
    try{storage.removeItem('diy-nas-price-draft:'+JSON.stringify([endpoint,identity]));}catch{}
@@ -1047,10 +1047,14 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   sourceReferenceSnapshot:()=>call(()=>client.sourceReferenceSnapshot()),
   costSyncSnapshot:()=>call(()=>client.costSyncSnapshot()),
   costVersion:id=>meta?.costVersions?.[id]??null,settingsVersion:()=>meta?.settingsVersion??null,
+  salesBatchVersion:()=>meta?.salesBatchVersion??0,
   pendingImageFreezes:(summaryOnly=false)=>dup(summaryOnly?
    (meta?.pendingImageFreezes??[]).map(({frozenConfigs,frozenAddons,...row})=>row):meta?.pendingImageFreezes??[]),
   salesReviewBasis:()=>({settingsVersion:meta?.settingsVersion??null,sourceDigest:meta?.sourceDigest??null}),
-  salesPublish:owned.salesPublish,verifyCrossBatchReceipt:operationIds=>verifyCrossBatchReceipt(owned,operationIds,shopId),
+  salesPublish:owned.salesPublish,salesReceipt:owned.workspaceReceipt,
+  // 即使原店运营权限撤回，也可由原生预期身份核对本人原操作的终态。
+  salesRecovery:(id,cancel)=>client.salesRecovery(id,cancel),verifySalesActor:owned.me,
+  verifyCrossBatchReceipt:operationIds=>verifyCrossBatchReceipt(owned,operationIds,shopId),
   supportsAddonPacks:()=>meta?.addonPacksSupported===true,
   quotation:id=>call(()=>client.quotation(id)),activity:()=>call(()=>client.activity()),activityPage:query=>call(()=>client.activityPage(query)),
   memberUid:()=>member?.uid,purgeActivity:body=>call(()=>client.purgeActivity(body)),
@@ -1149,6 +1153,9 @@ export const nasErrorText=(error,configs=[],{draft=false,subject='',loading=fals
  NAS_PRICE_HISTORY_NOT_INSTALLED:'服务器尚未启用价格变化记录。',
  NAS_SOURCE_CREATION_NOT_INSTALLED:'NAS 尚未安装新建配件核算价迁移（033），请在安装后重试。',
  NAS_SALES_PENDING_IMAGE_NOT_INSTALLED:'NAS 尚未安装待同步图片迁移（038），请在安装后重试。',
+ NAS_SALES_RECOVERY_NOT_INSTALLED:'NAS 尚未安装销售同步恢复迁移（039），待办已保留。',
+ SALES_OPERATION_NOT_RESERVED:'服务端无法确认原销售操作的登记信息，请核对原操作。',
+ SALES_OPERATION_RESOLVED:'原销售操作已有最终状态，请核对原操作。',
  LINK_IN_DRAFT:'该链接仍在草稿区，请先移回链接区再同步至销售端。',
  CROSS_BATCH_UNCONFIRMED:'该链接还有批次未确认，请先核对原操作回执。',
  INVALID_SALES_HOLD:'找不到待同步配置所属的链接，请刷新后重试。',

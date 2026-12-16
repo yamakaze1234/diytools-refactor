@@ -13,7 +13,7 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
  html[data-workbench-theme-changing] *::after {transition:none!important;}
 }
 @layer endfield-theme {
- html[data-workbench-design] #workbench-theme-toggle {display:inline-flex!important;align-items:center!important;justify-content:center!important;gap:5px!important;height:34px!important;min-height:34px!important;min-width:100px!important;padding:0 12px!important;font-size:12px!important;font-weight:400!important;line-height:1!important;border:1px solid var(--ef-rule)!important;border-left-color:color-mix(in srgb,var(--ef-signal) 55%,transparent)!important;clip-path:polygon(0 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%)!important;}
+ html[data-workbench-design] #workbench-theme-toggle {display:inline-flex!important;align-items:center!important;justify-content:center!important;gap:5px!important;white-space:nowrap;height:34px!important;min-height:34px!important;min-width:100px!important;padding:0 12px!important;font-size:12px!important;font-weight:400!important;line-height:1!important;border:1px solid var(--ef-rule)!important;border-left-color:color-mix(in srgb,var(--ef-signal) 55%,transparent)!important;clip-path:polygon(0 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%)!important;}
  html[data-workbench-design] #workbench-theme-toggle[data-target-theme=light] {background:#303030!important;color:#ededed!important;}
  html[data-workbench-design] #workbench-theme-toggle[data-target-theme=dark] {background:#e5e5e0!important;color:#161616!important;}
  html[data-workbench-design] #workbench-theme-toggle::before {display:none!important;}
@@ -296,7 +296,6 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
   html[data-workbench-design] :is(.dialog-title,.preview-bottom,.nav-section,.source-toolbar,.gallery-toolbar,.source-editor-fields) { border-color: var(--ef-rule) !important; }
   html[data-workbench-design] #dialog::backdrop { background: #0009 !important; backdrop-filter: none !important; }
   html[data-workbench-design] :is(.source-item.active,.gallery-card.selected) { border-color: var(--ef-trace) !important; background: var(--ef-paper) !important; box-shadow: none !important; }
-  html[data-workbench-design] #desktop-host-actions .app-header { display: flex !important; gap: 6px; }
   html[data-workbench-design] :is(.app-more-menu,#desktop-host-actions .app-more-menu) { background: var(--ef-panel) !important; color: var(--ef-ink) !important; border-color: var(--ef-rule) !important; box-shadow: none !important; }
   html[data-workbench-design] .app-more-menu button { background: var(--ef-panel) !important; color: var(--ef-ink) !important; }
   html[data-workbench-design] .app-more-menu button:hover { background: var(--ef-signal) !important; color: var(--ef-on-signal) !important; }
@@ -378,7 +377,7 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
 @layer endfield-theme {
   :root[data-workbench-design] { --desktop-toolbar-height: 53px; --preview-w: 292px; }
   html[data-workbench-design] body { font-size: 12px; }
-  html[data-workbench-design] .topbar { height: 62px !important; min-height: 62px !important; }
+  html[data-workbench-design] .topbar { height: var(--desktop-toolbar-layout-height,62px) !important; min-height: 62px !important; }
   html[data-workbench-design] .topbar .brand { position: relative; padding-top: 8px; font-size: 17px; font-weight: 700; }
   html[data-workbench-design] .topbar .brand::before { content: '// CONFIGURATION STUDIO'; position: absolute; left: 0; top: -5px; font: 600 8px/10px var(--ef-font-ui); letter-spacing: .12em; color: #a3a3a3; }
   html[data-workbench-design] .workspace > .main { background: var(--ef-paper) !important; padding: 30px 20px 12px !important; }
@@ -780,7 +779,11 @@ body.continuous-mode .main .page-heading:has(.action-menu[open]) { position:rela
 /* 总表和价格工作表使用各自稿件的版面尺寸，旧主题继续管理其它业务页。 */
 @layer endfield-theme {
  html[data-workbench-design] body:is(.overview-mode,:has(:is(.price-profit-active,.source-sheet-active))) .topbar {
-  height: var(--desktop-toolbar-height) !important; min-height: var(--desktop-toolbar-height) !important;
+  height: var(--desktop-toolbar-layout-height,var(--desktop-toolbar-height)) !important; min-height: var(--desktop-toolbar-height) !important;
+ }
+ @media (max-width:800px) {
+  /* 窄桌面顶栏增加行高后，由工作区使用剩余窗口高度。 */
+  html[data-workbench-design] body:has(.topbar #workbench-theme-toggle) .topbar { height:auto !important; }
  }
  html[data-workbench-design] body.overview-mode .workspace > .main { padding: 0 !important; background: var(--ov-page) !important; }
  html[data-workbench-design] body.overview-mode .main #product-panel { background: var(--ov-sheet) !important; }

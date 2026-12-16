@@ -39,9 +39,9 @@
 #erp-match-panel .erp-action-cell,#erp-match-panel th:nth-child(2) {white-space:nowrap;word-break:normal;overflow-wrap:normal;}
 .erp-badge {display:inline-block;padding:3px 8px;border:1px solid currentColor;border-radius:4px;font-weight:650;}
 .erp-badge.create,.erp-badge.reuse {background:var(--erp-info-bg);color:var(--erp-info);}
-/* 新动作和共用影响沿用原套餐警示色，长标题在动作列内换行。 */
-.erp-badge.updateBind,.erp-badge.shared {white-space:normal;}
-.erp-badge.updateBind,.erp-badge.shared,.erp-badge.update,.erp-diff.change {background:var(--erp-warn-bg);color:var(--erp-warn);}
+/* 更新并绑定的动作名称较长，在动作列内换行。 */
+.erp-badge.updateBind {white-space:normal;}
+.erp-badge.updateBind,.erp-badge.update,.erp-diff.change {background:var(--erp-warn-bg);color:var(--erp-warn);}
 .erp-badge.already,.erp-diff.add {background:var(--erp-ok-bg);color:var(--erp-ok);}
 .erp-badge.conflict,.erp-reason,.erp-diff.del {background:var(--erp-error-bg);color:var(--erp-error);}
 .erp-identities {display:grid;margin-top:4px;gap:2px;color:var(--erp-muted);font:11.5px/1.35 Consolas,monospace;}
@@ -115,10 +115,3 @@ html body .erp-match-floating.is-done-toast {gap:12px;border-color:var(--erp-ok)
 }
 
 /* 关联核实独立于批量按钮，长清单可滚动检查，复选项默认均不选中。 */
-.erp-scope-review {width:min(610px,88vw);max-height:80vh;overflow:auto;padding:22px;border:1px solid #bbb;border-radius:10px;line-height:1.6;overflow-wrap:anywhere;}
-.erp-scope-review::backdrop {background:rgb(0 0 0 / 38%);}
-.erp-scope-review h2 {font-size:18px;margin:0;}
-.erp-scope-review label {display:block;margin:12px 0;}
-.erp-scope-review input[type=checkbox] {width:auto;vertical-align:middle;margin-right:6px;}
-.erp-scope-review footer {display:flex;gap:8px;justify-content:flex-end;}
-.erp-badge.review {white-space:normal;background:var(--erp-warn-bg);color:var(--erp-warn);}

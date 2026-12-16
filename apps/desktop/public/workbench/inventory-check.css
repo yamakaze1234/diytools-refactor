@@ -1,7 +1,46 @@
 /* 库存页保留窄导航，列表与替换工作区独立滚动。 */
-body:has(.inventory-check-active) { --desktop-toolbar-height:52px }
+/* 库存主体按顶栏实际占用后的高度排布，状态栏或顶栏折行不会顶出结果区。 */
+body:has(.inventory-check-active) {
+ --desktop-toolbar-height:52px;
+ display:flex;flex-direction:column;height:100dvh;
+ & .topbar {flex:none}
+ & .workspace.inventory-check-active {flex:1;height:auto}
+}
 body.has-reui-rail:has(.inventory-check-active) { padding-left:57px }
 body:has(.inventory-check-active) .reui-rail { width:57px }
+/* 查看历史时，后台任务占用独立底栏的实际高度，不覆盖卡片与滚动条。 */
+#workbench-background-tasks { display:contents }
+body:has(.inventory-check-active #stock-history:not([hidden])) {
+ & #workbench-background-tasks:has(> :not([hidden])) {
+  display:flex;flex:none;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;
+  max-height:40dvh;overflow:auto;padding:6px 12px;
+  background:var(--pib-panel);border-top:1px solid var(--pib-line);
+ }
+ & #workbench-background-tasks > :is(#image-task-center-toggle,#image-task-center,.erp-match-floating) {
+  position:static;max-width:100%;
+ }
+ & #workbench-background-tasks > #image-task-center {
+  order:1;flex:1 1 240px;max-width:min(440px,100%);max-height:24dvh;
+ }
+ & .erp-match-floating {flex-wrap:wrap;gap:6px 12px;padding:6px 10px}
+}
+/* 底栏宽度不足以单行显示三项时，让图片详情与进度按钮并排。 */
+@media (max-width:1050px) {
+ body:has(.inventory-check-active #stock-history:not([hidden])) {
+  & #workbench-background-tasks:has(> #image-task-center:not([hidden])) {
+   display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 8px;
+  }
+  & #workbench-background-tasks > :is(#image-task-center-toggle,.erp-match-floating) {grid-column:1;justify-self:end}
+  & #workbench-background-tasks > #image-task-center {grid-column:2;grid-row:1 / span 2;justify-self:end;width:100%}
+ }
+}
+@media (max-width:520px) {
+ body:has(.inventory-check-active #stock-history:not([hidden])) {
+  & #image-task-center-toggle {padding:6px 8px}
+  & .erp-match-floating {padding:4px 6px;gap:4px}
+  & .erp-match-floating button {padding:3px 6px}
+ }
+}
 body .workspace.inventory-check-active > :not(#inventory-check-page), #inventory-check-page[hidden], #inventory-check-page [hidden] { display:none!important }
 :is(#inventory-check-page,#pp-stock-badge) {
   --wb-canvas: #f4f4f1;
@@ -67,6 +106,7 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
 }
 #inventory-check-page {
  grid-area:1/1/-1/-1; min-width:0; min-height:0; display:grid; grid-template-rows:auto minmax(0,1fr); overflow:hidden;
+ container:stock-page / size;
  background:var(--wb-canvas); color:var(--wb-ink); font:13px/1.45 'Segoe UI','Microsoft YaHei UI','PingFang SC',sans-serif; font-variant-numeric:tabular-nums;
  & *, & *::before, & *::after { box-sizing:border-box }
  & :is(button,input,select,label,h1,h2,p,pre){margin:0;letter-spacing:normal;font-family:inherit}
@@ -191,7 +231,9 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
  .wb-nav-item i {width:8px;height:8px;border-radius:50%}
  .wb-link {color:var(--wb-muted);font-size:11px;text-decoration:underline}
  .stock-center,.stock-side {min-width:0;min-height:0;display:flex;flex-direction:column}
- .stock-tools {padding:12px;background:var(--wb-panel);border-bottom:1px solid var(--wb-line)}
+ /* 工具行不足时在工具区内滚动，结果区至少留出可读的一段。 */
+ .stock-center {display:grid;grid-template-rows:minmax(0,max-content) minmax(min(55%,9rem),1fr)}
+ .stock-tools {min-height:0;overflow:auto;padding:12px;background:var(--wb-panel);border-bottom:1px solid var(--wb-line)}
  #stock-kpis {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:10px}
  .stock-kpi {border:1px solid var(--wb-line);border-radius:2px;padding:10px;text-align:left;background:var(--wb-control)}
  .stock-kpi.badge-out {background:var(--wb-out-bg);border-color:var(--wb-out-line);color:var(--wb-out-ink)}
@@ -299,10 +341,14 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
  .stock-save button {flex:1}
  #stock-message {min-height:15px;background:transparent;font-size:11px;color:var(--wb-muted)}
  /* 记录沿用任务台的面板色，导出回执与后台匹配各有独立操作区。 */
- #stock-history {flex:1;min-height:0;overflow:auto;display:grid;align-content:start;gap:10px;padding:12px}
+ /* 每条记录按内容排布，换行与展开只增加列表的滚动高度。 */
+ #stock-history {
+  flex:1;min-height:0;overflow:auto;display:grid;grid-template-columns:minmax(0,1fr);
+  grid-auto-rows:max-content;align-content:start;gap:10px;padding:12px;scrollbar-gutter:stable;
+ }
  .history-tip,.history-card-head,.history-card-head>div,.history-card-actions {display:flex;align-items:center;justify-content:space-between;gap:8px}
  .history-tip {padding:7px 9px;background:var(--wb-control);border:1px solid var(--wb-rule);border-radius:2px;color:var(--wb-muted);font-size:11px}
- .history-card {border:1px solid var(--wb-line);border-radius:2px;background:var(--wb-panel);overflow:hidden}
+ .history-card {border:1px solid var(--wb-line);border-radius:2px;background:var(--wb-panel)}
  .history-card-head {padding:8px 10px;background:var(--wb-control);border-bottom:1px solid var(--wb-rule)}
  .history-card-head>div {justify-content:flex-start;gap:6px;flex-wrap:wrap}
  .history-card-body {display:grid;gap:7px;padding:9px 10px;font-size:11.5px;overflow-wrap:anywhere}
@@ -318,6 +364,7 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
  .history-links-toggle::-webkit-details-marker {display:none}
  .history-links-detail {display:grid;gap:3px;margin:4px 0 0;padding:6px 8px 6px 24px;border-radius:2px;background:var(--wb-soft);font-size:11px}
  .history-card-actions {padding-top:6px;border-top:1px dashed var(--wb-rule);flex-wrap:wrap}
+ .history-card-actions .wb-btn {height:auto;min-height:25px;white-space:normal}
 }
 #pp-stock-check {display:inline-flex;align-items:center;justify-content:center;gap:6px}
 #pp-stock-badge {padding:0 5px;border:1px solid var(--wb-ok-line);border-radius:2px;background:var(--wb-ok-bg);color:var(--wb-ok-ink);font-size:10px;font-weight:600;line-height:1.45;font-variant-numeric:tabular-nums}
@@ -341,6 +388,27 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
  #inventory-check-page .stock-side {height:75vh;min-height:440px}
  #inventory-check-page .stock-heading {flex-basis:100%}
 }
+/* 以顶栏和后台任务占位后实际留给库存页的空间决定是否单列显示历史。 */
+@container stock-page (max-inline-size:665px) or (max-block-size:430px) {
+ #inventory-check-page:has(#stock-history:not([hidden])) :is(#stock-scope,#stock-summary,.stock-scan-controls label,#stock-scan,.stock-side > header) {display:none}
+ #inventory-check-page:has(#stock-history:not([hidden])) .stock-header {padding-block:6px}
+ #inventory-check-page:has(#stock-history:not([hidden])) .stock-heading {flex-basis:auto}
+ #inventory-check-page .stock-body:has(#stock-history:not([hidden])) {
+  display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);overflow:hidden;
+  & > :is(.stock-center,.stock-filters) {display:none}
+  & > .stock-side {height:auto;min-height:0}
+ }
+}
+
+/* 极窄窗口的记录页把返回、标题和 ERP 入口并入同一行。 */
+@container stock-page (max-inline-size:410px) {
+ #inventory-check-page:has(#stock-history:not([hidden])) {
+  & .stock-header {gap:6px;padding-inline:8px}
+  & .stock-heading {display:contents}
+  & #stock-title {font-size:16px}
+  & .shop-tag {flex:1;min-width:0;max-width:max-content;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ }
+}
 
 /* 全屏库存和替换工作台共用细滚动条，浅深色分别跟随本页主题。 */
 #inventory-check-page { color-scheme: light; --stock-scroll: #aeb7ac; --stock-scroll-hover: #6e796a; }
@@ -351,5 +419,8 @@ html:is(.dark,[data-workbench-theme="dark"]) #inventory-check-page { color-schem
 #inventory-check-page ::-webkit-scrollbar-thumb { background: var(--stock-scroll); border-radius: 4px; }
 #inventory-check-page ::-webkit-scrollbar-thumb:hover { background: var(--stock-scroll-hover); }
 #inventory-check-page ::-webkit-scrollbar-thumb:active { background: #e6ca36; }
+#inventory-check-page #stock-history { scrollbar-width:auto;scrollbar-color:var(--stock-scroll-hover) var(--wb-control); }
+#inventory-check-page #stock-history::-webkit-scrollbar { width:12px; }
+#inventory-check-page #stock-history::-webkit-scrollbar-track { background:var(--wb-control); }
 #stock-links,#stock-picker { padding-right: 4px; }
 .erp-match-floating small { overflow-wrap: anywhere; }

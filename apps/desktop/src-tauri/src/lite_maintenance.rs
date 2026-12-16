@@ -1,5 +1,5 @@
 //! 三店轻量维护表只使用本机绑定和独立 Excel，状态文件与工作簿均采用同卷原子替换。
-use crate::cloud_native::{CloudRuntime, require_lite_maintenance_operator};
+use crate::cloud_native::{CloudRuntime, NasSalesScope, require_lite_maintenance_operator, require_lite_sales_operator};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,8 @@ pub struct Runtime {
     folder: PathBuf,
     // 只接受本进程确实读取并验证过格式的文件指纹；手选正式表也不能借发布覆盖。
     read_proofs: Arc<Mutex<BTreeMap<(String, PathBuf), String>>>,
+    // 从销售收尾前的见证读到回执处理，阻止其他程序写入或替换本轮候选表。
+    sales_guards: Arc<Mutex<BTreeMap<PathBuf, File>>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -75,6 +77,49 @@ struct Pending {
     #[serde(default)]
     summary: String,
     backup: Option<Backup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sales_operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sales_scope: Option<NasSalesScope>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SalesCheck {
+    operation_id: String,
+    deployment: String,
+    versions: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(skip)]
+    scope: Option<NasSalesScope>,
+}
+
+impl SalesCheck {
+    fn verify(&self, saved: &Value) -> Result<()> {
+        uuid::Uuid::parse_str(&self.operation_id).map_err(|_| "销售同步操作号无效")?;
+        let rows = saved["rows"].as_array().ok_or("维护表缺少配置行")?;
+        let mut verified = self
+            .versions
+            .keys()
+            .cloned()
+            .map(|link| (link, BTreeMap::new()))
+            .collect::<BTreeMap<_, _>>();
+        for row in rows {
+            if let Some(link) = row["link"].as_str().and_then(|link| verified.get_mut(link)) {
+                let key = row["key"].as_str().ok_or("维护表缺少配置身份")?;
+                let version = row["version"].as_str().ok_or("维护表缺少配置版本")?;
+                if link.insert(key.to_owned(), version.to_owned()).is_some() {
+                    return Err("维护表配置身份重复，原表已保留".into());
+                }
+            }
+        }
+        if self.versions.is_empty()
+            || saved["deployment"] != self.deployment
+            || verified != self.versions
+        {
+            return Err("维护表副本回读版本与本次销售候选不一致，原表已保留".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -408,6 +453,12 @@ impl Runtime {
                 self.status(shop)
             }
             "lite_maintenance_status" => self.status(shop),
+            "lite_maintenance_sales_settle" => self.sales_settle(
+                shop,
+                args["operationId"].as_str().ok_or("缺少销售操作号")?,
+                args["action"].as_str().ok_or("缺少恢复操作")?,
+                |_| Ok(()),
+            ),
             "lite_maintenance_read" | "lite_maintenance_verify" | "lite_maintenance_publish" => {
                 if args["expectedPath"].as_str().map(Path::new) != Some(path.as_path()) {
                     return Err(CHANGED.into());
@@ -430,7 +481,15 @@ impl Runtime {
                         serde_json::from_value(args["bytes"].clone()).map_err(|e| e.to_string())?
                     }
                 };
-                self.publish(
+                let sales = if args["salesCheck"].is_null() {
+                    None
+                } else {
+                    Some(
+                        serde_json::from_value(args["salesCheck"].clone())
+                            .map_err(|e| e.to_string())?,
+                    )
+                };
+                self.publish_with_sales(
                     shop,
                     &path,
                     args["expectedFingerprint"].as_str(),
@@ -439,6 +498,7 @@ impl Runtime {
                     args["forceRebuild"].as_bool().unwrap_or(false),
                     args["direction"].as_str().ok_or("缺少同步方向")?,
                     args["summary"].as_str().ok_or("缺少摘要")?,
+                    sales.as_ref(),
                 )
             }
             _ => Err("不支持此验收命令".into()),
@@ -449,6 +509,7 @@ impl Runtime {
         Self {
             folder,
             read_proofs: Arc::default(),
+            sales_guards: Arc::default(),
         }
     }
     fn state_path(&self) -> PathBuf {
@@ -477,6 +538,15 @@ impl Runtime {
         let path = binding_path(path, &self.folder)?;
         let _lock = PathLock::acquire(&self.state_path())?;
         let mut bindings = self.load()?;
+        if bindings
+            .shops
+            .get(shop)
+            .and_then(|old| bindings.histories.get(old))
+            .and_then(|old| old.pending.as_ref())
+            .is_some_and(|pending| pending.sales_operation.is_some())
+        {
+            return Err("请先在待同步清单核对原销售操作，再更换维护表绑定".into());
+        }
         if bindings.shops.iter().any(|(id, p)| {
             id != shop
                 && p.to_string_lossy()
@@ -511,7 +581,11 @@ impl Runtime {
         if let Some(path) = &path {
             if let Some(history) = bindings.histories.get_mut(path) {
                 // 程序在替换后退出时，用已写入的摘要恢复同步时间及备份历史。
-                if history.pending.is_some() {
+                if history
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.sales_operation.is_none())
+                {
                     settle_pending(&self.folder, path, history)?;
                     self.save(&bindings)?;
                 }
@@ -537,6 +611,125 @@ impl Runtime {
             "backupDir":self.folder.join(BACKUP_FOLDER),"lastSync":last_sync,"backups":backups,"records":records,
             "backupWarning":backup_warning}),
         )
+    }
+
+    fn sales_settle(
+        &self, shop: &str, operation: &str, action: &str,
+        prove: impl FnOnce(Option<&NasSalesScope>) -> Result<()>,
+    ) -> Result<Value> {
+        shop_name(shop)?;
+        uuid::Uuid::parse_str(operation).map_err(|_| "销售同步操作号无效")?;
+        if !matches!(action, "inspect" | "release" | "commit" | "rollback") {
+            return Err("未知的销售同步恢复操作".into());
+        }
+        let Some(path) = self.load()?.shops.remove(shop) else {
+            return Ok(json!({"installed":false,"pending":false}));
+        };
+        let _book_lock = PathLock::acquire(&path)?;
+        let _state_lock = PathLock::acquire(&self.state_path())?;
+        self.bound(shop, &path)?;
+        let mut bindings = self.load()?;
+        let Some(history) = bindings.histories.get_mut(&path) else {
+            return Ok(json!({"installed":false,"pending":false}));
+        };
+        let Some(pending) = history
+            .pending
+            .as_ref()
+            .filter(|pending| pending.sales_operation.is_some())
+        else {
+            return Ok(json!({"installed":false,"pending":false}));
+        };
+        if pending.sales_operation.as_deref() != Some(operation) {
+            return Err("当前维护表还有另一笔销售同步待核对".into());
+        }
+        if action == "release" {
+            // 状态未知时只释放自己的文件句柄，原路径和恢复记录留待下次核验。
+            self.sales_guards.lock().map_err(|_| "销售同步文件锁异常")?.remove(&path);
+            return Ok(json!({"pending":true}));
+        }
+        prove(pending.sales_scope.as_ref())?;
+        let mut guards = self.sales_guards.lock().map_err(|_| "销售同步文件锁异常")?;
+        let previous = guards.remove(&path);
+        let mut original = match (action, previous) {
+            ("inspect" | "commit", Some(held)) => Some(held),
+            ("inspect" | "commit", None) => {
+                let mut options = OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    options.share_mode(1);
+                }
+                match options.open(&path) {
+                    Ok(file) => Some(file),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => {
+                        return Err(busy_error(&path));
+                    }
+                    Err(err) => return Err(file_error(err)),
+                }
+            }
+            (_, held) => {
+                drop(held);
+                guard_file(&path)?
+            }
+        };
+        let actual = original.as_mut().map(hash_file).transpose()?;
+        let installed = actual.as_deref() == Some(pending.digest.as_str());
+        let base = pending.backup.as_ref().map(|b| b.digest.as_str());
+        match action {
+            "inspect" => {
+                if installed {
+                    if let Some(file) = original {
+                        guards.insert(path, file);
+                    }
+                }
+                return Ok(json!({"installed":installed,"pending":true}));
+            }
+            "commit" if installed => {
+                // 沿用刚核验的文件句柄直到登记完成，期间其他程序无法改写候选表。
+                if let Some(pending) = history.pending.take() {
+                    record_pending_install(history, pending, true);
+                }
+                #[cfg(windows)]
+                trim_backups(&self.folder, &path, history, crate::cache_cleanup::recycle)?;
+            }
+            "rollback" if installed || actual.as_deref() == base => {
+                if installed {
+                    if let Some(backup) = pending.backup.as_ref() {
+                        let old = existing_backup(&self.folder, &path, backup)?;
+                        let mut before =
+                            verified_file(&old, Some(&backup.digest))?.ok_or(CHANGED)?;
+                        before.rewind().map_err(file_error)?;
+                        let mut replacement = NamedTempFile::new_in(path.parent().ok_or(CHANGED)?)
+                            .map_err(file_error)?;
+                        io::copy(&mut before, replacement.as_file_mut()).map_err(file_error)?;
+                        replacement.as_file().sync_all().map_err(file_error)?;
+                        // 与正式写表使用同一个 Windows 原子替换入口，保留原件的回退句柄。
+                        let replacement = replacement.into_temp_path();
+                        fs::rename(&replacement, &path).map_err(file_error)?;
+                    } else {
+                        // 首次同步没有旧表。保留刚生成的文件副本，同时恢复原绑定路径未创建的状态。
+                        let rejected = path.with_file_name(format!(
+                            ".lite-sales-recovery-{}.xlsb",
+                            uuid::Uuid::new_v4()
+                        ));
+                        fs::rename(&path, rejected).map_err(file_error)?;
+                    }
+                }
+                if let Some(pending) = history.pending.take() {
+                    record_pending_install(history, pending, false);
+                }
+                #[cfg(windows)]
+                trim_backups(&self.folder, &path, history, crate::cache_cleanup::recycle)?;
+            }
+            "commit" | "rollback" => {
+                return Err("维护表在核对期间已被更改，已保留现有文件与恢复记录".into());
+            }
+            _ => return Err("未知的销售同步恢复操作".into()),
+        }
+        self.save(&bindings)?;
+        Ok(json!({"installed":installed,"pending":false}))
     }
 }
 
@@ -576,26 +769,30 @@ fn settle_pending(folder: &Path, path: &Path, history: &mut History) -> Result<(
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(file_error(e)),
         };
-        if installed {
-            // 初次创建没有旧文件可备份，也保留本次同步方向与摘要供页面回看。
-            history.records.insert(
-                0,
-                json!({"time":pending.time,"direction":pending.direction,
-                "summary":pending.summary,"backup":pending.backup.as_ref().map(|b| &b.name)}),
-            );
-            history.records.truncate(3);
-            history.last_sync = Some(pending.time);
-        }
-        if let Some(mut backup) = pending.backup {
-            if !installed {
-                backup.summary.push_str("（已备份，未确认替换）");
-            }
-            history.backups.insert(0, backup);
-        }
+        record_pending_install(history, pending, installed);
     }
     #[cfg(windows)]
     trim_backups(folder, path, history, crate::cache_cleanup::recycle)?;
     Ok(())
+}
+
+fn record_pending_install(history: &mut History, pending: Pending, installed: bool) {
+    if installed {
+        // 初次创建没有旧文件可备份，也保留本次同步方向与摘要供页面回看。
+        history.records.insert(
+            0,
+            json!({"time":pending.time,"direction":pending.direction,
+            "summary":pending.summary,"backup":pending.backup.as_ref().map(|b| &b.name)}),
+        );
+        history.records.truncate(3);
+        history.last_sync = Some(pending.time);
+    }
+    if let Some(mut backup) = pending.backup {
+        if !installed {
+            backup.summary.push_str("（已备份，未确认替换）");
+        }
+        history.backups.insert(0, backup);
+    }
 }
 
 // Excel 自动化只接收同卷临时副本，且先检查 ZIP 类型，避免 Office 打开外部连接或宏。
@@ -829,6 +1026,7 @@ impl Runtime {
         Ok(result)
     }
 
+    #[cfg(test)]
     fn publish(
         &self,
         shop: &str,
@@ -840,8 +1038,42 @@ impl Runtime {
         direction: &str,
         summary: &str,
     ) -> Result<Value> {
+        self.publish_with_sales(
+            shop,
+            expected_path,
+            expected,
+            bytes,
+            plan_gzip_base64,
+            force_rebuild,
+            direction,
+            summary,
+            None,
+        )
+    }
+
+    fn publish_with_sales(
+        &self,
+        shop: &str,
+        expected_path: &Path,
+        expected: Option<&str>,
+        bytes: &[u8],
+        plan_gzip_base64: Option<&str>,
+        force_rebuild: bool,
+        direction: &str,
+        summary: &str,
+        sales: Option<&SalesCheck>,
+    ) -> Result<Value> {
         let path = self.bound(shop, expected_path)?;
         let _book_lock = PathLock::acquire(&path)?;
+        if self
+            .load()?
+            .histories
+            .get(&path)
+            .and_then(|history| history.pending.as_ref())
+            .is_some_and(|pending| pending.sales_operation.is_some())
+        {
+            return Err("维护表有一笔销售同步待核对，请从待同步清单恢复后再写表".into());
+        }
         let mut source = verified_file(&path, expected)?;
         if let Some(expected) = expected {
             if force_rebuild {
@@ -902,6 +1134,9 @@ impl Runtime {
         };
         inspect_package(&xlsb, true)?;
         let saved = xlsb_reader::read(&xlsb, shop)?;
+        if let Some(sales) = sales {
+            sales.verify(&saved)?;
+        }
         if previous.is_some_and(|old| old["deployment"] != saved["deployment"]) {
             return Err("维护表部署标识不匹配".into());
         }
@@ -940,11 +1175,13 @@ impl Runtime {
                 None
             };
             history.pending = Some(Pending {
-                digest: new_digest,
+                digest: new_digest.clone(),
                 time,
                 direction: direction.into(),
                 summary: summary.into(),
                 backup,
+                sales_operation: sales.map(|sales| sales.operation_id.clone()),
+                sales_scope: sales.and_then(|sales| sales.scope.clone()),
             });
             self.save(&bindings)?;
             if let Some((copy, file)) = backup_file {
@@ -967,14 +1204,18 @@ impl Runtime {
                     })?;
             }
             drop(original);
-            settle_pending(
-                &self.folder,
-                &path,
-                bindings.histories.get_mut(&path).unwrap(),
-            )?;
+            if sales.is_none() {
+                settle_pending(
+                    &self.folder,
+                    &path,
+                    bindings.histories.get_mut(&path).unwrap(),
+                )?;
+            }
             self.save(&bindings)?;
         }
         let mut status = self.status(shop)?;
+        // 调用方用此指纹独立回读本轮实际安装的维护表。
+        status["fingerprint"] = json!(new_digest);
         if !timings["syncReport"].is_null() {
             status["syncReport"] = timings["syncReport"].take();
         }
@@ -1092,8 +1333,19 @@ pub async fn lite_maintenance_publish(
     force_rebuild: Option<bool>,
     direction: String,
     summary: String,
+    mut sales_check: Option<SalesCheck>,
 ) -> Result<Value> {
-    require_lite_maintenance_operator(cloud.inner().clone(), &shop).await?;
+    let cloud = cloud.inner().clone();
+    let scope = if sales_check.is_some() {
+        Some(require_lite_sales_operator(cloud.clone(), &shop).await?)
+    } else {
+        require_lite_maintenance_operator(cloud.clone(), &shop).await?;
+        None
+    };
+    if let Some(check) = sales_check.as_mut() {
+        uuid::Uuid::parse_str(&check.operation_id).map_err(|_| "销售同步操作号无效")?;
+        check.scope = scope.clone();
+    }
     let runtime = state.inner().clone();
     blocking(move || {
         // 大工作簿通过 Base64 传输，避免 JS 数字数组及其 JSON 带来的内存峰值。
@@ -1103,7 +1355,7 @@ pub async fn lite_maintenance_publish(
             (None, None) if plan_gzip_base64.is_some() => vec![],
             _ => return Err("请提供一份完整工作簿".into()),
         };
-        runtime.publish(
+        let publish = || runtime.publish_with_sales(
             &shop,
             &expected_path,
             expected_fingerprint.as_deref(),
@@ -1112,9 +1364,53 @@ pub async fn lite_maintenance_publish(
             force_rebuild.unwrap_or(false),
             &direction,
             &summary,
-        )
+            sales_check.as_ref(),
+        );
+        if let (Some(scope), Some(check)) = (scope.as_ref(), sales_check.as_ref()) {
+            cloud.with_nas_sales_scope(scope, || {
+                cloud.verify_nas_sales_outcome(scope, &shop, &check.operation_id, "publish", false)?;
+                publish()
+            })
+        } else {
+            publish()
+        }
     })
     .await
+}
+#[tauri::command]
+pub async fn lite_maintenance_sales_settle(
+    state: State<'_, Runtime>,
+    cloud: State<'_, Arc<CloudRuntime>>,
+    shop: String,
+    operation_id: String,
+    action: String,
+    expected_actor: Option<(String, String)>,
+) -> Result<Value> {
+    let cloud = cloud.inner().clone();
+    let scope = if action == "inspect" {
+        Some(require_lite_sales_operator(cloud.clone(), &shop).await?)
+    } else {
+        cloud.nas_sales_scope()
+    };
+    let runtime = state.inner().clone();
+    blocking(move || {
+        if action == "release" {
+            return runtime.sales_settle(&shop, &operation_id, &action, |_| Ok(()));
+        }
+        // 启动恢复页只可沿用刚核对的账号。切换账号后旧页面不能再结清文件。
+        if expected_actor.as_ref().is_some_and(|actor| scope.as_ref().map(|scope| &scope.1) != Some(actor)) {
+            return Err("当前账号已切换，请使用原账号核对销售操作".into());
+        }
+        let scope = scope.as_ref().ok_or("请使用原账号连接原 NAS 服务")?;
+        cloud.with_nas_sales_scope(scope, || {
+            runtime.sales_settle(&shop, &operation_id, &action, |original| {
+                if original.is_some_and(|expected| expected != scope) {
+                    return Err("请使用原账号连接原 NAS 服务，核对同店铺的销售操作".into());
+                }
+                cloud.verify_nas_sales_outcome(scope, &shop, &operation_id, &action, original.is_none())
+            })
+        })
+    }).await
 }
 #[tauri::command]
 pub async fn lite_maintenance_open(

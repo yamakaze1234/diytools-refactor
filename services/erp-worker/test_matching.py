@@ -13,6 +13,19 @@ from matching import MatchingService, MatchError, build_bom, decide
 from operation_lock import OperationLock, OperationBusy
 
 
+# 总数相符也不能覆盖其他证据；这 30 个变体在每种读取阶段单独注入。
+PAGING_FAILURES = (
+    {'isTruncated':True}, {'hasNextPage':True}, {'totalPages':2}, {'hasNext':True},
+    {'nextCursor':'more'}, {'pageIndex':1}, {'pageCount':2}, {'pages':2}, {'offset':1},
+    {'pagination':{'hasMore':True}}, {'page':{'pageIndex':1}}, {'meta':{'nextCursor':'more'}},
+    {'hasMore':True}, {'permissionDenied':True}, {'partial':True}, {'truncated':True},
+    {'complete':False}, {'allStatuses':False}, {'total':2}, {'total':None},
+    {'total':' '}, {'total':True}, {'pagination':{}}, {'meta':None},
+    {'paginationStatus':'unknown'}, {'pageSize':0}, {'hasMore':'false'}, {'nextPage':2},
+    {'result':False}, {'success':False},
+)
+
+
 def snapshot(sku='100', **changes):
     return {'configId':'c'+sku,'name':'配置'+sku,'shopId':'76','spu':'900','sku':sku,'saved':True,
             'actualParts':[{'goodsId':'1','qty':1,'name':'CPU'}], 'extras':[], **changes}
@@ -20,6 +33,7 @@ def snapshot(sku='100', **changes):
 
 class FakeGateway:
     matching_protocol = 2
+    supports_shop_matching = True
     concurrent_reads = True
     sku_package_search = True
     def __init__(self, root, skus=('100',)):
@@ -36,10 +50,11 @@ class FakeGateway:
         if operation=='refresh_product':return {'complete':True}
         if operation=='platform_goods':
             rows=[r for r in self.platform if r['shopId']==payload['shopId'] and (r['spu']==payload['spu'] if 'spu' in payload else r['sku']==payload['sku'])]
-            return {'rows':copy.deepcopy(rows),'total':len(rows)}
-        if operation=='package_links':
-            rows=[{**r,'status':'上架' if r['onSale'] else '下架'} for r in self.platform if r['goodsId']==payload['goodsId']]
-            return {**payload,'rows':rows,'total':len(rows),'complete':True,'allShops':True,'allStatuses':True}
+            return dict(shopId=payload['shopId'],complete=True,allStatuses=True,bindingRowsPreserved=True,
+                        rows=copy.deepcopy(rows),total=len(rows))
+        if operation=='shop_package_links':
+            rows=[{**r,'status':'上架' if r['onSale'] else '下架'} for r in self.platform if r['shopId']==payload['shopId'] and r['goodsId']==payload['goodsId']]
+            return {**payload,'rows':rows,'total':len(rows),'complete':True,'allStatuses':True}
         if operation=='find_packages':
             query = payload.get('sku', payload.get('name'))
             rows=[{'goodsId':r['goodsId'],'name':r['name']} for r in self.products.values() if query in r['name']]
@@ -90,6 +105,361 @@ class MatchingTests(unittest.TestCase):
     def execute(self, service, job, rematch=False):
         service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'confirmRematch':rematch})
         return self.wait(service)
+
+    def test_bom_extent_accepts_only_legacy_empty_string_or_omitted_total(self):
+        from matching import validate_extent
+
+        def validate_bom_extent(response, rows, *, raw=False):
+            return validate_extent(response, rows, raw=raw, detail=True)
+        # 模拟 17 行脱敏明细。按行验总数，不能误用配件数量和。
+        rows = [dict(goodsId=str(i), qty=2) for i in range(1, 18)]
+        for total in (17, '17', ' 17 ', '+17'):
+            validate_bom_extent(dict(total=total), rows, raw=True)
+        validate_bom_extent(dict(total=0), [], raw=True)
+        validate_bom_extent(dict(items=rows), rows)
+        # 兼容旧接口省略字段的原始响应，不为其生成总数。
+        validate_bom_extent({}, rows, raw=True)
+        validate_bom_extent(dict(total=17, pageIndex=0, pageSize=20, totalPages=1), rows, raw=True)
+        validate_bom_extent(dict(total=''), rows, raw=True)
+        validate_bom_extent(dict(total='', complete=True), rows)
+        for bad in (dict(hasMore=True), dict(pageSize=20), dict(total='', hasMore=True),
+                    dict(total='', pageIndex=0), dict(total='', truncated=True), dict(total=None),
+                    dict(total='null'), dict(total='17.0'), dict(total=False),
+                    dict(total=18), dict(total=16), dict(total=' '), dict(total=17, pageSize=10), dict(total=17.0),
+                    dict(total=17, hasMore=True), dict(total=17, partial=True),
+                    dict(total=17, truncated=True), dict(total=17, complete=False),
+                    dict(total=17, pageIndex=1), dict(total=17, nextCursor='more')):
+            with self.subTest(bad=bad), self.assertRaises(MatchError):
+                validate_bom_extent(bad, rows, raw=True)
+        for total, data in ((True, rows[:1]), (False, []), (0, None), (501, rows * 29 + rows[:8])):
+            with self.assertRaises(MatchError):
+                validate_bom_extent(dict(total=total), data, raw=True)
+
+    def test_empty_string_bom_total_preserves_binding_and_existing_lines(self):
+        # 直接覆盖服务层，确保空字符串在预览、写前及回读三个阶段走相同校验。
+        service, gateway = self.fixture()
+        old = {str(i): 2 if i == 1 else 1 for i in range(1, 18)}
+        gateway.package(parts=old)
+        gateway.platform[0]['goodsId'] = '90'
+        target = {**old, '18': 1}
+        for gid in target:
+            gateway.products[gid] = dict(goodsId=gid, name='配件'+gid, isPackage=False, bom={})
+        read = gateway.read
+        sizes = []
+
+        def legacy(operation, payload, timeout):
+            result = read(operation, payload, timeout)
+            if operation == 'bom':
+                sizes.append(len(result['items']))
+                result['total'] = ''
+            return result
+
+        gateway.read = legacy
+        parts = [dict(goodsId=gid, qty=qty) for gid, qty in target.items()]
+        job = self.preview(service, [snapshot(actualParts=parts)], 'rematch')
+        self.assertEqual(job['items'][0]['diff'], [dict(goodsId='18', before=0, after=1)])
+        self.assertEqual(self.execute(service, job, True)['phase'], 'done')
+        self.assertEqual(sizes, [17, 17, 18])
+        self.assertEqual([op for op, _, _ in gateway.writes], ['save_bom'])
+        self.assertEqual(gateway.products['90']['bom'], target)
+        self.assertEqual(gateway.platform[0]['goodsId'], '90')
+
+    def test_three_shops_use_only_their_own_package_links(self):
+        for shop in ('76', '32', '33'):
+            with self.subTest(shop=shop):
+                service, gateway = self.fixture()
+                gateway.platform[0].update(shopId=shop, goodsId='90')
+                gateway.package(parts={'1':2})
+                # 另一店模拟数据不应出现在请求中，也不参与当前店的决定。
+                gateway.platform.append({**gateway.platform[0], 'shopId':'32' if shop=='76' else '76'})
+                job = self.preview(service, [snapshot(shopId=shop)], 'rematch')
+                self.assertEqual(job['actionCounts'], {'update':1})
+                self.assertEqual(self.execute(service, job, True)['phase'], 'done')
+                self.assertEqual([op for op,_,_ in gateway.writes], ['save_bom'])
+                self.assertEqual(gateway.products['90']['bom'], {'1':1})
+                self.assertEqual([r['goodsId'] for r in gateway.platform], ['90','90'])
+                self.assertEqual([p for op,p,_ in gateway.calls if op=='shop_package_links'],
+                                 [dict(shopId=shop, goodsId='90', code='AUTO90')]*3)
+                self.assertEqual({p.get('shopId') for op,p,_ in gateway.calls
+                                  if op in ('shop_package_links','platform_goods','refresh_product')}, {shop})
+
+    def test_new_offsale_binding_seen_only_by_platform_blocks_update(self):
+        for shop in ('76','32','33'):
+            for phase in ('preview','execute'):
+                with self.subTest(shop=shop, phase=phase):
+                    service, gateway = self.fixture()
+                    gateway.platform[0].update(shopId=shop, goodsId='90')
+                    gateway.package(parts={'1':2})
+                    snap = snapshot(shopId=shop)
+                    if phase == 'execute':
+                        job = self.preview(service, [snap], 'rematch')
+                        self.assertEqual(job['actionCounts'], {'update':1})
+                    original = gateway.read
+                    injections = []
+
+                    def read_once(operation, payload, timeout):
+                        result = original(operation, payload, timeout)
+                        if operation == 'platform_goods' and 'spu' in payload and not injections:
+                            result['rows'].append({**result['rows'][0], 'sku':'101', 'onSale':False})
+                            result['total'] += 1
+                            injections.append(payload['spu'])
+                        return result
+
+                    gateway.read = read_once
+                    if phase == 'preview':
+                        job = self.preview(service, [snap], 'rematch')
+                        self.assertEqual(job['actionCounts'], {'conflict':1})
+                        self.assertIn('已知绑定', job['items'][0]['reason'])
+                    else:
+                        self.assertEqual(self.execute(service, job, True)['phase'], 'failed')
+                    self.assertEqual(injections, ['900'])
+                    self.assertEqual(gateway.writes, [])
+
+    def test_disagreeing_exact_sku_blocks_both_observed_packages(self):
+        service, gateway = self.fixture(('100','101'))
+        gateway.platform[0].update(goodsId='90')
+        gateway.platform[1].update(spu='901',goodsId='91')
+        gateway.package(parts={'1':2})
+        gateway.package('91','76-101-AUTO',{'1':2})
+        original = gateway.read
+
+        def read(operation, payload, timeout):
+            response = original(operation, payload, timeout)
+            if operation == 'platform_goods' and payload.get('sku') == '101':
+                response['rows'][0]['goodsId'] = '90'
+            return response
+
+        gateway.read = read
+        job = self.preview(service, [snapshot(),snapshot('101',spu='901')], 'rematch')
+        self.assertEqual(job['actionCounts'], {'conflict':2})
+        with self.assertRaises(MatchError):
+            service.execute(dict(jobId=job['id'],previewDigest=job['previewDigest'],
+                                 confirmRematch=True,skipConflicts=True))
+        self.assertEqual(gateway.writes, [])
+
+    def test_record_holds_survive_new_service_and_protect_unseen_package_owner(self):
+        service, gateway = self.fixture(('100','101'))
+        gateway.platform[0].update(goodsId='90')
+        gateway.platform[1].update(spu='901',goodsId='91')
+        gateway.package(parts={'1':2})
+        gateway.package('91','76-101-AUTO',{'1':2})
+        samples = [snapshot(),snapshot('101',spu='901')]
+        service.preview(dict(items=samples, recordId='original'))
+        job = self.wait(service,'preview')
+        stale = MatchingService(gateway,service.root,'test-owner')
+        stale.preview(dict(items=[samples[1]], recordId='original'))
+        stale_preview = self.wait(stale,'preview')
+        self.assertEqual(stale_preview['actionCounts'],{'update':1})
+        original = gateway.read
+        injected = False
+
+        def read(operation, payload, timeout):
+            nonlocal injected
+            response = original(operation, payload, timeout)
+            if operation == 'platform_goods' and payload.get('spu') == '901' and not injected:
+                response['rows'].append(dict(response['rows'][0],sku='102',onSale=False))
+                response['total'] += 1
+                injected = True
+            return response
+
+        gateway.read = read
+        service.execute(dict(jobId=job['id'],recordId='original',previewDigest=job['previewDigest'],confirmRematch=True))
+        aborted = self.wait(service,'failed')
+        self.assertEqual(aborted['bindingBlocks'],dict(goodsIds=['91'],skus=['101','102']))
+        self.assertEqual(aborted['items'][1]['blockCode'],'BINDING_CONFLICT')
+        self.assertEqual(gateway.writes, [])
+
+        gateway.read = original
+        stale.execute(dict(jobId=stale_preview['id'],recordId='original',
+                           previewDigest=stale_preview['previewDigest'],confirmRematch=True))
+        self.assertEqual(self.wait(stale,'failed')['items'][0]['blockCode'],'BINDING_CONFLICT')
+        self.assertEqual(gateway.writes, [])
+
+        # 模拟共用回包漏行，以及同一套餐被另一个所选 SKU 报为当前绑定。
+        gateway.platform[1].update(sku='103')
+        reopened = MatchingService(gateway,service.root,'another-owner')
+        reopened.preview(dict(items=[snapshot('103',spu='901')],recordId='original'))
+        blocked = self.wait(reopened,'preview')
+        self.assertEqual(blocked['actionCounts'],{'conflict':1})
+        self.assertEqual(blocked['items'][0]['blockCode'],'BINDING_CONFLICT')
+        self.assertEqual(gateway.writes, [])
+
+        # 新记录重新读同店全状态证据，满足唯一条件时可以继续。
+        reopened.preview(dict(items=[snapshot('103',spu='901')],recordId='new'))
+        new = self.wait(reopened,'preview')
+        with self.assertRaises(MatchError):
+            reopened.execute(dict(jobId=new['id'],recordId='original',previewDigest=new['previewDigest'],confirmRematch=True))
+        reopened.execute(dict(jobId=new['id'],recordId='new',previewDigest=new['previewDigest'],confirmRematch=True))
+        self.assertEqual(self.wait(reopened,'done')['items'][0]['state'],'verified')
+        self.assertEqual([payload['goodsId'] for op,payload,_ in gateway.writes], ['91'])
+
+    def test_later_readback_with_shared_binding_keeps_already_written_item_in_review(self):
+        service, gateway = self.fixture(('100','101'))
+        gateway.platform[0].update(goodsId='90')
+        gateway.platform[1].update(spu='901',goodsId='91')
+        gateway.package(parts={'1':2})
+        gateway.package('91','76-101-AUTO',{'1':2})
+        job = self.preview(service, [snapshot(),snapshot('101',spu='901')], 'rematch')
+        original = gateway.read
+        injected = False
+
+        def read(operation, payload, timeout):
+            nonlocal injected
+            response = original(operation, payload, timeout)
+            if operation == 'platform_goods' and payload.get('spu') == '901' and len(gateway.writes)==2 and not injected:
+                response['rows'].append(dict(response['rows'][0],sku='102',onSale=False,goodsId='90'))
+                response['total'] += 1
+                injected = True
+            return response
+
+        gateway.read = read
+        result = self.execute(service, job, True)
+        self.assertTrue(injected)
+        self.assertEqual(result['phase'], 'needs_review')
+        self.assertEqual([row['state'] for row in result['items']], ['needs_review','verified'])
+        service.recover(dict(jobId=job['id']))
+        self.assertEqual(self.wait(service,'needs_review')['items'][0]['state'], 'needs_review')
+        self.assertEqual([(op,payload['goodsId']) for op,payload,_ in gateway.writes],
+                         [('save_bom','90'),('save_bom','91')])
+
+    def test_new_binding_in_other_batch_spu_stops_before_any_write(self):
+        service, gateway = self.fixture(('100','101'))
+        gateway.platform[0]['goodsId'] = '90'
+        gateway.platform[1]['spu'] = '901'
+        gateway.package(parts={'1':2})
+        job = self.preview(service, [snapshot(), snapshot('101',spu='901')], 'rematch')
+        self.assertEqual(job['actionCounts'], {'update':1,'create':1})
+        original = gateway.read
+
+        def read(operation, payload, timeout):
+            result = original(operation, payload, timeout)
+            if operation == 'platform_goods' and payload.get('spu') == '901':
+                result['rows'][0].update(goodsId='90', onSale=False)
+            return result
+
+        gateway.read = read
+        service.execute(dict(jobId=job['id'],previewDigest=job['previewDigest'],
+                             confirmRematch=True,updateOnly=True))
+        self.assertEqual(self.wait(service)['phase'], 'failed')
+        self.assertEqual(gateway.writes, [])
+
+    def test_platform_spu_and_sku_both_reject_paging_and_missing_proof(self):
+        for shop in ('76','32','33'):
+            for phase in ('preview','execute'):
+                for criterion in ('spu','sku'):
+                    for invalid in (*PAGING_FAILURES[:12], {'permissionDenied':True}, {'shopId':None},
+                                    {'complete':False}, {'allStatuses':False}, {'bindingRowsPreserved':False}):
+                        with self.subTest(shop=shop, phase=phase, criterion=criterion, invalid=invalid):
+                            service, gateway = self.fixture()
+                            gateway.platform[0].update(shopId=shop, goodsId='90')
+                            gateway.package(parts={'1':2})
+                            snap = snapshot(shopId=shop)
+                            if phase == 'execute':
+                                job = self.preview(service, [snap], 'rematch')
+                                self.assertEqual(job['actionCounts'], {'update':1})
+                            original = gateway.read
+
+                            def read(operation, payload, timeout):
+                                result = original(operation, payload, timeout)
+                                return {**result, **invalid} if operation == 'platform_goods' and criterion in payload else result
+
+                            gateway.read = read
+                            if phase == 'preview':
+                                self.assertEqual(self.preview(service, [snap], 'rematch')['actionCounts'], {'conflict':1})
+                            else:
+                                self.assertEqual(self.execute(service, job, True)['phase'], 'failed')
+                            self.assertEqual(gateway.writes, [])
+
+    def test_paging_failures_block_bom_and_reverse_before_write(self):
+        for operation in ('shop_package_links', 'bom'):
+            for phase in ('preview', 'execute'):
+                for meta in PAGING_FAILURES:
+                    with self.subTest(operation=operation, phase=phase, meta=meta):
+                        service, gateway = self.fixture()
+                        gateway.platform[0]['goodsId'] = '90'
+                        gateway.package(parts={'1':2})
+                        original = gateway.read
+
+                        def invalid(op, payload, timeout):
+                            response = original(op, payload, timeout)
+                            if op == operation and payload.get('goodsId') == '90':
+                                return {**response, 'total':1, **meta}
+                            return response
+
+                        if phase == 'preview':
+                            gateway.read = invalid
+                            job = self.preview(service, mode='rematch')
+                            self.assertEqual(job['actionCounts'], {'conflict':1})
+                        else:
+                            job = self.preview(service, mode='rematch')
+                            self.assertEqual(job['actionCounts'], {'update':1})
+                            gateway.read = invalid
+                            self.assertEqual(self.execute(service, job, True)['phase'], 'failed')
+                        self.assertEqual(gateway.writes, [])
+
+    def test_same_shop_reverse_identity_and_write_preflight(self):
+        for scenario in ('missingShop','wrongShop','wrongRowShop','wrongSpu','wrongSku','wrongGoods',
+                         'unavailable','shared','missing','missingTotal','emptyTotal','noProof'):
+            for phase in ('preview','execute'):
+                with self.subTest(scenario=scenario, phase=phase):
+                    service, gateway = self.fixture()
+                    gateway.platform[0]['goodsId'] = '90'
+                    gateway.package(parts={'1':2})
+                    original = gateway.read
+
+                    def invalid(op, payload, timeout):
+                        result = original(op, payload, timeout)
+                        if op != 'shop_package_links':
+                            return result
+                        row = result['rows'][0]
+                        if scenario == 'missingShop': result.pop('shopId')
+                        if scenario == 'wrongShop': result['shopId'] = '32'
+                        if scenario == 'wrongRowShop': row['shopId'] = '32'
+                        if scenario == 'wrongSpu': row['spu'] = '901'
+                        if scenario == 'wrongSku': row['sku'] = '101'
+                        if scenario == 'wrongGoods': row['goodsId'] = '91'
+                        if scenario == 'unavailable': row['status'] = '暂停销售'
+                        if scenario == 'shared':
+                            result.update(total=2, rows=[row, {**row,'sku':'101','status':'下架'}])
+                        if scenario == 'missing': result.update(total=0, rows=[])
+                        if scenario == 'missingTotal': result.pop('total')
+                        if scenario == 'emptyTotal': result['total'] = ''
+                        if scenario == 'noProof': result.pop('allStatuses')
+                        return result
+
+                    if phase == 'preview':
+                        gateway.read = invalid
+                        self.assertEqual(self.preview(service, mode='rematch')['actionCounts'], {'conflict':1})
+                    else:
+                        job = self.preview(service, mode='rematch')
+                        gateway.read = invalid
+                        self.assertEqual(self.execute(service, job, True)['phase'], 'failed')
+                    self.assertEqual(gateway.writes, [])
+
+    def test_mixed_shop_task_rejected_before_any_reads(self):
+        service, gateway = self.fixture()
+        with self.assertRaisesRegex(MatchError, '一个 ERP 店铺'):
+            service.preview({'items':[snapshot(), snapshot('101', shopId='32')]})
+        self.assertEqual(gateway.calls, [])
+        self.assertEqual(gateway.writes, [])
+
+    def test_gateway_incomplete_bom_blocks_preview(self):
+        # 已归一化的网关也不能携带截断标志或无效总数继续执行。
+        for meta in (dict(total=None), dict(total=2), dict(truncated=True), dict(hasMore=True),
+                     dict(total='', partial=True), dict(total='', permissionDenied=True)):
+            service, gateway = self.fixture()
+            gateway.package(parts={'1': 2})
+            gateway.platform[0]['goodsId'] = '90'
+            read = gateway.read
+
+            def incomplete(operation, payload, timeout):
+                result = read(operation, payload, timeout)
+                return {**result, **meta} if operation == 'bom' else result
+
+            gateway.read = incomplete
+            job = self.preview(service, mode='rematch')
+            self.assertEqual(job['items'][0]['action'], 'conflict')
+            self.assertFalse(gateway.writes)
 
     def test_bom_merge_exclude_extras_and_single(self):
         self.assertEqual(build_bom([{'goodsId':'1','qty':2},{'special':True},{'name':'【写配置用/不会出货】X'}],
@@ -340,9 +710,8 @@ class MatchingTests(unittest.TestCase):
         gateway.platform[0]['goodsId']=gateway.platform[1]['goodsId']='90'
         gateway.platform[0]['onSale']=False
         job = self.preview(service,[snapshot(),snapshot('101'),snapshot('102')],'rematch')
-        self.assertEqual(job['conflictIds'],['c100'])
-        self.assertEqual(job['sharedIds'],['c101'])
-        self.assertEqual(job['items'][1]['affected'][0]['status'],'下架')
+        self.assertEqual(job['conflictIds'],['c100','c101'])
+        self.assertIn('其他已知绑定',job['items'][1]['reason'])
         service.execute({'jobId':job['id'],'previewDigest':job['previewDigest'],'skipConflicts':True,'confirmRematch':True})
         self.assertEqual(self.wait(service,'partial')['verifiedCount'],1)
         self.assertEqual(gateway.products['90']['bom'],{'1':2})
@@ -530,7 +899,8 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(saves,['previewing','preview'])
         counts=job['actionCounts']
         self.assertEqual((job['mode'],counts),('rematch',{'update':1,'create':1}))
-        self.assertEqual([p for op,p,_ in gateway.calls if op=='platform_goods'],[{'shopId':'76','spu':'900'}])
+        self.assertCountEqual([p for op,p,_ in gateway.calls if op=='platform_goods'],
+                              [dict(shopId='76',spu='900'),dict(shopId='76',sku='100'),dict(shopId='76',sku='101')])
         self.assertEqual([p for op,p,_ in gateway.calls if op=='find_packages'],[{'sku':'101'}])
         self.assertEqual([p['goodsId'] for op,p,_ in gateway.calls if op=='product_info'].count('1'),1)
         filtered=service.status(action_filter='create')['job']
@@ -557,13 +927,19 @@ class MatchingTests(unittest.TestCase):
         self.assertNotIn('SENSITIVE',json.dumps(job))
         self.assertFalse(gateway.writes)
 
-    def test_shop_wide_sku_ambiguity_still_checked_before_write(self):
-        service,gateway=self.fixture()
-        gateway.platform.append({**gateway.platform[0],'spu':'901'})
-        job=self.preview(service)
-        self.assertEqual(job['items'][0]['action'],'create')
-        self.assertEqual(self.execute(service,job)['phase'],'failed')
-        self.assertFalse(gateway.writes)
+    def test_shop_wide_sku_ambiguity_checked_in_preview_and_before_write(self):
+        for phase in ('preview','execute'):
+            with self.subTest(phase=phase):
+                service,gateway=self.fixture()
+                if phase == 'execute':
+                    job=self.preview(service)
+                    self.assertEqual(job['items'][0]['action'],'create')
+                gateway.platform.append({**gateway.platform[0],'spu':'901'})
+                if phase == 'preview':
+                    self.assertEqual(self.preview(service)['items'][0]['action'],'conflict')
+                else:
+                    self.assertEqual(self.execute(service,job)['phase'],'failed')
+                self.assertFalse(gateway.writes)
 
     def test_old_adapter_queries_both_names_and_does_not_create_duplicate(self):
         service,gateway=self.fixture()
@@ -605,30 +981,14 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual([op for op,_,_ in g.writes],['save_bom','link_sku'])
         self.assertEqual(g.platform[0]['goodsId'],'80002')
 
-    def test_shared_single_confirmation_and_changed_scope(self):
-        for drift in (False,True):
-            service,g=self.fixture(('100','101'))
-            g.package(parts={'1':2})
-            g.platform.append({**g.platform[0],'shopId':'33','sku':'9001','goodsId':'90','onSale':False})
-            job=self.preview(service,[snapshot(),snapshot('101')])
-            row=job['items'][0]
-            self.assertEqual(row['action'],'shared')
-            request=dict(jobId=job['id'],previewDigest=job['previewDigest'],confirmRematch=True)
-            with self.assertRaises(MatchError):service.execute({**request,'confirmShared':True})
-            if drift:g.platform[-1]['sku']='9002'
-            service.execute({**request,'confirmShared':row['confirmation']})
-            self.wait(service,'failed' if drift else 'partial')
-            self.assertEqual([op for op,_,_ in g.writes],[] if drift else ['save_bom','link_sku'])
-            self.assertEqual(g.platform[-1]['goodsId'],'90')
-
     def test_reverse_fails_closed_and_limit_stops(self):
-        for patch in [dict(allShops=False),dict(allStatuses=False),dict(complete=False),dict(total=1),dict(goodsId='91')]:
+        for patch in [dict(allStatuses=False),dict(complete=False),dict(total=1),dict(goodsId='91')]:
             service,g=self.fixture()
             g.package(parts={'1':2})
             original=g.read
             def read(op,payload,timeout):
                 result=original(op,payload,timeout)
-                return {**result,**patch} if op=='package_links' else result
+                return {**result,**patch} if op=='shop_package_links' else result
             g.read=read
             self.assertEqual(self.preview(service)['actionCounts'],{'conflict':1})
             self.assertFalse(g.writes)
@@ -669,13 +1029,18 @@ class MatchingTests(unittest.TestCase):
         session._matching=service
         session._erp=SimpleNamespace(user='offline')
         with patch.dict(os.environ,{'DIYTOOLS_ERP_OPERATIONS':str(service.root)}):
-            for version,adapter in [(None,2),(2,None)]:
+            for version,adapter,shop_capability in [(None,2,True),(2,None,True),(2,2,False)]:
                 g.matching_protocol=adapter
+                g.supports_shop_matching=shop_capability
                 for action in ('match_preview','match_execute'):
                     with self.assertRaises(WorkerError) as caught:
                         session.handle(dict(id='legacy',action=action,payload=dict(items=[snapshot()],matchingProtocol=version)))
                     self.assertEqual(caught.exception.code,'PACKAGE_UNAVAILABLE')
             self.assertFalse(g.calls or g.writes)
+            g.supports_shop_matching=True
+            job=session.handle(dict(id='v2',action='match_preview',payload=dict(items=[snapshot()],matchingProtocol=2)))['job']
+            self.assertTrue(job['supportsShopMatching'])
+            self.wait(service,'preview')
 
     def test_preflight_detects_target_candidate_binding_or_bom_change(self):
         for drift in ('target','candidate','binding','bom','code'):
@@ -690,19 +1055,16 @@ class MatchingTests(unittest.TestCase):
             self.assertEqual(self.execute(service,job,True)['phase'],'failed')
             self.assertFalse(g.writes)
 
-    def test_shared_bound_requires_single_confirmation_and_reuses_preview_reads(self):
+    def test_same_shop_sharing_blocks_all_owners_and_reuses_preview_reads(self):
         service,g=self.fixture(('100','101'))
         g.package(parts={'1':2})
         for r in g.platform:r['goodsId']='90'
         job=self.preview(service,[snapshot(),snapshot('101')],'rematch')
-        self.assertEqual(job['actionCounts'],{'shared':2})
-        for op in ('package_links','bom'):
+        self.assertEqual(job['actionCounts'],{'conflict':2})
+        for op in ('shop_package_links','bom'):
             self.assertEqual(sum(call[0]==op for call in g.calls),1)
         with self.assertRaises(MatchError):self.execute(service,job,True)
-        service.execute(dict(jobId=job['id'],previewDigest=job['previewDigest'],confirmRematch=True,
-                             confirmShared=job['items'][0]['confirmation']))
-        self.assertEqual(self.wait(service,'partial')['unfinishedIds'],['c101'])
-        self.assertEqual([r[0] for r in g.writes],['save_bom'])
+        self.assertEqual(g.writes, [])
 
     def test_unknown_link_only_verifies_and_never_replays(self):
         service,g=self.fixture()
@@ -713,56 +1075,6 @@ class MatchingTests(unittest.TestCase):
         service.recover(dict(jobId=job['id']))
         self.wait(service,'done')
         self.assertEqual([r[0] for r in g.writes],['save_bom','link_sku'])
-
-    def test_visible_scope_requires_single_attestation_rechecks_owner_and_impact(self):
-        for scenario in ('unbound','bound','shared','changed','account','mixed','unknown'):
-            service,g=self.fixture(('100','101'))
-            g.package(parts={'1':2})
-            if scenario=='bound':g.platform[0]['goodsId']='90'
-            other={**g.platform[0],'sku':'777','shopId':'33','goodsId':'90','onSale':False}
-            if scenario=='shared':g.platform.append(other)
-            original=g.read
-            def read(op,payload,timeout):
-                result=original(op,payload,timeout)
-                if op=='package_links':
-                    del result['allShops']
-                    if scenario!='unknown':result['coverage']='visible'
-                return result
-            g.read=read
-            snaps=[snapshot(),snapshot('101')] if scenario=='mixed' else [snapshot()]
-            job=self.preview(service,snaps,'rematch')
-            row=job['items'][0]
-            if scenario=='unknown':
-                self.assertEqual(row['action'],'conflict')
-                continue
-            self.assertEqual(row['action'],'shared' if scenario=='shared' else 'review')
-            request=dict(jobId=job['id'],previewDigest=job['previewDigest'],confirmRematch=True)
-            if scenario=='mixed':
-                service.execute(request)
-                self.assertEqual(self.wait(service,'partial')['unfinishedIds'],['c100'])
-                self.assertEqual(g.products['90']['bom'],{'1':2})
-                continue
-            token=row['confirmation']
-            review=dict(confirmation=token,goodsId='90',result='allLinksListed')
-            for invalid in ({},{'confirmShared':token},{'scopeReview':True},{'scopeReview':{**review,'goodsId':'99'}},
-                            {'scopeReview':{**review,'result':'unknown'}},{'scopeReview':review,'updateOnly':True}):
-                with self.assertRaises(MatchError):service.execute({**request,**invalid})
-            self.assertFalse(g.writes)
-            request['scopeReview']=review
-            if scenario=='shared':
-                with self.assertRaises(MatchError):service.execute(request)
-                request['confirmShared']=token
-            if scenario=='changed':g.platform.append(other)
-            if scenario=='account':
-                service.owner='different-user'
-                with self.assertRaises(MatchError):service.execute(request)
-                self.assertFalse(g.writes)
-                continue
-            service.execute(request)
-            self.wait(service,'failed' if scenario=='changed' else 'done')
-            expected=[] if scenario=='changed' else ['save_bom'] if scenario=='bound' else ['save_bom','link_sku']
-            self.assertEqual([r[0] for r in g.writes],expected)
-            self.assertEqual(sum(r[0]=='package_links' for r in g.calls),2)
 
     def test_cost_reader_process_shares_operation_lock(self):
         import os,subprocess,sys

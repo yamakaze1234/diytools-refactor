@@ -7,17 +7,17 @@ const phases={previewing:'正在只读预览',preview:'请核对预览',running:
 const pageSize=50;
 function completePreview(job,repairOnly=false){
  const counters=job?.actionCounts;
- if(job?.matchingProtocol!==2||job.phase!=='preview'||typeof job.previewDigest!=='string'||!job.previewDigest||
+ if(job?.matchingProtocol!==2||job.supportsShopMatching!==true||job.phase!=='preview'||typeof job.previewDigest!=='string'||!job.previewDigest||
   !counters||typeof counters!=='object'||Array.isArray(counters)||!Number.isSafeInteger(job.total)||job.total<1)return false;
  const actions=Object.entries(counters);
- return actions.every(([action,count])=>['already','create','update','reuse','updateBind','shared','review','conflict'].includes(action)&&Number.isSafeInteger(count)&&count>=0)&&
+ return actions.every(([action,count])=>['already','create','update','reuse','updateBind','conflict'].includes(action)&&Number.isSafeInteger(count)&&count>=0)&&
   actions.reduce((total,[,count])=>total+count,0)===job.total&&job.hasConflicts===((counters.conflict??0)>0)&&
   (repairOnly?counters.already>0:(counters.create??0)+(counters.update??0)+(counters.reuse??0)+(counters.updateBind??0)>0);
 }
 const unlinkedCount=counts=>(counts.create??0)+(counts.reuse??0)+(counts.updateBind??0);
 export function safeBackgroundPreview(job){
  // 换件后只更新原套餐。旧组件可能忽略 updateOnly，混合批次不能交给它自动执行。
- return completePreview(job)&&!job.hasConflicts&&!job.actionCounts.shared&&!job.actionCounts.review&&job.actionCounts.update>0&&
+ return completePreview(job)&&!job.hasConflicts&&job.actionCounts.update>0&&
   (!unlinkedCount(job.actionCounts)||job.supportsUpdateOnly===true);
 }
 function packageRequest(job,updateOnly){
@@ -35,11 +35,6 @@ export function matchingExecutionScope(job,ids,repairOnly=false){
   return Array.isArray(rows)&&rows.length===job.actionCounts.already&&new Set(rows).size===rows.length&&
    rows.every(id=>selected.has(id)&&!blocked.has(id))?rows:null;
  }
- // 共用套餐不进入普通批量执行范围，跨页同样按冻结编号剔除。
- if([job.sharedIds,job.reviewIds].some(value=>value!==undefined&&!Array.isArray(value)))return null;
- const shared=new Set([...(job.sharedIds??[]),...(job.reviewIds??[])]);
- if(shared.size!==(job.actionCounts.shared??0)+(job.actionCounts.review??0)||[...shared].some(id=>!ids.includes(id)||job.conflictIds?.includes(id)))return null;
- ids=ids.filter(id=>!shared.has(id));
  if(!job.hasConflicts)return ids;
  if(!Array.isArray(job.conflictIds)||job.conflictIds.length!==job.actionCounts.conflict)return null;
  const blocked=new Set(job.conflictIds),eligible=ids.filter(id=>!blocked.has(id));
@@ -60,40 +55,9 @@ function retryConflictsOnly(job){
 }
 function executionPrompt(job,updateOnly){
  const counts=actionCounts(job);
- const skip=(counts.review?`跳过 ${counts.review} 套待核实范围的套餐。\n`:'')+(counts.shared?`跳过 ${counts.shared} 套共用套餐，须逐项确认。\n`:'')+(counts.conflict?`本次跳过 ${counts.conflict} 套异常配置。\n`:'');
+ const skip=counts.conflict?`本次跳过 ${counts.conflict} 套异常配置。\n`:'';
  if(updateOnly)return skip+updatePrompt(counts.update,unlinkedCount(counts));
  return skip+`新建 ${counts.create??0} 套，更新原套餐 ${counts.update??0} 套，复用 ${counts.reuse??0} 套，更新原套餐并绑定 ${counts.updateBind??0} 套。\n本次不修复订单。确认按预览匹配套餐？`;
-}
-// 可见范围已查完但无法自动核实全店权限，必须由操作员独立核对并明确提交结论。
-function reviewScope(row,parent){
- const dialog=document.createElement('dialog');
- dialog.className='erp-scope-review';
- const links=row.affected.map(r=>`<li>店铺 ${esc(r.shopId)} · SPU ${esc(r.spu)} · SKU ${esc(r.sku)}（${esc(r.status)}）</li>`).join('');
- const changes=row.diff.map(r=>`#${esc(r.goodsId)} ×${esc(r.before)} → ×${esc(r.after)}`).join('，');
- dialog.innerHTML=`<h2>核实套餐 #${esc(row.goodsId)} 的跨店关联</h2>
- <p>${actions[row.sharedAction]} · 店铺 ${esc(row.shopId)} · SPU ${esc(row.spu)} · SKU ${esc(row.sku)}</p>
- <p>${changes}</p>
- <p>已查完当前 ERP 账号可见的全部状态，无法证明覆盖所有店铺。未列出的关联也会随套餐改料。</p>
- <strong>可见的其他关联共 ${row.affected.length} 条</strong><ul>${links}</ul>
- <p>请用具备全店权限的账号，在 ERP 网店商品中按商品编码 <b>${esc(row.code)}</b> 查询全部店铺和全部状态，核对套餐编号及以上关联。发现遗漏或无法核实时请取消。</p>
- <label><input type="checkbox" name="scope">我已核实所有店铺及全部状态，除上述关联外无其他 SKU 使用此套餐</label>
- ${links?'<label><input type="checkbox" name="shared">我同意同时修改以上共用 SKU 的套餐明细</label>':''}
- <footer><button type="button">取消</button><button type="button" class="primary" disabled>仅执行此套餐，不修复订单</button></footer>`;
- document.body.append(dialog);
- return new Promise(resolve=>{
-  const [cancel,submit]=dialog.querySelectorAll('button');
-  const close=()=>dialog.close();
-  parent.addEventListener('close',close,{once:true});
-  dialog.onchange=()=>{submit.disabled=Boolean(dialog.querySelector('input:not(:checked)'));};
-  cancel.onclick=close;
-  submit.onclick=()=>{if(!dialog.querySelector('input:not(:checked)'))dialog.close('verified');};
-  dialog.onclose=()=>{
-   parent.removeEventListener('close',close);
-   dialog.remove();
-   resolve(dialog.returnValue==='verified'&&parent.open);
-  };
-  dialog.showModal();
- });
 }
 const panelHtml=`<section id="erp-match-panel">
  <header class="erp-controls">${runtimeBannerHtml}<div class="erp-control-row">
@@ -114,7 +78,7 @@ const panelHtml=`<section id="erp-match-panel">
 export function createErpMatchingUi(api){
  let job=null,selected=0,panel=null,timer=null,disposed=false,offset=0,filter='all',revision=0;
  let previewStamp=null,previewIds=[],previewJobId=null,dismissed=null,connected=false,available=true,submitting=false,lastRows=null;
- let pollError='',panelError='',validationError=null,background=null,autoResume=null,autoSubmitting=false,supportsSkip=false;
+ let pollError='',panelError='',validationError=null,background=null,autoResume=null,autoSubmitting=false,supportsSkip=false,supportsShopMatching=false;
 
  let confirmCancel=false,cancelling=null,clearing=null,noticeElement=null,noticeTimer=null;
  const clearedKey='diy-erp-matching-cleared-v1';
@@ -134,7 +98,9 @@ export function createErpMatchingUi(api){
  const terminalReceipt=()=>job&&!busy()&&['done','partial','failed','stopped'].includes(job.phase);
  const canRecover=()=>['needs_review','failed','partial','stopped'].includes(job?.phase);
  const floating=document.createElement('aside');
- floating.className='erp-match-floating';floating.hidden=true;floating.setAttribute('aria-label','ERP 后台匹配进度');document.body.append(floating);
+ floating.className='erp-match-floating';floating.hidden=true;floating.setAttribute('aria-label','ERP 后台匹配进度');
+ const host=document.querySelector('#workbench-background-tasks')??document.body;
+ host.append(floating);
  const request=(action,payload={})=>{
   // 主动执行或核验会继续同一任务；新预览则等收到新任务编号再显示。
   if(dismissed&&['match_execute','match_recover'].includes(action)){rememberDismissal(null);update();}
@@ -156,7 +122,7 @@ export function createErpMatchingUi(api){
   if(!modal&&reason)return;
   const element=modal?panel.querySelector('#erp-match-notice'):floating;
   const counts=actionCounts(task);
-  const summary=`新建 ${counts.create??0} 套 · 更新 ${counts.update??0} 套 · 已一致 ${counts.already??0} 套`+(counts.updateBind?` · 更新并绑定 ${counts.updateBind} 套`:'')+(counts.review?` · 人工核实 ${counts.review} 套`:'')+(counts.shared?` · 共用套餐 ${counts.shared} 套`:'')+(counts.reuse?` · 复用 ${counts.reuse} 套`:'');
+  const summary=`新建 ${counts.create??0} 套 · 更新 ${counts.update??0} 套 · 已一致 ${counts.already??0} 套`+(counts.updateBind?` · 更新并绑定 ${counts.updateBind} 套`:'')+(counts.reuse?` · 复用 ${counts.reuse} 套`:'');
   const total=task.total??task.items.length;
   const remaining=task.unfinishedIds?.length??Math.max(0,total-(task.finished??0));
   let message=modal?`✓ 本次 ERP 匹配已全部完成（${summary}），界面已自动清空`:`✓ ERP 匹配已完成 ${total}/${total}`;
@@ -258,7 +224,7 @@ export function createErpMatchingUi(api){
   autoResume=null;
   if(task.phase!=='preview')return;
   if(!safeBackgroundPreview(task)){
-   background.message=task.matchingProtocol!==2?'请更新 ERP 匹配组件':task.actionCounts?.review?'请逐项核实跨店关联':task.actionCounts?.shared?'共用套餐需要单独确认':task.hasConflicts?'发现冲突，请查看任务':
+   background.message=task.matchingProtocol!==2||task.supportsShopMatching!==true?'请更新 ERP 匹配组件':task.hasConflicts?'发现冲突，请查看任务':
     task.actionCounts?.already===task.total?'原套餐均已一致，无需操作。':
     !completePreview(task)?'预览不完整，请查看任务':
     task.actionCounts.update?'请更新 ERP 组件后再单独更新原套餐':'没有需要更新的原套餐，请查看任务';
@@ -293,6 +259,7 @@ export function createErpMatchingUi(api){
    const session=await api.request({action:'status'});
    background={id:null,label:sourceLabel,message:''};previewIds=ids;previewStamp=null;
    if(!session.connected){await open(false);return;}
+   if(session.supportsShopMatching!==true)throw Error('请更新支持单店匹配的 ERP 组件。');
    const items=await api.snapshots(ids,{allowIssues:session.supportsSkipConflicts===true});
    const stamp=matchingStamp(items);
    clearTimeout(timer);++revision;
@@ -312,7 +279,7 @@ export function createErpMatchingUi(api){
   const blocked=job?.hasConflicts||counts.conflict>0,needsPreview=job?.phase==='preview'&&(!previewStamp||previewJobId!==job.id);
   const source=background&&(background.id===job?.id||!background.id)?' · 来源：'+background.label:'';
   $('#erp-match-summary').textContent=(job?`当前表格已勾选 ${selected} 套 · 本次任务 ${total} 套`:`当前表格已勾选 ${selected} 套配置`)+(job?source:'');
-  $('#erp-match-preview').disabled=(background&&job?.phase!=='needs_review'&&previewIds.length?previewIds.length:selected)===0||!connected||!available||active||Boolean(cancelling||clearing);
+  $('#erp-match-preview').disabled=(background&&job?.phase!=='needs_review'&&previewIds.length?previewIds.length:selected)===0||!connected||!available||!supportsShopMatching||active||Boolean(cancelling||clearing);
   $('#erp-match-preview').classList.toggle('primary',!$('#erp-match-preview').disabled);
   $('#erp-match-connect').classList.toggle('primary',!connected);
   $('#erp-match-preview').hidden=Boolean(job?.active);
@@ -321,7 +288,7 @@ export function createErpMatchingUi(api){
   $('#erp-match-orders').hidden=!orders;
   $('#erp-match-orders').disabled=!orders||!connected||!available||active||needsPreview;
   if(orders)$('#erp-match-orders').textContent=`仅修复未关联订单（已一致 ${orders.length} 套）`;
-  if((orders||counts.review||counts.shared)&&!scope)$('#erp-match-execute').hidden=true;
+  if((orders||!job?.supportsShopMatching)&&!scope)$('#erp-match-execute').hidden=true;
   $('#erp-match-cancel').hidden=!job;
   $('#erp-match-cancel').disabled=submitting||Boolean(cancelling||clearing);
   $('#erp-match-cancel').textContent=cancelling?.phase==='running'?'正在完成当前套…':cancelling?'正在取消…':'取消任务';
@@ -346,7 +313,7 @@ export function createErpMatchingUi(api){
   const hint=counts.updateBind?'更新原套餐并绑定会保存预览中的配件差异，不修复订单。':needsComponent?'请更新 ERP 组件后再单独更新原套餐。':counts.update?updatePrompt(counts.update,unlinkedCount(counts)):'匹配套餐不会修复订单。';
   $('#erp-match-hint').textContent=job?.phase==='preview'&&!validationError&&!needsPreview?((blocked?skipHint:'')+(scope?hint:'')):'';
   // 业务错误显示原文；正常状态提示明确下一步可执行的操作。
-  const ready=connected?`就绪：点击「只读预览」核对当前已勾选的 ${selected} 套配置。`:'请先在上方连接本机 ERP 账号。';
+  const ready=connected&&!supportsShopMatching?'请更新支持单店匹配的 ERP 组件。':connected?`就绪：点击「只读预览」核对当前已勾选的 ${selected} 套配置。`:'请先在上方连接本机 ERP 账号。';
   // 所有套餐均已一致时只剩单独修复按钮，明确告诉用户重新匹配已无需操作。
   const previewMessage=blocked?'可在「异常阻断」中查看原因。':counts.already===total?'原套餐均已一致，无需操作，可以直接关闭。':'请核对预览差异，确认后执行，或点「取消任务」放弃本次快照。';
   const instructions={
@@ -359,9 +326,8 @@ export function createErpMatchingUi(api){
   $('#erp-match-message').textContent=validationError?.summary||panelError||pollError||background?.message||job?.message||instructions[job?.phase]||phases[job?.phase]||ready;
   if(job?.orderRepairCount)$('#erp-match-message').textContent+=` · ERP 已受理 ${job.orderRepairCount} 个 SKU 的订单修复，请在订单页核对结果。`;
   if(job?.phase==='preview'&&!Array.isArray(job.alreadyIds))$('#erp-match-hint').textContent+=' 请更新 ERP 组件后使用订单修复。';
-  if(job?.phase==='preview'&&job.matchingProtocol!==2)$('#erp-match-hint').textContent='请更新 ERP 匹配组件后重新预览。';
-  else if(job?.phase==='preview'&&(counts.shared||counts.review))$('#erp-match-hint').textContent+=' 待核实和共用套餐不参与批量，请在对应行单独确认。';
-  const filters=['all',...(counts.updateBind?['updateBind']:[]),...(counts.shared?['shared']:[]),...(counts.review?['review']:[]),'create','update','already','conflict',...(counts.reuse||filter==='reuse'?['reuse']:[])];
+  if(job?.phase==='preview'&&(job.matchingProtocol!==2||job.supportsShopMatching!==true))$('#erp-match-hint').textContent='请更新 ERP 匹配组件后重新预览。';
+  const filters=['all',...(counts.updateBind?['updateBind']:[]),'create','update','already','conflict',...(counts.reuse||filter==='reuse'?['reuse']:[])];
   const chips=job?.phase==='previewing'?'<span>正在从 ERP 读取平台商品与套餐 BOM…</span>':job?filters.map(key=>`<button type="button" data-erp-filter="${key}" aria-pressed="${key===filter}">${actions[key]??'全部'} <b>${key==='all'?total:counts[key]??0}</b></button>`).join(''):'';
   const filterBox=$('#erp-filters');if(filterBox.innerHTML!==chips)filterBox.innerHTML=chips;
   const progress=$('#erp-match-progress');
@@ -374,8 +340,8 @@ export function createErpMatchingUi(api){
   const visible=job?.items??[];
   const markup=validationError?validationError.issues.map(renderValidationRow).join(''):visible.map(row=>{
    const full=details.get(job.id+':'+row.configId);
-   const item=full?{...row,expected:full.expected,diff:full.diff,affected:full.affected,componentNames:full.componentNames}:row;
-   return renderMatchRow(item,id=>item.componentNames?.[id]||partName(id),Boolean(full),job.phase==='preview'&&job.matchingProtocol===2&&!active&&!needsPreview&&connected&&available);
+   const item=full?{...row,expected:full.expected,diff:full.diff,componentNames:full.componentNames}:row;
+   return renderMatchRow(item,id=>item.componentNames?.[id]||partName(id),Boolean(full));
   }).join('')||`<tr><td colspan="3" class="erp-empty">${job?'此筛选下暂无配置':'<div class="erp-empty-title">暂无进行中的匹配任务</div><div class="erp-empty-sub">勾选已保存的配置后，点击右上角「只读预览」开始核对。</div><div class="erp-empty-sub">任务完成或取消后自动清空界面。已确认结束的本机回执超过 7 天后可回收。</div>'}</td></tr>`;
   // 状态轮询保留已展开的配件列表与内部滚动位置。
   if(markup!==lastRows){
@@ -407,6 +373,8 @@ export function createErpMatchingUi(api){
   return result;
  }
  async function preview(){
+  // 旧组件仍可查看回执；发起匹配前必须确认其使用单店接口。
+  if(!supportsShopMatching)throw Error('请更新支持单店匹配的 ERP 组件。');
   hideNotice();
   autoResume=null;offset=0;filter='all';details.clear();previewStamp=null;previewJobId=null;validationError=null;renderJob();
   const items=await api.snapshots(previewIds.length?previewIds:undefined,{allowIssues:supportsSkip});
@@ -436,6 +404,7 @@ export function createErpMatchingUi(api){
   function showSession(session){
    if(panel!==own||!own.isConnected)return;
    connected=session.connected===true;supportsSkip=session.supportsSkipConflicts===true;
+   supportsShopMatching=session.supportsShopMatching===true;
    $('#erp-match-session').dataset.connected=String(connected);
    $('#erp-match-session').textContent=connected?`已连接本机 ERP：${session.user||'当前账号'}`:'未连接本机 ERP';
    $('#erp-match-login').open=!connected;$('#erp-match-disconnect').hidden=!connected;
@@ -479,33 +448,21 @@ export function createErpMatchingUi(api){
    if(!background||job?.phase==='needs_review'){previewIds=[];background=null;}
    await preview();
   },true);
-  const execute=(mode,sharedId)=>safe(async()=>{
+  const execute=mode=>safe(async()=>{
    const repairOnly=mode==='orders',updateOnly=mode==='primary'&&job?.actionCounts?.update>0;
    const stamp=previewStamp,task=job;
-   // 单独取完整影响范围，禁止从截断的分页内容生成确认。
-   const shared=mode==='shared'?(await request('match_detail',{jobId:task.id,configId:sharedId})).job.items[0]:null;
-   if(mode==='shared'&&(task.matchingProtocol!==2||task.phase!=='preview'||!['shared','review'].includes(shared?.action)||!shared.confirmation||
-      !Array.isArray(shared.affected)||(shared.action==='review'?!shared.needsScopeReview:!shared.affected.length)||
-      (shared.affectedTotal!==undefined&&shared.affectedTotal!==shared.affected.length)||shared.configId!==sharedId||!previewIds.includes(sharedId)))throw Error('关联范围不完整，请重新预览。');
-   const scope=shared?[sharedId]:matchingExecutionScope(task,previewIds,repairOnly);
+   const scope=matchingExecutionScope(task,previewIds,repairOnly);
    if(!stamp||!scope||task.id!==previewJobId)throw Error('请重新只读预览当前配置。');
-   // 人工核对可能耗时，完成后再查保存版本与附加件。
-   if(shared?.needsScopeReview&&!await reviewScope(shared,own.closest('dialog')))return;
    // 对即将执行的配置复核已保存版本和附加件，不为跳过的异常项再发起 ERP 巡检。
    const allowed=new Set(scope),frozen=JSON.parse(stamp).filter(row=>allowed.has(row.configId));
    const expected=matchingStamp(frozen);
    const current=await api.snapshots(scope,{verifyFresh:true,shopId:frozen[0].localShopId});
    if(matchingStamp(current)!==expected||stamp!==previewStamp||task.id!==previewJobId||task.id!==job?.id||task.previewDigest!==job.previewDigest||!own.closest('dialog[open]'))throw Error('配置、草稿或店铺附加已变化，请重新预览。');
-   const impact=shared?.affected.map(r=>`店铺 ${r.shopId} · SPU ${r.spu} · SKU ${r.sku}（${r.status}）`).join('\n');
-   const changes=shared?.diff.map(r=>`#${r.goodsId} ×${r.before} → ×${r.after}`).join('，');
-   if(!shared?.needsScopeReview&&!confirm(shared?`仅${actions[shared.sharedAction]} #${shared.goodsId}（店铺 ${shared.shopId} SKU ${shared.sku}）。\n${changes}\n将同时影响以下 ${shared.affected.length} 个关联，不修改已有订单。\n${impact}\n确认单独执行？`:repairOnly?`仅对本批 ${scope.length} 个已一致的 SKU 修复未关联订单？其他配置全部跳过，不新建、修改或重新绑定套餐。`:
+   if(!confirm(repairOnly?`仅对本批 ${scope.length} 个已一致的 SKU 修复未关联订单？其他配置全部跳过，不新建、修改或重新绑定套餐。`:
     executionPrompt(task,updateOnly)))return;
    if(background)background.message='';
    offset=0;filter='all';
-   const payload=shared?{matchingProtocol:2,jobId:task.id,previewDigest:task.previewDigest,confirmRematch:true,
-    ...(shared.action==='shared'?{confirmShared:shared.confirmation}:{}),
-    ...(shared.needsScopeReview?{scopeReview:{confirmation:shared.confirmation,goodsId:shared.goodsId,result:'allLinksListed'}}:{})}:
-    repairOnly?{matchingProtocol:2,jobId:task.id,previewDigest:task.previewDigest,repairOnly:true}:packageRequest(task,updateOnly);
+   const payload=repairOnly?{matchingProtocol:2,jobId:task.id,previewDigest:task.previewDigest,repairOnly:true}:packageRequest(task,updateOnly);
    await acceptJob((await request('match_execute',payload)).job);
   },true);
   $('#erp-match-execute').onclick=execute('primary');
@@ -520,8 +477,6 @@ export function createErpMatchingUi(api){
   $('#erp-filters').onclick=safe(async event=>{const button=event.target.closest('[data-erp-filter]');if(button){filter=button.dataset.erpFilter;offset=0;await refresh();}});
   $('#erp-match-pager').onclick=safe(async event=>{const button=event.target.closest('[data-erp-page]');if(button){offset=Math.max(0,offset+(button.dataset.erpPage==='next'?pageSize:-pageSize));await refresh();}});
   $('#erp-match-results').onclick=event=>{
-   const shared=event.target.closest('[data-erp-shared]');
-   if(shared){void execute('shared',shared.dataset.erpShared)(event);return;}
    const locate=event.target.closest('[data-erp-locate]');
    if(locate){
     api.closeDialog();

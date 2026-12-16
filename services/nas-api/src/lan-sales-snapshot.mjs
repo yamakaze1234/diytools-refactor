@@ -468,6 +468,19 @@ function frozenConfigsForProduct(rows){
  }));
 }
 
+const savedVersions=rows=>rows.map(row=>[row.id,row.version]).sort(([a],[b])=>a<b?-1:a>b?1:0);
+const sameVersions=(a,b)=>JSON.stringify(savedVersions(a))===JSON.stringify(savedVersions(b));
+export const salesTaskId=(meta,operationId)=>meta.confirmed_batch_operation_ids?.at(-1)??operationId;
+
+// 准备和收尾读取同一销售投影。准备不改冻结正文或 SKU 占用。
+export function reviewFrozenProduct(review,productId,current){
+ const configs=review.validatePublished(productId);
+ const members=configs.map(row=>({id:row.configuration_id,version:row.version}));
+ if(!members.length||!sameVersions(members,current))throw new Fault('SALES_PROJECTION_EMPTY',409,{product_id:productId});
+ return {digest:sha(JSON.stringify([review.reviews.get(productId),configs])),members,
+  addons:configs.map(({configuration_id,addons,addon_packs})=>({id:configuration_id,addons,addon_packs}))};
+}
+
 async function insertFreeze(db,shop,productId,operationId,{configs,rows},extra){
  // 原始公开 JSON 保留嵌套键序。排序键单独保留 PostgreSQL numeric 原精度。
  const content=JSON.stringify(configs),sortKeys=Object.fromEntries(rows.map(row=>[row.configuration_id,String(row.workspace_order)]));
@@ -535,13 +548,14 @@ export async function readPendingImageFreezes(db,shop,review){
  }
  return freezes.map(({product_id:productId,frozen_at,operation_id:operationId,frozen_meta:frozenMeta,frozen_configs:frozenConfigs,content_text})=>{
   const current=byProduct.get(productId)??[];
+  const taskId=salesTaskId(frozenMeta,operationId);
   const label=key=>current.find(row=>str(row[key]))?.[key]??frozenConfigs.find(row=>str(row[key]))?.[key]??'';
   return {productId,spu:label('spu'),productName:label('product'),inDraft:current.some(row=>row.draft===true),
-   frozenAt:new Date(frozen_at).toISOString(),operationId,frozenMeta,frozenConfigs,...review,
+   frozenAt:new Date(frozen_at).toISOString(),operationId,taskId,frozenMeta,frozenConfigs,...review,
    // 已发布快照的加购保持当时生效的文案、商品和组合包，不能按当前输出源重新展开。
    frozenAddons:JSON.parse(content_text).map(({configuration_id,addons,addon_packs})=>({id:configuration_id,addons,addon_packs})),
-   members:current.map(({id,name,shortName,skuId,price,version,workspaceOrder})=>({
-    id,name,shortName:shortName??'',skuId,price:price===null?null:Number(price),version,workspaceOrder:Number(workspaceOrder),
+   members:current.map(({id,name,shortName,spu,skuId,price,version,workspaceOrder})=>({
+    id,name,shortName:shortName??'',spu,skuId,price:price===null?null:Number(price),version,workspaceOrder:Number(workspaceOrder),
    }))};
  });
 }

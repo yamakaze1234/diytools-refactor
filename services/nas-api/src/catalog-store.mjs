@@ -86,9 +86,12 @@ export class CatalogStore {
   if(!this.writable||this.shopId!=='intel')return new Set();
   return new Set((await db.query('SELECT resource_kind FROM intel_live.catalog_shared_editors WHERE workspace_id=$1 AND uid=$2',[member.workspaceId,member.uid])).rows.map(r=>r.resource_kind));
  }
+ bindIdentity(db,member){
+  return db.query("SELECT set_config('intel_live.catalog_workspace',$1,true),set_config('intel_live.catalog_uid',$2,true)",[member.workspaceId,member.uid]);
+ }
  async bind(db,member){
   // 权限必须在写事务中重新核验；RLS 以同一身份再次检查写入范围。
-  await db.query("SELECT set_config('intel_live.catalog_workspace',$1,true),set_config('intel_live.catalog_uid',$2,true)",[member.workspaceId,member.uid]);
+  await this.bindIdentity(db,member);
   const {rows:[row]}=await db.query('SELECT intel_live.catalog_is_operator() AS allowed');
   requireValue(row.allowed,'FORBIDDEN',403);
  }
