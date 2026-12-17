@@ -929,3 +929,50 @@ fn no_change_apply_can_export_and_completion_cannot_overwrite_success() {
     );
     assert!(jobs.dispatch("export.start",&json!({"operationId":operation(),"sourceOperationId":op,"images":"long","report":false,"outputDir":std::env::temp_dir()})).is_ok());
 }
+
+// 显式执行的离线联调。管道只注册测试进程自身，队列、模拟服务和回执都在临时目录中。
+#[cfg(windows)]
+#[test]
+#[ignore = "需先构建 CLI，并准备 Node 与 Python"]
+fn isolated_actual_cli() {
+    use crate::agent_entry::AgentEntry;
+    use diytools_agent_core::Response;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let queue = Arc::new(AgentJobs::open_nas(dir.path()).unwrap());
+    let session = Uuid::new_v4().to_string();
+    queue.ready_in_shop(&session, true, Some("intel")).unwrap();
+    let jobs = queue.clone();
+    let _pipe = AgentEntry::serve(move |_, req| {
+        let result = jobs.dispatch_at(&req.method, &req.params, Some("intel"));
+        match result {
+            Ok(data) => Response::success(&req, data),
+            Err(error) => Response::failure(&req, error),
+        }
+    }).unwrap();
+    let mut child = Command::new("node")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .args(["tests/agent-actual.isolated.mjs", &std::process::id().to_string()])
+        .arg(dir.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let reply = if message["action"] == "claim" {
+            queue.claim_session(&session).unwrap().unwrap()
+        } else {
+            let id = message["id"].as_str().unwrap();
+            let token = message["token"].as_str().unwrap();
+            if message["action"] == "preflight" {
+                queue.mark_nas_submission(&session, id, token).unwrap();
+            } else {
+                queue.complete_session(&session, id, token, message.get("result").cloned(),
+                    message.get("error").cloned()).unwrap();
+            }
+            json!(true)
+        };
+        writeln!(input, "{reply}").unwrap();
+    }
+    assert!(child.wait().unwrap().success());
+}

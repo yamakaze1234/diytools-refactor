@@ -34,7 +34,7 @@ for(const [i,c] of state.configs.entries()){
  c.actualParts=c.actualParts.filter(part=>part.goodsId);
 }
 const matchingCalls=[];
-let matchingJob=null,matchingConflict=false,matchingMixed=false;
+let unknownWrite=false,matchingJob=null,matchingConflict=false,matchingMixed=false;
 const errors=[],requests=[],browser=await chromium.launch({channel:'msedge',headless:true});
 try{
  const topPage=await browser.newPage({viewport:{width:1500,height:1000},bypassCSP:true});let page=topPage;page.on('pageerror',e=>{errors.push(e.message);console.error(e.stack)});
@@ -47,15 +47,20 @@ try{
   const req=route.request(),path=new URL(req.url()).pathname,payload=req.method()==='POST'?req.postDataJSON():null;requests.push({method:req.method(),path,ids:payload?.ids});let value={};
   if(path==='/api/erp-matching'){
    const {action,payload}=req.postDataJSON();matchingCalls.push({action,payload});
-   if(action==='status')value={connected:true,supportsShopMatching:true};
-   else if(action==='match_preview'){
-    // 模拟支持订单修复的新组件，分别覆盖全量更新、未绑定 SKU 和冲突。
-    const count=payload.items.length,actions=matchingConflict?{conflict:count}:matchingMixed?{update:count-1,create:1}:{update:count};
-    matchingJob={id:'mock-'+matchingCalls.length,matchingProtocol:2,supportsShopMatching:true,phase:'preview',previewDigest:'sealed',hasConflicts:matchingConflict,total:count,actionCounts:actions,supportsUpdateOnly:true,alreadyIds:[],active:false,items:[]};
+   if(action==='status')value={connected:true,supportsShopMatching:true,supportsDirectUpdate:true,supportsDirectCreate:true};
+   else if(action==='match_direct'){
+    // 库存换件与勾选使用同一指令。未绑定与冲突只留下对应未完成编号。
+    const count=payload.items.length,partial=matchingMixed||matchingConflict;
+    const unfinishedIds=partial?['c1']:[];
+    matchingJob={id:payload.jobId,recordId:payload.recordId,matchingProtocol:2,supportsShopMatching:true,
+     phase:partial?'partial':'done',direct:true,updateOnly:true,hasConflicts:matchingConflict,total:count,
+     actionCounts:matchingConflict?{conflict:1}:matchingMixed?{update:count-1,unbound:1}:{update:count},
+     finished:count,verifiedCount:count-unfinishedIds.length,unfinishedIds,active:false,items:[]};
+    if(unknownWrite)Object.assign(matchingJob,{phase:'needs_review',unfinishedIds:['c1'],verifiedCount:0});
     value={job:matchingJob};
-   }else if(action==='match_execute'){
-    matchingJob=matchingMixed?{...matchingJob,phase:'partial',finished:1,verifiedCount:1,updateOnly:true,unfinishedIds:['c1']}:
-     {...matchingJob,phase:'done',finished:matchingJob.total};
+   }else if(action==='match_recover'){
+    assert.equal(payload.jobId,matchingJob.id);assert.equal(payload.recordId,matchingJob.recordId);
+    Object.assign(matchingJob,{phase:'done',unfinishedIds:[],verifiedCount:1});
     value={job:matchingJob};
    }else if(action==='match_clear'){matchingJob=null;value={job:null};}
    else value={job:matchingJob};
@@ -73,6 +78,26 @@ try{
   await route.fulfill({json:value});
  });
  await page.goto(base+'/workbench/product-stock-fixture');await page.waitForFunction(()=>window.workbenchReady);
+ // 在同店四套配置中保留一个搜索结果，分别核对仅隐藏和混合勾选。
+ {
+  const clear=page.locator('#clear-selection'),all=page.locator('#select-all');
+  const filter=page.locator('#search'),count=page.locator('#selected-count');
+  assert.ok(await clear.isDisabled());
+  for(const visible of [0,1]){
+   await all.check();await filter.fill('配置1');
+   if(!visible)await all.uncheck();
+   assert.equal(await count.innerText(),`批量已选 ${visible} 套 · 隐藏已选 3 套`);
+   await clear.click();
+   assert.equal(await filter.inputValue(),'配置1');
+   assert.ok(await clear.isDisabled());
+   for(const query of ['配置1','']){
+    await filter.fill(query);
+    assert.equal(await count.innerText(),'批量已选 0 套');
+    assert.equal(await all.evaluate(el=>el.checked||el.indeterminate),false);
+    assert.equal(await page.locator('[data-group-select]:checked').count(),0);
+   }
+  }
+ }
  await page.locator('[data-product-toggle="p0"] .link-arrow').click();await page.locator('[data-id="c0"]').click();
 
  const baseline=structuredClone(state);
@@ -170,6 +195,29 @@ try{
  assert.equal(await page.locator('#pp-stock-badge').innerText(),'缺2 · 低1 · 未知1');
  assert.equal(await page.locator('#pp-erp-match + #pp-stock-check + #pp-export-price-template').count(),1);
  assert.equal((await page.locator('#pp-stock-check').boundingBox()).height,(await page.locator('#pp-erp-match').boundingBox()).height);
+ // 价格勾选跨链接保留，表头半选、仅隐藏和无结果均一次取消。
+ {
+  const links=page.locator('#pp-product'),head=page.locator('#pp-select-all'),search=page.locator('#pp-search');
+  const pick=id=>page.locator('[data-pp-pick="'+id+'"]');
+  const [a,b]=await links.locator('option').evaluateAll(options=>options.slice(1).map(o=>o.value));
+  await links.selectOption(a);await pick('c0').check();
+  await links.selectOption(b);assert.ok(await head.evaluate(el=>el.indeterminate));
+  await pick('c2').check();await links.selectOption(a);
+  assert.ok(await pick('c0').isChecked());assert.ok(!await pick('c1').isChecked());
+  await page.locator('[data-pp-sort]').first().click();
+  await search.fill('配置1');assert.ok(await pick('c0').isChecked());
+  await pick('c0').uncheck();assert.ok(await head.evaluate(el=>el.indeterminate));
+  await head.click();await links.selectOption(b);await search.fill('');
+  assert.ok(!await pick('c2').isChecked());
+  await head.click();assert.ok(await pick('c2').isChecked()&&await pick('c3').isChecked());
+  await pick('c2').uncheck();await head.click();assert.ok(!await pick('c3').isChecked());
+  await pick('c3').check();await search.fill('没有匹配的配置');await head.click();await search.fill('');
+  assert.ok(!await pick('c3').isChecked());
+  await pick('c3').check();await page.locator('#pp-shop').selectOption('jonsbo');
+  assert.ok(!await pick('j0').isChecked());await pick('j0').check();await head.click();
+  await page.locator('#pp-shop').selectOption('intel');assert.ok(await pick('c3').isChecked());
+  await head.click();assert.equal(await page.locator('[data-pp-pick]:checked').count(),0);
+ }
  await page.locator('#pp-shop').selectOption('jonsbo');
  assert.equal(await page.locator('#pp-stock-badge').innerText(),'缺0 · 低1');
  await page.locator('#pp-stock-check').click();
@@ -278,6 +326,9 @@ try{
   assert.equal(c.price,4899.5);
   for(const parts of [c.parts,c.actualParts])assert.equal(parts.find(p=>p.goodsId==='2001').qty,3);
  }
+ matchingMixed=true;
+ await page.locator('#stock-direct').click();
+ await page.locator('#stock-direct',{hasText:'直接重试未完成项'}).waitFor();
  await page.locator('#stock-history-tab').click();
  const record=page.locator('#stock-history .history-card');
  await record.locator('.history-item-box').getByText('统一 ×3').waitFor();
@@ -300,28 +351,23 @@ try{
   assert.equal(await record.locator('.history-export-note').evaluate(el=>getComputedStyle(el).backgroundColor),theme==='light'?'rgb(234, 245, 237)':'rgb(30, 53, 40)');
   if(screenshotDir)await page.locator('.stock-side').screenshot({path:join(screenshotDir,'history-'+theme+'.png')});
  }
+ assert.match(await rematch.innerText(),/直接重试未完成项（1 套）/);
+ matchingMixed=false;matchingConflict=true;
+ await rematch.click();
+ await page.locator('.erp-match-floating').getByText(/部分完成 1\/1/).waitFor();
+ matchingConflict=false;unknownWrite=true;
+ await rematch.click();
+ await record.getByText(/回读未确认结果/).waitFor();
  await rematch.click();
  await page.locator('.erp-match-floating').getByText(/已完成/).waitFor();
- const toast=page.locator('.erp-match-floating.is-done-toast');
- assert.equal(await toast.locator('button').count(),0);
+ assert.equal(matchingCalls.filter(row=>row.action==='match_recover').length,1);
+ assert.ok(await rematch.isDisabled());
  assert.ok(matchingCalls.some(call=>call.action==='match_clear'));
  assert.equal(matchingJob,null);
- await toast.waitFor({state:'hidden',timeout:6000});
- const submit=matchingCalls.filter(row=>row.action==='match_execute');
- assert.equal(submit.length,1);assert.equal(submit[0].payload.previewDigest,'sealed');
- assert.equal(submit[0].payload.updateOnly,true);assert.equal(submit[0].payload.repairOrders,undefined);
- assert.equal(submit[0].payload.repairOnly,undefined);
- assert.deepEqual(matchingCalls.find(row=>row.action==='match_preview').payload.items.map(row=>row.configId),['c0','c1']);
- matchingMixed=true;
- await rematch.click();
- await page.locator('.erp-match-floating').getByText(/部分完成 1\/2/).waitFor();
- const mixedRequest=matchingCalls.filter(row=>row.action==='match_execute').at(-1).payload;
- assert.equal(mixedRequest.updateOnly,true);assert.equal(mixedRequest.repairOrders,undefined);
- assert.equal(mixedRequest.repairOnly,undefined);
- matchingConflict=true;
- await rematch.click();
- await page.locator('.erp-match-floating').getByText(/发现冲突/).waitFor();
- assert.equal(matchingCalls.filter(row=>row.action==='match_execute').length,2);
+ const submit=matchingCalls.filter(row=>row.action==='match_direct');
+ assert.deepEqual(submit.map(row=>row.payload.items.map(item=>item.configId)),[['c0','c1'],['c1'],['c1']]);
+ assert.ok(submit.every(({payload})=>payload.updateOnly===true&&!payload.allowCreate&&!payload.repairOrders&&!payload.repairOnly));
+ assert.ok(!matchingCalls.some(row=>['match_preview','match_execute'].includes(row.action)));
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({status:'passed',checks:['current link all configurations','rescan scope','replacement scope','global entry unchanged','price badge, shop and link restoration','direct recycle bin and removed controls','locate from price page','switch link','双主题和分组颜色','1360×900 三栏与固定底栏','影响数及库存排序','默认替代件和在途筛选','1300/900px toolbar','workspace unchanged','no page errors']}));
 }finally{await browser.close();}

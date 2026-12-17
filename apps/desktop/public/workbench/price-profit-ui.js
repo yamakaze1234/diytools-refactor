@@ -78,7 +78,13 @@ export function mountPriceProfit(root,api){
  // 搜索时使用临时折叠状态，清空搜索即可恢复平时的浏览位置。
  const searchCollapsed=new Set();
  let visibleGroups=new Map(),activeCollapsed,largeSearchCollapsed=null;
- let chosen=new Set(),collapsed=new Set(),rendering=false,pointerDown=false,deferredDraw=false,renderTimer=0,drawnIds=[];
+ // 选择仅在本价格窗口内保存，店铺、链接和配置编号共同确定身份。
+ const selections=new Map();
+ const selectionFor=scope=>{
+  if(!selections.has(scope))selections.set(scope,new Map());
+  return selections.get(scope);
+ };
+ let chosen=selectionFor(shop),collapsed=new Set(),rendering=false,pointerDown=false,deferredDraw=false,renderTimer=0,drawnIds=[];
  const expanded=new Set();
  const cards=new Map();
  let moreColumns=false,range=null,rangePointer=null;
@@ -531,6 +537,11 @@ export function mountPriceProfit(root,api){
    viewTerms=installmentByLink(groups);
    const inShop=rows(viewTerms,patch||cellUpdate?ids:null);
    rowCache=new Map(inShop.map(row=>[row.config.id,row]));
+   // 按本店完整索引剔除已删除或移到其他链接的配置，筛选、折叠和排序不影响勾选。
+   for(const [id,key] of chosen){
+    const config=rowCache.get(id)?.config;
+    if(!config||linkKey(config)!==key)chosen.delete(id);
+   }
    const links=new Map(Array.from(groups).filter(([,list])=>shop==='all'||list[0].shopId===shop).map(([key,list])=>[key,list[0]]));
    viewLinks=links;sourceOrder=new Map(inShop.map((row,index)=>[row.config.id,index]));
    if(!links.has(product))product='';
@@ -641,7 +652,6 @@ export function mountPriceProfit(root,api){
    drawnIds=shown.map(r=>r.config.id);
    renderedRows=new Map(Array.from(body.rows).filter(row=>row.hasAttribute('data-pp-row')).map(row=>[row.dataset.ppRow,row]));
    renderedLinks=new Map(Array.from(body.rows).filter(row=>row.hasAttribute('data-pp-group')).map(row=>[row.dataset.ppGroup,row]));
-   chosen=new Set(drawnIds.filter(id=>chosen.has(id)));
    syncSelection();historyButtons();markDirtyCells();paintRange();
    if(restoreFocus&&focused)focusCell(...focused);
   }finally{rendering=false;updateDetailControls();}
@@ -658,10 +668,14 @@ export function mountPriceProfit(root,api){
    checkbox.indeterminate=count>0&&count<rows.length;
    checkbox.disabled=!rows.length||missingLinks.has(key);
   }
-  selectAll.disabled=!drawnIds.length||waiting();
-  selectAll.checked=!!drawnIds.length&&chosen.size===drawnIds.length;
+  const visibleCount=drawnIds.reduce((n,id)=>n+Number(chosen.has(id)),0);
+  const hidden=chosen.size-visibleCount;
+  selectAll.disabled=(!drawnIds.length&&!chosen.size)||waiting();
+  selectAll.checked=!!drawnIds.length&&visibleCount===drawnIds.length&&!hidden;
   selectAll.indeterminate=!!chosen.size&&!selectAll.checked;
-  $('#pp-selection').textContent='可见 '+drawnIds.length+' 套 · 已选 '+chosen.size+' 套';
+  selectAll.title=chosen.size?'取消全部勾选（含隐藏项）':'全选可见配置';
+  selectAll.setAttribute('aria-label',selectAll.title);
+  $('#pp-selection').textContent='可见 '+drawnIds.length+' 套 · 已选 '+chosen.size+' 套'+(hidden?'（含隐藏 '+hidden+' 套）':'');
   api.onErpSelection?.(chosen.size);
   $('#pp-batch').disabled=waiting();
   if(waiting())$('#pp-erp-match').disabled=true;
@@ -881,21 +895,26 @@ export function mountPriceProfit(root,api){
   if(!oldOrder[row]&&event.key==='Tab'){(event.shiftKey?selectAll:$('#pp-batch').disabled?$('#pp-save'):$('#pp-batch')).focus();return;}
   if(!focusCell(oldOrder[Math.max(0,Math.min(oldOrder.length-1,row))],fields[fieldIndex]))focusCell(drawnIds[Math.min(row,drawnIds.length-1)],fields[fieldIndex]);
  });
- selectAll.onchange=()=>{chosen=new Set(selectAll.checked?drawnIds:[]);syncSelection();};
+ // 原生半选框点击后 checked 也会变真，按点击前的集合判断是否清空。
+ selectAll.onchange=()=>{
+  if(chosen.size)chosen.clear();
+  else for(const id of drawnIds)chosen.set(id,linkKey(rowCache.get(id).config));
+  syncSelection();
+ };
  body.addEventListener('change',event=>{
   const key=event.target.dataset.ppPickLink;
   if(key){
    const checked=event.target.checked;
    for(const row of visibleGroups.get(key)||[]){
-    if(checked)chosen.add(row.config.id);else chosen.delete(row.config.id);
+    if(checked)chosen.set(row.config.id,key);else chosen.delete(row.config.id);
    }
    if(checked&&activeCollapsed.delete(key))refresh({force:true});else syncSelection();
    return;
   }
   const id=event.target.dataset.ppPick;
-  if(id){event.target.checked?chosen.add(id):chosen.delete(id);syncSelection(id);}
+  if(id){event.target.checked?chosen.set(id,linkKey(rowCache.get(id).config)):chosen.delete(id);syncSelection(id);}
  });
- const reroute=()=>{chosen.clear();clearRange();refresh({force:true});};
+ const reroute=()=>{clearRange();refresh({force:true});};
  // 状态多选采用“任一匹配”，并与店铺、链接、搜索及汇总筛选叠加。
  $('#pp-status-filter').onclick=()=>{
   api.openDialog('筛选状态','<p class="hint">可多选，显示包含任一所选状态的配置；不勾选时显示全部状态。</p><div class="pp-status-options">'+statusChoices.map(([key,label])=>`<label><input type="checkbox" data-pp-status-choice="${key}"${statusFilter.has(key)?' checked':''}> ${label}</label>`).join('')+'</div><div class="actions"><button id="pp-status-clear">清除筛选</button><button id="pp-status-apply" class="primary">应用</button></div>');
@@ -906,7 +925,7 @@ export function mountPriceProfit(root,api){
  $('#pp-shop').onchange=e=>{
   pruneUnverifiedInputs();
   if(api.switchShop){const target=e.target.value;e.target.value=shop;void api.switchShop(target);return;}
-  shop=e.target.value;product='';activeLink='';collapsed.clear();partFilters.clear();reroute();refreshSheetIndicator(sheetShop());};
+  shop=e.target.value;chosen=selectionFor(shop);product='';activeLink='';collapsed.clear();partFilters.clear();reroute();refreshSheetIndicator(sheetShop());};
  $('#pp-product').onchange=e=>{product=e.target.value;activeCollapsed?.delete(product);reroute();};
  $('#pp-search').oninput=()=>{searchCollapsed.clear();largeSearchCollapsed=null;reroute();};
  $('#pp-part-search').oninput=drawPartFilter;
@@ -997,7 +1016,13 @@ export function mountPriceProfit(root,api){
    await api.openStockCheck(selected,config?.shopId||shop);
   }catch(error){announce(api.errorText?.(error)||error.message);}
  };
- $('#pp-batch').onclick=()=>{if(!waiting())api.batchProfit?.(drawnIds.filter(id=>chosen.has(id)),product,shop);};
+ $('#pp-batch').onclick=()=>{
+  if(waiting())return;
+  // 不把隐藏项带入批量定价，也不能因可见勾选为空而默认改成当前整条链接。
+  const ids=drawnIds.filter(id=>chosen.has(id));
+  if(chosen.size&&!ids.length)return announce('勾选配置均已隐藏，请先调整筛选或取消勾选。');
+  api.batchProfit?.(ids,product,shop);
+ };
  $('#pp-erp-match').onclick=()=>{if(!waiting())api.openErpMatching?.();};
  exportButton.onclick=()=>{if(!waiting())return openPriceTemplateExport().catch(error=>announce(api.errorText?.(error)||error.message));};
  const replay=async operation=>{
@@ -1417,7 +1442,7 @@ export function mountPriceProfit(root,api){
  function show({resume=false}={}){
   // 大店保留完整筛选范围，首次只在当前链接下创建配置行。
   if(!visible()&&!resume){
-   shop=api.activeShop();product='';sort=null;grouped=true;activeLink='';chosen.clear();clearRange();collapsed.clear();expanded.clear();
+   shop=api.activeShop();product='';sort=null;grouped=true;activeLink='';selections.clear();chosen=selectionFor(shop);clearRange();collapsed.clear();expanded.clear();
    $('#pp-grouped').setAttribute('aria-pressed','true');$('#pp-flat').setAttribute('aria-pressed','false');
    const config=api.currentConfig?.();
    if(api.rows().filter(c=>c.shopId===shop).length>=largeShopSize){
@@ -1468,7 +1493,7 @@ export function mountPriceProfit(root,api){
  }
  // 只读仍共用工具栏更新逻辑，隐藏的写按钮不保留动作回调。
  if(readOnly)for(const id of writeControls)$('#'+id).onclick=null;
- return {show,hide,visible,refresh,refreshFromWindow,hasInput,historyButtons,saveStatus,cancelDetails,detailsPending:waiting,selectedIds:()=>[...chosen],
+ return {show,hide,visible,refresh,refreshFromWindow,hasInput,historyButtons,saveStatus,cancelDetails,detailsPending:waiting,selectedIds:()=>[...chosen.keys()],
   sheetBusy:()=>sheet?.busy()===true,refreshSheetIndicator,openPriceSheet,openActiveShopSheet:()=>sheet?.open(api.activeShop(),false),flush,clearCaches:()=>{
   for(const id of cards.keys())releaseCard(id);
   pruneUnverifiedInputs();

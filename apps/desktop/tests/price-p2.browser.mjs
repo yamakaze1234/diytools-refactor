@@ -181,7 +181,7 @@ try{
  await page.locator('#erp-match-close').click();await toolbar.click();
  // 即使 ERP 组件支持订单修复，普通新建也只建立套餐和网店 SKU 的关联。
  await control({orderRepair:true});
- await page.locator('#erp-match-preview.primary').click();
+ await page.locator('#erp-match-preview').click();
  await page.waitForFunction(()=>!document.querySelector('#erp-match-execute').hidden&&!document.querySelector('#erp-match-execute').disabled);
  assert.equal(previewRequests[0].find(item=>item.configId==='c0').actualParts.some(part=>!part.name&&!part.goodsId&&!part.special),false);
  assert.equal(await page.locator('#erp-match-execute.primary').isVisible(),true);assert.equal(await page.locator('#erp-match-background').isVisible(),false);
@@ -461,5 +461,33 @@ try{
  await notice.getByText(/ERP 已受理 3 个 SKU 的订单修复.*ERP 订单页/).waitFor();
  assert.deepEqual((await control({})).result.writes.slice(completeWrites).map(([op,p])=>[op,p.sku]),[['repair_orders','8000'],['repair_orders','8001'],['repair_orders','8002']]);
  assert.equal(executionRequests.at(-1).repairOnly,true);
+ // 真实勾选界面接入离线 JSONL 组件。直接点击必须只发直接指令，不得弹窗确认或暗跑预览。
+ await control({adjustMatchedBom:'8000',resetSku:'8002'});
+ const beforeDirect=(await control({})).result,actionStart=matchingActions.length;
+ const confirmations=[];
+ page.on('dialog',async dialog=>{confirmations.push(dialog.message());await dialog.dismiss();});
+ const direct=page.getByRole('button',{name:'直接匹配（更新和新建）',exact:true});
+ await direct.waitFor();
+ const shot=async name=>{
+  if(process.env.ERP_SHOTS)await page.locator('dialog[open]:has(#erp-match-direct)').screenshot({path:join(process.env.ERP_SHOTS,name+'.png')});
+ };
+ if(process.env.ERP_SHOTS)await notice.waitFor({state:'hidden'});
+ await shot('entry');
+ // 在同一事件循环重复触发，只能提交一次。
+ await direct.evaluate(button=>{button.click();button.click();});
+ await notice.getByText(/新建 1 套 · 更新 1 套 · 已一致 1 套/).waitFor();
+ await shot('mixed');
+ const afterDirect=(await control({})).result;
+ assert.deepEqual(afterDirect.writes.slice(beforeDirect.writes.length).map(([op])=>op),
+  ['save_bom','get_code','create_package','save_bom','set_bom_type','link_sku','repair_link']);
+ assert.deepEqual(matchingActions.slice(actionStart).filter(op=>['match_preview','match_execute','match_direct'].includes(op)),['match_direct']);
+ // 保留同名套餐时禁止自动复用，重试仅包含未完成项。
+ await control({unlinkSku:'8002'});await direct.click();
+ await page.getByText(/已核验 2 套，异常 1 套/).waitFor();
+ await page.locator('#erp-match-retry').click();
+ await page.getByText(/已核验 0 套，异常 1 套/).waitFor();
+ assert.deepEqual((await native({action:'match_status'})).result.job.items.map(row=>row.configId),['c2']);
+ assert.equal((await control({})).result.writes.length,afterDirect.writes.length);
+ assert.deepEqual(confirmations,[]);
  assert.deepEqual(errors,[]);assert.equal(stderr,'');console.log(JSON.stringify({ok:true,settingsTabs:true,extrasMergedSaved:true,noAutomaticSkuReads:true,backgroundEditing:true,closeConfirmation:true,costLock:true,readRetry:true,unknownWriteReviewed:true,serialRequests:true,inlineCancel:true,autoCleared:true,legacyClearFallback:true,validationRowsAndLocate:true,skipConflicts:true,retryOnlyUnfinished:true,queueRoot}));
 }finally{await browser.close();worker.stdin.end();worker.kill();}

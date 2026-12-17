@@ -4,7 +4,7 @@ import {invoke} from '@tauri-apps/api/core';
 import {Button} from '@/components/ui/button';
 import './AgentPermissionsDialog.css';
 
-const defaults={readConfigs:true,readSources:true,readInventoryActivity:true,writeDraftConfigs:false,writeConfigs:false,
+const defaults={readConfigs:true,readSources:true,readInventoryActivity:true,writeDraftConfigs:false,writeConfigs:false,rematchErp:false,updateBoundErp:false,
  writeSources:false,writeSourcesShared:false,writeSourcesFollowConfigs:false,allowExport:false,allowSync:false};
 type Key=keyof typeof defaults;
 type Change=Partial<Record<Key|'enabled',boolean>>;
@@ -19,6 +19,8 @@ const rows:Record<Key,[string,string,string]>={
  readInventoryActivity:['库存巡检与操作记录','根据实际配件检查 NAS 库存快照，查询店铺操作记录。','库存 / 记录'],
  writeDraftConfigs:['新建 NAS 草稿链接与配置','仅允许新建链接并保存到 NAS 草稿区（同工作区运营可见，禁止写入在售正式链接）。','NAS 草稿区'],
  writeConfigs:['修改已有配置','预览并应用已有配置的换件、数量、售价或展示文案修改。','配置'],
+ updateBoundErp:['仅更新已绑定 ERP 原套餐','按已保存实际配件直接更新原套餐，跳过未绑定或异常项，不新建、不改绑、不修复订单。','ERP'],
+ rematchErp:['仅为已绑定 ERP 原套餐补件','只允许补齐预览指定的实际配件，跳过共用、未绑定或其他差异，不修复订单。','ERP'],
  writeSources:['输出源维护写入（单店）','维护本店输出源的展示资料、核算价与加购。','单店'],
  writeSourcesShared:['允许修改三店共用输出源与新建特殊配件','修改共用基准、恢复共用字段，或在三店新建配件。','三店共用'],
  writeSourcesFollowConfigs:['允许输出源保存后联动更新关联配置','仅在明确请求联动时，更新目标店铺中自动跟随的配置。','关联配置'],
@@ -118,19 +120,20 @@ function AgentPermissionsDialog({view,initialLoading,saving,badge,count,note,err
   if(!data?.enabled)return '本机 AI 接口已停用';
   if(key==='writeSourcesShared'&&!can.writeSourcesShared)return '需要三店共用目录能力和目录写权限';
   if((key==='writeSourcesShared'||key==='writeSourcesFollowConfigs')&&!p.writeSources)return '请先开启单店输出源维护写入';
-  if(key==='writeSourcesFollowConfigs'&&!p.writeConfigs)return '请先开启修改已有配置';
+  if((key==='writeSourcesFollowConfigs'||key==='updateBoundErp'||key==='rematchErp')&&!p.writeConfigs)return '请先开启修改已有配置';
   if(key==='writeSourcesFollowConfigs'&&!can.writeSourcesFollowConfigs)return '需同一店铺具备目录和配置写权限';
-  if((key==='writeConfigs'||key==='writeDraftConfigs')&&!can.writeConfigs)return '当前账号没有配置写权限';
+  if((key==='writeConfigs'||key==='updateBoundErp'||key==='rematchErp'||key==='writeDraftConfigs')&&!can.writeConfigs)return '当前账号没有配置写权限';
   if(key==='writeSources'&&!can.writeSources)return '当前账号没有目录写权限';
   if((key==='allowExport'||key==='allowSync')&&!can[key])return '当前账号没有可用店铺';
   return '';
  }
  function row(key:Key){
   const [name,description,scope]=rows[key],reason=locked(key);
-  const child=key==='writeSourcesFollowConfigs'||key==='writeSourcesShared';
+  const child=key==='updateBoundErp'||key==='rematchErp'||key==='writeSourcesFollowConfigs'||key==='writeSourcesShared';
   return <label key={key} className="ap-row" data-child={child} data-locked={!!reason} data-write={!key.startsWith('read')&&p[key]}>
    <input type="checkbox" aria-label={name} checked={p[key]} disabled={!!reason||unavailable} onChange={e=>{
     const checked=e.target.checked,patch:Change={[key]:checked};
+    if(key==='writeConfigs'&&!checked){patch.rematchErp=false;patch.updateBoundErp=false;}
     if(key==='writeSources'&&!checked)patch.writeSourcesShared=false;
     if((key==='writeConfigs'||key==='writeSources')&&!checked)patch.writeSourcesFollowConfigs=false;
     void change(patch);

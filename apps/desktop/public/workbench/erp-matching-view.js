@@ -1,6 +1,6 @@
 /** 快照与回执中的业务文本均按纯文本显示。 */
 export const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-export const actions={updateBind:'更新原套餐并绑定',create:'新建套餐',update:'更新原套餐',already:'已一致',conflict:'异常阻断',reuse:'复用套餐'};
+export const actions={unbound:'未绑定',updateBind:'更新原套餐并绑定',create:'新建套餐',update:'更新原套餐',already:'已一致',conflict:'异常阻断',reuse:'复用套餐'};
 const states={pending:'待读取',previewed:'待确认执行',running:'处理中',verified:'已核验',needs_review:'待人工核验',not_run:'未执行',conflict:'已阻断',skipped:'已跳过',failed:'失败'};
 const steps={get_code:'获取套餐编码',create_package:'创建套餐',save_bom:'保存套餐明细',set_bom_type:'设置套餐类型',link_sku:'关联网店 SKU',repair_link:'刷新网店关联',repair_orders:'修复未关联订单'};
 

@@ -208,7 +208,7 @@ impl ErpSessionState {
             "status",
             "connect",
             "query_goods",
-            "match_status", "match_detail", "match_preview", "match_execute", "match_recover", "match_stop", "match_clear", "match_search",
+            "match_status", "match_detail", "match_direct", "match_preview", "match_execute", "match_recover", "match_stop", "match_clear", "match_search",
             "disconnect",
             "sql_cost_file",
             "nas_quotation_file",
@@ -350,7 +350,7 @@ pub async fn erp_session_request(
     runtime: tauri::State<'_, std::sync::Arc<crate::cloud_native::CloudRuntime>>,
     input: SessionInput,
 ) -> Result<Value, String> {
-    if !["status","connect","query_goods","disconnect","match_status","match_detail","match_preview","match_execute","match_recover","match_stop","match_clear","match_search"].contains(&input.action.as_str()) {
+    if !["status","connect","query_goods","disconnect","match_status","match_detail","match_direct","match_preview","match_execute","match_recover","match_stop","match_clear","match_search"].contains(&input.action.as_str()) {
         return Err("SQL 操作请通过 ERP 同步入口使用。".into());
     }
     // ERP 匹配走独立辅助程序。发起、重跑和清理前核验运营身份，状态和停止保留原离线处理。

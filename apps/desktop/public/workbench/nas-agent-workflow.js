@@ -1,4 +1,6 @@
 /** NAS Agent 长任务只消费正式服务端文档；与人工前台共用权限和图片渲染。 */
+import {agentProgress} from './task-progress.js';
+import {previewActual,readActual,applyRematch,previewRemoval,readRemovals,previewBound,applyBound} from './agent-actual.js';
 import {buildAgentPlan} from './agent-changes.js';
 import {exportAgentSnapshot} from './agent-export.js';
 import {receiptNotFound} from './nas-api-client.js';
@@ -79,13 +81,24 @@ export function createNasAgentWorkflow(api){
   return {shopId:shop,threshold:report.threshold,checkedAt:report.checkedAt,linkCount:report.linkCount,configCount:report.configCount,
    counts:inventoryCounts(report.issues),total:items.length,items};
  }
- async function preview(params){
+ async function preview(params,api){
   const request=params.request,shop=request.shopId,{client,assertWritable,assertDrafts}=await api.access(shop);
   assertWritable();
   const ids=[...new Set(request.targets.map(row=>row.configId))];
   await assertDrafts(ids);
   const head=await client.workspaceIndex();
   const details=await readDocuments(client,shop,ids,head),versions=new Map(details.map(row=>[row.document.id,row]));
+  if(request.action.type==='updateBoundErp')return previewBound(api,client,request,details,await agentRevision([[shop,head]]));
+  if(request.action.type==='removePart'){
+   const result=await previewRemoval(client,request,details,await agentRevision([[shop,head]]));
+   if(size(saveBody(params.operationId,result.plan.changes))>1024*1024)fail('PLAN_TOO_LARGE','请缩小删除批次');
+   return result;
+  }
+  if(['appendActual','rematchActual'].includes(request.action.type)){
+   const result=await previewActual(api,client,request,details,await agentRevision([[shop,head]]));
+   if(size(saveBody(params.operationId,result.plan.changes))>1024*1024)fail('PLAN_TOO_LARGE','请缩小补件批次');
+   return result;
+  }
   const configs=head.summaries.map(row=>versions.get(row.id)?.document??{...row,__workbenchSummary:true});
   const catalog=request.action.type==='replace'?await client.workspaceCatalog():null;
   const revision=await agentRevision([[shop,head]]);
@@ -117,11 +130,26 @@ export function createNasAgentWorkflow(api){
    configs:changes.map(change=>({id:change.id,nasVersion:change.expected_version}))}};
  }
 
- async function apply(job){
+ async function apply(job,api){
   const params=job.params;
   const {shop,revision,ids,changes,hold_sales_products}=params.plan;
   const {client,assertWritable,assertDrafts}=await api.access(shop);
   const operationId=params.operationId;
+  // ERP 单独确认，只读正式工作区；已发出任务可以核对结果，不允许跨版本重发。
+  if(params.plan.erp){
+   api.stage?.('核对 NAS 配置');
+   assertWritable();
+   await assertDrafts(ids);
+   const head=await client.workspaceIndex();
+   if(await agentRevision([[shop,head]])!==revision)stale();
+   const details=await readDocuments(client,shop,ids,head);
+   const catalog=await client.workspaceCatalog();
+   if((await client.workspaceIndex()).revision!==head.revision)stale();
+   await assertDrafts(ids);
+   api.stage?.(params.plan.erp.direct?'更新原套餐':'ERP 重匹配');
+   if(params.plan.erp.direct)return applyBound(api,job,details,catalog);
+   return applyRematch(api,job,details,catalog);
+  }
   let receipt=null;
   if(params.nasRetry&&changes.length){
    try{receipt=verifiedReceipt(await client.workspaceReceipt(operationId),shop,operationId,changes);}
@@ -133,6 +161,7 @@ export function createNasAgentWorkflow(api){
    const head=await client.workspaceIndex();
    if(await agentRevision([[shop,head]])!==revision)stale();
    if(!changes.length)return {localSave:'unchanged',nasSave:'unchanged',revision,
+    ...(params.plan.actual?{actualReadback:await readActual(client,params.plan,null)}:{}),
     snapshot:{shopId:shop,revision,configIds:ids}};
    // 查已有回执不产生写入；只有确实需要发送新正文时才再向宿主核对这一领取标识。
    await api.native('preflight',{id:job.id,shopId:shop});
@@ -145,6 +174,8 @@ export function createNasAgentWorkflow(api){
    uiRefreshed=await api.refresh(shop,receipt);
   }catch{/* 保存状态仍由已确认回执决定。 */}
   return {localSave:'unchanged',nasSave:'saved',revision:savedRevision,receipt,uiRefreshed,
+   ...(params.plan.removals?{removalReadback:await readRemovals(client,params.plan,receipt)}:{}),
+   ...(params.plan.actual?{actualReadback:await readActual(client,params.plan,receipt)}:{}),
    snapshot:{shopId:shop,revision:savedRevision??revision,configIds:changes.map(row=>row.id),
     versions:receipt.changes.map(({configuration_id,version})=>[configuration_id,version])}};
  }
@@ -190,12 +221,15 @@ export function createNasAgentWorkflow(api){
   if(job.method==='draft.preview')return previewAgentDraft(job.params,api);
   if(api.blocked(job.method))fail('UI_BUSY','当前正在编辑或执行任务，请关闭弹窗并等待编辑器就绪');
   const release=api.lock();
+  let progress;
   try{
+   progress=agentProgress(job,api);
+   const scoped=progress?{...api,receipt:progress.receipt,stage:progress.stage}:api;
    switch(job.method){
     case 'draft.apply':return await applyAgentDraft(job,api);
     case 'sources.apply':return await sources.apply(job);
-    case 'changes.preview':return await preview(job.params);
-    case 'changes.apply':return await apply(job);
+    case 'changes.preview':return await preview(job.params,scoped);
+    case 'changes.apply':return await apply(job,scoped);
     case 'export.start':return await exportSaved(job);
     case 'sync.run':{
      const shop=api.activeShop();
@@ -207,6 +241,6 @@ export function createNasAgentWorkflow(api){
     }
     default:fail('METHOD_NOT_FOUND','不支持此 NAS Agent 任务');
    }
-  }finally{release();}
+  }finally{try{progress?.close();}finally{release();}}
  };
 }

@@ -526,6 +526,56 @@ class MatchingTests(unittest.TestCase):
                 result=self.execute(service,job,mode=='update');self.assertEqual(result['phase'],'done')
                 self.assertEqual([row[0] for row in gateway.writes],{'reuse':['link_sku'],'already':[],'update':['save_bom']}[mode])
 
+    def test_actual_append_blocks_other_deltas_and_shared_or_unbound_packages(self):
+        # 同时覆盖原套餐已一致、未绑定、同店下架共用、其他差异和重复数量。
+        skus=('100','101','102','103','104','105','106')
+        service,g=self.fixture(skus)
+        g.supports_order_repair=True
+        g.products['2']={'goodsId':'2','name':'电源线','isPackage':False,'bom':{}}
+        for i,parts in enumerate([{'1':1},{'1':1,'2':1},{'1':2},{'1':1},{'1':1,'2':2}]):
+            gid=str(90+i)
+            g.platform[i]['goodsId']=gid
+            g.package(gid,'76-'+skus[i]+'-AUTO',parts)
+        g.package('96','76-106-AUTO',{'1':1,'2':1})
+        g.platform.append(dict(shopId='76',spu='901',sku='800',goodsId='93',onSale=False))
+        before=copy.deepcopy(g.platform)
+        guard={'goodsId':'2','qty':1}
+        items=[snapshot(sku,actualParts=[{'goodsId':'1','qty':1},{'goodsId':'2','qty':1}]) for sku in skus]
+        service.preview({'items':items,'mode':'rematch','actualAppend':guard})
+        job=self.wait(service,'preview')
+        self.assertEqual(job['actionCounts'],dict(update=1,already=1,conflict=5))
+        request=dict(jobId=job['id'],previewDigest=job['previewDigest'],actualAppend=guard,
+                     confirmRematch=True,updateOnly=True,skipConflicts=True)
+        for extra in [dict(repairOrders=True),dict(confirmShared='x'),dict(updateOnly=False),dict(actualAppend=None)]:
+            with self.assertRaises(MatchError):
+                service.execute({**request,**extra})
+        self.assertFalse(g.writes)
+        service.execute(request)
+        result=self.wait(service,'partial')
+        self.assertEqual(result['verifiedCount'],2)
+        self.assertEqual(g.platform,before)
+        self.assertEqual([(op,p['goodsId']) for op,p,_ in g.writes],[('save_bom','90')])
+
+    def test_actual_append_rechecks_links_and_preserves_manual_preview(self):
+        service,g=self.fixture()
+        g.platform[0]['goodsId']='90'
+        g.package(parts={'1':1})
+        guard={'goodsId':'1','qty':1}
+        self.preview(service)
+        with self.assertRaises(MatchError):
+            service.preview({'mode':'rematch','items':[snapshot()],'actualAppend':guard})
+        service.clear()
+        g.products['2']={'goodsId':'2','name':'线','isPackage':False,'bom':{}}
+        guard={'goodsId':'2','qty':1}
+        service.preview({'mode':'rematch','items':[snapshot(actualParts=[{'goodsId':'1','qty':1},guard])],'actualAppend':guard})
+        job=self.wait(service,'preview')
+        g.package('91', parts={'1':1})
+        g.platform[0]['goodsId']='91'
+        service.execute(dict(jobId=job['id'],previewDigest=job['previewDigest'],actualAppend=guard,
+                             confirmRematch=True,updateOnly=True,skipConflicts=True))
+        self.wait(service,'partial')
+        self.assertFalse(g.writes)
+
     def test_update_only_skips_unlinked_and_leaves_orders_untouched(self):
         # 更新、已一致、新建、复用、异常混在同一批，只允许修改原套餐的 BOM。
         skus=('100','101','102','103','104')

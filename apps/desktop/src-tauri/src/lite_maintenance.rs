@@ -332,6 +332,35 @@ fn digest(path: &Path) -> Result<String> {
     hash_file(&mut File::open(path).map_err(file_error)?)
 }
 
+// 每次写表独占一个程序旁的随机目录，禁止回退到绑定目录让同步软件介入 Excel 编辑。
+fn workbook_stage(exe: &Path) -> Result<TempDir> {
+    let dir = exe.parent().ok_or("无法定位工作台程序目录")?;
+    tempfile::Builder::new()
+        .prefix(".lite-maintenance-")
+        .tempdir_in(dir)
+        .map_err(|e| {
+            format!(
+                "无法在工作台程序目录 {} 创建维护表临时副本，请检查写入权限和剩余空间：{e}",
+                dir.display()
+            )
+        })
+}
+
+// 盘符相同也可能跨挂载卷。只让已回读的成品进入目标目录，落盘核对后再同目录原子改名。
+fn stage_verified_result(result: &Path, target: &Path, expected: &str) -> Result<tempfile::TempPath> {
+    let mut source = File::open(result).map_err(file_error)?;
+    // 普通文件独占创建，避免 Windows 改名后成品继承 FILE_ATTRIBUTE_TEMPORARY。
+    let mut copy = tempfile::Builder::new()
+        .make_in(target.parent().ok_or(CHANGED)?, |path| File::create_new(path))
+        .map_err(file_error)?;
+    io::copy(&mut source, &mut copy).map_err(file_error)?;
+    copy.as_file().sync_all().map_err(file_error)?;
+    if hash_file(copy.as_file_mut())? != expected {
+        return Err("维护表成品暂存校验失败，未替换原表".into());
+    }
+    Ok(copy.into_temp_path())
+}
+
 // 仅查询占用者，不注册关闭回调，不访问用户的 Excel 自动化对象。
 #[cfg(windows)]
 fn detect_locking_process(path: &Path) -> Option<String> {
@@ -1085,13 +1114,11 @@ impl Runtime {
                 self.require_read_proof(shop, &path, expected)?;
             }
         }
-        let stage = tempfile::Builder::new()
-            .prefix(".lite-maintenance-")
-            .tempdir_in(path.parent().unwrap())
-            .map_err(file_error)?;
+        let exe = std::env::current_exe().map_err(|e| format!("无法定位工作台程序：{e}"))?;
+        let stage = workbook_stage(&exe)?;
         let xlsx = stage.path().join("source.xlsx");
         let xlsb = stage.path().join("result.xlsb");
-        // 仅打开已验证的同卷临时副本。原件在 Excel 重算后再次独占核对，避免覆盖同期保存。
+        // 仅打开程序旁的临时副本。原件在 Excel 重算后再次独占核对，避免覆盖同期保存。
         let mut previous = None;
         let base = stage.path().join("base.xlsb");
         if let Some(file) = source.as_mut() {
@@ -1174,6 +1201,7 @@ impl Runtime {
             } else {
                 None
             };
+            let replacement = stage_verified_result(&xlsb, &path, &new_digest)?;
             history.pending = Some(Pending {
                 digest: new_digest.clone(),
                 time,
@@ -1190,10 +1218,10 @@ impl Runtime {
             }
             // 对首次创建使用原子不覆盖；更新已存在文件时保留原句柄至替换完成。
             if original.is_some() {
-                fs::rename(&xlsb, &path).map_err(file_error)?;
+                // Windows 下原件仍由 guard_file 持有，沿用支持该共享模式的同目录 rename。
+                fs::rename(&replacement, &path).map_err(file_error)?;
             } else {
-                tempfile::TempPath::try_from_path(&xlsb)
-                    .map_err(file_error)?
+                replacement
                     .persist_noclobber(&path)
                     .map_err(|e| {
                         if e.error.kind() == io::ErrorKind::AlreadyExists {

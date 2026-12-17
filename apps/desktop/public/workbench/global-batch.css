@@ -1,91 +1,154 @@
-/* 左侧选择范围，右侧维护任务。两份列表各自滚动，保留当前选择与预览。 */
-html #dialog.gb-redesign { width:min(1120px,96vw); }
-#dialog.gb-redesign #dialog-body { color:var(--pib-ink); font-size:12px; }
+/* 顶部任务和底部动作固定在列表之外，明细随右栏滚动。 */
+html #dialog.gb-redesign[open]:has(.gb-grid) { display:flex!important; flex-direction:column; width:98vw!important; max-width:100vw!important; height:98dvh; max-height:100dvh!important; padding:0!important; overflow:hidden!important; }
+#dialog.gb-redesign #dialog-body:has(.gb-grid) { display:flex; flex-direction:column; flex:1; min-height:0; padding:0 16px 12px; overflow:hidden; color:var(--pib-ink); font-size:13px; line-height:1.5; }
+#dialog.gb-redesign:has(.gb-grid) .dialog-title { padding:4px 0; margin:0; }
+#global-status { margin:4px 0 0; max-height:12vh; overflow:auto; }
+#global-status:empty,.gb-actions:not(:has(button:not(.hidden))) { display:none; }
 .gb-intro,.gb-row,.gb-modes,.gb-foot,.gb-foot>div,.gb-actions,.batch-text-warning { display:flex; align-items:center; gap:7px; min-width:0; }
 .gb-wrap,.gb-intro,.gb-modes,.gb-foot,.gb-foot>div,.batch-text-warning { flex-wrap:wrap; }
 .gb-intro { padding:7px 0; color:var(--pib-muted); }
-.gb-intro button { margin-inline-start:auto; }
+.gb-intro>span { flex:1 1 160px; }
 .gb-shop,.gb-tag { display:inline-block; flex:none; padding:3px 6px; background:var(--pib-paper); color:var(--pib-ink); white-space:nowrap; }
 .gb-shop,.gb-live { background:#e6eff8; color:#254c72; }
 :root[data-workbench-theme="dark"] :is(.gb-shop,.gb-live) { background:#172638; color:#a3cdf5; }
-.gb-tax { background:var(--pib-warn); color:var(--pib-warn-ink); }
-.gb-grid { display:grid; grid-template-columns:minmax(0,5fr) minmax(0,7fr); border:1px solid var(--pib-line); }
-.gb-left,.gb-right { display:grid; align-content:start; gap:8px; min-width:0; padding:10px; }
-.gb-left { border-right:1px solid var(--pib-line); background:var(--pib-paper); }
-.gb-right { background:var(--pib-panel); }
-.gb-section,.gb-card,#global-replace-mode { display:grid; gap:6px; min-width:0; }
-.gb-section { padding-top:8px; border-top:1px solid var(--pib-line); }
+.gb-grid { display:grid; flex:1; min-height:0; grid-template-columns:minmax(0,45fr) minmax(0,55fr); grid-template-rows:minmax(0,1fr); border:1px solid var(--pib-line); }
+.gb-left,.gb-right { display:flex; flex-direction:column; gap:10px; min-width:0; min-height:0; padding:12px; }
+.gb-left { overflow:auto; border-right:1px solid var(--pib-line); background:var(--pib-paper); }
+.gb-right { overflow:auto; overflow-wrap:anywhere; background:var(--pib-panel); }
+.gb-card,#global-replace-mode { display:grid; flex:none; gap:10px; min-width:0; }
+.gb-section { display:flex; flex-direction:column; min-height:168px; gap:8px; flex:1 0 0; padding-top:10px; border-top:1px solid var(--pib-line); }
 .gb-card { padding:8px; background:var(--pib-paper); border:1px solid var(--pib-line); }
 .gb-redesign [hidden] { display:none!important; }
 .gb-redesign .gb-wrap label,.gb-card label,.gb-redesign #global-fixed-wrap { display:inline-flex; align-items:center; gap:5px; }
-#dialog.gb-redesign #dialog-body :is(input:not([type="checkbox"]),select,button) { font-size:12px; min-height:26px; padding:3px 7px; }
-#dialog.gb-redesign #dialog-body :is(#global-slot,#global-zone,#global-qty,#global-fixed,#global-export-scope,#global-sku-mode) { width:auto; max-width:100%; }
-#dialog.gb-redesign #global-qty { width:105px; }
-#dialog.gb-redesign #global-fixed { width:80px; }
+#dialog.gb-redesign #dialog-body :is(input:not([type="checkbox"]),select,button) { font-size:13px!important; min-height:30px; padding:4px 8px; }
+#dialog.gb-redesign #dialog-body :is(#global-slot,#global-zone,#global-export-scope,#global-sku-mode) { width:auto; max-width:100%; }
 #dialog.gb-redesign #global-text { min-height:54px; white-space:pre-wrap; resize:vertical; }
 #global-tasks,#global-task-list { display:flex; align-items:flex-start; flex-wrap:wrap; gap:5px; min-width:0; }
 #global-tasks { justify-content:space-between; padding:6px 0; border-block:1px solid var(--pib-line); margin-bottom:8px; }
-#global-task-list { flex:1; }
+#global-task-list { flex:1; max-height:76px; overflow:auto; }
 #global-task-list .upgrade-task { display:flex; flex:none; max-width:100%; gap:0; }
 #global-task-list [data-global-task] { display:flex; align-items:center; gap:6px; min-width:0; }
-#global-task-list small { display:block; min-width:0; max-width:210px; overflow:hidden; text-overflow:ellipsis; }
-.gb-redesign button[aria-pressed="true"] { box-shadow:inset 0 -2px 0 #dbce00; font-weight:700; }
-.gb-list { display:grid; align-content:start; gap:3px; overflow:auto; min-height:40px; }
-#global-candidates { max-height:148px; }
-#global-links { max-height:214px; }
-#dialog.gb-redesign #dialog-body .gb-item { width:100%; display:flex; gap:6px; align-items:center; justify-content:space-between; padding:4px 7px; min-height:33px; text-align:left; border:1px solid var(--pib-line); background:var(--pib-panel); }
+#global-task-list small { display:block; min-width:0; max-width:clamp(180px,21vw,320px); overflow:hidden; text-overflow:ellipsis; }
+.gb-redesign button[aria-pressed="true"] { font-weight:700; }
+/* 短搜索结果只占实际高度，剩余空间交给受影响链接。 */
+.gb-list { overflow:auto; min-height:64px; background:var(--pib-panel); border:1px solid var(--pib-line); }
+#global-candidates { flex:0 1 auto; max-height:40%; }
+.gb-left:has(.gb-section[hidden]) #global-candidates { flex:1; max-height:none; }
+.gb-left:has(#global-links>.gb-item:only-child) #global-candidates { max-height:calc(100% - 250px); }
+#global-links { flex:1; }
+#dialog.gb-redesign #dialog-body .gb-filter #global-slot { flex:none; width:112px; }
+.gb-filter input { min-width:0; flex:1; }
+.gb-section .gb-row strong { margin-right:auto; }
+.gb-qty { margin-left:auto; }
+.gb-section .gb-row,.gb-filter { flex:none; }
+#dialog.gb-redesign #dialog-body :is(.gb-item,[data-product-id]) {
+ display:flex; width:100%; height:auto!important; gap:10px; align-items:center; padding:9px 12px!important;
+ text-align:left; white-space:normal!important; overflow-wrap:anywhere; line-height:1.5;
+ border:0; clip-path:none; cursor:pointer;
+}
+#dialog.gb-redesign #dialog-body [data-product-id] { display:block; }
 .gb-item>span:first-of-type { flex:1; min-width:0; }
-.gb-item b,.gb-item small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.gb-item small,.gb-card small,#global-summary,.gb-preview>div:first-child span,.gb-foot>span { color:var(--pib-muted); }
-#global-product-search { position:relative; min-width:0; flex:1; }
+#dialog.gb-redesign :is(.gb-item,[data-product-id]) :is(b,strong,small) { display:block; white-space:normal; line-height:1.55; font-size:14px; }
+#dialog.gb-redesign :is(.gb-item,[data-product-id]) small,.gb-card small,#global-summary,.gb-foot>span { font-size:12px; color:var(--pib-muted); font-weight:400; margin-top:3px; }
+.gb-tag { font-variant-numeric:tabular-nums; }
+/* 与工作台按钮主题同层，保留列表分隔线和选中标记。 */
+@layer workbench-interaction {
+#dialog.gb-redesign #dialog-body :is(.gb-item,[data-product-id]) { background:var(--pib-panel)!important; border-bottom:1px solid var(--pib-line)!important; }
+#dialog.gb-redesign #dialog-body :is(.gb-item,[data-product-id]):is(:hover,:focus-visible) { background:var(--pib-paper)!important; outline:1px solid var(--pib-muted); outline-offset:-1px; }
+#dialog.gb-redesign #dialog-body :is([aria-pressed=true],.gb-item:has(:checked)) { background:var(--pib-selected)!important; color:var(--pib-ink)!important; box-shadow:inset 4px 0 #dbce00!important; }
+}
+#global-product-search { display:block; position:relative; margin:0; min-width:0; flex:1; }
 #global-product-search [data-product-picked],#global-product-search [data-product-count] { display:none; }
-#global-product-search [data-product-results] { position:absolute; inset:auto 0 auto; z-index:5; background:var(--pib-panel); max-height:180px; overflow:auto; min-width:0; box-shadow:0 4px 12px #0003; }
+#global-product-search [data-product-results] { position:absolute; inset:100% 0 auto; z-index:5; background:var(--pib-panel); max-height:min(44dvh,420px); overflow:auto; min-width:0; box-shadow:0 4px 12px #0003; }
 #global-product-search [data-product-results]:empty { display:none; }
-#global-product-search [data-product-id] { display:block; text-align:left; width:100%; }
-#global-product-search [data-product-id] :is(strong,small) { display:block; overflow:hidden; text-overflow:ellipsis; }
-.gb-preview { border:1px solid var(--pib-line); }
-.gb-preview>div:first-child,.gb-foot { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:6px 8px; background:var(--pib-paper); }
-#global-diff { max-height:145px; overflow:auto; padding:4px 8px; overflow-wrap:anywhere; }
+/* 原件用深色标签，新件沿用第二版的绿色替换结果底色。两行价格按列对齐。 */
+#global-compare { gap:0; padding:0; background:var(--pib-panel); }
+.gb-part { display:grid; grid-template-columns:64px minmax(0,1fr); align-items:baseline; gap:12px; padding:9px 12px; }
+.gb-label { background:var(--pib-ink); color:var(--pib-panel); text-align:center; padding:4px 0; font-weight:700; font-size:14px; }
+.gb-next { background:var(--pib-green); border-top:1px solid var(--pib-line); }
+.gb-next .gb-label { background:var(--pib-green-ink); color:var(--pib-panel); }
+.gb-prompt { color:var(--pib-muted); font-size:14px; }
+.gb-part strong { display:block; font-size:15px; line-height:1.45; }
+.gb-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,118px),1fr)); gap:3px 8px; margin-top:4px; color:var(--pib-muted); font-variant-numeric:tabular-nums; }
+.gb-metrics b { color:var(--pib-ink); font-size:14px; }
+#global-compare .gb-modes { border-top:1px solid var(--pib-line); padding:7px 12px; font-weight:600; }
+#dialog.gb-redesign #dialog-body #global-qty { width:110px; }
+#dialog.gb-redesign #dialog-body #global-fixed { width:88px; }
+#global-product-search .product-results { gap:0; }
+
+.gb-left>strong,#global-replace-mode>strong,.gb-section strong { font-size:14px; }
+.gb-export select { flex:1; min-width:130px; }
+.gb-preview { flex:none; border:1px solid var(--pib-line); }
+
+.gb-preview>div:first-child { position:sticky; top:-12px; z-index:1; }
+.gb-preview>div:first-child,.gb-foot { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:8px 10px; background:var(--pib-paper); }
+#global-diff { max-height:none; overflow:visible; white-space:normal; padding:8px 10px; overflow-wrap:anywhere; }
 #global-diff summary { cursor:pointer; font-weight:700; padding:4px 0; }
-.gb-diff-row { display:grid; gap:3px; white-space:pre-line; padding:4px 7px; border-top:1px solid var(--pib-line); font-size:11px; }
+.gb-diff-row { display:grid; gap:3px; white-space:pre-line; padding:4px 7px; border-top:1px solid var(--pib-line); font-size:13px; }
 .gb-price-change { color:var(--pib-green-ink); }
 .gb-foot { border:1px solid var(--pib-line); border-top:0; }
 .gb-actions { justify-content:flex-end; }
 .batch-text-warning { padding:6px 8px; border:1px solid var(--pib-red-line); }
-@media(max-width:700px){
+@media(max-width:800px),(max-height:580px){
+ .gb-grid { overflow:auto; grid-template-rows:auto auto; flex:1 0 220px; } .gb-left { height:480px; } .gb-right { overflow:visible; min-height:max-content; }
+ .gb-preview>div:first-child { top:0; }
+ .gb-intro>span { flex-basis:55%; }
+ #dialog.gb-redesign #dialog-body:has(.gb-grid) { overflow:auto; } .gb-foot { position:sticky; bottom:0; z-index:6; }
  .gb-grid { grid-template-columns:minmax(0,1fr); }
  .gb-left { border-right:0; border-bottom:1px solid var(--pib-line); }
 }
-/* 记录与明细独立滚动，操作栏始终占据自己的行，避免遮挡最后一套配置。 */
-html dialog.batch-records,html dialog.batch-confirm {
- width:min(1200px,96vw);max-width:96vw;max-height:94dvh;padding:0;
- color:var(--pib-ink);background:var(--pib-panel);border:1px solid var(--pib-line);
- font-size:13px;overflow:auto;overflow-wrap:anywhere;
+/* 与库存检查共用换件卡片的层次，单列记录各自管理明细和操作。 */
+#dialog.gb-redesign .dialog-title .record-tabs {margin:0 auto 0 20px}
+.record-tabs button {font-size:13px;min-height:30px;padding:5px 9px}
+.record-tabs {display:flex;flex:none;gap:2px;border:1px solid var(--pib-line);background:var(--pib-panel);padding:2px}
+html dialog.batch-records {
+ width:min(840px,98vw);max-width:100vw;height:96dvh;max-height:100dvh;padding:0;
+ background:var(--wb-canvas);color:var(--wb-ink);border:1px solid var(--wb-line);
+ font:13px/1.45 'Segoe UI','Microsoft YaHei UI','PingFang SC',sans-serif;font-variant-numeric:tabular-nums;
+ overflow:hidden;overflow-wrap:anywhere;
 }
-html dialog.batch-records[open] {display:grid;height:90dvh;grid-template-rows:auto minmax(120px,1fr) auto}
-.batch-records>header,.batch-records>footer,.batch-records [data-tools],.batch-records [data-stage],.batch-confirm form {
- display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px;background:var(--pib-paper);
+html dialog.batch-records[open] {display:flex;flex-direction:column}
+.batch-records :is(header,.record-filter,[data-tools],.record-erp,.record-progress) {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.batch-records>header,.batch-records .record-filter {background:var(--wb-panel);padding:10px 12px;border-bottom:1px solid var(--wb-line)}
+.batch-records>header>strong {font-size:15px;margin-right:auto}
+.batch-records .record-filter input {flex:1 1 190px;min-width:0}
+.batch-records .record-filter select,.batch-records [data-tools] select,.gb-redesign #global-image-kind {width:auto;max-width:100%}
+.batch-records :is(select,input[type=search]) {font-size:12px;min-height:29px;padding:4px 8px}
+.batch-records main {flex:1;min-height:0;overflow:auto;padding:12px;display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;align-content:start;gap:10px;scrollbar-gutter:stable}
+.batch-records small {font-size:11px;font-weight:400;color:var(--wb-muted)}
+.batch-records .history-card-body {grid-template-columns:minmax(0,1fr)}
+.batch-records .history-card-head small {white-space:nowrap}
+.batch-records .history-card-head .badge {white-space:normal}
+.batch-records .history-export-note {margin:0;display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+.batch-records [data-tools],.batch-records .record-erp {padding:5px 0}
+.batch-records .history-links-toggle [data-erp] {margin-left:6px;color:var(--wb-muted);font-weight:400}
+.batch-records .history-card .wb-btn-sm {min-height:25px;line-height:1.4}
+.batch-records .history-card .record-sku summary {padding:2px 0;border:0}
+.batch-records .record-sku {display:flex;align-items:baseline;gap:6px;padding:5px 0;border-top:1px solid var(--wb-rule)}
+.batch-records .record-sku details {flex:1;min-width:0}
+.batch-records .record-sku summary {display:flex;align-items:center;gap:5px 9px;flex-wrap:wrap;font-size:12px}
+.batch-records .record-sku summary::after {content:'明细 ▾';margin-left:auto;color:var(--wb-muted)}
+.batch-records .record-sku details[open] summary::after {content:'收起 ▴'}
+.batch-records [data-rows] {padding:6px 9px;background:var(--wb-soft)}
+.batch-records [data-rows] strong {display:block;padding:5px 0}
+.batch-records summary,.batch-scope summary {cursor:pointer}
+.batch-records pre {white-space:pre-wrap;font:inherit;line-height:1.7;margin:6px 0 0;background:var(--wb-panel);padding:8px}
+.batch-records .record-progress {justify-content:space-between}
+.batch-records .record-progress:has([role=status]:empty):has([data-stop][hidden]) {display:none}
+.batch-records .record-progress span {flex:1;max-height:12vh;overflow:auto}
+@layer workbench-interaction {
+ .record-tabs button[aria-pressed=true] {background:var(--pib-selected)!important;box-shadow:inset 4px 0 #dbce00!important;font-weight:600}
+ .batch-records .history-card summary {padding:0;border:0;background:transparent!important;color:var(--wb-ink)!important}
+ .batch-records .history-card .wb-btn {clip-path:none;background:var(--wb-control)!important;border-color:var(--wb-line)!important}
+ .batch-records .history-card .wb-btn-primary {background:var(--wb-accent)!important;color:#161616!important;border-color:var(--wb-focus)!important}
 }
-.batch-records>section {display:grid;grid-template-columns:242px minmax(0,1fr);min-height:0}
-.batch-records aside,.batch-records main {min-width:0;min-height:0;overflow:auto;padding:10px}
-.batch-records aside {border-right:1px solid var(--pib-line)}
-.batch-records nav button,.batch-records aside :is(select,input) {display:block;width:100%;margin-bottom:6px;text-align:left;white-space:normal;height:auto;padding:7px}
-.batch-records nav button[aria-pressed=true] {box-shadow:inset 4px 0 #dbce00;background:var(--pib-paper);font-weight:bold}
-.batch-records [data-stage] b {flex:1 1 150px}
-.batch-records [data-tools] {justify-content:flex-start;background:transparent}
-.batch-records [data-tools] select,.gb-redesign #global-image-kind {width:auto;max-width:100%}
-.batch-records .history-item-box {display:flex;align-items:flex-start;gap:10px;border-top:1px solid var(--pib-line);padding:12px}
-.batch-records details {flex:1;min-width:0}
-.batch-records summary,.batch-confirm summary,.batch-scope summary {cursor:pointer}
-.batch-records pre,.batch-confirm pre {white-space:pre-wrap;font:inherit;line-height:1.7}
-.batch-records footer span {flex:1 1 120px;max-height:15vh;overflow:auto}
-html dialog.batch-confirm {width:min(760px,95vw);padding:16px}
-.batch-confirm>div,.batch-scope {max-height:46vh;overflow:auto}
-.batch-confirm details,.batch-scope details,.batch-scope label {padding:6px;border-top:1px solid var(--pib-line)}
+@media(max-width:550px){
+ .batch-records main,.batch-records>header,.batch-records .record-filter {padding:7px}
+ .batch-records .record-filter input {flex-basis:100%}
+ .batch-records .record-filter select {flex:1;min-width:0}
+ .batch-records .history-card-head {align-items:flex-start}
+}
+.batch-scope {max-height:46vh;overflow:auto}
+.batch-scope details,.batch-scope label {padding:6px;border-top:1px solid var(--pib-line)}
 .batch-scope label {display:block;padding-left:24px}
 .batch-scope [hidden],.batch-records [hidden],#link-part-export[hidden] {display:none!important}
-@media(max-width:760px){
- .batch-records>section {grid-template-columns:minmax(0,1fr);grid-template-rows:30% minmax(0,1fr)}
- .batch-records aside {border-bottom:1px solid var(--pib-line)}
- .batch-records>header,.batch-records>footer {padding:6px}
-}

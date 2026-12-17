@@ -42,7 +42,7 @@ body:has(.inventory-check-active #stock-history:not([hidden])) {
  }
 }
 body .workspace.inventory-check-active > :not(#inventory-check-page), #inventory-check-page[hidden], #inventory-check-page [hidden] { display:none!important }
-:is(#inventory-check-page,#pp-stock-badge) {
+:is(#inventory-check-page,#pp-stock-badge,.batch-records) {
   --wb-canvas: #f4f4f1;
   --wb-panel: #ffffff;
   --wb-control: #fafaf8;
@@ -73,7 +73,7 @@ body .workspace.inventory-check-active > :not(#inventory-check-page), #inventory
   --wb-transit-line: #7eb2d6;
   --wb-transit-ink: #16557d;
 }
-html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock-badge) {
+html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock-badge,.batch-records) {
   --wb-canvas: #161616;
   --wb-panel: #1f1f1f;
   --wb-control: #262626;
@@ -116,6 +116,9 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
  & label {display:inline-flex;align-items:center;gap:4px;font-size:12px;color:inherit;font-weight:400}
  & small {color:var(--wb-muted);font-size:11px;font-weight:400}
  & :focus-visible {outline:2px solid var(--wb-focus);outline-offset:-2px}
+}
+/* 仅共享任务记录用到的按钮、标签和卡片，库存页的容器与布局仍单独生效。 */
+:is(#inventory-check-page,.batch-records) {
  .wb-btn {
   display: inline-flex;
   align-items: center;
@@ -142,6 +145,8 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
   font-weight: 700;
 }
 .wb-btn-primary:hover:not(:disabled) { filter: brightness(.97); }
+}
+#inventory-check-page {
 .wb-btn-active {
   background: var(--wb-selected);
   color: var(--wb-selected-ink);
@@ -186,6 +191,8 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
   font-weight: 650;
 }
 .wb-nav-item.zero { opacity: .45; }
+}
+:is(#inventory-check-page,.batch-records) {
 .badge {
   display: inline-flex;
   align-items: center;
@@ -204,6 +211,8 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
 .badge-ok { background: var(--wb-ok-bg); border-color: var(--wb-ok-line); color: var(--wb-ok-ink); }
 .badge-transit { background: var(--wb-transit-bg); border-color: var(--wb-transit-line); color: var(--wb-transit-ink); }
 .badge-cat { background: var(--wb-soft); border-color: var(--wb-line); color: var(--wb-ink); font-weight: 500; }
+}
+#inventory-check-page {
 .num { font-variant-numeric: tabular-nums; }
 .section-stripe-out { border-left: 3px solid var(--wb-out-ink); }
 .section-stripe-low { border-left: 3px solid var(--wb-low-ink); }
@@ -346,6 +355,8 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
   flex:1;min-height:0;overflow:auto;display:grid;grid-template-columns:minmax(0,1fr);
   grid-auto-rows:max-content;align-content:start;gap:10px;padding:12px;scrollbar-gutter:stable;
  }
+}
+:is(#inventory-check-page,.batch-records) {
  .history-tip,.history-card-head,.history-card-head>div,.history-card-actions {display:flex;align-items:center;justify-content:space-between;gap:8px}
  .history-tip {padding:7px 9px;background:var(--wb-control);border:1px solid var(--wb-rule);border-radius:2px;color:var(--wb-muted);font-size:11px}
  .history-card {border:1px solid var(--wb-line);border-radius:2px;background:var(--wb-panel)}

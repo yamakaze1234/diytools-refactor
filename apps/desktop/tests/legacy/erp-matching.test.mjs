@@ -3,17 +3,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {defaultErpExtrasForShop,normalizeErpDefaultExtras} from '../../public/workbench/erp-default-extras.js';
 import {erpMatchingRequest,matchingSnapshot,matchingSnapshots} from '../../public/workbench/erp-matching-model.js';
-import {matchingExecutionScope,safeBackgroundPreview} from '../../public/workbench/erp-matching-ui.js';
+import {matchingExecutionScope,supportsDirectUpdate} from '../../public/workbench/erp-matching-ui.js';
 const config={id:'c',shopId:'intel',name:'配置1',shortName:'简称',spu:'001',skuId:'002',actualParts:[{goodsId:'1',qty:2,name:'CPU'},{specialComponent:true,slot:'显卡',qty:1},{goodsId:'2',qty:1,name:'【写配置用/不会出货】占位'}]};
 
-test('后台重新匹配只更新原套餐，旧组件遇到待新建或复用项时停在预览',()=>{
- const job={matchingProtocol:2,supportsShopMatching:true,phase:'preview',total:2,previewDigest:'d',hasConflicts:false,alreadyIds:[],actionCounts:{update:1,already:1}};
- assert.equal(safeBackgroundPreview(job),true);
- for(const action of ['create','reuse']){
-  const mixed={...job,actionCounts:{update:1,[action]:1}};
-  assert.equal(safeBackgroundPreview(mixed),false);
-  assert.equal(safeBackgroundPreview({...mixed,supportsUpdateOnly:true}),true);
-  assert.equal(safeBackgroundPreview({...mixed,supportsUpdateOnly:true,actionCounts:{[action]:2}}),false);
+test('只有已连接且明确支持直接更新的组件才能接收直接匹配',()=>{
+ const ready={connected:true,supportsDirectUpdate:true,supportsShopMatching:true};
+ assert.equal(supportsDirectUpdate(ready),true);
+ for(const key of Object.keys(ready)){
+  assert.equal(supportsDirectUpdate({...ready,[key]:undefined}),false);
+  assert.equal(supportsDirectUpdate({...ready,[key]:'true'}),false);
  }
 });
 test('仅修复订单时严格限定已一致的 SKU，拒绝异常和旧组件',()=>{
@@ -21,7 +19,6 @@ test('仅修复订单时严格限定已一致的 SKU，拒绝异常和旧组件'
   actionCounts:{already:1,create:1,conflict:1},alreadyIds:['a']};
  assert.deepEqual(matchingExecutionScope(job,ids,true),['a']);
  for(const alreadyIds of [undefined,['c'],['x'],['a','a']])assert.equal(matchingExecutionScope({...job,alreadyIds},ids,true),null);
- assert.equal(safeBackgroundPreview(job),false);
 });
 
 test('只在新组件的混合预览中保留异常行，旧组件和全异常批次继续显示本地校验',()=>{
@@ -40,7 +37,6 @@ test('跨页混合预览使用全批异常编号，不能自动提交或接受�
  const job={matchingProtocol:2,supportsShopMatching:true,phase:'preview',previewDigest:'frozen',total:72,hasConflicts:true,conflictIds:['1','71'],
   actionCounts:{update:4,create:1,reuse:1,already:64,conflict:2},items:[{configId:'1',action:'conflict'}]};
  assert.deepEqual(matchingExecutionScope(job,ids),ids.filter(id=>!job.conflictIds.includes(id)));
- assert.equal(safeBackgroundPreview(job),false);
  for(const patch of [{conflictIds:undefined},{conflictIds:['1']},{conflictIds:['1','1']},{conflictIds:['1','foreign']},
   {hasConflicts:false},{phase:'previewing'},{total:71},{actionCounts:{conflict:2,already:70}}]){
   assert.equal(matchingExecutionScope({...job,...patch},ids),null);
@@ -159,10 +155,8 @@ test('同店预览保留绑定和更新动作，旧组件回执无法提交',()=
  const job={matchingProtocol:2,supportsShopMatching:true,phase:'preview',previewDigest:'d',total:2,hasConflicts:false,
   actionCounts:{updateBind:1,update:1},supportsUpdateOnly:true};
  assert.deepEqual(matchingExecutionScope(job,['a','b']),['a','b']);
- assert.equal(safeBackgroundPreview(job),true);
  for(const patch of [{matchingProtocol:undefined},{supportsShopMatching:undefined}]){
   assert.equal(matchingExecutionScope({...job,...patch},['a','b']),null);
-  assert.equal(safeBackgroundPreview({...job,...patch}),false);
  }
  const snap=matchingSnapshot({...config,shopId:'gigabyte'},{erpDefaultExtras:[{goodsId:'50681',qty:1,name:'自选附加'}]});
  assert.deepEqual(snap.extras.map(r=>r.goodsId),['50681']);

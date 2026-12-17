@@ -1,4 +1,4 @@
-// 仅合成回执。写调用的范围、顺序和断线恢复都在本机核对。
+// 合成回执，覆盖直接匹配、断线恢复、跨页核验与导图隔离。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {matchRecord,matchChoice} from '../public/workbench/batch-record-erp.js';
@@ -6,132 +6,82 @@ import {matchRecord,matchChoice} from '../public/workbench/batch-record-erp.js';
 function fixture(n=3){
  const rows=Array.from({length:n},(_,i)=>({id:String(i),sku:String(i),spu:'9',bom:[],state:'pending'}));
  const picked=new Set(rows.map(r=>r.id)),record={id:'record-1',shopId:'intel',rows},calls=[],saved=[];
- const job={id:'id',phase:'preview',total:n,matchingProtocol:2,supportsShopMatching:true,supportsRecordBindingHold:true,recordId:record.id,bindingBlocks:{goodsIds:[],skus:[]},previewDigest:'frozen',
-  items:rows.map(r=>({configId:r.id,action:'update',state:'previewed'})),actionCounts:{update:n},conflictIds:[],hasConflicts:false};
+ const status={connected:true,supportsShopMatching:true,supportsRecordBindingHold:true,supportsDirectUpdate:true,supportsDirectCreate:true};
+ const job={phase:'done',matchingProtocol:2,direct:true,updateOnly:true,...status,recordId:record.id,bindingBlocks:{goodsIds:[],skus:[]},
+  items:rows.map(r=>({configId:r.id,action:'update',state:'verified'}))};
  let current=null;
- const api={signal:new AbortController().signal,confirm:async()=>true,progress:()=>{},save:async()=>saved.push(structuredClone(record)),
+ const api={signal:new AbortController().signal,progress:()=>{},save:async()=>saved.push(structuredClone(record)),
   snapshots:async ids=>ids.map(id=>({configId:id,localShopId:'intel',sku:id,spu:'9',actualParts:[]})),
   request:async({action,payload})=>{
    calls.push({action,payload});
-   if(action==='status')return {connected:true,supportsShopMatching:true,supportsRecordBindingHold:true};
-   if(action==='match_preview')current=job;
-   if(action==='match_execute'){
-    assert.equal(saved.at(-1).rows.some(r=>r.state==='pending'),false);
-    job.phase='needs_review';
-    Object.assign(job.items[0],{state:'needs_review',pendingStep:{operation:'save_bom'}});
-   }
-   if(action==='match_recover'){
-    job.phase='partial';Object.assign(job.items[0],{state:'verified',pendingStep:null});
-   }
-   return {job:current&&{...current,offset:payload.offset||0,items:current.items.slice(payload.offset||0,(payload.offset||0)+50)}};
+   if(action==='status')return status;
+   if(action==='match_direct'){
+    assert.equal(payload.allowCreate,undefined);
+    assert.match(payload.jobId,/^[a-f0-9]{32}$/);
+    assert.deepEqual([payload.recordId,payload.mode,payload.updateOnly,payload.matchingProtocol],[record.id,'rematch',true,2]);
+    const ids=payload.items.map(i=>i.configId);
+    assert.deepEqual(saved.at(-1).rows.filter(r=>r.state==='unknown'&&r.jobId===payload.jobId).map(r=>r.id),ids);
+    current={...job,id:payload.jobId,items:job.items.filter(i=>ids.includes(i.configId))};
+   }else if(action==='match_recover'){
+    assert.equal(payload.jobId,current.id);current.phase='done';
+    for(const item of current.items)if(item.pendingStep)Object.assign(item,{state:'verified',pendingStep:null});
+   }else assert.equal(action,'match_status');
+   const offset=payload.offset||0;
+   return {job:current&&{...current,total:current.items.length,offset,items:current.items.slice(offset,offset+50)}};
   }};
- return {job,api,record,picked,calls,rows,saved,run:()=>matchRecord(record,picked,api)};
+ return {job,status,api,record,picked,calls,rows,saved,run:()=>matchRecord(record,picked,api)};
 }
-test('清空禁用、选择子集、成功锁定、仅重试失败项',()=>{
- const {rows,picked}=fixture();
- picked.clear();assert.equal(matchChoice(rows,picked).rows.length,0);
- picked.add('1');assert.equal(matchChoice(rows,picked).label,'匹配所选');
- rows[0].state='done';rows[1].state='retry';rows[2].state='blocked';
- assert.equal(matchChoice(rows,picked).label,'重试失败项');
+test('勾选后只直接提交一次，清空和已成功均不可写',async()=>{
+ const f=fixture();f.picked.clear();await f.run();assert.equal(f.calls.length,0);
+ f.picked.add('1');await f.run();await f.run();
+ assert.deepEqual(f.calls.map(c=>c.action),['status','match_status','match_direct']);
+ assert.deepEqual(f.rows.map(r=>r.state),['pending','done','pending']);
 });
-test('旧组件在任何预览之前停止',async()=>{
- const f=fixture();f.api.request=async({action})=>{assert.equal(action,'status');return {connected:true};};
- await assert.rejects(f.run(),/更新/);
-});
-test('翻页的同店下架共用阻断，未知只读回执先于重试',async()=>{
- const f=fixture(51);
- Object.assign(f.job.items[50],{action:'conflict',state:'conflict',reason:'本店另一下架 SKU 共用套餐'});
- f.job.items[1].action='already';
- Object.assign(f.job,{conflictIds:['50'],hasConflicts:true,actionCounts:{already:1,update:49,conflict:1}});
+test('分页标记已核验、未绑、冲突和未发项，只重试未发项',async()=>{
+ const f=fixture(55);
+ Object.assign(f.job.items[50],{action:'unbound',state:'skipped'});
+ Object.assign(f.job.items[51],{action:'conflict',state:'conflict',reason:'机器人改绑',blockCode:'BINDING_CONFLICT'});
+ f.job.bindingBlocks.skus=['51'];f.job.phase='partial';
+ f.job.items[52].state='pending';f.job.items[53].state='not_run';
  await f.run();
- assert.equal(f.rows[50].state,'blocked');assert.equal(f.rows[1].state,'done');
- assert.equal(f.rows[0].state,'unknown');assert.equal(f.rows[2].state,'retry');
- assert.deepEqual(f.calls.at(-2).payload,{matchingProtocol:2,jobId:'id',previewDigest:'frozen',confirmRematch:true,recordId:'record-1',skipConflicts:true});
- f.calls.length=0;await f.run();
- assert.equal(f.rows[0].state,'done');assert.ok(f.calls.some(c=>c.action==='match_recover'));
- assert.ok(!f.calls.some(c=>['match_execute','match_preview'].includes(c.action)));
+ assert.deepEqual(f.rows.slice(50).map(r=>r.state),['unbound','blocked','retry','retry','done']);
+ assert.equal(matchChoice(f.rows,f.picked).label,'重试失败项');
+ f.job.items[52].state=f.job.items[53].state='verified';await f.run();
+ assert.deepEqual(f.calls.at(-1).payload.items.map(i=>i.configId),['52','53']);
+ assert.equal(f.rows[51].reason,'机器人改绑');
 });
-test('共用和旧式确认、预览能力缺失、配置变化均不可执行',async()=>{
- for(const change of [f=>f.job.items[0].action='shared',f=>f.job.supportsShopMatching=false,f=>f.rows[0].sku='99']){
-  const f=fixture();change(f);await assert.rejects(f.run());assert.ok(!f.calls.some(c=>c.action==='match_execute'));
- }
-});
-test('全部共用或取消确认均不发写请求',async()=>{
- for(const blocked of [true,false]){
-  const f=fixture(1);
-  if(blocked){
-   Object.assign(f.job.items[0],{action:'conflict',state:'conflict'});Object.assign(f.job,{conflictIds:['0'],hasConflicts:true,actionCounts:{conflict:1}});
-  }
-  f.api.confirm=async()=>{assert.equal(blocked,false);return false;};
-  await f.run();assert.ok(!f.calls.some(c=>c.action==='match_execute'));
- }
-});
-test('停止预览只发送一次停止请求，不进入执行',async()=>{
- const f=fixture(),controller=new AbortController(),request=f.api.request;
- f.api.signal=controller.signal;
- f.api.request=async input=>{
-  if(input.action==='match_preview'){controller.abort();f.job.active=true;f.job.phase='previewing';}
-  if(input.action==='match_stop'){f.job.active=false;f.job.phase='stopped';}
-  return request(input);
- };
- await f.run();
- assert.equal(f.calls.filter(c=>c.action==='match_stop').length,1);
- assert.ok(!f.calls.some(c=>c.action==='match_execute'));
-});
-test('执行丢回执仍保留未知，原任务丢失时禁止重新预览或写入',async()=>{
+test('断线预落未知，回读前禁止重发，回读不调用写接口',async()=>{
  const f=fixture(),request=f.api.request;
- f.api.request=async input=>{
-  if(input.action==='match_execute')throw Error('模拟掉线');
-  return request(input);
- };
- await assert.rejects(f.run(),/模拟掉线/);
- assert.ok(f.rows.every(r=>r.state==='unknown'));
- f.calls.length=0;f.job.id='other';
- await assert.rejects(f.run(),/原回执不可用/);
- assert.deepEqual(f.calls.map(c=>c.action),['status','match_status']);
+ f.job.phase='needs_review';Object.assign(f.job.items[0],{state:'running',pendingStep:{operation:'save_bom'}});
+ f.api.request=async input=>{const result=await request(input);if(input.action==='match_direct')throw Error('断线');return result;};
+ await assert.rejects(f.run(),/断线/);assert.ok(f.rows.every(r=>r.state==='unknown'));
+ await f.run();assert.ok(f.rows.every(r=>r.state==='done'));
+ assert.equal(f.calls.filter(c=>c.action==='match_direct').length,1);assert.equal(f.calls.at(-1).action,'match_recover');
 });
-
-test('引擎给出结构化阻断时不重试该套餐，独立项取消后保留原原因',async()=>{
- const f=fixture(),request=f.api.request;
- f.job.items.forEach((item,i)=>item.goodsId=String(90+i));
- f.api.request=async input=>{
+test('找不到原任务或直接匹配标记不符时保留未知',async()=>{
+ const f=fixture();f.job.direct=false;await assert.rejects(f.run(),/回执/);
+ const g=fixture();g.record.rows=f.rows;await assert.rejects(g.run(),/原回执/);
+ assert.ok(f.rows.every(r=>r.state==='unknown'));assert.ok(!g.calls.some(c=>c.action==='match_direct'));
+});
+test('旧能力、历史未核实重试、保存后配置漂移均不允许写入',async()=>{
+ for(const field of ['supportsDirectUpdate','supportsRecordBindingHold','supportsShopMatching']){
+  const f=fixture();delete f.status[field];await assert.rejects(f.run(),/更新/);assert.equal(f.calls.length,1);
+ }
+ const legacy=fixture(1);legacy.rows[0].state='retry';await legacy.run();assert.equal(legacy.rows[0].state,'blocked');assert.equal(legacy.calls.length,0);
+ const f=fixture();f.rows[1].sku='100';await assert.rejects(f.run(),/已变化/);assert.ok(!f.calls.some(c=>c.action==='match_direct'));
+});
+test('写前停止不发送，轮询中停止只发一次停止命令',async()=>{
+ const f=fixture(),stop=new AbortController();f.api.signal=stop.signal;
+ f.api.save=async()=>stop.abort();await f.run();assert.ok(f.rows.every(r=>r.state==='retry'));assert.ok(!f.calls.some(c=>c.action==='match_direct'));
+ const g=fixture(1),request=g.api.request,controller=new AbortController();g.api.signal=controller.signal;
+ let stops=0;
+ g.api.request=async input=>{
+  if(input.action==='match_stop'){stops++;return {};}
   const result=await request(input);
-  if(input.action==='match_execute'){
-   f.job.phase='partial';
-   f.job.bindingBlocks={goodsIds:['91'],skus:['1']};
-   Object.assign(f.job.items[0],{state:'verified',pendingStep:null});
-   Object.assign(f.job.items[1],{state:'not_run',blockCode:'BINDING_CONFLICT',reason:'处置记录 A'});
-   Object.assign(f.job.items[2],{state:'not_run',reason:'先前未执行'});
-   return {job:f.job};
-  }
+  if(input.action==='match_direct'){controller.abort();result.job.active=true;}
   return result;
  };
- await f.run();
- assert.deepEqual(f.rows.map(row=>row.state),['done','blocked','retry']);
- assert.equal(f.rows[1].blockCode,'BINDING_CONFLICT');
- assert.equal(f.rows[1].reason,'处置记录 A');
- const reopened=structuredClone(f.saved.at(-1));
- const separate=fixture(1);
- separate.record.rows=reopened.rows;
- separate.job.items=[{configId:'2',goodsId:'92',state:'previewed',action:'update'}];
- separate.job.bindingBlocks={goodsIds:['91'],skus:['1']};
- separate.api.confirm=async()=>false;
- await matchRecord(reopened,new Set(['1','2']),separate.api);
- assert.equal(reopened.rows[1].reason,'处置记录 A');
- assert.equal(reopened.rows[2].reason,'先前未执行');
- assert.ok(!separate.calls.some(call=>call.action==='match_execute'));
-});
-
-test('缺少原记录阻断能力或旧版 retry 回执均不可发写请求',async()=>{
- const f=fixture(1);
- f.api.request=async({action})=>{assert.equal(action,'status');return {connected:true,supportsShopMatching:true};};
- await assert.rejects(f.run(),/原记录阻断/);
- const legacy=fixture(1);
- Object.assign(legacy.rows[0],{state:'retry',reason:'原回执用途不明'});
- await legacy.run();
- assert.equal(legacy.rows[0].state,'blocked');
- assert.equal(legacy.rows[0].reason,'原回执用途不明');
- assert.equal(legacy.calls.length,0);
+ await g.run();assert.equal(stops,1);
 });
 
 test('导图逐文件回执支持后台补齐、重开只补缺、完整重导和店铺隔离',async()=>{

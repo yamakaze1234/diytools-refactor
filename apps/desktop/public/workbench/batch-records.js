@@ -1,4 +1,4 @@
-import {configurationStock} from './inventory-check-data.js';
+import {stockMoney,configurationStock} from './inventory-check-data.js';
 import {stockTime} from './inventory-check-view.js';
 import {actualParts} from './actual-parts.js';
 import {isSpecialComponent} from './special-components.js';
@@ -130,22 +130,62 @@ export function recordImageTask(db,record,options,existingBatchId){
  };
 }
 
-const labels={pending:'待匹配',done:'已核验',blocked:'已阻断',retry:'可重试',unknown:'未知待回读',
+const labels={unbound:'未绑定',pending:'待匹配',done:'已核验',blocked:'已阻断',retry:'可重试',unknown:'未知待回读',
  create:'新建并绑定',update:'更新原套餐',reuse:'复用并绑定',updateBind:'改料并绑定',already:'已一致',conflict:'异常',
  completed:'已导出',partial:'部分导出',failed:'导出失败',cancelled:'取消导出',idle:'未导出',running:'导出待确认'};
 const count=(r,state)=>r.rows.filter(row=>row.state===state).length;
+// 只从保存时的实际配件提取换件摘要，不从当前目录回填历史价格。
+function partChanges(change){
+ const before=actualParts(change.before),after=actualParts(change.after);
+ const part=p=>p&&({name:p.name,goodsId:p.goodsId,qty:p.qty,erp:p.erpMissing||p.erpUnknown?null:p.erp,tax:p.taxOverride?.value??p.tax});
+ return [...new Set([...before,...after].map(p=>p.slot))].flatMap(slot=>{
+  const from=part(before.find(p=>p.slot===slot)),to=part(after.find(p=>p.slot===slot));
+  if(JSON.stringify(from)===JSON.stringify(to))return [];
+  const delta=change.comparisons?.find(c=>c.slot===slot);
+  return [{slot,from,to,erp:delta?.erp,tax:delta?.tax}];
+ });
+}
+
+// 沿用库存换件记录的原件、替换箭头、价差标签和逐链接展开顺序。
+function historyChanges(record,esc){
+ const amount=value=>value==null||value===''?'—':'¥'+stockMoney(Number(value));
+ const part=p=>p?`<b>${esc(p.name||'未命名')} ×${esc(p.qty??1)}</b> <small>#${esc(p.goodsId||'未绑定')} · ERP ${amount(p.erp)} · 核算 ${amount(p.tax)}</small>`:'无';
+ const delta=value=>Number.isFinite(value)?(value>0?'+':'')+stockMoney(value)+' 元':'待补';
+ const adjustments=new Set(record.rows.map(row=>row.adjustment));
+ const adjustment=adjustments.size===1?record.rows[0].adjustment:null;
+ const changes=[...new Map(record.rows.flatMap(row=>row.parts??[]).map(c=>[JSON.stringify(c),c])).values()];
+ const item=c=>`<div class="history-item-box"><div>${part(c.from)}</div>
+  <div class="history-arrow">↳ ${c.to?'替换为':'删除'}：${part(c.to)}</div>
+  <div class="history-tags"><span class="badge badge-cat">${esc(c.slot)} · ${!c.from?'新增':!c.to?'删除':c.from.qty===c.to.qty?'保持数量':'数量变更'}</span>
+   <span class="badge badge-transit">ERP 价差 ${delta(c.erp)}</span><span class="badge badge-transit">核算价差 ${delta(c.tax)}</span>${adjustment&&changes.length===1?`<span class="badge badge-low">到手价 ${delta(adjustment)}</span>`:''}</div></div>`;
+ // 旧记录只有文本，保留原始差异，不能把第一套配置的价格当成全批价格。
+ const sample=record.rows[0]?.change||'';
+ if(!changes.length)return `<div class="history-item-box"><small>首套配置 · 保存时的修改明细</small><pre>${esc(sample)}</pre></div>`;
+ return item(changes[0])+(changes.length>1?`<details><summary>其他换件明细（${changes.length-1}）</summary>${changes.slice(1).map(item).join('')}</details>`:'');
+}
 export function mountRecords(api,host,diff){
  if(!api.history)return null;
  const {shopId,esc,history}=api;
  const db=database(shopId);
  const entry=document.createElement('button');
  entry.type='button';entry.textContent='任务记录';host.prepend(entry);
+ if(host.classList.contains('gb-intro')){
+  const tabs=document.createElement('div');tabs.className='record-tabs';
+  tabs.innerHTML='<button type="button" aria-pressed="true">当前任务</button>';
+  tabs.append(entry);
+  // 放在同一标题位置来回切换，关闭后不把入口留给复用弹窗的其他页面。
+  const dialog=host.closest('dialog'),title=dialog?.querySelector('#dialog-title');
+  if(title){
+   title.after(tabs);dialog.addEventListener('close',()=>tabs.remove(),{once:true});
+  }else host.prepend(tabs);
+ }
  const save=async(plan,configs,options)=>{
   try{
    const costs=Map.groupBy(api.getCosts?.()||[],row=>row.goodsId);
    const rows=plan.changes.map(change=>{
     const c=change.after;
-    return {id:c.id,name:c.name,product:c.product,spu:String(c.spu??''),sku:String(c.skuId??''),state:c.productDraft||c.emptyLinkDraft?'blocked':'pending',reason:c.productDraft||c.emptyLinkDraft?'草稿链接不可匹配':'',
+    const adjustment=[change.before.price,c.price].every(v=>v!=null&&String(v).trim()&&Number.isFinite(Number(v)))?Number(c.price)-Number(change.before.price):null;
+    return {id:c.id,adjustment,productId:c.productId,parts:partChanges(change),name:c.name,product:c.product,spu:String(c.spu??''),sku:String(c.skuId??''),state:c.productDraft||c.emptyLinkDraft?'blocked':'pending',reason:c.productDraft||c.emptyLinkDraft?'草稿链接不可匹配':'',
      stock:configurationStock(c,costs).stockAvailable,
      bom:actualParts(c).filter(p=>isSpecialComponent(p)||String(p.name??'').trim()||String(p.goodsId??'').trim())
       .map(p=>[String(p.goodsId??''),Number(p.qty)]),change:diff(change)};
@@ -160,114 +200,163 @@ export function mountRecords(api,host,diff){
  entry.onclick=async()=>{
   const modal=document.createElement('dialog');
   modal.className='batch-records';
-  modal.innerHTML=`<header class="stock-header"><strong>任务记录 · ${esc(api.shopName)}</strong><button data-back>返回新建换件 ×</button></header>
-  <section><aside><input type="search" placeholder="搜索链接、配置、SKU、配件"><select data-days><option value="0">全部时间</option><option value="1">今天</option><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
-  <select data-state><option value="">全部状态</option><option value="open">ERP 待处理</option><option value="blocked">含异常</option><option value="done">全部完成</option></select><nav></nav></aside>
-  <main><div data-stage></div><div data-tools><button data-all>全选可处理项</button><button data-clear>清空</button>
-  <select data-kind><option value="both">配置图和 SKU 图</option><option value="long">配置图</option><option value="square">SKU 图</option></select>
-  <select data-range><option value="changed">仅变动配置</option><option value="all">所选链接全部配置</option></select>
-  <select data-style><option value="saved">按链接样式</option><option value="dedicated">专用 SKU 排版</option><option value="padded">详情补白</option></select>
-  <button data-export>完整重导</button><button data-fill-images hidden>仅补缺图</button></div><div data-rows></div></main></section>
-  <footer><span role="status"></span><button hidden data-stop>停止</button><button class="primary" data-match></button></footer>`;
+  modal.setAttribute('aria-label','批量修改配件与导图 · 任务记录');
+  modal.innerHTML=`<header><strong>批量修改配件与导图</strong><div class="record-tabs"><button data-back>当前任务</button><button aria-pressed="true">任务记录</button></div></header>
+   <div class="record-filter"><input type="search" placeholder="搜索链接、SPU、SKU、配件" aria-label="检索任务记录">
+    <select data-days aria-label="记录时间"><option value="0">全部时间</option><option value="1">今天</option><option value="7">近 7 天</option><option value="30">近 30 天</option></select>
+    <select data-state aria-label="匹配状态"><option value="">全部状态</option><option value="open">ERP 待处理</option><option value="blocked">含异常</option><option value="done">全部完成</option></select>
+    <small data-count></small></div><main><span role="status">正在读取记录…</span></main>`;
   document.body.append(modal);modal.showModal();
-  const $=s=>modal.querySelector(s),msg=text=>$('[role=status]').textContent=text;
-  let records=[],current,picked=new Set(),controller;
-  const match=$('[data-match]'),stop=$('[data-stop]');
+  const find=s=>modal.querySelector(s),main=find('main'),back=find('[data-back]');
+  let controller=null;
   modal.oncancel=e=>{if(controller)e.preventDefault();};
   modal.onclose=()=>modal.remove();
-  $('[data-back]').onclick=()=>modal.close();
-  const description=r=>[r.product,r.name,'SPU '+r.spu,'SKU '+r.sku,'保存时可销 '+(r.stock??'未知'),labels[r.action],r.goodsId&&'#'+r.goodsId,r.reason].filter(Boolean).join(' · ');
-  const detail=r=>esc([r.change,r.diffTotal>r.diff?.length?'ERP 差异共 '+r.diffTotal+' 项，仅显示前 '+r.diff.length+' 项':'',...(r.diff||[]).map(d=>'ERP #'+d.goodsId+' ×'+d.before+' → ×'+d.after)].filter(Boolean).join('\n'));
-  // 未知回执与普通匹配互斥，清空后任何请求都不能发起。
-  const selectable=r=>r?.rows.some(row=>row.state==='unknown')?row=>row.state==='unknown':writable;
-  function button(){
-   const choice=matchChoice(current?.rows||[],picked);
-   match.disabled=!!controller||!choice.rows.length;
-   match.textContent=choice.label+'（'+choice.rows.length+'）';
-  }
-  function draw(){
-   const r=current;
-   $('main').hidden=!r;button();
-   if(!r)return;
-   $('[data-fill-images]').hidden=!r.imageBatch?.files.some(file=>!delivered(file));
-   $('[data-stage]').innerHTML=`<b>① 已保存 · ${r.links.length} 链 ${r.rows.length} 套</b><b>② ${labels[r.image]} ${esc(r.quantity||'')} ${esc(r.directory||'')}</b><b>③ ERP 已核验 ${count(r,'done')}/${r.rows.length} · 阻断 ${count(r,'blocked')}</b>`;
-   const enabled=selectable(r);
-   $('[data-rows]').innerHTML=r.rows.map((row,i)=>`<article class="history-item-box"><input aria-label="选择配置" type="checkbox" value="${i}" ${enabled(row)?'':'disabled'} ${picked.has(row.id)&&enabled(row)?'checked':''}>
-    <details><summary><b>${labels[row.state]}</b> · ${esc(description(row))}</summary><pre>${detail(row)}</pre></details></article>`).join('');
-  }
-  function select(r){
-   current=r;picked=new Set(r?.rows.filter(selectable(r)).map(row=>row.id));msg('');
-   if(r){
-    $('[data-style]').value=r.options.skuMode;$('[data-kind]').value=r.options.imageKind;
-    $('[data-range]').value=r.options.configIds?'changed':'all';
-   }
-   draw();
-  }
-  function list(){
-   const days=Number($('[data-days]').value),start=new Date();start.setHours(0,0,0,0);start.setDate(start.getDate()-days+1);
-   const q=$('input[type=search]').value.trim().toLowerCase(),state=$('[data-state]').value;
-   const visible=records.filter(r=>(!days||r.time>=start)&&(!state||(state==='blocked'?count(r,'blocked'):(count(r,'done')===r.rows.length)===(state==='done')))&&
-    (!q||r.rows.some(row=>(description(row)+row.change).toLowerCase().includes(q))));
-   if(!visible.includes(current))select(visible[0]);
-   $('nav').innerHTML=visible.map(r=>`<button aria-pressed="${current===r}">${stockTime(r.time)} · ${r.rows.length} 套<br>${esc(r.rows[0].product)} · ERP ${count(r,'done')}/${r.rows.length}</button>`).join('')||'暂无记录';
-   [...$('nav').children].forEach((b,i)=>b.onclick=()=>{select(visible[i]);list();});
-  }
-  $('aside').oninput=list;
-  $('[data-rows]').onchange=e=>{const row=current.rows[e.target.value];if(e.target.checked)picked.add(row.id);else picked.delete(row.id);button();};
-  $('[data-all]').onclick=()=>{picked=new Set(current.rows.filter(selectable(current)).map(r=>r.id));draw();};
-  $('[data-clear]').onclick=()=>{picked.clear();draw();};
-  stop.onclick=()=>{controller.abort();stop.disabled=true;msg('正在停止，等待当前回执…');};
-  function confirm(rows){
-   const prompt=document.createElement('dialog');prompt.className='batch-confirm';
-   prompt.innerHTML=`<h3>确认匹配 ${rows.filter(writable).length} 套 · 不修复订单</h3><p>跳过已一致和阻断项。本店共用套餐（含下架 SKU）禁止修改。</p>
-    <div>${rows.map(r=>`<details><summary>${esc(description(r))}</summary><pre>${detail(r)}</pre></details>`).join('')}</div>
-    <form method="dialog"><button autofocus value="cancel">取消</button><button value="ok" class="primary">确认执行</button></form>`;
-   document.body.append(prompt);prompt.showModal();
-   return new Promise(resolve=>{prompt.onclose=()=>{prompt.remove();resolve(prompt.returnValue==='ok');};});
-  }
+  back.onclick=()=>modal.close();
   const read=async()=>(await db.list()).filter(r=>r.shopId===shopId).sort((a,b)=>b.time-a.time);
-  async function run(mode){
-   if(controller||!current)return;
-   const exporting=mode!=='match';
-   controller=new AbortController();const signal=controller.signal;
-   $('section').inert=true;$('[data-back]').disabled=true;stop.hidden=false;stop.disabled=false;button();
-   try{
-    await navigator.locks.request(exporting?'diy-batch-images:'+current.id:'diy-batch-erp',{ifAvailable:true},async lock=>{
-     if(!lock)throw Error('已有批量任务正在执行。');
-     records=await read();const latest=records.find(r=>r.id===current.id);
-     if(JSON.stringify(latest)!==JSON.stringify(current)){select(latest);throw Error('记录已更新，请重新选择。');}
-     records[records.indexOf(latest)]=current;
-     if(exporting){
-      if(mode==='fill'){
-       const {record,plan}=await db.imageBatch(current.id);
-       if(!plan||record?.shopId!==shopId||record.imageBatch?.id!==current.imageBatch?.id||
-        plan.entries.some(entry=>entry.config.shopId!==shopId))throw Error('原导图计划已变化或不完整，请重新打开记录。');
-       const missing=new Set(record.imageBatch.files.filter(file=>!delivered(file)).map(file=>file.key));
-       if(!missing.size){msg('图片已全部交付。');return;}
-       const entries=plan.entries.filter(entry=>missing.has(entry.key));
-       if(entries.length!==missing.size)throw Error('原导图计划缺少文件，请核对任务记录。');
-       await history.export(current.links,msg,{signal,preparedImages:{...plan,entries},
-        prepareImageTask:images(current,current.options,record.imageBatch.id)});
-      }else{
-       const snapshots=await db.images(current.id);
-       if(!snapshots?.length||snapshots.some(c=>c.shopId!==shopId))throw Error('原图配置快照不完整。');
-       const options={imageKind:$('[data-kind]').value,skuMode:$('[data-style]').value,configIds:$('[data-range]').value==='changed'?current.rows.map(r=>r.id):null};
-       await history.export(current.links,msg,{...options,snapshots,signal,prepareImageTask:images(current,options)});
-      }
-     }else{
-      if(!current.rows.some(r=>r.state==='unknown')&&records.some(r=>r.rows.some(row=>row.state==='unknown')))
-       throw Error('本店存在未知回执，请先打开原任务只读回读。');
-      msg('正在核对本店已保存配置与 ERP 回执…');
-      await matchRecord(current,picked,{...history,signal,confirm,progress:msg,save:async()=>{await db.erp(current);draw();}});
-      msg(signal.aborted?'已停止，请核对各配置回执。':'请查看各配置的匹配结果。');
-     }
-    });
-   }catch(e){msg(e.message);}
-   finally{controller=null;$('section').inert=false;$('[data-back]').disabled=false;stop.hidden=true;draw();list();}
+  const description=r=>[r.product,r.name,'SPU '+r.spu,'SKU '+r.sku,'保存时可销 '+(r.stock??'未知'),labels[r.action],r.goodsId&&'#'+r.goodsId,r.reason,r.change,JSON.stringify(r.parts??[])].filter(Boolean).join(' · ');
+  const detail=r=>esc([r.change,r.diffTotal>r.diff?.length?'ERP 差异共 '+r.diffTotal+' 项，仅显示前 '+r.diff.length+' 项':'',...(r.diff||[]).map(d=>'ERP #'+d.goodsId+' ×'+d.before+' → ×'+d.after)].filter(Boolean).join('\n'));
+  const selectable=r=>r.rows.some(row=>row.state==='unknown')?row=>row.state==='unknown':writable;
+
+  // 筛选只隐藏卡片，不重建其他任务的选项、勾选和展开状态。
+  function filter(){
+   const days=Number(find('[data-days]').value),start=new Date();start.setHours(0,0,0,0);start.setDate(start.getDate()-days+1);
+   const q=find('input[type=search]').value.trim().toLowerCase(),state=find('[data-state]').value;
+   let visible=0;
+   for(const entry of cards){
+    const r=entry.record;
+    const matches=!state||(state==='blocked'?count(r,'blocked')+count(r,'unbound'):state==='open'?r.rows.some(row=>writable(row)||row.state==='unknown'):count(r,'done')===r.rows.length);
+    entry.card.hidden=!!(days&&r.time<start)||!matches||!!q&&!r.rows.some(row=>description(row).toLowerCase().includes(q));
+    if(!entry.card.hidden)visible++;
+   }
+   find('[data-count]').textContent=visible+' / '+cards.length;
+   find('main>[role=status]').hidden=!!visible;
   }
-  match.onclick=()=>run('match');$('[data-export]').onclick=()=>run('full');$('[data-fill-images]').onclick=()=>run('fill');
-  select(null);
-  try{records=await read();list();}catch(e){msg(e.message);}
+  function mountCard(record){
+   const card=document.createElement('article');card.className='history-card';card.dataset.recordId=record.id;
+   const entry={card,record},$=s=>card.querySelector(s);
+   const picked=new Set(record.rows.filter(selectable(record)).map(row=>row.id));
+   card.innerHTML=`<header class="history-card-head"><div><strong>${stockTime(record.time)}</strong><span class="badge badge-cat">${esc(api.shopName)}</span></div>
+     <small>${record.links.length} 个链接 · ${record.rows.length} 套</small></header>
+    <div class="history-card-body">
+     ${historyChanges(record,esc)}
+     <div class="history-export-note"><span data-image></span><button class="wb-btn wb-btn-sm" data-options aria-expanded="false">重导设置 ▾</button></div>
+     <div data-tools hidden><select data-kind aria-label="导图类型"><option value="both">配置图和 SKU 图</option><option value="long">配置图</option><option value="square">SKU 图</option></select>
+      <select data-range aria-label="导图范围"><option value="changed">仅变动配置</option><option value="all">所选链接全部配置</option></select>
+      <select data-style aria-label="SKU 图样式"><option value="saved">按链接样式</option><option value="dedicated">专用 SKU 排版</option><option value="padded">详情补白</option></select>
+      <button class="wb-btn" data-export>完整重导</button><button class="wb-btn" data-fill-images hidden>仅补缺图</button></div>
+     <details data-links><summary class="history-links-toggle">涉及链接与配置 <span data-erp></span></summary>
+      <div class="record-erp"><button class="wb-btn wb-btn-sm" data-all>全选可处理项</button><button class="wb-btn wb-btn-sm" data-clear>清空</button></div>
+      <div data-rows></div></details>
+     <div class="record-progress"><span role="status"></span><button class="wb-btn" hidden data-stop>停止</button></div>
+     <div class="history-card-actions"><small>仅更新原套餐，不修复订单</small><button class="wb-btn wb-btn-primary wb-btn-sm" data-match></button></div>
+    </div>`;
+   const match=$('[data-match]'),stop=$('[data-stop]'),msg=text=>$('[role=status]').textContent=text;
+   function restoreOptions(){
+    $('[data-style]').value=record.options.skuMode;$('[data-kind]').value=record.options.imageKind;
+    $('[data-range]').value=record.options.configIds?'changed':'all';
+   }
+   restoreOptions();
+   $('[data-options]').onclick=e=>{
+    const tools=$('[data-tools]');tools.hidden=!tools.hidden;
+    e.currentTarget.setAttribute('aria-expanded',String(!tools.hidden));
+    e.currentTarget.textContent=tools.hidden?'重导设置 ▾':'收起设置 ▴';
+   };
+   function button(){
+    const choice=matchChoice(record.rows,picked);
+    match.disabled=!!controller||!choice.rows.length;
+    match.textContent=choice.label+'（'+choice.rows.length+' 套）';
+   }
+   function draw(){
+    $('[data-fill-images]').hidden=!record.imageBatch?.files.some(file=>!delivered(file));
+    $('[data-image]').textContent=record.image==='idle'?'本次未导出图片':[labels[record.image],record.quantity,record.directory].filter(Boolean).join(' · ');
+    $('[data-erp]').textContent=[`ERP 已核验 ${count(record,'done')}/${record.rows.length}`,
+     ...['blocked','unbound','unknown','retry'].filter(state=>count(record,state)).map(state=>labels[state]+' '+count(record,state))].join(' · ');
+    button();
+    // 大批记录按需展开，只在当前卡内查找配置，避免不同任务的同名 SKU 互串。
+    if(!$('[data-links]').open)return;
+    const enabled=selectable(record);
+    const groups=Map.groupBy(record.rows.map((row,i)=>({row,i})),({row})=>row.productId||row.spu||row.product);
+    const rowHtml=({row,i})=>`<article class="record-sku"><input aria-label="选择配置 ${esc(row.name)}" type="checkbox" value="${i}" ${enabled(row)?'':'disabled'} ${picked.has(row.id)&&enabled(row)?'checked':''}>
+     <details><summary><span class="badge ${row.state==='done'?'badge-ok':row.state==='pending'?'badge-transit':'badge-low'}">${labels[row.state]}</span>
+      <b>${esc(row.name)}</b><span>SKU ${esc(row.sku||'未填写')}</span><span>保存时可销 ${esc(row.stock??'未知')}</span>
+      <span>${esc([labels[row.action],row.goodsId&&'#'+row.goodsId,row.reason].filter(Boolean).join(' · '))}</span></summary>
+      <pre>${detail(row)}</pre></details></article>`;
+    $('[data-rows]').innerHTML=[...groups.values()].map(group=>{
+     const first=group[0].row;
+     return `<strong>${esc(first.product)} · SPU ${esc(first.spu||'未填写')} · ${group.length} 套</strong>${group.map(rowHtml).join('')}`;
+    }).join('');
+   }
+   $('[data-links]').ontoggle=()=>{if(!controller)draw();};
+   $('[data-rows]').onchange=e=>{const row=record.rows[e.target.value];if(e.target.checked)picked.add(row.id);else picked.delete(row.id);button();};
+   $('[data-all]').onclick=()=>{for(const row of record.rows.filter(selectable(record)))picked.add(row.id);draw();};
+   $('[data-clear]').onclick=()=>{picked.clear();draw();};
+   stop.onclick=()=>{controller.abort();stop.disabled=true;msg('正在停止，等待当前回执…');};
+   async function run(mode){
+    if(controller||card.hidden)return;
+    // 锁定本次操作引用，回执只写回发起操作的卡片。
+    const current=record;
+    const exporting=mode!=='match';
+    controller=new AbortController();const signal=controller.signal;
+    back.disabled=true;find('.record-filter').inert=true;
+    for(const other of cards)other.card.inert=other.card!==card;
+    stop.hidden=false;stop.disabled=false;button();
+    $('[data-links]').inert=true;$('[data-tools]').inert=true;$('[data-options]').disabled=true;
+    try{
+     await navigator.locks.request(exporting?'diy-batch-images:'+current.id:'diy-batch-erp',{ifAvailable:true},async lock=>{
+      if(!lock)throw Error('已有批量任务正在执行。');
+      const records=await read();const latest=records.find(r=>r.id===current.id);
+      if(JSON.stringify(latest)!==JSON.stringify(current)){
+       if(latest){
+        record=entry.record=latest;picked.clear();
+        restoreOptions();
+       }
+       else{cards.splice(cards.indexOf(entry),1);card.remove();}
+       throw Error('记录已更新，请重新选择。');
+      }
+      if(exporting){
+       if(mode==='fill'){
+        const {record,plan}=await db.imageBatch(current.id);
+        if(!plan||record?.shopId!==shopId||record.imageBatch?.id!==current.imageBatch?.id||
+         plan.entries.some(entry=>entry.config.shopId!==shopId))throw Error('原导图计划已变化或不完整，请重新打开记录。');
+        const missing=new Set(record.imageBatch.files.filter(file=>!delivered(file)).map(file=>file.key));
+        if(!missing.size){msg('图片已全部交付。');return;}
+        const entries=plan.entries.filter(entry=>missing.has(entry.key));
+        if(entries.length!==missing.size)throw Error('原导图计划缺少文件，请核对任务记录。');
+        await history.export(current.links,msg,{signal,preparedImages:{...plan,entries},
+         prepareImageTask:images(current,current.options,record.imageBatch.id)});
+       }else{
+        const snapshots=await db.images(current.id);
+        if(!snapshots?.length||snapshots.some(c=>c.shopId!==shopId))throw Error('原图配置快照不完整。');
+        const options={imageKind:$('[data-kind]').value,skuMode:$('[data-style]').value,configIds:$('[data-range]').value==='changed'?current.rows.map(r=>r.id):null};
+        await history.export(current.links,msg,{...options,snapshots,signal,prepareImageTask:images(current,options)});
+       }
+      }else{
+       if(!current.rows.some(r=>r.state==='unknown')&&records.some(r=>r.rows.some(row=>row.state==='unknown')))
+        throw Error('本店存在未知回执，请先打开原任务只读回读。');
+       msg('正在核对本店已保存配置与 ERP 回执…');
+       await matchRecord(current,picked,{...history,signal,progress:msg,save:()=>db.erp(current)});
+       msg(signal.aborted?'已停止，请核对各配置回执。':'请查看各配置的匹配结果。');
+      }
+     });
+    }catch(e){msg(e.message);}
+    finally{
+     controller=null;back.disabled=false;find('.record-filter').inert=false;
+     for(const other of cards)other.card.inert=false;
+     stop.hidden=true;
+     $('[data-links]').inert=false;$('[data-tools]').inert=false;$('[data-options]').disabled=false;
+     draw();filter();
+    }
+   }
+   match.onclick=()=>run('match');$('[data-export]').onclick=()=>run('full');$('[data-fill-images]').onclick=()=>run('fill');
+   draw();return entry;
+  }
+  const cards=[];
+  try{
+   for(const record of await read())cards.push(mountCard(record));
+   main.firstElementChild.textContent='暂无记录';
+   main.append(...cards.map(entry=>entry.card));
+   find('.record-filter').oninput=filter;filter();
+  }catch(e){main.firstElementChild.textContent=e.message;}
  };
  return {save,images};
 }

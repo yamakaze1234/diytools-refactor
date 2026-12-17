@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.79">
+  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.80">
   <img src="docs/assets/badges/platform.svg" height="26" alt="Windows x64">
   <img src="docs/assets/badges/backend.svg" height="26" alt="NAS · PostgreSQL">
   <img src="docs/assets/badges/updater.svg" height="26" alt="Ed25519 签名更新">
@@ -20,16 +20,16 @@
   <a href="#文档中心">文档中心</a>
 </p>
 
-ERP 重新匹配只更新原套餐的配件和数量，已一致的套餐不重复写入。新建、复用和更新套餐都不会自动修复订单。如需处理未关联订单，可在只读预览后单独确认。请同步更新 ERP 组件。
+价格页支持直接更新或新建套餐，库存和批量换件仅更新原套餐，已一致的套餐不重复写入。新建、复用和更新套餐都不会自动修复订单。如需处理未关联订单，可在只读预览后单独确认。请同步更新 ERP 组件。
 
 ## 立即下载
 
 | 发行入口 | 适用场景 | 通道与校验 |
 | --- | --- | --- |
-| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.79/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.79.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
-| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.79/DIY-0.2.79.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
+| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.80/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.80.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
+| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.80/DIY-0.2.80.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
 | [网页轻量版说明](apps/web-lite/README.md) | Windows / macOS 浏览器使用配置总表、价格利润、输出源和主机模板 | 向管理员获取访问地址 |
-| [0.2.79 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.79) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.79) | 查看本版更新内容和附件 | 两站使用同一发行版本 |
+| [0.2.80 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.80) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.80) | 查看本版更新内容和附件 | 两站使用同一发行版本 |
 
 <details>
 <summary>首次连接 4 步</summary>

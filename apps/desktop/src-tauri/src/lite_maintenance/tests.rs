@@ -2,6 +2,56 @@ use super::*;
 use std::os::windows::fs::OpenOptionsExt;
 
 #[test]
+fn workbook_stages_are_private_and_cleaned_on_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let exe = root.path().join("工作台.exe");
+    let first = workbook_stage(&exe).unwrap();
+    let second = workbook_stage(&exe).unwrap();
+    assert_eq!(first.path().parent(), Some(root.path()));
+    assert_ne!(first.path(), second.path());
+    let base = first.path().join("base.xlsb");
+    fs::write(&base, b"editing").unwrap();
+    // 用普通文件阻断目录创建，确保失败时没有静默回退到其他位置。
+    assert!(workbook_stage(&base.join("desktop.exe")).is_err());
+    drop(first);
+    assert!(!base.exists());
+    assert!(second.path().is_dir());
+}
+
+#[test]
+fn verified_result_preserves_original_on_mismatch_or_failed_rename() {
+    let stage = workbook_stage(&std::env::current_exe().unwrap()).unwrap();
+    let result = stage.path().join("result.xlsb");
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("维护表.xlsb");
+    fs::write(&target, b"old").unwrap();
+    fs::write(&result, b"new").unwrap();
+    let hash = digest(&result).unwrap();
+    assert!(stage_verified_result(&result, &target, "wrong").is_err());
+    let prepare = || stage_verified_result(&result, &target, &hash).unwrap();
+    assert!(prepare().persist_noclobber(&target).is_err());
+    // 模拟暂存完成后目标突然被占用，替换失败也必须保留旧文件并清理暂存。
+    let copy = prepare();
+    assert_eq!(copy.parent(), Some(root.path()));
+    let lock = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&target)
+        .unwrap();
+    assert!(fs::rename(&copy, &target).is_err());
+    drop(copy);
+    drop(lock);
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    let original = verified_file(&target, Some(&digest(&target).unwrap())).unwrap();
+    fs::rename(prepare(), &target).unwrap();
+    drop(original);
+    assert_eq!(digest(&target).unwrap(), hash);
+    use std::os::windows::fs::MetadataExt;
+    assert_eq!(target.metadata().unwrap().file_attributes() & 0x100, 0);
+}
+
+#[test]
 fn sales_recovery_only_restores_the_exact_installed_workbook() {
     let root = tempfile::tempdir().unwrap();
     let rt = Runtime::new(root.path().join("data"));
@@ -432,7 +482,13 @@ fn real_excel_publish_read_republish_and_recover_history() {
         digest(Path::new(backup["path"].as_str().unwrap())).unwrap(),
         fingerprint
     );
-    assert_eq!(Runtime::new(rt.folder).status("intel").unwrap(), status);
+    // 写入回执额外带本次成品指纹，独立核对后再比较重启可恢复的状态。
+    let mut receipt = status;
+    assert_eq!(
+        receipt.as_object_mut().unwrap().remove("fingerprint"),
+        Some(json!(digest(&path).unwrap()))
+    );
+    assert_eq!(Runtime::new(rt.folder).status("intel").unwrap(), receipt);
 }
 
 #[test]

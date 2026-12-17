@@ -1368,3 +1368,18 @@ body.overview-mode:not(.preview-collapsed) #preview-toggle { display: none; }
 .main :is(.link-batch-menu,.ov-link-more)[open] > summary > span { transform:rotate(180deg); }
 .main .heading-actions .ov-link-more > summary { border:0; }
 .main .heading-actions .ov-link-more > .action-menu-body { left:auto; right:0; }
+
+/* 临时任务只替换顶栏保存提示，释放后立即露出当前 NAS 状态。 */
+body .topbar #save-status:has(+ #task-status-button){display:none!important}
+body .topbar #task-status-button{
+ flex:none;padding:3px 7px;font-size:12px;font-variant-numeric:tabular-nums;
+ white-space:nowrap;color:inherit;background:transparent;border:1px solid var(--ui-line,currentColor);
+}
+body .topbar #task-status-button[data-waiting=true]{border-color:#cd8619}
+#task-status-panel{
+ position:fixed;inset:54px 12px auto auto;margin:0;padding:14px 16px;box-sizing:border-box;
+ width:min(330px,calc(100vw - 24px));white-space:pre-line;font-size:13px;line-height:1.9;
+ color:CanvasText;background:Canvas;border:1px solid var(--ui-line,#999);border-radius:8px;
+ box-shadow:0 6px 24px #0002;
+}
+#task-status-panel::first-line{font-weight:700}

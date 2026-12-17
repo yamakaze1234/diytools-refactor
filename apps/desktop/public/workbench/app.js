@@ -81,6 +81,7 @@ import {resetConfigCost} from './config-cost.js';
 let continuousWorkbench=null;
 import {saveConflictHtml} from './save-conflict-view.js';
 import {createAgentWorkflow} from './agent-workflow.js';
+import {showTask} from './task-progress.js';
 import {createNasAgentWorkflow} from './nas-agent-workflow.js';
 import {lockAgentEditor} from './agent-editor-lock.js';
 import {openWpsExport} from './wps-export.js';
@@ -1588,8 +1589,9 @@ function renderList(){
  $('#batch-export').disabled=!selectedHere;
  let clearSelection=$('#clear-selection');
  if(!clearSelection){clearSelection=document.createElement('button');clearSelection.id='clear-selection';$('#selected-count').after(clearSelection);}
- clearSelection.textContent='清空';clearSelection.disabled=!selectedHere;
- clearSelection.onclick=()=>{if(q)listed.forEach(row=>selected.delete(row.id));else selected.clear();renderList();};
+ // 全选只作用于筛选结果，清空则取消当前店铺的全部勾选，包含被搜索条件隐藏的配置。
+ clearSelection.textContent='清空';clearSelection.disabled=!selected.size;
+ clearSelection.onclick=()=>{selected.clear();renderList();};
  $('#select-all').checked=listed.length>0&&listed.every(c=>selected.has(c.id));
  $('#select-all').indeterminate=listed.some(c=>selected.has(c.id))&&!$('#select-all').checked;
  $('#select-all').disabled=!listed.length;$('#delete-selected').disabled=!selectedHere;
@@ -5704,11 +5706,14 @@ try{
 // 浏览器只挂载人工工作台，Agent 任务仍由桌面宿主领取。
 if(nasMain&&!webLite){window.workbenchAgentActor=nasWorkspace.agentActor;window.workbenchAgentShop=nasWorkspace.shop;}
 if(!webLite)window.workbenchAgentExecute=nasMain?createNasAgentWorkflow({
+ showTask,
  access:nasWorkspace.agentAccess,indexes:nasWorkspace.agentIndexes,activeShop:()=>activeShopId,
+ // 后台复用桌面登录，不弹出连接窗口，也不接管人工正在运行的匹配。
+ erp:erpMatchingRequest,
  // 来源写入在各新步骤前核对未保存资料，恢复任务可先读取已发出步骤的正式回执。
  sourceHasPending:()=>Boolean(window.workbenchSourceEditor?.hasPending()),
  readErp:(kind,ids,shop)=>nasWorkspace.readErp(kind,ids,undefined,shop),
- blocked:method=>!window.workbenchReady||nasBusy||!!nasDraftFailure||detailLoads.size>0||exportJobs>0||
+ blocked:method=>!window.workbenchReady||nasBusy||erpMatching?.active()||!!nasDraftFailure||detailLoads.size>0||exportJobs>0||
   (hasDraftDialog()&&!(method==='sources.apply'&&window.workbenchSourceEditor?.sheet))||
   (method!=='sources.apply'&&!!window.workbenchSourceEditor?.hasPending())||Boolean(window.parent.workbenchClosePending||window.parent.workbenchUpdatePending),
  lock:()=>{

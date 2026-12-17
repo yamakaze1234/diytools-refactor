@@ -411,21 +411,20 @@ export function openGlobalBatch(api){
  <section id="global-tasks" aria-label="替换任务"></section>
  <div class="gb-grid">
   <div class="gb-left">
-   <strong>① 选择要替换的原配件</strong>
-   <div class="gb-row"><input id="global-query" type="search" placeholder="搜索型号 / ERP ID / 链接 / SPU" aria-label="查找原配件">
+   <strong>① 选择原配件</strong>
+   <div class="gb-row gb-filter"><input id="global-query" type="search" placeholder="搜索型号 / ERP ID / 链接 / SPU" aria-label="查找原配件">
    <select id="global-slot" aria-label="按配件部位筛选"><option value="">全部部位</option>${slots.map(slot=>`<option>${esc(slot)}</option>`).join('')}</select></div>
    <div id="global-candidates" class="gb-list" aria-label="原配件列表"></div>
-   <div class="gb-section">
-    <div class="gb-row gb-wrap"><strong>② 勾选影响的链接 <span id="global-summary"></span></strong>
-     <select id="global-zone" aria-label="链接分区"><option value="all">全部分区</option><option value="live">仅链接区（在售）</option><option value="draft">仅草稿区</option></select>
+   <div class="gb-section" hidden>
+    <div class="gb-row gb-wrap"><strong>② 受影响链接 <span id="global-summary"></span></strong>
      <label><input id="global-all" type="checkbox"> 全选</label></div>
-    <input id="global-link-q" type="search" placeholder="筛选链接名称或 SPU" aria-label="筛选受影响链接">
+    <div class="gb-row gb-filter"><input id="global-link-q" type="search" placeholder="筛选链接名称或 SPU" aria-label="筛选受影响链接"><select id="global-zone" aria-label="链接分区"><option value="all">全部分区</option><option value="live">仅链接区（在售）</option><option value="draft">仅草稿区</option></select></div>
     <div id="global-links" class="gb-list"></div>
    </div>
   </div>
   <div class="gb-right">
    <div id="global-replace-mode">
-    <strong>③ 搜索并选择替换后的新配件</strong>
+    <strong>③ 选择新配件</strong>
     <div class="gb-row gb-picker">
      <div id="global-product-search"><input id="global-new-query" type="search" autocomplete="off" placeholder="输入型号、品牌或 ERP ID" aria-label="选择新配件"></div>
      <button type="button" id="global-new-clear">清空</button>
@@ -445,13 +444,13 @@ export function openGlobalBatch(api){
     <div id="global-text-current"></div><textarea id="global-text" rows="2" aria-label="新文案"></textarea>
     <button type="button" id="global-text-clear">清空（清除/恢复原名）</button>
    </div>
-   <div class="gb-card">
-    <label><input id="global-export" type="checkbox" ${api.webLite?'disabled':''}> 保存后导出图片</label><select id="global-image-kind" aria-label="图片类型"><option value="both">配置图和 SKU 图</option><option value="long">配置图</option><option value="square">SKU 图</option></select>
-    <div class="gb-row gb-wrap"><select id="global-export-scope" aria-label="导出范围"><option value="all">所有配置</option><option value="changed">仅变动配置</option></select>
+   <div class="gb-card gb-export">
+    <div class="gb-row gb-wrap"><label><input id="global-export" type="checkbox" ${api.webLite?'disabled':''}> 保存后导出图片</label><select id="global-image-kind" aria-label="图片类型"><option value="both">配置图和 SKU 图</option><option value="long">配置图</option><option value="square">SKU 图</option></select>
+    <select id="global-export-scope" aria-label="导出范围"><option value="all">所有配置</option><option value="changed">仅变动配置</option></select>
     <select id="global-sku-mode" aria-label="图片样式"><option value="saved">按配置链接样式</option><option value="dedicated">专用 SKU 排版</option><option value="padded">详情图补白 1:1</option></select></div>
     ${api.saveBatch?salesHoldControl('global-hold'):''}
    </div>
-   <div class="gb-preview"><div><strong>修改明细预览</strong><span>按链接展示</span></div><div id="global-diff">选好配件和链接后可预览。</div></div>
+   <div class="gb-preview" hidden><div><strong>修改明细预览</strong><button type="button" id="global-edit">返回编辑 ↑</button></div><div id="global-diff"></div></div>
   </div>
  </div>
  <div class="gb-foot"><span id="global-foot-summary"></span><div>
@@ -476,6 +475,8 @@ export function openGlobalBatch(api){
  dialog.addEventListener('close',()=>{controller.abort();destroyProductSearch(pickerRoot);dialog.classList.remove('global-batch-dialog','gb-redesign');},{once:true,signal});
  const pickerRoot=$('#global-product-search'),newInput=$('#global-new-query');
  const status=message=>{if(root.isConnected)root.textContent=message;};
+ const preview=dialog.querySelector('.gb-preview'),editor=dialog.querySelector('.gb-right');
+ $('#global-edit').onclick=()=>{editor.scrollTop=0;editor.scrollIntoView({block:'nearest'});};
  const hold=()=>!!$('#global-hold')?.checked;
  const blank=()=>({original:null,productIds:[],selectedProducts:[],replacement:null,qty:'',query:'',slot:'',zone:'all',linkQuery:'',pricing:{mode:'none',amount:''},texts:{upgrade:'',displayName:''}});
  const capture=()=>({original,partKey:original?.key,occurrences:original?.occurrences,productIds:chosen().map(row=>row.id),selectedProducts:[...productIds],replacement:picker?.row()||null,
@@ -498,7 +499,8 @@ export function openGlobalBatch(api){
  };
  const invalidate=()=>{
   if(!root.isConnected)return;
-  plan=null;previewButtons(false);$('#global-diff').textContent='选好配件和链接后可预览。';summary();
+  if(plan&&!busy)status('');
+  plan=null;previewButtons(false);preview.hidden=true;$('#global-diff').replaceChildren();summary();
  };
  const updateParts=()=>{
   const configs=getConfigs(),rows=partUsageSummary(configs,$('#global-query').value,$('#global-slot').value).slice(0,100);
@@ -511,6 +513,8 @@ export function openGlobalBatch(api){
   for(const button of dialog.querySelectorAll('[data-global-part]'))button.onclick=()=>selectPart(rows[Number(button.dataset.globalPart)]);
  };
  const updateLinks=()=>{
+  // 没有原配件时让候选列表占满左栏，选中后再显示链接筛选。
+  $('.gb-section').hidden=!original;
   const search=$('#global-link-q').value.trim().toLowerCase(),zone=$('#global-zone').value;
   const visible=groups.filter(row=>inZone(row,zone)&&[row.name,row.spu].join(' ').toLowerCase().includes(search));
   const all=$('#global-all'),count=visible.filter(row=>productIds.has(row.id)).length;
@@ -530,11 +534,21 @@ export function openGlobalBatch(api){
   return costById;
  };
  const stock=row=>costs().get(row?.goodsId)?.[0]?.stockAvailable??row?.stockAvailable??'待补';
+ // 未选择时仅提示操作。选中后区分缺失与真实零价、零库存，不参与差价计算。
+ const priceText=value=>value===null?'待补':'¥'+money(value);
+ const partInfo=(part,isNew)=>{
+  const label=isNew?'新配件':'原配件';
+  const content=part?`<div><strong>${esc(part.name||'未命名配件')}</strong>
+   <div class="gb-metrics"><span>ERP 价 <b>${priceText(partPrice(part,'erp'))}</b></span>
+    <span>核算价 <b>${priceText(partPrice(part,'tax'))}</b></span>
+    <span>可销库存 <b>${esc(String(stock(part)).trim()||'待补')}</b></span></div></div>`:
+   `<span class="gb-prompt">${isNew?'请搜索并选择新配件':'请选择要替换的原配件'}</span>`;
+  return `<div class="gb-part${isNew?' gb-next':''}"><span class="gb-label">${label}</span>${content}</div>`;
+ };
  const updateRight=()=>{
   const old=oldPart(),next=picker?.row(),erp=priceDifference(old,next,'erp'),tax=priceDifference(old,next,'tax');
-  const partInfo=(title,name,part)=>`<div><span>${title}</span> <b>${esc(name||'待选')}</b> <small>ERP ¥${money(partPrice(part,'erp'))} / 核算 ¥${money(partPrice(part,'tax'))}${title==='新'?` · 可销库存 ${esc(stock(next))}`:''}</small></div>`;
-  $('#global-compare').innerHTML=partInfo('原',old?.name,old)+partInfo('新',next?.name,next)+
-   `<div class="gb-modes"><span class="gb-tag gb-live">ERP 价差 ${delta(erp)}</span><span class="gb-tag gb-tax">核算价差 ${delta(tax)}</span></div>`;
+  $('#global-compare').innerHTML=partInfo(old,false)+partInfo(next,true)+(old&&next?
+   `<div class="gb-modes"><span class="gb-tag gb-live">ERP 价差 ${delta(erp)}</span><span class="gb-tag gb-live">核算价差 ${delta(tax)}</span></div>`:'');
   $('#global-fixed-wrap').hidden=priceMode!=='fixed';
   for(const el of dialog.querySelectorAll('[data-global-price]'))el.setAttribute('aria-pressed',el.dataset.globalPrice===priceMode);
   $('#global-price-hint').textContent=priceMode==='none'?'保持到手价。':`${priceModes[priceMode]} · 整数元取整，空价跳过。`;
@@ -566,6 +580,8 @@ export function openGlobalBatch(api){
   const zone=groups.some(g=>!isDraft(g))?'live':groups.some(isDraft)?'draft':'all';$('#global-zone').value=zone;$('#global-link-q').value='';
   productIds=new Set(groups.filter(g=>inZone(g,zone)).map(g=>g.id));
   picker=mountPicker();updateParts();selectionChanged();
+  // 展开链接后列表变矮，保留刚选中的型号在可见区域。
+  dialog.querySelector('[data-global-part][aria-pressed=true]')?.scrollIntoView({block:'nearest'});
  }
  function selectionChanged(){updateLinks();invalidate();updateRight();tasks.refresh();}
  const tasks=mountBatchTasks({root:$('#global-tasks'),prefix:'global',esc,invalidate,isBusy:()=>busy,blank,capture,compact:true,addLabel:'＋ 添加替换任务',
@@ -574,6 +590,7 @@ export function openGlobalBatch(api){
    original=task.original;productIds=new Set(task.selectedProducts);texts=task.texts;priceMode=task.pricing.mode;
    $('#global-query').value=task.query;$('#global-slot').value=task.slot;$('#global-zone').value=task.zone;$('#global-link-q').value=task.linkQuery;
    $('#global-qty').value=task.qty??'';$('#global-fixed').value=task.pricing.amount;
+   editor.scrollTop=0;
    recalcGroups();picker=mountPicker(task.replacement?.sourceId||'');updateParts();updateLinks();updateRight();
   }
  });
@@ -625,6 +642,9 @@ export function openGlobalBatch(api){
   if(mode!=='upgrade'&&api.memoryGuard&&!await api.memoryGuard.preview(plan)){invalidate();status('已取消预览，请核对内存规格。');return;}
   const images=$('#global-export').checked?exportEntries(configs,plan.productIds,$('#global-image-kind').value,exportOptions(plan.changes.map(c=>c.id))).length:0;
   $('#global-diff').innerHTML=byLink(plan)||'配置已是所选内容。';previewButtons(plan.changes.length);
+  // 在右栏定位明细，保留左侧筛选和底部应用按钮。
+  preview.hidden=false;
+  preview.scrollIntoView({block:'start'});
   summary();status(`${plan.taskCount} 条任务，将修改 ${plan.changes.length} 套配置${images?`，导出 ${images} 张图片`:''}。请核对明细后应用。`);
  }catch(error){invalidate();status(batchError(api,error));}};
  const exportImages=()=>{

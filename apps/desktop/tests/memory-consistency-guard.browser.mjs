@@ -114,17 +114,146 @@ try{
  await page.locator('[data-product-toggle="link"] .link-arrow').click();
  await page.locator('[data-id="ex5"]').click();
  const modal=page.locator('dialog.memory-review'),back=modal.locator('[data-return]'),next=modal.locator('[data-continue]');
- const selected=modal.locator('article input'),ack=modal.locator('.memory-ack input');
+ const selected=modal.locator('article input'),ack=modal.locator('.mr-ack input');
  const readCurrent=()=>page.evaluate(()=>window.fixture.current());
  const sheet=page.locator('#lite-maintenance-dialog');
  const waitClosed=()=>modal.waitFor({state:'detached'});
+ // 真实核对入口只接合成快照和回调，覆盖跨链接筛选、隐藏勾选及多风险去重。
+ const shot=async name=>{
+  if(!process.env.MEMORY_SHOTS)return;
+  // 等待实际界面过渡完成，避免截到切换主题的中间帧。
+  await page.mouse.move(1,1);
+  await page.evaluate(()=>Promise.all(document.getAnimations().filter(a=>a.effect.getTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{}))));
+  await page.screenshot({path:process.env.MEMORY_SHOTS+'/'+name+'.png'});
+ };
+ await page.locator('.rail-navigation [aria-label="图片"]').click();
+ const menu=page.locator('#rail-tool-panel');
+ await menu.getByText('机箱图库').waitFor();
+ assert.equal(await menu.getByText('配置模板').count(),0);
+ await shot('menu');
+ await page.keyboard.press('Escape');
+ await page.evaluate(async()=>{
+  const {createMemoryGuard}=await import('/workbench/memory-consistency-dialog.js');
+  const make=(n,product,spu,shortName,skuId)=>{
+   const c=window.fixture.current();
+   Object.assign(c,{id:String(n),name:'配置'+n,product,productId:spu,spu,skuId,shortName,shortNameAuto:n===5,version:'工作站'});
+   for(const parts of [c.parts,c.actualParts])parts.find(p=>p.slot==='内存').qty=2;
+   return c;
+  };
+  const haf=['270K+5060Ti 16G*2+48G+1T丨32G双卡丨32B·Q6 并行推理','270K+5070Ti*2+48G+1T丨32G双卡丨32B·Q6 专业并行','285K+5080*2+48G+2T丨32G双卡丨32B·Q6 高吞吐并行','270K+5090D*2+96G+4T丨48G双卡丨70B·Q4 深度推理至尊版']
+   .map((text,i)=>make(i+5,'HAF500 双卡3833562290507087930','3833562290507087930','配置'+(i+5)+'：'+text,String(3712090979855362+i*256)));
+  const more=['96G','32G','64G'].map((gb,i)=>make(i+1,'合成链接 · 265K 专业工作站主机长标题测试：酷睿 Ultra 7 265K / RTX 5070 12G 独显 / 48G DDR5 双通道高频内存 / 1TB NVMe 固态硬盘（政企采购与视频剪辑定制版）','1002','265K+5070+'+gb+'+1T','sku-'+i));
+  Object.assign(more[1],{name:'配置4',version:'创作版',shortNameAuto:true});
+  more[2].parts.find(p=>p.slot==='内存').name='DDR5 32G';
+  window.testReview=(mixed=false)=>{
+   window.actions=[];
+   window.result=createMemoryGuard({editable:()=>true,apply:(configs,sheet)=>window.actions.push([configs.map(c=>c.id),sheet]),
+    locate:c=>window.actions.push(c.id)}).sheet({shopId:'intel',configs:mixed?[...haf,...more]:haf});
+  };
+  window.testReview();
+ });
+ const counts=()=>modal.locator('.mr-tabs b').allTextContents();
+ const filter=name=>modal.locator('.mr-tabs button').filter({hasText:name}).click();
+ const query=modal.locator('input[type=search]');
+ await modal.waitFor();
+ assert.deepEqual(await counts(),['4','0','0','4']);
+ assert.equal(await modal.locator('article input:checked').count(),0);
+ assert.equal(await modal.locator('.mr-group').count(),1);
+ assert.ok(await next.isEnabled());
+ assert.equal((await modal.innerText()).split('3833562290507087930').length,2);
+ assert.equal(await modal.locator('.mr-cfg-sku .mr-code').first().innerText(),'3712090979855362');
+ await page.setViewportSize({width:1440,height:900});
+ await shot('03-haf-warning-only-1440x900');
+ assert.ok(await modal.locator('[data-sync]').isDisabled());
+ assert.ok(await modal.locator('.mr-list').evaluate(el=>el.clientHeight>=el.scrollHeight));
+ await modal.locator('.mr-cfg-sku').first().click();
+ assert.equal(await page.evaluate(()=>window.copiedText),'3712090979855362');
+ await page.evaluate(()=>{delete window.copiedText;});
+ await query.fill('3712090979856130');
+ assert.deepEqual(await counts(),['1','0','0','1']);
+ await modal.locator('article:visible .mr-locate-btn').click();
+ assert.deepEqual(await page.evaluate(()=>window.actions),['8']);
+ await page.setViewportSize({width:927,height:651});
+ await page.evaluate(()=>window.testReview(true));
+ await modal.waitFor();
+ assert.deepEqual(await counts(),['7','2','3','4']);
+ assert.match(await modal.locator('article').first().innerText(),/配置1/);
+ await selected.first().check();
+ await modal.locator('.mr-group-toggle').first().click();
+ await modal.getByText(/含隐藏 1 套/).waitFor();
+ const hidden=modal.locator('.mr-hidden-badge');
+ await hidden.click();
+ await modal.locator('[data-all]').click();
+ assert.ok(await selected.first().isChecked());
+ await filter('需人工核对');
+ await query.fill('HAF500');
+ assert.deepEqual(await counts(),['4','0','0','4']);
+ await modal.locator('article:visible input').first().check();
+ assert.ok(await next.isDisabled());
+ await query.fill('');
+ await filter('多承诺风险');
+ assert.equal(await modal.locator('article:visible').count(),2);
+ assert.equal(await modal.locator('article:visible input:checked').count(),1);
+ assert.ok(await next.isDisabled());
+ assert.match(await modal.locator('.mr-selected-count').innerText(),/已选 2 套/);
+ assert.match(await hidden.innerText(),/含隐藏 1 套/);
+ assert.equal(await modal.locator('.mr-spec-same:visible').count(),1);
+ await modal.locator('article:visible .mr-detail-btn').first().click();
+ assert.ok(await modal.evaluate(el=>[el,el.querySelector('.mr-list')].every(n=>n.scrollWidth<=n.clientWidth&&el.scrollHeight<=el.clientHeight)));
+ const list=modal.locator('.mr-list');
+ assert.ok(await list.evaluate(el=>el.clientHeight>=360));
+ await page.mouse.move(1,1);
+ await shot('01-mixed-risk-927x651');
+ await modal.locator('.mr-title-expand-btn:visible').click();
+ await ack.check();
+ await hidden.click();
+ assert.match(await modal.locator('.mr-hidden-popover-list').innerText(),/3712090979855362/);
+ await shot('04-hidden-selected-and-ack-927x651');
+ await page.keyboard.press('Escape');
+ assert.ok(await modal.isVisible());
+ assert.ok(await modal.locator('.mr-hidden-popover').isHidden());
+ await hidden.click();
+ await modal.locator('[data-uncheck]').click();
+ assert.equal(await selected.evaluateAll(nodes=>nodes.filter(n=>n.checked).length),1);
+ assert.ok(await selected.first().isChecked());
+ await ack.uncheck();
+ await filter('全部');
+ await modal.locator('article').filter({hasText:'sku-1'}).locator('input').check();
+ await page.setViewportSize({width:1440,height:900});
+ await list.evaluate(el=>el.scrollTop=0);
+ await page.mouse.move(1,1);
+ await shot('02-mixed-all-1440x900');
+ await filter('多承诺风险');
+ await modal.locator('.mr-title-expand-btn:visible').click();
+ await page.evaluate(()=>window.dispatchEvent(new CustomEvent('workbench-ui-theme-local',{detail:'dark'})));
+ await page.mouse.move(1,1);
+ await shot('05-dark-theme-1440x900');
+ await page.evaluate(()=>window.dispatchEvent(new CustomEvent('workbench-ui-theme-local',{detail:'light'})));
+ await hidden.click();
+ await modal.locator('[data-all]').click();
+ await modal.locator('article').filter({hasText:'sku-1'}).locator('input').uncheck();
+ await modal.locator('article').filter({hasText:'3712090979855362'}).locator('input').check();
+ await filter('多承诺风险');
+ await page.setViewportSize({width:700,height:560});
+ assert.ok(await modal.evaluate(el=>[el,el.querySelector('.mr-list')].every(n=>n.scrollWidth<=n.clientWidth)));
+ await query.fill('标称 64G');
+ assert.deepEqual(await counts(),['1','1','1','0']);
+ await query.fill('无结果');
+ assert.deepEqual(await counts(),['0','0','0','0']);
+ assert.deepEqual(await page.evaluate(()=>window.actions),[]);
+ await modal.locator('[data-sync]').click();
+ assert.equal(await page.evaluate(()=>window.result),false);
+ assert.deepEqual(await page.evaluate(()=>window.actions),[[['5','1'],true]]);
+ await page.setViewportSize({width:1640,height:1000});
+ console.log('通过双卡与多链接分组、SKU 复制定位、折叠隐藏、跨筛选取消与同步、窄窗和深色核对');
+
  async function checkError(){
   await modal.waitFor();
   const text=await modal.innerText();
   for(const key of ['英特尔','合成 EX5',config.spu,config.skuId,'配置9','豪华版','32G','24G','387699','多承诺风险'])assert.ok(text.includes(key),key+' '+text);
   assert.ok(await back.evaluate(el=>document.activeElement===el));
   assert.ok(await next.isDisabled());
-  assert.equal(await ack.locator('..').innerText(),'我已人工核对上述差异，确认按当前文案继续输出');
+  assert.equal(await ack.locator('..').locator('span').first().innerText(),'我已人工核对上述差异，确认按当前文案继续输出');
  }
  async function exportImage(layout){
   await page.locator('#image-export-kind').selectOption(layout);
@@ -210,7 +339,7 @@ try{
  console.log('通过批量预览隔离、自动预选、历史保护、分级确认与分叉定位');
 
  await exportImage('long');await checkError();
- assert.match(await selected.locator('..').innerText(),/同步为自动简称（后续换件自动跟随）/);
+ assert.match(await selected.locator('..').textContent(),/同步为自动简称（后续换件自动跟随）/);
  await selected.check();await modal.locator('[data-sync]').click();await waitClosed();
  assert.equal((await readCurrent()).shortNameAuto,true);
  assert.match(await page.evaluate(()=>window.fixture.subtitle()),/\+24G\+/);

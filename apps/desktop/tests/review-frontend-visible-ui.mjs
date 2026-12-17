@@ -6,7 +6,7 @@ export async function clickWorkbenchControl(page,selector){
   '#inventory-check-open':['库存','检查商品库存'],
   '#price-changes-open':['库存','检查价格变化'],'#inventory-export-open':['库存','导出库存监控清单'],
   '#global-batch-open':['维护','批量修改配件 / 加购 / 导图'],'[data-nav="source"]':['维护','输出源维护'],
-  '[data-nav="cost-source"]':['维护','三店共用成本价'],'[data-nav="templates"]':['图片','配置模板'],
+  '[data-nav="cost-source"]':['维护','三店共用成本价'],
   '#case-gallery-open':['图片','机箱图库'],'#logs-open':['记录'],
  }[selector];
  if(navigation&&!await control.isVisible()){

@@ -67,6 +67,11 @@ class FixtureSession(Session):
             if 'adjustMatchedBom' in options:
                 row=next(row for row in gateway.platform if row['sku']==options['adjustMatchedBom'])
                 gateway.products[row['goodsId']]['bom']['1001']=2
+            # 清除指定合成 SKU 及其候选，模拟从未匹配的商品。
+            if 'resetSku' in options:
+                row=next(row for row in gateway.platform if row['sku']==options['resetSku'])
+                gateway.products.pop(row['goodsId'],None)
+                row['goodsId']=None
             # 在模拟 ERP 中保留原套餐，令该 SKU 预览为可复用。
             if 'unlinkSku' in options:
                 row=next(row for row in gateway.platform if row['sku']==options['unlinkSku'])

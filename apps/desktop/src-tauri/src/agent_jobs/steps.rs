@@ -33,6 +33,8 @@ pub(super) struct Step {
 }
 #[derive(Default)]
 pub(crate) struct SourceScope {
+    pub rematch_erp: bool,
+    pub update_bound_erp: bool,
     pub shared: bool,
     pub follow: bool,
     pub follow_shops: Vec<String>,
@@ -504,6 +506,22 @@ fn inspect_scope(
     params: &Value,
     preview_plan: Option<&Value>,
 ) -> Result<Option<SourceScope>> {
+    // 提交只能从宿主保留的原预览识别 ERP 权限，不能相信调用方传入的标志。
+    if matches!(method, "changes.preview" | "changes.apply") {
+        let (direct, append) = if method == "changes.preview" {
+            let action = &params["request"]["action"]["type"];
+            (action == "updateBoundErp", action == "rematchActual")
+        } else {
+            let plan = find_plan(journal, params["planId"].as_str().unwrap_or_default(), true)?;
+            let erp = &plan["erp"];
+            (erp["direct"] == true, erp.is_object() && erp["direct"] != true)
+        };
+        return Ok((direct || append).then(|| SourceScope {
+            update_bound_erp: direct,
+            rematch_erp: append,
+            ..Default::default()
+        }));
+    }
     let plan = match method {
         "sources.apply" => Some(frozen(journal, method, params, true)?),
         "sources.preview" => preview_plan,
@@ -517,7 +535,7 @@ fn inspect_scope(
 }
 impl AgentJobs {
     pub(crate) fn source_scope(&self, method: &str, params: &Value) -> Result<Option<SourceScope>> {
-        if !matches!(method, "sources.preview" | "sources.apply") {
+        if !matches!(method, "sources.preview" | "sources.apply" | "changes.preview" | "changes.apply") {
             return Ok(None);
         }
         inspect_scope(&self.lock()?.journal, method, params, None)

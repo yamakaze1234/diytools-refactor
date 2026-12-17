@@ -6,6 +6,11 @@ const base=process.env.REACT_TEST_URL||'http://127.0.0.1:5289';
 const browser=await chromium.launch({channel:'msedge',headless:true});
 try{
  const context=await browser.newContext({bypassCSP:true,permissions:['clipboard-read','clipboard-write'],viewport:{width:1100,height:760}});
+ // 权限测试只在页面内核对复制内容，不覆盖操作者的系统剪贴板。
+ await context.addInitScript(()=>{
+  let copied='';
+  Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied=text;},readText:async()=>copied}});
+ });
  const page=await context.newPage(),errors=[];
  page.setDefaultTimeout(8000);
  page.on('pageerror',err=>{errors.push(err.message);console.error(err.message);});
@@ -19,7 +24,7 @@ try{
   const {createRoot}=(await import('/node_modules/.vite/deps/react-dom_client.js')).default;
   const {createPortal}=(await import('/node_modules/.vite/deps/react-dom.js')).default;
   const {default:Menu}=await import('/src/AgentPermissionsDialog.tsx');
-  const permissions={readConfigs:true,readSources:true,readInventoryActivity:true,writeDraftConfigs:false,writeConfigs:false,writeSources:false,writeSourcesShared:false,writeSourcesFollowConfigs:false,allowExport:false,allowSync:false};
+  const permissions={readConfigs:true,readSources:true,readInventoryActivity:true,writeDraftConfigs:false,writeConfigs:false,rematchErp:false,updateBoundErp:false,writeSources:false,writeSourcesShared:false,writeSourcesFollowConfigs:false,allowExport:false,allowSync:false};
   window.probe={scope:'member-a',writeFail:false,available:true,patches:[],attempts:[],gates:{},writing:0,maxWriting:0};
   const byAccount={'member-a':permissions,'member-b':{...permissions}};
   const view={available:true,enabled:true,scopeKey:'member-a',account:{uid:'a',name:'测试运营'},permissions,
@@ -109,7 +114,18 @@ try{
   for(const item of [done,full])assert.deepEqual(await item.evaluate(buttonStyle),['rgb(255, 250, 0)','rgb(22, 22, 22)','0s']);
   assert.deepEqual(await draft.evaluate(el=>[getComputedStyle(el).backgroundColor,getComputedStyle(el).opacity]),['rgb(255, 250, 0)','1']);
  }
+ // 完整维护不能顺带授权 ERP，关闭配置权限时立即联动撤销。
+ const rematch=get('仅为已绑定 ERP 原套餐补件');
+ assert.equal(await rematch.isChecked(),false);
+ const bound=get('仅更新已绑定 ERP 原套餐');
+ assert.equal(await bound.isChecked(),false);
+ await rematch.check();
+ assert.equal(await bound.isChecked(),false);
+ await bound.check();assert.equal(await bound.isChecked(),true);
+ assert.equal(await rematch.isChecked(),true);
  await configs.uncheck();
+ assert.equal(await bound.isDisabled(),true);assert.equal(await bound.isChecked(),false);
+ assert.equal(await rematch.isDisabled(),true);assert.equal(await rematch.isChecked(),false);
  assert.equal(await follow.isChecked(),false);assert.equal(await follow.isDisabled(),true);
  await release('set');await saved.waitFor();
  await dialog.getByText('MCP 接入配置与当前生效能力').click();

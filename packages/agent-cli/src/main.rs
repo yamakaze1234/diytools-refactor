@@ -58,6 +58,7 @@ enum Command {
         #[command(subcommand)]
         command: queries::Activity,
     },
+    /// 预览、应用配置变更，含定点删除 removePart、补件 appendActual、补件重配 rematchActual、仅更新原套餐 updateBoundErp
     Changes {
         #[command(subcommand)]
         command: PlanCommand,

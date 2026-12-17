@@ -50,7 +50,7 @@ export function inventoryShell({esc,shop,product,fromPrice,holdSales},threshold)
     <div id="stock-folder-controls" class="export-path-row" hidden><output id="stock-folder-path" class="export-path-text"></output><button id="stock-pick-folder" class="wb-btn wb-btn-sm" type="button">选择文件夹…</button><button id="stock-clear-folder" class="wb-link" type="button" hidden>清空</button></div>
     ${holdSales?salesHoldControl('stock-hold-sales'):''}
     <div class="stock-save"><button class="wb-btn" id="stock-preview" disabled>预览全部任务</button><button class="wb-btn wb-btn-primary wb-cut" id="stock-apply" disabled>应用全部并保存</button></div>
-    <button class="wb-btn" id="stock-retry" hidden>重试</button><p id="stock-message" role="status" aria-live="polite"></p></footer></aside></div>`;
+    <button type="button" class="wb-btn" id="stock-direct" hidden></button><button class="wb-btn" id="stock-retry" hidden>重试</button><p id="stock-message" role="status" aria-live="polite"></p></footer></aside></div>`;
 }
 
 const tones={out:'out',low:'low',unknown:'unk',ok:'ok'};

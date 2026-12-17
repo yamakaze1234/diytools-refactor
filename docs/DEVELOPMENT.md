@@ -67,3 +67,5 @@ Windows release 构建前执行 `pwsh -File tools/build-cost-reader.ps1`，设�
 ## 组织默认认证构建
 
 正式特性使用 NAS 登录接口，无需为构建注入账号服务地址。正式联调使用启用本地认证的 NAS HTTPS 环境和测试成员。
+
+直接匹配沿用协议 2，先按会话能力 supportsDirectUpdate 和 supportsDirectCreate 区分更新和新建。发布时先升级 ERP 独立组件，再发布工作台。AI 对原套餐的更新权限与配件编辑分开校验。

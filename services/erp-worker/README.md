@@ -28,11 +28,23 @@ pwsh -File tools/build-erp-worker.ps1
 
 ### 本机套餐匹配协议
 
-价格页只在勾选后由用户触发预览，不在价格主表加载平台 SKU 状态。匹配复用同一内存会话；适配器另提供 `matching_gateway(session, *, domain)`，返回支持 `read(operation, payload, timeout)`、`write(operation, payload, timeout)` 的对象。通用 worker 不包含供应商 SDK、服务地址或供应商 API 参数。缺少此入口或可选包时返回 `PACKAGE_UNAVAILABLE`。
+价格页只在勾选后由用户触发直接匹配或只读预览，不在价格主表加载平台 SKU 状态。匹配复用同一内存会话；适配器另提供 `matching_gateway(session, *, domain)`，返回支持 `read(operation, payload, timeout)`、`write(operation, payload, timeout)` 的对象。通用 worker 不包含供应商 SDK、服务地址或供应商 API 参数。缺少此入口或可选包时返回 `PACKAGE_UNAVAILABLE`。
 
 读取操作为 `platform_goods`、`refresh_product`、`find_packages`、`product_info`、`bom`、`shop_package_links`、`search_goods`。平台行含 `shopId/spu/sku/name/onSale/goodsId`，平台列表另返回 `shopId/complete/allStatuses/bindingRowsPreserved` 和完整 `rows/total`。商品信息含 `goodsId/name/isPackage/code`；BOM 为 `items[{goodsId,qty}]`。适配器须核验全部分页，保留重复和失效 SKU 供通用层阻断；套餐名必须精确筛选。普通读取 20 秒，平台刷新 120 秒，读取和写入均不自动重试，405 或限流停止本批。
 
 套餐明细适配器在转换行之前调用 `validate_extent(response, rows, raw=True, detail=True)`。成功的套餐明细响应若省略 `total` 或返回空字符串 `""`，且没有分页或截断信号，直接读取明细行，不生成总数。`null`、纯空白及其他无效值仍阻断。有效总数须与未合并行数一致，核实后以整数传给匹配服务。明示截断、分页未完或分页信息无法核实时均阻断。服务无法还原旧适配器丢弃的原始字段。
+
+### 直接匹配
+
+价格页勾选入口还需确认 `supportsDirectCreate:true`，使用 `updateOnly:false`、`allowCreate:true` 和随机 `jobId`。已绑定时按原规则更新。仅同店 SPU、精确 SKU 都确认未绑定且有效、无同名候选和未确认创建回执时新建并绑定。复用、改料再绑定需另行预览，直接匹配不修复订单。重试固定原任务模式。
+
+库存、换件记录和旧版入口继续仅更新原套餐。
+
+桌面确认 `supportsDirectUpdate` 和 `supportsShopMatching` 后才能发送 `match_direct`，传入 `matchingProtocol:2`、`mode:"rematch"`、`updateOnly:true` 和已保存的 `items`。记录入口提交前保存 `recordId`、随机 32 位小写十六进制 `jobId` 与待核验范围。响应丢失只用原编号核对 `match_status`，回执未知先 `match_recover`。勾选页重试传 `retryJobId`，限定原账号和未完成的配置身份。旧组件不自动回退执行。
+
+每次任务单独按货号核验配件、按 SPU 串行刷新并读取平台商品。每套精确查 SKU，未绑定标为 `unbound`，不搜同名，不反查共用套餐。目标已一致直接核验通过。写前重读绑定、商品身份和 BOM，变化则阻断。只允许串行 `save_bom`，写后再次核验绑定与明细。声明并发安全的适配器从两路只读开始，连续六次正常读取可升到三路，慢响应或失败降回两路，405/429 停发。取消后完成已提交项的回读。运行 `python test_direct.py` 可比较离线合成批次的请求数与模拟耗时，比较时不计回执落盘。
+
+### 旧版只读预览和独立确认操作
 
 适配器可声明 `concurrent_reads = True` 和 `sku_package_search = True`。前者允许同一会话最多六个只读请求并发，后者支持 `find_packages({sku})` 跨分类返回候选（包括同名单品），由 worker 精确核对新旧两个名称。未声明按 SKU 搜索的新版适配器按两个全名查询。预览共用同店同 SPU 的完整列表，并为每套执行精确 SKU 查询。写前重新比对同店 SPU、精确 SKU 与套餐反查，同批任务中其他已知同店绑定也须一致。适配器在转换 SPU 和 SKU 的原始回执前逐页核对页号、行数、总数及状态。Worker 在同一批内累计 SPU、SKU 和套餐反查的绑定。可见的下架绑定与矛盾回执一律保留，后续正常回包不能解除该批的阻断。同一 SKU 只允许由本次已落盘的绑定操作从未绑定变更为指定套餐。
 
@@ -56,7 +68,7 @@ pwsh -File tools/build-erp-worker.ps1
 
 桌面端匹配套餐不附带订单修复。普通匹配与重新匹配均忽略旧客户端附带的 `repairOrders:true`。适配器声明 `supports_order_repair` 时，预览返回 `alreadyIds`。单独提交 `repairOnly:true` 仅处理已一致的 SKU，跳过其余配置。`orderRepairCount` 按 ERP 已受理的 SKU 统计。回执不明时停止写入，核验套餐不会确认订单。
 
-`match_preview/status/detail/execute/recover/stop/clear/search` 为固定 JSONL 动作；预览完成后有效 30 分钟。状态按 50 项分页，完整 BOM 可按配置读取，避免大批量超过协议大小。队列冻结已保存配置和默认附加，`pendingStep` 先 fsync 到宿主指定的 `data/runtime/erp-matching` 再写 ERP；结果未知时停止本批写入，用户可只读核验、清空任务或重新预览。取消执行会等当前套写入与回读结束。完成或取消后保留磁盘回执，`match_clear` 只清空内存状态。Worker 启动时进入空态，查询不建目录或锁。宿主只回收修改时间严格超过七天且已确认安全的终态回执，未决任务保留。
+`match_direct/preview/status/detail/execute/recover/stop/clear/search` 为固定 JSONL 动作；预览完成后有效 30 分钟。状态按 50 项分页，完整 BOM 可按配置读取，避免大批量超过协议大小。队列冻结已保存配置和默认附加，`pendingStep` 先 fsync 到宿主指定的 `data/runtime/erp-matching` 再写 ERP；结果未知时停止本批写入，用户可只读核验、清空任务或重新预览。取消执行会等当前套写入与回读结束。完成或取消后保留磁盘回执，`match_clear` 只清空内存状态。Worker 启动时进入空态，查询不建目录或锁。宿主只回收修改时间严格超过七天且已确认安全的终态回执，未决任务保留。
 
 同一 `operation.lock` 由操作系统持有，库存/成本读取与匹配互斥；纯 Excel 读取器也使用此锁。密码和 Cookie 不写入队列。退出只关闭本进程 HTTP 客户端，不调用远端 logout。测试使用内存网关：`uv run --locked --with httpx python -m unittest discover -p 'test*.py'`，不登录或写入真实 ERP。
 

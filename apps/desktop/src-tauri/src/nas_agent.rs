@@ -244,7 +244,7 @@ impl NasAgent {
                             // 撤权后仅返回原步骤的编号与状态，不公开预览正文、业务内容或已失去运营权限的店铺。
                             result["result"] =
                                 access::visible_step_progress(&result["result"], &me);
-                        } else if !(shop_visible && job_method == "changes.apply") {
+                        } else if !(shop_visible && job_method == "changes.apply" && !spec.as_ref().is_some_and(|s| s.rematch_erp || s.update_bound_erp)) {
                             result["result"] = Value::Null;
                         }
                         result["progress"] = Value::Null;

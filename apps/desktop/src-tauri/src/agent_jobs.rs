@@ -191,6 +191,9 @@ impl AgentJobs {
             ));
         }
         validate(method, params)?;
+        if self.store.is_some() && matches!(params["request"]["action"]["type"].as_str(), Some("appendActual" | "rematchActual" | "removePart" | "updateBoundErp")) {
+            return Err(error("NAS_MODE_REQUIRED", "实际配件操作仅支持 NAS 已保存配置"));
+        }
         if method == "inventory.check" {
             if self.store.is_some() {
                 return Err(error("NAS_MODE_REQUIRED", "库存巡检需要三店 NAS 工作台"));
@@ -283,7 +286,12 @@ impl AgentJobs {
             return Err(error("UI_UNAVAILABLE", "工作台界面未连接或已停止响应"));
         }
         if method == "changes.apply" && !has_saved_receipt {
-            find_plan(&runtime.journal, params["planId"].as_str().unwrap(), self.store.is_none() && existing.is_some())?;
+            let plan = find_plan(&runtime.journal, params["planId"].as_str().unwrap(), self.store.is_none() && existing.is_some())?;
+            // 一份直接匹配计划只允许一个操作号；即使原任务已被替换也不能再次下发。
+            if plan["erp"]["direct"] == true && existing.is_none() && runtime.journal.jobs.iter().any(|job|
+                job.method == "changes.apply" && job.params["planId"] == params["planId"]) {
+                return Err(error("OPERATION_CONFLICT", "请按原操作号查询或恢复 ERP 任务"));
+            }
         }
         let initial_steps = if steps::stepped(method) {
             let recovering = existing.is_some_and(|i| steps::started(&runtime.journal.jobs[i].steps));
@@ -431,7 +439,7 @@ impl AgentJobs {
                 .as_str()
                 .ok_or_else(|| error("INVALID_PARAMS", "需要 planId"))?;
             let plan = find_plan(&runtime.journal, id, true)?;
-            let recovery =
+            let recovery = !plan["erp"].is_object() &&
                 existing.is_some_and(|j| j.params["planId"] == id && j.nas_may_have_saved);
             let target = plan["shop"]
                 .as_str()
@@ -1037,7 +1045,7 @@ fn public(job: &Job) -> Value {
             steps::public_result(job, value)
         } else if job.method == "changes.apply" {
             let mut result = serde_json::Map::new();
-            for key in ["localSave", "nasSave", "revision", "uiRefreshed"] {
+            for key in ["localSave", "nasSave", "revision", "uiRefreshed", "actualReadback", "removalReadback", "erpResult"] {
                 if let Some(value) = value.get(key) {
                     result.insert(key.into(), value.clone());
                 }
@@ -1158,6 +1166,62 @@ fn validate(method: &str, params: &Value) -> Result<()> {
                 .as_array()
                 .filter(|a| !a.is_empty() && a.len() <= 10000)
                 .ok_or_else(|| error("INVALID_PARAMS", "targets 必须包含 1 至 10000 项"))?;
+            // 删除只接受明确的单侧槽位，原套餐更新只接受身份，禁止调用方传入 BOM 或创建选项。
+            if matches!(request["action"]["type"].as_str(), Some("removePart" | "updateBoundErp")) {
+                let keys = &["shopId", "targets", "action"];
+                fields(request, keys, keys)?;
+                fields(&request["action"], &["type"], &["type"])?;
+                let remove = request["action"]["type"] == "removePart";
+                let mut ids = std::collections::HashSet::new();
+                let mut skus = std::collections::HashSet::new();
+                if targets.len() > 50 {
+                    return Err(error("INVALID_PARAMS", "每批最多 50 套"));
+                }
+                for target in targets {
+                    let mut keys = vec!["configId", "nasVersion", "spu", "skuId"];
+                    if remove {
+                        keys.extend(["side", "slot", "expectedGoodsId", "expectedQty"]);
+                        if !matches!(target["side"].as_str(), Some("actualParts" | "parts"))
+                            || !target["expectedQty"].as_u64().is_some_and(|v| (1..=1000000).contains(&v)) {
+                            return Err(error("INVALID_PARAMS", "请指定展示或实际配件和预期数量"));
+                        }
+                    }
+                    fields(target, &keys, &keys)?;
+                    for key in keys {
+                        if key != "expectedQty" { text(target, key)?; }
+                    }
+                    if !ids.insert(target["configId"].as_str().unwrap()) || !skus.insert(target["skuId"].as_str().unwrap()) {
+                        return Err(error("INVALID_PARAMS", "同批配置或 SKU 重复"));
+                    }
+                }
+                text(params, "operationId")?;
+                canonical_uuid(params["operationId"].as_str().unwrap())?;
+                return Ok(());
+            }
+            // 追加与重配都必须逐项绑定正式版本和完整的 SKU，拒绝扩展目标字段。
+            if matches!(request["action"]["type"].as_str(), Some("appendActual" | "rematchActual")) {
+                fields(request, &["shopId", "targets", "action"], &["shopId", "targets", "action"])?;
+                let action = &request["action"];
+                let keys = &["type", "sourceId", "goodsId", "quantity"];
+                fields(action, keys, keys)?;
+                text(action, "sourceId")?;
+                text(action, "goodsId")?;
+                let mut ids = std::collections::HashSet::new();
+                if targets.len() > 50 || !action["quantity"].as_u64().is_some_and(|v| (1..=10000).contains(&v)) {
+                    return Err(error("INVALID_PARAMS", "最多 50 套，数量须为 1 至 10000"));
+                }
+                for target in targets {
+                    let keys = &["configId", "nasVersion", "spu", "skuId"];
+                    fields(target, keys, keys)?;
+                    for key in keys { text(target, key)?; }
+                    if !ids.insert(target["configId"].as_str().unwrap()) {
+                        return Err(error("INVALID_PARAMS", "不能重复指定配置"));
+                    }
+                }
+                text(params, "operationId")?;
+                canonical_uuid(params["operationId"].as_str().unwrap())?;
+                return Ok(());
+            }
             for target in targets {
                 if request["action"]["type"] == "configFields" {
                     fields(target, &["configId", "expected", "changes"], &["configId", "expected", "changes"])?;

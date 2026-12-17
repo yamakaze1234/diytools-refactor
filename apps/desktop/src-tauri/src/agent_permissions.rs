@@ -18,6 +18,12 @@ pub(crate) struct Flags {
     pub read_inventory_activity: bool,
     pub write_draft_configs: bool,
     pub write_configs: bool,
+    // 老版本已开启配置写入的账号仍须单独授权 ERP。
+    #[serde(default)]
+    pub rematch_erp: bool,
+    // 不能从原补件开关继承整套 BOM 更新权限。
+    #[serde(default)]
+    pub update_bound_erp: bool,
     pub write_sources: bool,
     pub write_sources_shared: bool,
     pub write_sources_follow_configs: bool,
@@ -33,6 +39,8 @@ impl Default for Flags {
             read_inventory_activity: true,
             write_draft_configs: false,
             write_configs: false,
+            rematch_erp: false,
+            update_bound_erp: false,
             write_sources: false,
             write_sources_shared: false,
             write_sources_follow_configs: false,
@@ -145,6 +153,9 @@ impl Policy {
         }
         let mut flags: Flags = serde_json::from_value(flags).map_err(|_| invalid())?;
         // 子开关不能独立留在开启态，界面预设与逐个勾选使用相同约束。
+        // ERP 补件不需要目录写入，实际店铺的配置写权限在每次任务核验。
+        flags.rematch_erp &= flags.write_configs;
+        flags.update_bound_erp &= flags.write_configs;
         flags.write_sources_shared &= flags.write_sources && three_shops;
         flags.write_sources_follow_configs &=
             flags.write_sources && flags.write_configs && config_writes;
@@ -178,6 +189,18 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rematch_is_opt_in_and_revoked_with_config_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::open(dir.path()).unwrap();
+        policy.update("test", &json!({"writeConfigs":true}), false, true).unwrap();
+        assert!(!policy.get("test").unwrap().1.rematch_erp);
+        policy.update("test", &json!({"rematchErp":true}), false, true).unwrap();
+        assert!(policy.get("test").unwrap().1.rematch_erp);
+        policy.update("test", &json!({"writeConfigs":false}), false, true).unwrap();
+        assert!(!policy.get("test").unwrap().1.rematch_erp);
+    }
 
     #[test]
     fn account_preferences_and_instance_switch_survive_restart() {

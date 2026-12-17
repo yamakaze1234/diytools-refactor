@@ -54,6 +54,18 @@ fn business_allows(cap: &Value, method: &str) -> bool {
 }
 fn source_flags(flags: &Flags, spec: Option<&SourceScope>, claimed: bool) -> Result<()> {
     if let Some(scope) = spec {
+        if scope.update_bound_erp && !(flags.update_bound_erp && flags.write_configs) {
+            return Err(AgentError::new(
+                if claimed { "PERMISSION_REVOKED" } else { "PERMISSION_DENIED" },
+                "请单独开启 AI 接口的仅更新已绑定 ERP 原套餐权限",
+            ));
+        }
+        if scope.rematch_erp && !flags.rematch_erp {
+            return Err(AgentError::new(
+                if claimed { "PERMISSION_REVOKED" } else { "PERMISSION_DENIED" },
+                "请单独开启 AI 接口的原套餐补件权限",
+            ));
+        }
         if (scope.shared && !flags.write_sources_shared)
             || (scope.follow && !(flags.write_sources_follow_configs && flags.write_configs))
         {
@@ -220,6 +232,8 @@ impl NasAgent {
             "followConfigs":enabled && flags.write_sources && flags.write_configs && flags.write_sources_follow_configs && c["catalog_writes"]==true && can_write(c)}))).collect();
         Ok(
             json!({"account":{"workspaceId":actor.0,"uid":actor.1,"name":self.cloud.nas_agent_name(actor).unwrap_or_else(||actor.1.clone())},
+            "updateBoundErp":enabled && flags.update_bound_erp && capabilities.contains(&"changes.apply"),
+            "rematchErp":enabled && flags.rematch_erp && capabilities.contains(&"changes.apply"),
             "shopCapabilities":by_shop,"shopSourceScopes":scopes,"readOnly":!capabilities.iter().any(|m|matches!(*m,"changes.apply"|"draft.apply"|"sources.apply"|"export.start"|"data.export"|"sync.run")),
             "capabilities":capabilities,"agentPermissionVersion":1}),
         )
@@ -335,6 +349,64 @@ impl NasAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rematch_requires_independent_permission_for_preview_and_frozen_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = AgentJobs::open_nas(dir.path()).unwrap();
+        queue.ready().unwrap();
+        let request = json!({"operationId":uuid::Uuid::new_v4(),"request":{"shopId":"intel",
+            "action":{"type":"rematchActual","sourceId":"s","goodsId":"9","quantity":1},
+            "targets":[{"configId":"c","nasVersion":"2","spu":"100","skuId":"101"}]}});
+        let preview = queue.dispatch_at("changes.preview", &request, Some("intel")).unwrap();
+        let claimed = queue.claim().unwrap().unwrap();
+        queue.complete(claimed["id"].as_str().unwrap(),
+            Some(json!({"plan":{"shop":"intel","erp":{"jobId":"test"}}})),None).unwrap();
+        let apply = json!({"operationId":uuid::Uuid::new_v4(),"planId":preview["jobId"]});
+        let mut flags = Flags { write_configs:true, ..Default::default() };
+        for (method, params) in [("changes.preview",&request),("changes.apply",&apply)] {
+            let scope = queue.source_scope(method,params).unwrap();
+            flags.rematch_erp=false;
+            assert_eq!(source_flags(&flags,scope.as_ref(),false).unwrap_err().code,"PERMISSION_DENIED");
+            assert_eq!(source_flags(&flags,scope.as_ref(),true).unwrap_err().code,"PERMISSION_REVOKED");
+            flags.rematch_erp=true;
+            source_flags(&flags,scope.as_ref(),true).unwrap();
+        }
+    }
+
+    #[test]
+    fn update_bound_requires_independent_permission_for_preview_and_frozen_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = AgentJobs::open_nas(dir.path()).unwrap();
+        queue.ready().unwrap();
+        let request = json!({"operationId":uuid::Uuid::new_v4(),"request":{"shopId":"intel",
+            "action":{"type":"updateBoundErp"},
+            "targets":[{"configId":"c","nasVersion":"2","spu":"100","skuId":"101"}]}});
+        // 不能把新建、修单或自带明细混入仅更新请求。
+        for field in ["allowCreate", "repairOrders", "items", "updateOnly"] {
+            let mut invalid = request.clone();
+            invalid["request"]["action"][field] = json!(true);
+            assert_eq!(queue.dispatch_at("changes.preview", &invalid, Some("intel")).unwrap_err().code, "INVALID_PARAMS");
+        }
+        let preview = queue.dispatch_at("changes.preview", &request, Some("intel")).unwrap();
+        let claimed = queue.claim().unwrap().unwrap();
+        queue.complete(claimed["id"].as_str().unwrap(),
+            Some(json!({"plan":{"shop":"intel","erp":{"direct":true,"jobId":"test"}}})),None).unwrap();
+        let apply = json!({"operationId":uuid::Uuid::new_v4(),"planId":preview["jobId"]});
+        let mut flags = Flags { write_configs:true, rematch_erp:true, ..Default::default() };
+        for (method, params) in [("changes.preview",&request),("changes.apply",&apply)] {
+            let scope = queue.source_scope(method,params).unwrap();
+            flags.update_bound_erp=false;
+            assert_eq!(source_flags(&flags,scope.as_ref(),false).unwrap_err().code,"PERMISSION_DENIED");
+            assert_eq!(source_flags(&flags,scope.as_ref(),true).unwrap_err().code,"PERMISSION_REVOKED");
+            flags.update_bound_erp=true;
+            source_flags(&flags,scope.as_ref(),true).unwrap();
+        }
+        queue.dispatch_at("changes.apply", &apply, Some("intel")).unwrap();
+        let mut replay = apply.clone();
+        replay["operationId"] = json!(uuid::Uuid::new_v4());
+        assert_eq!(queue.dispatch_at("changes.apply", &replay, Some("intel")).unwrap_err().code, "OPERATION_CONFLICT");
+    }
+
     #[test]
     fn source_shared_and_follow_permissions_match_each_target_at_all_three_gates() {
         let mut me = json!({"shops":[],"shop_capabilities":{}});

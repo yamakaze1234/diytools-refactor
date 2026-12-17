@@ -53,12 +53,27 @@ export function openInventoryCheck(api){
  };
  const snapshot=()=>checkInventory(getConfigs(),getCosts(),shop.id,threshold,getCatalog());
  const tasks=stockTaskEditor({$,esc,getCatalog,getCosts,getConfigs:getAllConfigs,shop,invalidate,drawReport});
+ // 当前保存结果和历史记录共享同一个编号、回执和未完成清单。
+ const currentButton=$('#stock-direct');
+ function matchLabel(row){
+  const task=row.matching;
+  if(task?.unknown)return '查看任务 / 回读未确认结果';
+  if(task&&!Array.isArray(task.ids))return '记录异常，请核验';
+  if(task)return task.ids.length?'直接重试未完成项（'+task.ids.length+' 套）':'已全部核验';
+  return '直接匹配（'+row.configs.length+' 套）';
+ }
  function drawHistory(){
   if(!history)return;
   const records=history.read();$('#stock-history-count').textContent=records.length+'/3';
   $('#stock-history-tab').setAttribute('aria-label','任务记录（'+records.length+'/3）');
   const cost=p=>esc(p.name)+' <small>#'+esc(p.goodsId)+' · ERP ¥'+stockMoney(p.erp)+' · 核算 ¥'+stockMoney(p.tax)+'</small>';
   const delta=value=>Number.isFinite(value)?(value>0?'+':'')+stockMoney(value)+' 元':'未知';
+  const current=records.find(row=>row.id===currentButton.dataset.stockRematch);
+  currentButton.hidden=!api.rematch||!current;
+  if(current){
+   currentButton.textContent=matchLabel(current)+' · 仅更新原套餐';
+   currentButton.disabled=current.matching?.ids?.length===0;
+  }
   const cards=records.map(row=>{
    // 同名链接按 ID 区分，旧记录缺少 ID 时仍能按链接名展示。
    const links=Map.groupBy(row.configs,c=>c.productId??c.product);
@@ -74,10 +89,10 @@ export function openInventoryCheck(api){
     <p class="history-export-note">${row.images?`已导出 ${esc(row.images)} 张图片 · ${esc(row.directory||'ZIP 下载')}`:'本次未导出图片'}</p>
     <details><summary class="history-links-toggle">涉及链接与配置</summary><ul class="history-links-detail">${[...links.values()].map(configs=>
      `<li>${esc(configs[0].product)} · ${esc(configs.map(c=>c.name).join('、'))}</li>`).join('')}</ul></details>
-    ${api.rematch?`<div class="history-card-actions"><small>仅更新原套餐，不修复订单</small><button type="button" class="wb-btn wb-btn-primary wb-btn-sm" data-stock-rematch="${esc(row.id)}">一键重新匹配对应配置（${row.configs.length} 套）</button></div>`:''}
+    ${api.rematch?`<div class="history-card-actions"><small>仅更新原套餐，不修复订单</small><button type="button" class="wb-btn wb-btn-primary wb-btn-sm" data-stock-rematch="${esc(row.id)}" ${row.matching?.ids?.length===0?'disabled':''}>${esc(matchLabel(row))}</button></div>`:''}
     </div></article>`;
   }).join('');
-  $('#stock-history').innerHTML=`<div class="history-tip"><span>仅保留最近 <b>3 次</b>已保存任务${api.rematch?'，可在后台重新匹配对应配置':''}。</span><span class="badge badge-cat">${records.length} / 3</span></div>
+  $('#stock-history').innerHTML=`<div class="history-tip"><span>仅保留最近 <b>3 次</b>已保存任务${api.rematch?'，可直接匹配已绑定套餐':''}。</span><span class="badge badge-cat">${records.length} / 3</span></div>
    ${cards||'<p>暂无已保存的替换记录。</p>'}`;
  }
  const showHistory=view=>{
@@ -90,11 +105,26 @@ export function openInventoryCheck(api){
  for(const button of root.querySelectorAll('[data-stock-view]'))button.onclick=()=>showHistory(button.dataset.stockView);
  $('#stock-erp-tasks').hidden=!api.openMatching;
  $('#stock-erp-tasks').onclick=()=>api.openMatching?.();
- $('#stock-history').onclick=async event=>{
+ $('#stock-history').onclick=currentButton.onclick=async event=>{
   const id=event.target.closest('[data-stock-rematch]')?.dataset.stockRematch;
   const record=history?.read().find(row=>row.id===id);if(!record||!api.rematch||busy)return;
   lock(true);
-  try{await api.rematch({configIds:record.configs.map(c=>c.id),shopId:shop.id,sourceLabel:'来自替换记录 '+stockTime(Date.parse(record.savedAt))});}
+  try{
+   const all=record.configs.map(c=>c.id),previous=record.matching;
+   if(previous&&(!Array.isArray(previous.ids)||typeof previous.unknown!=='boolean'||!previous.jobId))
+    throw Error('匹配记录不完整，请先核验原任务。');
+   const configIds=previous?.ids??all;
+   if(!configIds.length||!configIds.every(id=>all.includes(id)))throw Error('记录中的待匹配范围无效。');
+   const save=matching=>{
+    const existing=history.read().find(row=>row.id===id);
+    if(!existing)throw Error('替换记录已移除，无法保存回执。');
+    if(JSON.stringify(existing.matching)===JSON.stringify(matching))return;
+    history.update(id,{matching});
+    if(root.isConnected&&$('#stock-history'))drawHistory();
+   };
+   await api.rematch({configIds,shopId:shop.id,sourceLabel:'来自替换记录 '+stockTime(Date.parse(record.savedAt)),
+    recordId:'stock-'+id,save,previous});
+  }
   catch(error){api.toast?.(errorText(error));}
   finally{lock(false);}
  };
@@ -217,6 +247,7 @@ export function openInventoryCheck(api){
   try{
    if(!saved.recorded){history.save(saved.record);saved.recorded=true;}
    if(fields)history.update(saved.record.id,fields);
+   currentButton.dataset.stockRematch=saved.record.id;
    drawHistory();
   }catch(error){api.toast?.('配置已保存，任务记录无法写入本机：'+errorText(error));}
  }

@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {stockHistory} from '../../public/workbench/inventory-check-history.js';
-import {safeBackgroundPreview} from '../../public/workbench/erp-matching-ui.js';
 
 test('库存替换记录按店隔离、滚动保留三条并更新导出回执',()=>{
  const map=new Map(),storage={getItem:key=>map.get(key),setItem:(key,value)=>map.set(key,value)};
@@ -16,10 +15,14 @@ test('库存替换记录按店隔离、滚动保留三条并更新导出回执',
  assert.throws(()=>intel.save({...row,shopId:'jonsbo',id:'foreign'}),/无效/);
 });
 
-test('后台预览只允许完整、无冲突且有更新的快照进入执行判断',()=>{
- const ready={matchingProtocol:2,phase:'preview',hasConflicts:false,previewDigest:'receipt',total:3,actionCounts:{already:2,update:1}};
- assert.equal(safeBackgroundPreview(ready),true);
- for(const patch of [{hasConflicts:true},{hasConflicts:undefined},{previewDigest:''},{total:4},{actionCounts:{already:3}},
-  {actionCounts:{already:1,conflict:1,create:1}},{actionCounts:{unexpected:2,create:1}},{phase:'running'}])
-  assert.equal(safeBackgroundPreview({...ready,...patch}),false);
+test('库存记录重开时保留匹配编号、未知状态与未完成范围，不覆盖图片回执',()=>{
+ const map=new Map(),storage={getItem:key=>map.get(key),setItem:(key,value)=>map.set(key,value)};
+ const history=stockHistory('intel',storage);
+ history.save({id:'r',shopId:'intel',savedAt:'2026-11-30T00:00:00Z',tasks:[],configs:[{id:'a'},{id:'b'}],images:2});
+ const matching={jobId:'job',ids:['a','b'],unknown:true};
+ history.update('r',{matching});
+ assert.deepEqual(stockHistory('intel',storage).read()[0].matching,matching);
+ history.update('r',{matching:{...matching,ids:['b'],unknown:false}});
+ assert.deepEqual(history.read()[0].matching.ids,['b']);
+ assert.equal(history.read()[0].images,2);
 });

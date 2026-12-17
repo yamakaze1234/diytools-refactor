@@ -271,7 +271,7 @@ class Session:
         # 新客户端仅在组件明确支持时，才把本地校验失败行随同正常配置送入预览。
         return {"connected": self._erp is not None, "user": self._erp.user if self._erp is not None else None,
                 "domain": self._domain, "package_version": self.version, "supportsSkipConflicts": True, "supportsShopMatching": True,
-                "supportsRecordBindingHold": True}
+                "supportsRecordBindingHold": True, "supportsDirectUpdate": True, "supportsDirectCreate": True}
 
     def disconnect(self):
         if self._matching and self._matching.active():
@@ -300,7 +300,11 @@ class Session:
                 self._matching = MatchingService(None, root, None)
             service = self._matching
             if action == 'match_status':
-                return service.status(payload.get('offset',0), payload.get('limit',50), action_filter=payload.get('filter','all'))
+                status=service.status(payload.get('offset',0), payload.get('limit',50), action_filter=payload.get('filter','all'))
+                # 兼容普通桌面状态合同，只有后台补件探针请求此能力。
+                if payload.get('probeActual') is True:
+                    status['supportsActualAppend']=True
+                return status
             if action == 'match_detail':
                 if not service.job or payload.get('jobId')!=service.job['id']:raise WorkerError('INVALID_REQUEST','回执编号无效。')
                 return service.status(detail=payload.get('configId'))
@@ -333,12 +337,14 @@ class Session:
             from matching import digest
             service.owner = digest([self._domain,self._erp.user])
             # 协议 2 的信封继续兼容；适配器必须明确支持单店反查，防止混装后降级。
-            if action in ('match_preview','match_execute'):
+            if action in ('match_direct','match_preview','match_execute'):
                 if payload.get('matchingProtocol')!=2:
                     raise WorkerError('PACKAGE_UNAVAILABLE','请更新工作台桌面后重新匹配。')
                 if (getattr(service.gateway,'matching_protocol',None)!=2
                         or getattr(service.gateway,'supports_shop_matching',False) is not True):
                     raise WorkerError('PACKAGE_UNAVAILABLE','请更新 ERP 匹配组件及适配器。')
+            # 旧预览即使带扩展参数也不能进入直接写入。
+            if action == 'match_direct':return service.direct(payload)
             if action == 'match_preview':return service.preview(payload)
             if action == 'match_execute':return service.execute(payload)
             if action == 'match_recover':return service.recover(payload)
@@ -482,7 +488,7 @@ class Session:
                 self.disconnect()
             raise WorkerError("INVALID_DOMAIN", "ERP 地址与本机配置不一致")
         action = request.get("action")
-        if action in {'match_status','match_detail','match_preview','match_execute','match_recover','match_stop','match_clear','match_search'}:
+        if action in {'match_status','match_detail','match_direct','match_preview','match_execute','match_recover','match_stop','match_clear','match_search'}:
             payload = request.get('payload', {})
             if not isinstance(payload,dict):raise WorkerError('INVALID_REQUEST', '匹配请求无效。')
             return self.matching(action,payload)
