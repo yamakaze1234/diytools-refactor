@@ -3,7 +3,7 @@ import {nasShopIds,nasOperationsCapability,receiptNotFound} from './nas-api-clie
 import {sourceSheetEffective,sourceSheetDefaultTax} from './source-sheet-model.js';
 import {sourceFields} from './shared-source-fields.js';
 import {excludedComponent} from './component-policy.js';
-import {erpCategoryFields,validateSnapshot} from './erp-sync.js';
+import {creationErpFields,erpCategoryFields,validateSnapshot} from './erp-sync.js';
 import {splitErpName} from './erp-part-description.js';
 import {sameNasDocument as equal} from './nas-main-workspace.js';
 import {validatedSourceRequest,effectiveSourceFields,patchSource,fail,version,nextVersion} from './agent-source-fields.js';
@@ -82,7 +82,7 @@ async function createStep(api,r,client){
  if(r.scope==='shared'){
   const existing=await client.catalog('shared-sources');
   if(existing.some(x=>x.id===id))fail('CATALOG_EXISTS','已有该货号的共用目录，请维护原来源');
-  document={id,erpName:erp.name,...erpCategoryFields(erp),...(defaults.taxMode?{taxMode:defaults.taxMode}:{}),
+  document={id,erpName:erp.name,...creationErpFields(erp,id),...erpCategoryFields(erp),...(defaults.taxMode?{taxMode:defaults.taxMode}:{}),
    edits:{shared:{values:{...fields,name,tax:defaults.tax},restore:[]}}};
  }else{
   document={id,name,erpAdoption:{name:erp.name,erp:erp.erp,sku:erp.sku??'',stockAvailable:erp.stockAvailable,

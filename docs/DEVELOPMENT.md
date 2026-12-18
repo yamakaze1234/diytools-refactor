@@ -72,4 +72,4 @@ Windows release 构建前执行 `pwsh -File tools/build-cost-reader.ps1`，设�
 
 ## 商品草稿
 
-商品草稿识别见 product-drafts.js。销售补写通过 xlsb_reader.rs 从同一指纹副本回读草稿主行和明细，lite-maintenance-workbook.js 按新位置生成受控公式。ERP 回读未知结果必须使用原任务范围。
+轻量表在替换前核验同目录候选文件，Windows 按已锁定句柄原子改名，销售回执沿用该句柄，异常恢复重新校验指纹。商品草稿识别见 product-drafts.js。销售补写通过 xlsb_reader.rs 从同一指纹副本回读草稿主行和明细，lite-maintenance-workbook.js 按新位置生成受控公式。ERP 回读未知结果必须使用原任务范围。

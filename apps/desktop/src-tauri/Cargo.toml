@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "0.2.81"
+version = "0.2.82"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -73,7 +73,7 @@ webview2-com = "=0.39.1"
 windows = { version = "=0.62.2", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_System_RestartManager", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
 # 便携程序从资源管理器打开时不一定继承代理环境变量；公共 HTTPS 仍遵循 Windows 当前用户代理设置。
 reqwest = { version = "0.12", default-features = false, features = ["system-proxy"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Security_Credentials"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Security_Credentials"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

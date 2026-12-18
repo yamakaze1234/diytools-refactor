@@ -27,8 +27,8 @@ export function nasWorkbenchCapability(me,shop){
   catalog_writes:false,image_upload:false,shared_sources:false}:null;
 }
 
-// 仅由用户点“重试原提交”调用。404 不意味着未提交：原请求仍可能在途，必须由服务用同编号去重。
-export const receiptNotFound=error=>error?.status===404&&error.code==='NOT_FOUND';
+// 只接受两种明确的回执缺失响应。404 不意味着未提交：原请求仍可能在途，必须由服务用同编号去重。
+export const receiptNotFound=error=>error?.status===404&&['RECEIPT_NOT_FOUND','NOT_FOUND'].includes(error.code);
 export const receiptLookupError=error=>receiptNotFound(error)?new NasApiError('RECEIPT_NOT_FOUND',404):error;
 // 重放时鉴权、权限或临时失败不能证明原请求未落库；只有不可通过的原版本条件可结束此次尝试。
 export const originalVersionRejected=error=>error?.status===409&&['VERSION_CONFLICT','DEPENDENCY_CONFLICT','ERP_WORKER_OUTDATED'].includes(error.code);

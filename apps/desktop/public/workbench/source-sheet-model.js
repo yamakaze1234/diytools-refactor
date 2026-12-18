@@ -3,7 +3,7 @@ import {observedErpCategory,categoryFromName} from './component-category.js';
 import {slots,erpUnitCost} from './core.js';
 import {componentStock} from './inventory-check-data.js';
 import {excludedComponent} from './component-policy.js';
-import {erpCategoryFields} from './erp-sync.js';
+import {creationErpFields,erpCategoryFields} from './erp-sync.js';
 import {latestErpName,splitErpName} from './erp-part-description.js';
 import {validateHardware} from './component-hardware.js';
 import {validateCapacities} from './component-capacity.js';
@@ -377,7 +377,7 @@ export function sourceSheetDefaultTax(tableTax,erp){
  return {tax:null};
 }
 
-/** ERP 观察留在草稿投影，实际创建按现有跨店接口提交人工字段和 ERP 原名。 */
+/** 原始 ERP 查询随新增草稿保存，不能从改过的核算价或展示名反推。 */
 export function createSourceSheetDraft(candidate,{shop,shops=[shop],managed=false,tax=null,taxMode,sourceId=crypto.randomUUID(),special=false}={}){
  const goodsId=String(candidate?.goodsId??'');
  // ERP 原名只取查询观察值。手工展示名不会作为 ERP 观察回传。
@@ -397,6 +397,7 @@ export function createSourceSheetDraft(candidate,{shop,shops=[shop],managed=fals
  const [item]=buildSourceSheet({rows:[row],costs:special?[]:[row],shop,shops});
  item.id=special?'special:'+sourceId:goodsId;
  item.erpName=erpName;
+ if(managed&&!special&&erpName)Object.assign(item,creationErpFields(candidate,goodsId));
  item.entry={...item.entry,id:item.id};
  item.managed=managed;
  return {item,draft:{created:true,edits:{},...(!special&&row.tax!=null&&taxMode?{taxMode}:{})}};
@@ -432,6 +433,7 @@ export function sourceSheetChanges(item,draft){
   }
   return [{before:draft.created?null:item.base,row,managed:{id:item.id,version:item.entry.version??null,edits,...initialTaxMode,
    ...(draft.created&&row.erpName?{erpName:row.erpName}:{}),
+   ...(draft.created&&item.erpObservation?.goodsId===item.id?{erpObservation:item.erpObservation}:{}),
    ...(draft.created&&!isSpecialComponent(row)&&row.erpCategory?.trim()?{erpCategory:row.erpCategory.trim()}:{})}}];
  }
  if(draft.created)return [{before:null,row:{...row,shopId:item.shop},...initialTaxMode}];

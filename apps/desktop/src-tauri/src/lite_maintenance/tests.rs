@@ -52,6 +52,79 @@ fn verified_result_preserves_original_on_mismatch_or_failed_rename() {
 }
 
 #[test]
+fn sales_install_stays_verified_under_drive_reader() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = Runtime::new(root.path().join("data"));
+    let path = root.path().join("合成维护表.xlsb");
+    rt.bind("intel", &path).unwrap();
+    let path = rt.load().unwrap().shops["intel"].clone();
+    let src = root.path().join("result.xlsb");
+    fs::write(&src, b"candidate").unwrap();
+    fs::write(&path, b"before").unwrap();
+    let hash = digest(&src).unwrap();
+    let old = digest(&path).unwrap();
+    let mut wait = Duration::from_millis(500);
+    let tmp = stage_verified_result(&src, &path, &hash).unwrap();
+    fs::write(&tmp, b"changed").unwrap();
+    assert!(protect_candidate(&tmp, &hash, &mut wait).is_err());
+    assert_eq!(digest(&path).unwrap(), old);
+    let tmp = stage_verified_result(&src, &path, &hash).unwrap();
+    let held = protect_candidate(&tmp, &hash, &mut wait).unwrap();
+    assert!(fs::write(&tmp, b"changed").is_err());
+    // 首次写入不能覆盖突然出现的文件，原表版本改变也必须拒绝。
+    assert!(install_candidate(&tmp, &held, &path, None, &mut wait).is_err());
+    fs::write(&path, b"edited").unwrap();
+    assert!(verified_open(&path, Some(&old), &mut wait).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"edited");
+    let original = verified_open(&path, Some(&digest(&path).unwrap()), &mut wait).unwrap();
+    install_candidate(&tmp, &held, &path, original.as_ref(), &mut wait).unwrap();
+    drop(original);
+    // 模拟 Drive 立刻打开并持有读句柄，旧的独占回读此时必定失败。
+    let drive = File::open(&path).unwrap();
+    assert!(guard_file(&path).is_err());
+    rt.sales_guards.lock().unwrap().insert(path.clone(), held);
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut bindings = rt.load().unwrap();
+    bindings.histories.entry(path.clone()).or_default().pending = Some(Pending {
+        digest: hash.clone(), time: "fixture".into(), direction: "工作台 → 表格".into(),
+        summary: "销售核验".into(), backup: None, sales_operation: Some(operation.clone()), sales_scope: None,
+    });
+    rt.save(&bindings).unwrap();
+    assert_eq!(rt.sales_settle("intel", &operation, "inspect", |_| Ok(())).unwrap()["installed"], true);
+    assert!(fs::write(&path, b"changed").is_err());
+    rt.sales_settle("intel", &operation, "commit", |_| Ok(())).unwrap();
+    assert!(!rt.status("intel").unwrap()["lastSync"].is_null());
+    drop(drive);
+    assert_eq!(digest(&path).unwrap(), hash);
+}
+
+#[test]
+fn shared_lock_budget_is_bounded_and_does_not_hide_other_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("lock.xlsb");
+    fs::write(&path, b"old").unwrap();
+    let lock = File::open(&path).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        drop(lock);
+    });
+    let mut wait = Duration::from_millis(600);
+    assert!(guarded_open(&path, &mut wait).unwrap().is_some());
+    release.join().unwrap();
+    let _held = File::open(&path).unwrap();
+    assert!(guarded_open(&path, &mut wait).is_err());
+    assert!(wait.is_zero());
+    let mut attempts = 0;
+    let mut wait = Duration::from_millis(50);
+    let result: io::Result<()> = retry_sharing(&mut wait, || {
+        attempts += 1;
+        Err(io::Error::from_raw_os_error(if attempts == 1 { 33 } else { 5 }))
+    });
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+    assert_eq!(attempts, 2);
+}
+
+#[test]
 fn sales_recovery_only_restores_the_exact_installed_workbook() {
     let root = tempfile::tempdir().unwrap();
     let rt = Runtime::new(root.path().join("data"));
@@ -488,7 +561,28 @@ fn real_excel_publish_read_republish_and_recover_history() {
         receipt.as_object_mut().unwrap().remove("fingerprint"),
         Some(json!(digest(&path).unwrap()))
     );
-    assert_eq!(Runtime::new(rt.folder).status("intel").unwrap(), receipt);
+    // 核对随写入返回的预览，不把大表内容写进本机历史。
+    let verified = receipt.as_object_mut().unwrap().remove("verifiedSheet").unwrap();
+    let latest = digest(&path).unwrap();
+    assert_eq!(verified["fingerprint"], latest);
+    assert_eq!(verified["rows"], rt.read("intel", &path, None).unwrap()["rows"]);
+    assert_eq!(Runtime::new(rt.folder.clone()).status("intel").unwrap(), receipt);
+    let mut check = SalesCheck {
+        operation_id: uuid::Uuid::new_v4().to_string(), deployment: "local".into(), scope: None,
+        versions: BTreeMap::from([("g".into(), BTreeMap::from([("synthetic".into(), "wrong".into())]))]),
+    };
+    let publish = |proof: &SalesCheck| rt.publish_with_sales("intel", &path, Some(&latest), &bytes,
+        None, true, "工作台 → 表格", "隔离销售", Some(proof), None);
+    assert!(publish(&check).unwrap_err().contains("销售候选不一致"));
+    assert_eq!(digest(&path).unwrap(), latest);
+    assert!(rt.load().unwrap().histories[&path].pending.is_none());
+    check.versions.get_mut("g").unwrap().insert("synthetic".into(), verified["rows"][0]["version"].as_str().unwrap().into());
+    let installed = publish(&check).unwrap();
+    let _drive = File::open(&path).unwrap();
+    assert_eq!(installed["fingerprint"], installed["verifiedSheet"]["fingerprint"]);
+    assert_eq!(rt.sales_settle("intel", &check.operation_id, "inspect", |_| Ok(())).unwrap()["installed"], true);
+    rt.sales_settle("intel", &check.operation_id, "commit", |_| Ok(())).unwrap();
+    assert!(rt.load().unwrap().histories[&path].pending.is_none());
 }
 
 #[test]

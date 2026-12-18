@@ -128,7 +128,7 @@ export function preferredSourceRows(rows,costs=[]){
   if(!cost)return {...r,name};
   // 老快照省略字段时保留来源大类，明确的 null 原样传给换件候选。
   return {...r,name,...(cost.erpCategory!==undefined?{erpCategory:cost.erpCategory}:{}),
-   erp:cost.erp??null,tax:cost.tax??r.tax,stockAvailable:cost.stockAvailable??null,
+   erp:cost.erp??null,erpUpdatedAt:cost.erpUpdatedAt??r.erpUpdatedAt??null,tax:cost.tax??r.tax,stockAvailable:cost.stockAvailable??null,
    stockIncomingAvailable:cost.stockIncomingAvailable??null,stockUpdatedAt:cost.stockUpdatedAt??null,stockSource:cost.stockSource??null,
    erpMissing:cost.erpMissing??false,erpUnknown:cost.erpUnknown??(cost.erp==null),
    // 11-30：ERP 名取成本表里的 ERP 原名（人工覆盖时取覆盖名），不再取成本表名称；选用/粘贴后配件上记的 ERP 名、板型识别、库存核对都用这个。

@@ -104,7 +104,7 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
    }
    if(value)draftStorage.enqueueSet(key,text,options);else draftStorage.enqueueRemove(key,options);
    serialized=text;
-  }else try{if(value)storage.setItem(key,text);else storage.removeItem(key);}
+  }else try{if(value)storage.setItem(key,text);else storage.removeItem(key);serialized=text;}
   catch{throw new NasApiError('DRAFT_STORAGE_UNAVAILABLE');}
   record=value;
  };
@@ -372,14 +372,24 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   finally{working=false;}
  }
  async function retry(){
+  assertOwned();
   if(working||!record?.pending)throw new NasApiError('INVALID_DRAFT');
   working=true;
   try{
-   const member=await verify();
-   try{return await finish(await client.receipt(record.pending.body.operation_id));}
-   catch(error){if(!receiptNotFound(error))throw error;}
-   if(!member.configuration_writes)throw new NasApiError('WRITES_DISABLED',405);
-   return await submitPending(true);
+   await verify();
+   const original=record.pending;
+   let found;
+   try{found=await client.receipt(original.body.operation_id);}
+   catch(error){
+    // 仅明确无回执才可重放。身份切换、原草稿改变或回执本机登记失败均不重发。
+    if(!receiptNotFound(error))throw error;
+    const member=await verify();
+    if(record.pending!==original||await draftText(record.id)!==serialized)
+     throw new NasApiError('DRAFT_OTHER_WINDOW');
+    if(!member.configuration_writes)throw new NasApiError('WRITES_DISABLED',405);
+    return await submitPending(true);
+   }
+   return await finish(found);
   }finally{working=false;}
  }
  // 编号事务只推进名称基线，价格、数量和其它本机编辑继续保留。
@@ -457,5 +467,5 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   // 只替换当前窗口的依赖映射，保留配置原文和其他窗口的持久草稿。
   record={...record,dependencies};return true;
  }
- return {verify,open,openVerified,assertEditable,draftText,snapshotDrafts,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,hasEdits,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies,acceptBatchDraft};
+ return {pendingState:()=>record?!!record.pending:null,verify,open,openVerified,assertEditable,draftText,snapshotDrafts,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,hasEdits,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies,acceptBatchDraft};
 }

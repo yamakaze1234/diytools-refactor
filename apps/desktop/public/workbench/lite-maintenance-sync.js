@@ -317,7 +317,7 @@ export function createLiteSession(api, shop) {
    {bytesBase64:workbookBase64(await buildLiteWorkbook(options)),forceRebuild};
   if(!savedOnly)await requireSaved();
   else await api.verifyActor?.();
-  state.status = await invoke('publish', {expectedPath:path, expectedFingerprint:sheet?.fingerprint??null, ...data, direction, summary,salesCheck});
+  state.status = await invoke('publish', {expectedPath:path, expectedFingerprint:sheet?.fingerprint??null,lockWaitMs:sheet?.lockWaitMs, ...data, direction, summary,salesCheck});
  }
  function clear() {
   state.rebuild=null; state.input = null; state.guard = null; state.message = ''; state.rejected.clear();
@@ -417,9 +417,12 @@ export function createLiteSession(api, shop) {
       Object.fromEntries(proof.members.map(member=>[member.id,member.version]))]))};
     await publish({...published,configs:scoped,documents,publishedAddons,preserved,pendingImageFreezes:[]},sheet,directions.pull,
      `销售端同步 · ${receipt.products.length} 条链接`,path,undefined,true,false,salesCheck);
-    const verified=await read(path);
+    // 仅消费原生层锁定并原子安装的成品，正常流程不再按路径打开表格。
+    const verified=state.status.verifiedSheet;
+    if(!verified?.fingerprint||verified.path!==path||verified.structureError)
+     throw Error('缺少已安装维护表的完整核验结果。');
     checkDeployment(verified,snapshot);
-    if(state.status.fingerprint&&verified.fingerprint!==state.status.fingerprint)
+    if(verified.fingerprint!==state.status.fingerprint)
      throw Object.assign(Error('绑定维护表在写入后又有变化，请核对当前表格再重试。'),{code:'LITE_SALES_VERIFY'});
     const byLink=Map.groupBy(verified.rows,row=>row.link);
     const products=receipt.products.filter(proof=>versions(
@@ -484,7 +487,10 @@ export function createLiteSession(api, shop) {
    state.guard = null;
    await requireSaved();
    // 即将提交时再核验绑定和文件指纹；宿主还会在替换工作簿时再次核验。
-   try { await invoke('verify', {expectedPath:path,expectedFingerprint:sheet.fingerprint}); }
+   try {
+    const left=await invoke('verify', {expectedPath:path,expectedFingerprint:sheet.fingerprint,lockWaitMs:sheet.lockWaitMs});
+    if(Number.isInteger(left))sheet.lockWaitMs=left;
+   }
    catch (error) { clear(); throw error; }
    if (!plan.patches.length) { state.message = '工作台已有变化，请核对预览。'; return; }
    let result;
@@ -513,7 +519,9 @@ export function createLiteSession(api, shop) {
     // 未选择、冲突、非法项需要从刚发布的表格回读；全部结清时直接结束预览。
     state.input = null;
     if (pending.size||frozenEdits.length) {
-     const refreshed = await read(path);
+     const refreshed = state.status.verifiedSheet;
+     if(!refreshed?.fingerprint||refreshed.path!==path||refreshed.fingerprint!==state.status.fingerprint)
+      throw Error('缺少已安装维护表的完整核验结果。');
      state.input = await reviewInput(refreshed, latest, [...liteSheetEdits(refreshed, shop),...frozenEdits]);
     }
     state.message = summary + '，已刷新本机表格。'+(frozenEdits.length?'待同步链接的表内改动已跳过，原输入保留在备份中。':'');

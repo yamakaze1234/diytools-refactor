@@ -1,5 +1,5 @@
 /** 共用来源沿用目录版本、操作编号和回执；真正的跨店写入由数据库事务完成。 */
-import {validErpCategory} from './cost-sync.mjs';
+import {validErpCategory,validErpFields} from './cost-sync.mjs';
 import {Fault,requireValue} from './config.mjs';
 import {
  sharedSourceKeys, sharedSourceAddonKeys, sourceGoodsId, sharedSpecialKey,
@@ -92,13 +92,25 @@ function validateFields(fields, special, scope) {
  catch { valid(false,scope+'.fields'); }
 }
 
+function observationFields({erpName,erpObservation}){
+ const {erp,sku,stockAvailable,stockIncomingAvailable}=erpObservation;
+ return {name:erpName,erp,sku,stockAvailable,stockIncomingAvailable};
+}
+
 export function validateSharedSourceEdit(id,document,create) {
  const special=sharedSpecialKey(id);
  valid(sourceGoodsId(id) || special,'document.id');
- valid(document.id===id && Object.keys(document).every(key=>['id','edits','erpName','erpCategory','taxMode','alias_edits','addon_sync'].includes(key)),'document');
+ valid(document.id===id && Object.keys(document).every(key=>['id','edits','erpName','erpCategory','erpObservation','taxMode','alias_edits','addon_sync'].includes(key)),'document');
  valid(!Object.hasOwn(document,'erpName') || create && !special && typeof document.erpName==='string' &&
   document.erpName.length<=512 && !excludedComponent({erpName:document.erpName}),'document.erpName');
  valid(!Object.hasOwn(document,'erpCategory')||create&&!special&&validErpCategory(document.erpCategory),'document.erpCategory');
+ // 观察值只能随普通配件首次创建，货号与目录键必须逐字相同。
+ if(Object.hasOwn(document,'erpObservation')){
+  const observation=document.erpObservation;
+  valid(create&&!special&&document.erpName?.trim()&&plain(observation)&&observation.goodsId===id&&
+   Object.keys(observation).every(k=>['goodsId','sku','erp','stockAvailable','stockIncomingAvailable'].includes(k))&&
+   validErpFields({...observationFields(document),erpCategory:document.erpCategory??null}),'document.erpObservation');
+ }
  const {edits,taxMode} = document;
  valid(!Object.hasOwn(document,'taxMode')||create&&!special&&taxModes.has(taxMode),'document.taxMode');
  valid(plain(edits) && Object.keys(edits).length>0,'document.edits');
@@ -151,10 +163,22 @@ export async function writeSharedSource(db,member,shop,id,expected,document) {
   const hasCategory=Object.hasOwn(document,'erpCategory');
   const defaultMode=Object.hasOwn(document.edits.shared?.values??{},'tax')&&
    (document.taxMode==='default_table'||document.taxMode==='default_erp');
-  const edits=hasCategory||defaultMode?{...document.edits,shared:{...document.edits.shared,
+  const edits=hasCategory||defaultMode||document.erpObservation?{...document.edits,shared:{...document.edits.shared,
    values:{...document.edits.shared.values,...(hasCategory?{erpCategory:document.erpCategory}:{}),
     ...(defaultMode?{__creationTaxMode:document.taxMode}:{})}}}:document.edits;
-  const {rows:[row]} = await db.query(aliasEdit?
+  // 复用目录回执和事务，三店只初始化该货号。默认核算价不得覆盖已有店铺人工价。
+  if(document.erpObservation){
+   const {rows}=await db.query('SELECT * FROM workbench_sources.created_tax_modes($1,$2,$3,$4)',[shop,member.workspaceId,member.uid,id]);
+   for(const {shop_id:target,document:cost} of rows){
+    const local=edits[target];
+    if(!cost?.nasManualTax||!Number.isFinite(cost.tax)||Object.hasOwn(local?.values??{},'tax')||local?.restore.includes('tax'))continue;
+    edits[target]={values:{...local?.values,tax:cost.tax},restore:local?.restore??[]};
+   }
+  }
+  const {rows:[row]} = document.erpObservation?await db.query(
+   'SELECT workbench_sources.create_with_erp($1,$2,$3,$4,$5::jsonb,$6::jsonb) AS version',
+   [shop,member.workspaceId,member.uid,id,JSON.stringify(edits),JSON.stringify(observationFields(document))]):
+   await db.query(aliasEdit?
    'SELECT workbench_sources.save_aliases($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb) AS version':
    'SELECT workbench_sources.save($1,$2,$3,$4,$5,$6,$7) AS version',
    [shop,member.workspaceId,member.uid,id,expected,JSON.stringify(edits),aliasEdit?JSON.stringify(document.alias_edits):document.erpName??null]);
@@ -178,6 +202,7 @@ export async function writeSharedSource(db,member,shop,id,expected,document) {
   }
   return row.version;
  } catch (err) {
+  if(err.code==='42883'&&document.erpObservation)throw new Fault('NAS_SOURCE_CREATION_NOT_INSTALLED',503);
   if (err.code==='42883'&&Object.hasOwn(document,'alias_edits')) throw new Fault('NAS_GLOBAL_UPGRADE_NOT_INSTALLED',503);
   if (err.code!=='P0001') throw err;
   if (err.message==='FORBIDDEN') throw new Fault('FORBIDDEN',403);

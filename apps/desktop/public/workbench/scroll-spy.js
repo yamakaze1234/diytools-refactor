@@ -2,7 +2,9 @@
 let current=null,raf=0;
 let editingId=null,editingProductId=null;
 let follow=null,followTimer=0,targetId=null,scrollDriven=false;
-export function bindScrollPreview(activate){follow=activate;}
+// 待查配置可高亮和手动查看，滚动停留不能自动切换编辑对象。
+let mayFollow=()=>true;
+export function bindScrollPreview(activate,allowed=()=>true){follow=activate;mayFollow=allowed;}
 function activeSheet(){
  const sheet=document.querySelector('#continuous-workbench:not([hidden]) .ov-sheet-scroll');
  return sheet?.offsetParent&&sheet.dataset.productId===editingProductId?sheet:null;
@@ -30,12 +32,12 @@ function pick(){
  const seen=hit?.dataset.continuousConfig||editingId;
  mark(seen);
  // 同一套的惯性滚动不重复计时；离开总表或手动切换时取消旧目标。
- if(seen===editingId){clearTimeout(followTimer);targetId=null;return;}
+ if(seen===editingId||!mayFollow(seen)){clearTimeout(followTimer);targetId=null;return;}
  if(!scroll||!follow||seen===targetId)return;
  clearTimeout(followTimer);targetId=seen;
  followTimer=setTimeout(()=>{
   const candidate=targetId;targetId=null;
-  if(candidate&&current===candidate&&activeSheet()===sheet)follow(candidate,editingProductId);
+  if(candidate&&mayFollow(candidate)&&current===candidate&&activeSheet()===sheet)follow(candidate,editingProductId);
  },250);
 }
 function paint(el,bg,shadow){

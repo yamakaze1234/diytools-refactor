@@ -124,7 +124,10 @@ export function openSourceEditor(liveApi){
   const previous=pending.get(base.sourceId)?.managed;
   const edits=clone(previous?.edits||{});
   // 新建共用资料与店铺差异一起暂存，切换范围不把当前店内容当成新的共用基线。
-  const creationBase=!entry?{...clone(base),shopId:base.shopId||api.shopId(),goodsId:value.goodsId,specialComponent:isSpecialComponent(value),...(value.erpName?{erpName:value.erpName}:{})}:null;
+  // 切换店铺范围时只沿用同货号查询。
+  const observed=!entry&&value.goodsId&&value.erpObservation?.goodsId===value.goodsId?
+   {erpObservation:value.erpObservation,...(value.erpCategory!==undefined?{erpCategory:value.erpCategory}:{})}:{};
+  const creationBase=!entry?{...clone(base),...observed,shopId:base.shopId||api.shopId(),goodsId:value.goodsId,specialComponent:isSpecialComponent(value),...(value.erpName?{erpName:value.erpName}:{})}:null;
   if(creationBase&&!edits.shared)edits.shared={values:sourceFieldPatch(null,creationBase),restore:[]};
   const patch=sourceFieldPatch(formBaseline?JSON.parse(formBaseline):null,value);
   const put=(target,key,value,restore=false)=>{
@@ -147,7 +150,7 @@ export function openSourceEditor(liveApi){
   const effective=entry?sharedScopeRow(base,entry,api.shopId(),edits):newSharedScopeRow(creationBase,api.shopId(),edits);
   const id=entry?.id??(isSpecialComponent(value)?'special:'+base.sourceId:value.goodsId);
   pending.set(base.sourceId,{before:raw||null,row:effective,...(creationBase?{creationBase}:{}),managed:{id,version:entry?.version??null,edits,
-   ...(!entry&&value.erpName?{erpName:value.erpName}:{})}});
+   ...observed,...(!entry&&value.erpName?{erpName:value.erpName}:{})}});
  }
  async function saveAll(){
   if(busy)throw Error('正在保存，请完成后再关闭。');
@@ -171,7 +174,11 @@ export function openSourceEditor(liveApi){
   finally{busy=false;detail.inert=false;if($('#source-save-all'))$('#source-save-all').disabled=false;}
  }
 
- function read(validate=true){const addon=addonFields.read(validate&&!!managed);let row={...clone(draft),...productLookup?.observation(),...sourceAddonFields(addon),specialComponent:$('#source-special').checked,goodsId:$('#source-id').value.trim(),name:$('#source-name').value.trim(),tax:$('#source-tax').value===''?null:Number($('#source-tax').value)};row.capacityOverrides=readCapacityFields(root,validate);row.hardwareOverrides=readHardwareFields(root);row=normalizeSpecialComponent(row);if(validate){if(!managed&&!isSpecialComponent(row)&&addon.text.trim())validateAddon(addon,{required:true,costs:api.getCosts()});if(!isSpecialComponent(row)&&!/^\d+$/.test(row.goodsId))throw Error('请填写准确的数字 ERP ID');if(!row.name&&(!managed?.entry||JSON.parse(formBaseline||'{}').name))throw Error('请填写产品显示名称');if(excludedComponent(row)||api.getCosts().some(r=>r.goodsId===row.goodsId&&excludedComponent(r)))throw Error('带 * 或 *! 标记的配件不可加入输出源');if(row.tax!==null&&(!Number.isFinite(row.tax)||row.tax<0||!/^\d+(\.\d{1,2})?$/.test($('#source-tax').value)))throw Error('核算单价须为非负金额，最多两位小数');if(!isSpecialComponent(row)&&!selectedId&&api.getRows().some(r=>r.goodsId===row.goodsId&&r.sourceId!==row.sourceId))throw Error('该 ERP ID 已存在，请搜索后编辑对应记录');}return row;}
+ function read(validate=true){const addon=addonFields.read(validate&&!!managed);let row={...clone(draft),...productLookup?.observation(),...sourceAddonFields(addon),specialComponent:$('#source-special').checked,goodsId:$('#source-id').value.trim(),name:$('#source-name').value.trim(),tax:$('#source-tax').value===''?null:Number($('#source-tax').value)};// 已暂存的新配件改号后，旧查询的原名与分类也必须一并失效。
+  if(row.erpObservation&&row.erpObservation.goodsId!==row.goodsId){
+   delete row.erpObservation;delete row.erpName;delete row.erpCategory;
+  }
+  row.capacityOverrides=readCapacityFields(root,validate);row.hardwareOverrides=readHardwareFields(root);row=normalizeSpecialComponent(row);if(validate){if(!managed&&!isSpecialComponent(row)&&addon.text.trim())validateAddon(addon,{required:true,costs:api.getCosts()});if(!isSpecialComponent(row)&&!/^\d+$/.test(row.goodsId))throw Error('请填写准确的数字 ERP ID');if(!row.name&&(!managed?.entry||JSON.parse(formBaseline||'{}').name))throw Error('请填写产品显示名称');if(excludedComponent(row)||api.getCosts().some(r=>r.goodsId===row.goodsId&&excludedComponent(r)))throw Error('带 * 或 *! 标记的配件不可加入输出源');if(row.tax!==null&&(!Number.isFinite(row.tax)||row.tax<0||!/^\d+(\.\d{1,2})?$/.test($('#source-tax').value)))throw Error('核算单价须为非负金额，最多两位小数');if(!isSpecialComponent(row)&&!selectedId&&api.getRows().some(r=>r.goodsId===row.goodsId&&r.sourceId!==row.sourceId))throw Error('该 ERP ID 已存在，请搜索后编辑对应记录');}return row;}
  function select(row,scope=shared?.defaultScope){const finish = selectedId && selectedId !== row.sourceId ? capturePanelTransition($('#source-detail')) : ()=>{};try{formBaseline=null;renderSelection(row,scope);
   // 以控件初始化后的值判断编辑，避免空容量、默认字段等格式归一造成幽灵草稿。
   // selectionBaseline 仍保留原始资料，供保存时校验冲突；无效输入仍按待修改处理。

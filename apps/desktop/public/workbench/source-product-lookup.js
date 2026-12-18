@@ -1,3 +1,4 @@
+import {creationErpFields,erpCategoryFields} from './erp-sync.js';
 import {latestErpName} from './erp-part-description.js';
 import {componentStockHtml} from './component-stock-view.js';
 
@@ -51,7 +52,7 @@ export function mountSourceProductLookup(root,{draft,getCosts,onChange,nas=false
     if(!current())return;
     if(cancelled){status.textContent='未选择已保存的连接。也可在 ERP 同步中设置本店只读连接。';return;}
     // 放弃已经失效的输入结果，也不把实时数据写入工作区成本源。
-    liveRow=row?{...row,stockUpdatedAt:new Date().toISOString()}:null;
+    liveRow=row?.goodsId===lastId&&!row.erpMissing?{...row,stockUpdatedAt:new Date().toISOString()}:null;
     if(liveRow)show(liveRow,`公司 ERP · ${liveRow.name}`,true);
     else show(cached(),`公司 ERP 未查到商品 ${lastId}。`);
    }catch(error){
@@ -64,7 +65,8 @@ export function mountSourceProductLookup(root,{draft,getCosts,onChange,nas=false
  updateButton();showCached();
  return {
   // 新增时保留原 ERP 名称，供排除规则和输出源导出使用。
-  observation:()=>isNew&&liveRow?{erpName:liveRow.name}:null,
+  observation:()=>isNew&&liveRow&&id.value.trim()===liveRow.goodsId?
+   {erpName:liveRow.name,...erpCategoryFields(liveRow),...creationErpFields(liveRow,lastId)}:null,
   isPending:()=>pending,
   dispose:()=>{disposed=true;},
  };

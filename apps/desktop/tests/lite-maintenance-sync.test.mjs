@@ -65,7 +65,7 @@ function fixture(configs, mode='nas') {
    model.publications.push(args);
    if (model.publishError) throw Error(model.publishError);
    sheet.rows = rowsFromWorkbook(Buffer.from(args.bytesBase64,'base64')); sheet.fingerprint += '-new';
-   return status();
+   return {...status(),fingerprint:sheet.fingerprint,verifiedSheet:structuredClone(sheet)};
   },
   applyChanges:async (shop,patches) => {
    const applied=[],conflicts=[];
@@ -131,6 +131,7 @@ test('批量销售写表按服务端候选版本核验，未选行与本机草�
  assert.equal(model.sheet.rows[0].version,'1');
  model.publishError=null;
  assert.deepEqual((await session.publishSales(receipt)).products,[one.productId]);
+ assert.equal(model.actions.at(-1),'publish'); // 同步盘接管后不能再读原路径。
  assert.equal(model.sheet.rows[0].price,7200);
  assert.equal(model.sheet.rows[0].version,'2');
  assert.deepEqual(model.publications.at(-1).salesCheck.versions,{[one.productId]:{[one.id]:'2'}});
@@ -260,7 +261,7 @@ test('独立写回白名单，生成的新表保持未选、无效、NAS 版本�
  await session.diff(); session.state.selected=['price','installment'];
  assert.deepEqual(session.preview().counts,{ready:2,conflict:1,invalid:1,unselected:1});
  await session.push();
- assert.deepEqual(model.actions,['status','read','verify','publish','read']);
+ assert.deepEqual(model.actions,['status','read','verify','publish']);
  assert.deepEqual(model.patches,[{id:'a',version:'1',fields:{price:null}}]);
  assert.equal(model.configs[0].name,'合成配置 a');
  assert.equal(model.sheet.rows.find(r=>r.key==='a').overviewFeeRate,0.06);

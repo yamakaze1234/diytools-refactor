@@ -16,7 +16,7 @@ const api=await startSourceAcceptance({fixture:resolve(fixture),root,
  authenticate:async()=>({uid:fixtureActor,workspaceId:fixtureWorkspace})});
 // 用已安装 ERP 分类迁移的隔离库，验证两种权限的建源都能读回原始类别。
 for(const file of ['020-workbench-global-tax.sql','021-workbench-alias-addons.sql','027-quotation-identity-invalidation.sql',
- '028-cross-shop-cost-sync.sql','029-manual-tax-protection.sql','030-incoming-stock.sql','031-erp-category.sql','033-source-default-tax-and-erp-name.sql','035-source-shared-global-tax.sql'])
+ '028-cross-shop-cost-sync.sql','029-manual-tax-protection.sql','030-incoming-stock.sql','031-erp-category.sql','033-source-default-tax-and-erp-name.sql','035-source-shared-global-tax.sql','040-source-creation-erp.sql'])
  await api.db.exec(await readFile(new URL('../../../services/nas-api/sql/'+file,import.meta.url),'utf8'));
 // 三组隔离样例分别覆盖缺共用价、缺共用名称和只有基础信息独享。
 await api.db.exec(`
@@ -46,6 +46,7 @@ const browser=await chromium.launch({channel:'msedge',headless:true});
 const errors=[],verified=[];
 const product={goodsId:'9900931',name:'缺货 WD 合成 NVMe SSD (2TB)',erp:458,stockAvailable:0,stockIncomingAvailable:4,sku:'SYNTHETIC-SSD',erpCategory:'固态硬盘'};
 const formPart={...product,goodsId:'9900934',name:'缺货 表单测试 SSD（1TB）'};
+const direct={...product,name:'合成 SSD',goodsId:'41403',erp:630,stockAvailable:550,stockIncomingAvailable:550};
 const excluded={goodsId:'9900932',name:'排除商品 NVMe *!',erp:414,stockAvailable:9};
 const cpuPart={goodsId:'9900937',name:'Intel 酷睿 i5-14600KF 散片（14核20线程）',erpCategory:'处理器',erp:1401.41,sku:'TEST-CPU',stockAvailable:42,stockIncomingAvailable:60};
 const single={goodsId:'9900933',name:'仅本店合成 SSD',erp:153,stockAvailable:6,erpCategory:'固态硬盘'};
@@ -69,7 +70,7 @@ async function settings(page,{singleShop=false,configWrites=[],saveExport,forFol
   if(command==='nas_erp_read'){
    const rows=singleShop?[single]:[product,excluded,cpuPart];
    if(args.kind==='erp-status')return result({ok:true,saved:true});
-   if(args.kind==='erp')return result({ok:true,rows:[...rows,formPart].filter(row=>args.goodsIds.includes(row.goodsId))});
+   if(args.kind==='erp')return result({ok:true,rows:[...rows,formPart,direct].filter(row=>args.goodsIds.includes(row.goodsId))});
    if(args.kind==='erp-catalog')return result({ok:true,total:rows.length,complete:true,rows});
    if(args.kind==='tax-status')return result({ok:true,settings:{path:'C:/fixture/合成成本表.xlsx'}});
    if(args.kind==='tax-read')return result({ok:true,rows:[{goods_id:'100001',tax:1200},{goods_id:'9900012',tax:1180}].filter(row=>args.goodsIds.includes(row.goods_id))});
@@ -722,6 +723,13 @@ try{
   await form.locator('#source-hardware-color').selectOption('白');
   await form.locator('[data-add]').click();await row(sheet,goodsId).getByText('新增 · 待保存').waitFor();
  }
+ // 手填名称和价格直接加入，必须按货号补查，手改价不被 ERP 价覆盖。
+ await begin(direct.goodsId);
+ await form.locator('#ss-part-name').fill('手工硬盘展示名');
+ await form.locator('#ss-part-tax').fill('600');
+ await form.locator('[data-add]').click();
+ await row(sheet,direct.goodsId).getByText('新增 · 待保存').waitFor();
+ assert.match(await row(sheet,direct.goodsId).innerText(),/ERP ¥630\.00.*550/);
  const manualId='9900935';
  await begin(manualId);
  await form.locator('[data-lookup]').click();await form.getByText(/未查到 ERP 商品/).waitFor();
@@ -732,7 +740,7 @@ try{
  await form.locator('[data-add]').click();
  await row(sheet,manualId).getByText('新增 · 待保存').waitFor();
  assert.equal((await api.db.query("SELECT count(*)::int n FROM workbench_sources.entries WHERE id=ANY($1)",[[manualId,formPart.goodsId]])).rows[0].n,0);
- await button(sheet,'save').click();await sheet.locator('[data-sheet-message]').getByText(/已保存 5 条/).waitFor();
+ await button(sheet,'save').click();await sheet.locator('[data-sheet-message]').getByText(/已保存 6 条/).waitFor();
  assert.equal((await readSource(cpuPart.goodsId)).common['hardwareOverrides.cpuName'],'14600KF 自定');
  const savedGpu=(await readSource(gpuId)).common;
  assert.equal(savedGpu['capacityOverrides.vramGb'],12);assert.equal(savedGpu['hardwareOverrides.gpuName'],'5070 OC');
@@ -740,8 +748,19 @@ try{
  const savedSsd=(await readSource(formPart.goodsId)).common;
  assert.equal(savedSsd.name,'定制展示 SSD');assert.equal(savedSsd.tax,289.5);
  const initialCosts=new Map((await api.db.query('SELECT goodsid,document FROM intel_live.intel_cost_overrides WHERE goodsid=ANY($1)',[
-  [formPart.goodsId,cpuPart.goodsId,manualId,gpuId],
+  [formPart.goodsId,cpuPart.goodsId,manualId,gpuId,direct.goodsId],
  ])).rows.map(({goodsid,document})=>[goodsid,document]));
+ // 表单查询和联想入口在保存重载后仍可直接读取 ERP 成本和两列库存。
+ assert.equal(initialCosts.get(direct.goodsId).tax,600);
+ assert.equal(initialCosts.get(direct.goodsId).nasManualTax,true);
+ assert.equal((await readSource(direct.goodsId)).common.name,'手工硬盘展示名');
+ for(const part of [formPart,cpuPart,direct]){
+  const cost=initialCosts.get(part.goodsId);
+  assert.deepEqual([cost.erp,cost.stockAvailable,cost.stockIncomingAvailable,cost.sku],[part.erp,part.stockAvailable,part.stockIncomingAvailable,part.sku]);
+  const search=sheet.getByRole('combobox',{name:'ERP 搜索配件'});
+  await search.fill(part.goodsId);await search.press('Enter');
+  assert.match(await row(sheet,part.goodsId).innerText(),new RegExp('ERP ¥'+part.erp.toFixed(2)));
+ }
  assert.deepEqual([initialCosts.get(formPart.goodsId).nasManualTax,initialCosts.get(formPart.goodsId).nasProvisionalTax],[false,undefined]);
  assert.deepEqual([initialCosts.get(cpuPart.goodsId).nasManualTax,initialCosts.get(cpuPart.goodsId).nasProvisionalTax],[false,true]);
  assert.deepEqual([initialCosts.get(manualId).tax,initialCosts.get(manualId).nasManualTax],[18.15,true]);
@@ -770,6 +789,7 @@ try{
  assert.deepEqual(Object.keys(created.stores).sort(),['gigabyte','intel','jonsbo']);
  assert.equal(created.common.tax,462);
  const {rows:[quickCost]}=await api.db.query('SELECT document FROM intel_live.intel_cost_overrides WHERE goodsid=$1',[product.goodsId]);
+ assert.match(await added.innerText(),/ERP ¥458\.00.*缺货.*待入 4/);
  assert.deepEqual([quickCost.document.nasManualTax,quickCost.document.nasProvisionalTax],[true,undefined]);
  for(const shop of ['intel','gigabyte','jonsbo']){
   const source=await api.db.query(`SELECT attrs->>'erpCategory' AS category FROM ${shop}_live.sources WHERE goodsid=$1`,[product.goodsId]);
@@ -874,7 +894,7 @@ try{
  await oneForm.locator('#ss-part-name').fill('仅此店展示');
  const stockPreview=oneForm.locator('.ss-part-preview .ss-add-market');
  assert.deepEqual(await stockPreview.locator('.badge').allTextContents(),['现货 6']);
- assert.doesNotMatch(await stockPreview.innerText(),/待入 未知/);
+ assert.match(await oneForm.locator('[role=status]').innerText(),/保留为未知/);
  await oneForm.locator('[data-capacity=storageGb]').fill('2048');
  await oneForm.locator('[data-add]').click();
  await row(oneSheet,single.goodsId).waitFor();

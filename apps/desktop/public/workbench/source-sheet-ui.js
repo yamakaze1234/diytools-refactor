@@ -694,7 +694,8 @@ export function openSourceSheet(root,api){
   }
   const {item,draft}=createSourceSheetDraft(candidate,{shop,shops:shopIds,managed:!!api.sharedSources,special,...initialTax});
   created.set(item.id,item);setDraft(item,draft);
-  return {id:item.id,notice:'已加入待保存草稿，请核对后点击右下角「保存全部更改」'};
+  const missing=!special&&[candidate.erp,candidate.stockAvailable,candidate.stockIncomingAvailable].some(v=>v==null);
+  return {id:item.id,notice:(missing?'ERP 未提供的价格或库存为未知。':'')+'已加入待保存草稿，请核对后点击右下角「保存全部更改」'};
  }
 
  function openAddPart(){

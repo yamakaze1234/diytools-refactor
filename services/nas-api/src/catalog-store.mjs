@@ -237,7 +237,7 @@ export class CatalogStore {
    }else if(sharedEdit){
     previous=body.expected_version??null;
     version=await writeSharedSource(db,member,shop,id,previous,body.document);
-    changedCost=Object.values(body.document.edits??{}).some(edit=>own(edit.values??{},'tax')||edit.restore?.includes('tax'));
+    changedCost=!!body.document.erpObservation||Object.values(body.document.edits??{}).some(edit=>own(edit.values??{},'tax')||edit.restore?.includes('tax'));
     document={id,...(body.document.alias_edits||body.document.addon_sync?{source_versions:await sharedSourceVersions(db,member,shop,id)}:{})};
    }else if(writeImage){
     requireValue(this.writeImage,'IMAGE_UPLOAD_DISABLED',405);

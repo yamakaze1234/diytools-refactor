@@ -13,6 +13,13 @@ const stock=value=>value===null||number(value,-Number.MAX_SAFE_INTEGER,Number.MA
 export const validErpCategory=value=>value===null||typeof value==='string'&&[...value].length<=100&&!/\p{Cc}/u.test(value);
 const valid=(condition,field)=>{if(!condition)throw new Fault('VALIDATION_FAILED',400,{field});};
 
+// 共用建源与后续同步使用相同的 ERP 字段和数值范围。
+export function validErpFields(f){
+ return plain(f)&&Object.keys(f).every(key=>['erp','stockAvailable','name','sku','stockIncomingAvailable','erpCategory'].includes(key))&&
+  text(f.name)&&text(f.sku)&&(f.erp===null||number(f.erp,0,100000000000))&&
+  validErpCategory(f.erpCategory)&&stock(f.stockAvailable)&&stock(f.stockIncomingAvailable);
+}
+
 export function validateCostSync(rows,shop){
  const action=rows[0].action;
  const tax=action!=='erp_sync';
@@ -27,8 +34,7 @@ export function validateCostSync(rows,shop){
   if(!tax&&plain(f)&&(!Object.hasOwn(f,'stockIncomingAvailable')||!Object.hasOwn(f,'erpCategory')))
    throw new Fault('ERP_WORKER_OUTDATED',409);
   valid(plain(f)&&(tax?Object.keys(f).length===1&&number(f.tax,0,100000000):
-   Object.keys(f).every(key=>['erp','stockAvailable','name','sku','stockIncomingAvailable','erpCategory'].includes(key))&&text(f.name)&&text(f.sku)&&(f.erp===null||number(f.erp,0,100000000000))&&
-   validErpCategory(f.erpCategory)&&stock(f.stockAvailable)&&stock(f.stockIncomingAvailable)),'changes.cost_sync.fields');
+   validErpFields(f)),'changes.cost_sync.fields');
  }
  return action;
 }

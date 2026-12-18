@@ -15,6 +15,13 @@ export function erpCategoryFields(row){
  return {erpCategory:value};
 }
 
+// 建源只携带当前货号的查询字段。展示名、核算价和硬件资料由目录单独保存。
+export function creationErpFields(row,goodsId){
+ if(!row||row.goodsId!==goodsId||row.erpMissing||row.erp===undefined&&row.stockAvailable===undefined&&row.stockIncomingAvailable===undefined)return {};
+ return {erpObservation:{goodsId,erp:row.erpUnknown?null:row.erp??null,sku:row.sku??'',
+  stockAvailable:row.stockAvailable??null,stockIncomingAvailable:row.stockIncomingAvailable??null}};
+}
+
 // 同步必须携带新版视图字段，明确的空值仍代表 ERP 未知。
 export const outdatedErpMessage='当前本机 ERP 组件版本过旧，可能将无公司大库记录的商品覆盖为成本空与库存未知。请更新 ERP 组件后重新读取。';
 export const isOutdatedErp=error=>error?.code==='ERP_WORKER_OUTDATED'||/\bERP_WORKER_OUTDATED\b/.test(error?.message??'');

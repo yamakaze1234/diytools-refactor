@@ -614,7 +614,8 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   }
   return ctrl.read();
  }
- function pendingState(id){const record=controllers.get(id)?.read();return record?!!record.pending:null;}
+ // 滚动与只读标记频繁查询，只读取回执标志，不复制整套配置。
+ function pendingState(id){return controllers.get(id)?.pendingState()??null;}
  const pending=id=>pendingState(id)===true;
  function serverVersion(id){
   // 配置原文里的 version 是业务版号，草稿基线也可能落后；显示值只取服务端观测。

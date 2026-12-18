@@ -550,6 +550,8 @@ function ViewerConfiguration({config}:{config:Row}){
  const statuses=new Map((config.rows as Row[]).map(row=>[row.part?.slot,row.addonStatus]));
  return <section className="ov-config" data-continuous-config={config.id} aria-label={name}>
   <h2>{name}</h2>
+  {/* 待查配置不挂载可编辑单元格，保留可滚动的内容与同链其他编辑器。 */}
+  {config.receiptPending&&<p role="status">本套保存回执待核对，暂时只读。点击「保存到服务端」可继续原提交。</p>}
   <p>到手价 {amount(config.price)} · ERP 成本 {amount(config.totals.erp)} · 含税成本 {amount(config.totals.tax)} · 核算利润 {amount(config.totals.taxProfit)}</p>
   <p>SPU {config.spu||'—'} · SKU {config.skuId||'—'}</p>
   {parts.map(([label,items,display])=><table key={label} className="ov-table">
@@ -578,7 +580,7 @@ function ViewerConfiguration({config}:{config:Row}){
 export function ConfigurationCard({model}:{model:Row}){
  const selections=useRef(new Map<string,RowSelection>());
  const c=model.configs.find((c:Row)=>c.id===model.cardId);
- return <div className="reui-continuous">{c&&!c.loading&&(model.viewer?<ViewerConfiguration config={c}/>:<ConfigTable c={c} model={model} actual addons selections={selections.current}/>)}</div>;
+ return <div className="reui-continuous">{c&&!c.loading&&(model.viewer||c.receiptPending?<ViewerConfiguration config={c}/>:<ConfigTable c={c} model={model} actual addons selections={selections.current}/>)}</div>;
 }
 
 export function ContinuousWorkbench({model}:{model:Row}){
@@ -625,7 +627,7 @@ export function ContinuousWorkbench({model}:{model:Row}){
   return()=>cancelAnimationFrame(frame);
  },[locateId,list,virtual,virtualizer]);
  const renderConfig=(c:Row):ReactNode=>c.loading?<p role="status">正在加载 {c.name}</p>:
-  model.viewer?<ViewerConfiguration config={c}/>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current} view={view}/>;
+  model.viewer||c.receiptPending?<ViewerConfiguration config={c}/>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current} view={view}/>;
  const toolbarContent=<>
   <div className="ov-toolbar">
    <div className="ov-search"><input type="search" aria-label="筛选当前链接配置" placeholder="搜索当前链接配置 / 配件名称" value={query} onChange={e=>setQuery(e.currentTarget.value)}/></div>

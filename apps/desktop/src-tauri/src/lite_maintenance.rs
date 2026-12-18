@@ -5,6 +5,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -44,7 +45,7 @@ pub struct Runtime {
     folder: PathBuf,
     // 只接受本进程确实读取并验证过格式的文件指纹；手选正式表也不能借发布覆盖。
     read_proofs: Arc<Mutex<BTreeMap<(String, PathBuf), String>>>,
-    // 从销售收尾前的见证读到回执处理，阻止其他程序写入或替换本轮候选表。
+    // 从原子安装或恢复核验到回执处理，阻止其他程序写入或替换本轮候选表。
     sales_guards: Arc<Mutex<BTreeMap<PathBuf, File>>>,
 }
 
@@ -361,6 +362,72 @@ fn stage_verified_result(result: &Path, target: &Path, expected: &str) -> Result
     Ok(copy.into_temp_path())
 }
 
+// 先关闭写入句柄，再以只读和改名权限锁住同目录副本，防止校验后被换掉。
+fn protect_candidate(path: &Path, expected: &str, wait: &mut Duration) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{Foundation::GENERIC_READ, Storage::FileSystem::DELETE};
+        options.access_mode(GENERIC_READ | DELETE).share_mode(1);
+    }
+    let mut file = retry_sharing(wait, || options.open(path)).map_err(file_error)?;
+    if hash_file(&mut file)? != expected {
+        return Err("维护表暂存副本已变化，未替换原表".into());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn same_original(path: &Path, held: &File) -> io::Result<bool> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    // 旧表允许共享删除，以便原子改名。备份期间如果路径被换成另一份文件，拒绝覆盖。
+    let identity = |file: &File| {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    };
+    let current = OpenOptions::new().access_mode(0).open(path)?;
+    Ok(identity(held)? == identity(&current)?)
+}
+
+#[cfg(windows)]
+fn install_candidate(_: &tempfile::TempPath, file: &File, path: &Path, original: Option<&File>, wait: &mut Duration) -> Result<()> {
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfoEx, SetFileInformationByHandle};
+    let name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let bytes = std::mem::size_of_val(name.as_slice());
+    let size = size_of::<FILE_RENAME_INFO>() + bytes;
+    // 按原生结构对齐，末尾为不含终止符的 UTF-16 绝对路径。首次创建禁止覆盖。
+    let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        // Windows 10+ 的 REPLACE_IF_EXISTS | POSIX_SEMANTICS 支持持有旧表共享删除句柄时替换。
+        (*info).Anonymous.Flags = if original.is_some() { 0x01 | 0x02 } else { 0 };
+        (*info).FileNameLength = bytes as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(), name.len());
+    }
+    retry_sharing(wait, || {
+        if let Some(held) = original {
+            if !same_original(path, held)? {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, CHANGED));
+            }
+        }
+        // 仅按已验证句柄执行同卷原子改名，失败时保留原件和恢复记录。
+        let ok = unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, info.cast(), size as u32) };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { CHANGED.into() } else { file_error(e) })
+}
+
+#[cfg(not(windows))]
+fn install_candidate(temp: &tempfile::TempPath, _: &File, path: &Path, original: Option<&File>, _: &mut Duration) -> Result<()> {
+    if original.is_some() { fs::rename(temp, path) } else { fs::hard_link(temp, path) }.map_err(file_error)
+}
+
 // 仅查询占用者，不注册关闭回调，不访问用户的 Excel 自动化对象。
 #[cfg(windows)]
 fn detect_locking_process(path: &Path) -> Option<String> {
@@ -439,7 +506,26 @@ fn busy_error(path: &Path) -> String {
     BUSY.into()
 }
 
+// 原表读写共享一次等待额度，只重试 Windows 文件共享冲突，不重复提交业务请求。
+const LOCK_WAIT_MS: u64 = 15_000;
+fn retry_sharing<T>(remaining: &mut Duration, mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let started = Instant::now();
+    loop {
+        let result = open();
+        let left = remaining.saturating_sub(started.elapsed());
+        if !matches!(&result, Err(e) if matches!(e.raw_os_error(), Some(32 | 33))) || left.is_zero() {
+            *remaining = left;
+            return result;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(200)));
+    }
+}
+
 fn guard_file(path: &Path) -> Result<Option<File>> {
+    guarded_open(path, &mut Duration::default())
+}
+
+fn guarded_open(path: &Path, wait: &mut Duration) -> Result<Option<File>> {
     // 仅共享删除以便原子 rename；持有期间 Excel 无法打开读写，已有 Excel 会话则返回占用提示。
     let mut options = OpenOptions::new();
     options.read(true);
@@ -448,7 +534,7 @@ fn guard_file(path: &Path) -> Result<Option<File>> {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(4);
     }
-    match options.open(path) {
+    match retry_sharing(wait, || options.open(path)) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => Err(busy_error(path)),
@@ -457,7 +543,11 @@ fn guard_file(path: &Path) -> Result<Option<File>> {
 }
 
 fn verified_file(path: &Path, expected: Option<&str>) -> Result<Option<File>> {
-    let mut file = guard_file(path)?;
+    verified_open(path, expected, &mut Duration::default())
+}
+
+fn verified_open(path: &Path, expected: Option<&str>, wait: &mut Duration) -> Result<Option<File>> {
+    let mut file = guarded_open(path, wait)?;
     let actual = file.as_mut().map(hash_file).transpose()?;
     if actual.as_deref() != expected {
         return Err(CHANGED.into());
@@ -500,12 +590,13 @@ impl Runtime {
                     );
                 }
                 if command == "lite_maintenance_verify" {
-                    self.verify(
+                    let left = self.verify_wait(
                         shop,
                         &path,
                         args["expectedFingerprint"].as_str().ok_or("缺少文件指纹")?,
+                        args["lockWaitMs"].as_u64(),
                     )?;
-                    return Ok(json!(true));
+                    return Ok(json!(left));
                 }
                 let bytes = match args["bytesBase64"].as_str() {
                     Some(data) => STANDARD.decode(data).map_err(|_| "工作簿字节编码无效")?,
@@ -532,6 +623,7 @@ impl Runtime {
                     args["direction"].as_str().ok_or("缺少同步方向")?,
                     args["summary"].as_str().ok_or("缺少摘要")?,
                     sales.as_ref(),
+                    args["lockWaitMs"].as_u64(),
                 )
             }
             _ => Err("不支持此验收命令".into()),
@@ -683,6 +775,7 @@ impl Runtime {
         prove(pending.sales_scope.as_ref())?;
         let mut guards = self.sales_guards.lock().map_err(|_| "销售同步文件锁异常")?;
         let previous = guards.remove(&path);
+        let witnessed = previous.is_some() && matches!(action, "inspect" | "commit");
         let mut original = match (action, previous) {
             ("inspect" | "commit", Some(held)) => Some(held),
             ("inspect" | "commit", None) => {
@@ -707,7 +800,12 @@ impl Runtime {
                 guard_file(&path)?
             }
         };
-        let actual = original.as_mut().map(hash_file).transpose()?;
+        // 正常收尾沿用安装时锁住的已验句柄。只有重启、释放或回退后才从磁盘重新取证。
+        let actual = if witnessed {
+            Some(pending.digest.clone())
+        } else {
+            original.as_mut().map(hash_file).transpose()?
+        };
         let installed = actual.as_deref() == Some(pending.digest.as_str());
         let base = pending.backup.as_ref().map(|b| b.digest.as_str());
         match action {
@@ -1005,7 +1103,13 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg(test)]
     fn verify(&self, shop: &str, path: &Path, expected: &str) -> Result<()> {
+        self.verify_wait(shop, path, expected, None).map(|_| ())
+    }
+
+    fn verify_wait(&self, shop: &str, path: &Path, expected: &str, budget: Option<u64>) -> Result<u64> {
+        let mut wait = Duration::from_millis(budget.unwrap_or(LOCK_WAIT_MS).min(LOCK_WAIT_MS));
         // 在同一次核验中固定路径和绑定；指纹须来自本进程已验证的完整工作簿。
         let _book_lock = PathLock::acquire(path)?;
         let _state_lock = PathLock::acquire(&self.state_path())?;
@@ -1017,8 +1121,9 @@ impl Runtime {
             }
         };
         self.bound(shop, path).map_err(changed)?;
-        verified_file(path, Some(expected)).map_err(changed)?;
-        self.require_read_proof(shop, path, expected)
+        verified_open(path, Some(expected), &mut wait).map_err(changed)?;
+        self.require_read_proof(shop, path, expected)?;
+        Ok(wait.as_millis() as u64)
     }
 
     fn read(
@@ -1031,8 +1136,9 @@ impl Runtime {
         let _lock = PathLock::acquire(&path)?;
         let stage = TempDir::new().map_err(file_error)?;
         let source = stage.path().join("source.xlsb");
+        let mut wait = Duration::from_millis(LOCK_WAIT_MS);
         let fingerprint = {
-            let mut original = guard_file(&path)?.ok_or("找不到绑定表格，请先同步配置到表")?;
+            let mut original = guarded_open(&path, &mut wait)?.ok_or("找不到绑定表格，请先同步配置到表")?;
             let mut copy = File::create(&source).map_err(file_error)?;
             io::copy(&mut original, &mut copy).map_err(file_error)?;
             hash_file(&mut original)?
@@ -1047,7 +1153,8 @@ impl Runtime {
             result["nativeReadMs"] = json!(started.elapsed().as_secs_f64() * 1000.0);
         }
         convert_legacy_rows(&mut result, shop)?;
-        verified_file(&path, Some(&fingerprint))?;
+        verified_open(&path, Some(&fingerprint), &mut wait)?;
+        result["lockWaitMs"] = json!(wait.as_millis() as u64);
         self.bound(shop, &path)?;
         self.read_proofs
             .lock()
@@ -1087,6 +1194,7 @@ impl Runtime {
             direction,
             summary,
             None,
+            None,
         )
     }
 
@@ -1101,7 +1209,9 @@ impl Runtime {
         direction: &str,
         summary: &str,
         sales: Option<&SalesCheck>,
+        lock_wait_ms: Option<u64>,
     ) -> Result<Value> {
+        let mut wait = Duration::from_millis(lock_wait_ms.unwrap_or(LOCK_WAIT_MS).min(LOCK_WAIT_MS));
         let path = self.bound(shop, expected_path)?;
         let _book_lock = PathLock::acquire(&path)?;
         if self
@@ -1113,7 +1223,7 @@ impl Runtime {
         {
             return Err("维护表有一笔销售同步待核对，请从待同步清单恢复后再写表".into());
         }
-        let mut source = verified_file(&path, expected)?;
+        let mut source = verified_open(&path, expected, &mut wait)?;
         if let Some(expected) = expected {
             if force_rebuild {
                 self.require_read_proof(shop, &path, expected)
@@ -1169,6 +1279,15 @@ impl Runtime {
             inspect_package(&xlsx, false)?;
             excel_writer::publish(&xlsx, &xlsb, shop)?
         };
+        // 在私有目录固定成品，解析期间不允许写入或换名。
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1);
+        }
+        let mut sealed = options.open(&xlsb).map_err(file_error)?;
         inspect_package(&xlsb, true)?;
         let saved = xlsb_reader::read(&xlsb, shop)?;
         if let Some(sales) = sales {
@@ -1177,14 +1296,16 @@ impl Runtime {
         if previous.is_some_and(|old| old["deployment"] != saved["deployment"]) {
             return Err("维护表部署标识不匹配".into());
         }
-        let new_digest = digest(&xlsb)?;
+        let new_digest = hash_file(&mut sealed)?;
+        let replacement = stage_verified_result(&xlsb, &path, &new_digest)?;
+        let candidate = protect_candidate(&replacement, &new_digest, &mut wait)?;
         {
             let _state_lock = PathLock::acquire(&self.state_path())?;
             self.bound(shop, &path)?;
             let mut bindings = self.load()?;
             let history = bindings.histories.entry(path.clone()).or_default();
             settle_pending(&self.folder, &path, history)?;
-            let mut original = verified_file(&path, expected)?;
+            let mut original = verified_open(&path, expected, &mut wait)?;
             let time = Local::now().to_rfc3339();
             let mut backup_file = None;
             let backup = if let Some(original) = original.as_mut() {
@@ -1211,7 +1332,6 @@ impl Runtime {
             } else {
                 None
             };
-            let replacement = stage_verified_result(&xlsb, &path, &new_digest)?;
             history.pending = Some(Pending {
                 digest: new_digest.clone(),
                 time,
@@ -1226,33 +1346,32 @@ impl Runtime {
                 copy.persist_noclobber(file)
                     .map_err(|e| file_error(e.error))?;
             }
-            // 对首次创建使用原子不覆盖；更新已存在文件时保留原句柄至替换完成。
-            if original.is_some() {
-                // Windows 下原件仍由 guard_file 持有，沿用支持该共享模式的同目录 rename。
-                fs::rename(&replacement, &path).map_err(file_error)?;
-            } else {
-                replacement
-                    .persist_noclobber(&path)
-                    .map_err(|e| {
-                        if e.error.kind() == io::ErrorKind::AlreadyExists {
-                            CHANGED.into()
-                        } else {
-                            file_error(e.error)
-                        }
-                    })?;
-            }
+            // 同一文件句柄贯穿指纹复核、原子替换和销售回执，避免同步盘抢先打开目标。
+            let history = bindings.histories.get_mut(&path).unwrap();
+            install_candidate(&replacement, &candidate, &path, original.as_ref(), &mut wait)?;
             drop(original);
-            if sales.is_none() {
-                settle_pending(
-                    &self.folder,
-                    &path,
-                    bindings.histories.get_mut(&path).unwrap(),
-                )?;
+            if sales.is_some() {
+                self.sales_guards.lock().map_err(|_| "销售同步文件锁异常")?
+                    .insert(path.clone(), candidate);
+            } else {
+                if let Some(pending) = history.pending.take() {
+                    record_pending_install(history, pending, true);
+                }
+                #[cfg(windows)]
+                trim_backups(&self.folder, &path, history, crate::cache_cleanup::recycle)?;
             }
             self.save(&bindings)?;
         }
         let mut status = self.status(shop)?;
-        // 调用方用此指纹独立回读本轮实际安装的维护表。
+        // 写回预览与销售复核只使用已安装文件的同源解析结果，避免重开绑定路径。
+        self.read_proofs.lock().map_err(|_| "同步状态锁异常")?
+            .insert((shop.into(), path.clone()), new_digest.clone());
+        if sales.is_some() || direction == "表格 → 工作台" {
+            let mut verified = saved;
+            verified["path"] = json!(path);
+            verified["fingerprint"] = json!(new_digest);
+            status["verifiedSheet"] = verified;
+        }
         status["fingerprint"] = json!(new_digest);
         if !timings["syncReport"].is_null() {
             status["syncReport"] = timings["syncReport"].take();
@@ -1350,11 +1469,11 @@ pub async fn lite_maintenance_verify(
     shop: String,
     expected_path: PathBuf,
     expected_fingerprint: String,
-) -> Result<bool> {
+    lock_wait_ms: Option<u64>,
+) -> Result<u64> {
     let runtime = state.inner().clone();
     blocking(move || {
-        runtime.verify(&shop, &expected_path, &expected_fingerprint)?;
-        Ok(true)
+        runtime.verify_wait(&shop, &expected_path, &expected_fingerprint, lock_wait_ms)
     })
     .await
 }
@@ -1373,6 +1492,7 @@ pub async fn lite_maintenance_publish(
     direction: String,
     summary: String,
     mut sales_check: Option<SalesCheck>,
+    lock_wait_ms: Option<u64>,
 ) -> Result<Value> {
     let cloud = cloud.inner().clone();
     let scope = if sales_check.is_some() {
@@ -1404,6 +1524,7 @@ pub async fn lite_maintenance_publish(
             &direction,
             &summary,
             sales_check.as_ref(),
+            lock_wait_ms,
         );
         if let (Some(scope), Some(check)) = (scope.as_ref(), sales_check.as_ref()) {
             cloud.with_nas_sales_scope(scope, || {

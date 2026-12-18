@@ -1,5 +1,6 @@
 /** 真实 NAS 页面隔离验收：依赖自动接续与总表焦点回落后的冲突处理。 */
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {readFile,mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {chromium} from 'playwright';
@@ -26,6 +27,17 @@ try{
  const client=createNasApiClient({nativeRequest:send,shopId:'intel'});client.bindIdentity(fixtureWorkspace,fixtureActor);
  browser=await chromium.launch({channel:'msedge',headless:true});
  const page=await browser.newPage({viewport:{width:1700,height:1040},bypassCSP:true});page.setDefaultTimeout(15000);
+ // 仅在隔离库注入旧客户端提交结果未知的场景。旧代码通过指定正式提交读取。
+ const legacy=process.env.TEST_PENDING_RECEIPT;
+ let upgrading=!!legacy,miss='RECEIPT_NOT_FOUND',drop='before';
+ const writes=[];
+ if(legacy){
+  await api.db.exec("UPDATE intel_live.configurations SET fields=fields||'{\"productDraft\":true}',spu='',sku='' WHERE product_id=(SELECT product_id FROM intel_live.configurations WHERE configuration_id='fixture-overlap')");
+  for(const file of ['nas-draft-controller.js','nas-api-client.js','nas-main-workspace.js','continuous-workbench.js','scroll-spy.js']){
+   const body=execFileSync('git',['show',legacy+':apps/desktop/public/workbench/'+file],{encoding:'utf8'});
+   await page.route('**/workbench/'+file,route=>upgrading?route.fulfill({contentType:'text/javascript',body}):route.continue());
+  }
+ }
  const errors=[],saves=[],dialogs=[];let holdCompare=null,malformedCatalog=false,erpFailure=false;
  page.on('pageerror',error=>errors.push(error.stack));page.on('dialog',dialog=>dialog.accept());
  const html=(await readFile(new URL('../public/workbench/index.html',import.meta.url),'utf8')).replace('<script type="module" src="./bootstrap.js"></script>',`<script type="module">
@@ -34,7 +46,7 @@ try{
  await import('/workbench/app.js');document.body.classList.remove('login-required');</script>`);
  const source=await readFile(new URL('../public/workbench/app.js',import.meta.url),'utf8');
  await page.route('**/workbench/dependency-fixture?*',route=>route.fulfill({contentType:'text/html',body:html}));
- await page.route('**/workbench/app.js',route=>route.fulfill({contentType:'text/javascript',body:source+`
+ await page.route('**/workbench/app.js',route=>route.fulfill({contentType:'text/javascript',body:(upgrading?execFileSync('git',['show',legacy+':apps/desktop/public/workbench/app.js'],{encoding:'utf8'}):source)+`
  window.dependencyProbe={activate,active:()=>current()?.id,stage(id,name){const c=state.configs.find(row=>row.id===id);c.name=name;changed('隔离文案编辑',[id]);renderAll();},drafts:()=>nasWorkspace.drafts(),document:id=>state.configs.find(row=>row.id===id),part(id,name){const c=state.configs.find(row=>row.id===id);c.actualParts[0].name=name;changed('隔离配件编辑',[id]);renderAll();},close:closeDialog};
  window.dependencyBatchProbe={
   preview(id){
@@ -64,12 +76,78 @@ try{
   if(malformedCatalog&&path.endsWith('/workspace-catalog'))return route.fulfill({json:{ok:true,data:{sourceCatalog:[]}}});
   if(!path.startsWith('/api/v1/'))return route.fulfill({json:{}});
   if(path.endsWith('/configurations/fixture-overlap')&&request.method()==='GET'&&holdCompare)await holdCompare;
+  if(legacy&&path.includes('/save-receipts/')&&miss)
+   return route.fulfill({status:miss==='NETWORK_OR_RESPONSE_ERROR'?503:404,json:{ok:false,error:miss}});
+  const writing=legacy&&request.method()==='PUT'&&path.endsWith('/configurations/fixture-overlap');
+  if(writing){
+   writes.push([url.search,request.postData()]);
+   if(drop==='before')return route.fulfill({status:503,json:{ok:false,error:'NETWORK_OR_RESPONSE_ERROR'}});
+  }
   const response=await send(path+url.search,{method:request.method(),headers:request.headers(),body:request.postData()??undefined});
+  if(writing&&drop==='after')return route.fulfill({status:503,json:{ok:false,error:'NETWORK_OR_RESPONSE_ERROR'}});
   if(request.method()==='PUT'&&path.endsWith('/configurations/fixture-overlap'))saves.push({status:response.status,body:request.postDataJSON()});
   await route.fulfill({status:response.status,contentType:'application/json',body:await response.text()});
  });
  await page.goto(base+'/workbench/dependency-fixture?workspace=nas');await page.waitForFunction(()=>window.workbenchReady);
  await page.evaluate(async()=>{await dependencyProbe.activate('fixture-overlap');await dependencyProbe.activate('dependency-other');await dependencyProbe.activate('fixture-overlap');});
+ if(legacy){
+  const save=page.locator('#save'),retry=page.locator('[data-nas-save-retry]');
+  const close=()=>page.evaluate(()=>dependencyProbe.close());
+  const pending=async name=>{
+   await page.evaluate(name=>dependencyProbe.stage('fixture-overlap',name),name);
+   await save.click();await retry.waitFor();await close();
+  };
+  const reload=async()=>{
+   await page.reload();await page.waitForFunction(()=>window.workbenchReady);
+   await page.evaluate(async()=>{await dependencyProbe.activate('dependency-other');await dependencyProbe.activate('fixture-overlap');});
+  };
+  await pending('配置1');upgrading=false;await reload();
+  assert.equal(await page.evaluate(()=>dependencyProbe.drafts().some(d=>d.pending)),true);
+  const locked=page.locator('[data-continuous-config="fixture-overlap"]'),other=page.locator('[data-continuous-config="dependency-other"]');
+  await locked.getByText(/本套保存回执待核对/).waitFor();
+  assert.equal(await locked.locator('[data-ov-cell]').count(),0);
+  assert.equal(await page.locator('.main').evaluate(e=>e.inert),false);
+  await other.locator('[data-ov-cell]').first().focus();
+  await page.waitForFunction(()=>dependencyProbe.active()==='dependency-other');
+  const sheet=page.locator('#continuous-workbench .ov-sheet-scroll');
+  await sheet.evaluate(e=>{e.style.height='280px';e.style.maxHeight='280px';e.scrollTop=e.scrollHeight;});
+  await page.waitForFunction(()=>document.querySelector('.ov-sheet-scroll').scrollTop>0);
+  await sheet.evaluate(e=>e.scrollTop=0);await page.waitForTimeout(420);
+  assert.equal(await page.evaluate(()=>dependencyProbe.active()),'dependency-other');
+  assert.equal(await sheet.evaluate(e=>e.scrollTop),0);
+  await page.evaluate(()=>dependencyProbe.activate('fixture-overlap'));
+  drop=null;await save.click();await page.waitForFunction(()=>dependencyProbe.drafts().length===0);
+  assert.equal(writes.length,2);assert.deepEqual(writes[1],writes[0]);
+  const detail=await client.detail('fixture-overlap');
+  assert.equal(detail.document.name,'配置1');assert.equal(detail.document.productDraft,true);
+  assert(!detail.document.spu&&!detail.document.skuId);
+  assert.equal(BigInt(detail.version),BigInt(JSON.parse(writes[0][1]).expected_version)+1n);
+  await reload();assert.equal(await page.evaluate(()=>dependencyProbe.document('fixture-overlap').name),'配置1');
+  assert.equal(await page.evaluate(()=>dependencyProbe.drafts().length),0);
+  drop='after';miss=null;await pending('服务端已有回执');
+  await save.click();await page.waitForFunction(()=>dependencyProbe.drafts().length===0);
+  assert.equal(writes.length,3);assert.equal((await client.detail('fixture-overlap')).document.name,'服务端已有回执');
+  drop='before';miss='NOT_FOUND';await pending('旧版回执');
+  await page.evaluate(()=>dependencyProbe.activate('fixture-overlap'));
+  await page.locator('#nas-query-save').click();await retry.waitFor();
+  assert.match(await page.locator('#dialog').innerText(),/暂未查到回执/);assert.equal(writes.length,4);
+  miss='NETWORK_OR_RESPONSE_ERROR';await retry.click();
+  await page.locator('#dialog').getByText(/暂时无法连接 NAS/).first().waitFor();
+  assert.equal(writes.length,4);assert.equal(await page.evaluate(()=>dependencyProbe.drafts().some(d=>d.pending)),true);
+  miss='NOT_FOUND';drop=null;await retry.click();await page.waitForFunction(()=>dependencyProbe.drafts().length===0);
+  assert.equal(writes.length,5);assert.deepEqual(writes[4],writes[3]);assert.deepEqual(errors,[]);
+  // 已知版本冲突只解除旧提交的待查标记，保留用户文案，不覆盖另一人的新版本。
+  drop='before';miss='RECEIPT_NOT_FOUND';await pending('配置1保留的修改');
+  const before=await client.detail('fixture-overlap');
+  await client.save('replace','fixture-overlap',{operation_id:crypto.randomUUID(),expected_version:before.version,
+   dependencies:before.dependencies,document:{...before.document,name:'另一人已保存'}});
+  drop=null;await save.click();
+  await page.locator('[data-nas-save-locate="fixture-overlap"][data-compare]').waitFor();
+  assert.equal((await client.detail('fixture-overlap')).document.name,'另一人已保存');
+  assert.equal(await page.evaluate(()=>dependencyProbe.drafts()[0].name),'配置1保留的修改');
+  assert.deepEqual(writes[6],writes[5]);assert.equal(writes.length,7);
+  console.log('PASS version conflict kept, legacy pending, draft no SPU/SKU, scrolling, both 404, read-only query, unknown retained, exact replay, confirmed no resend, reload');
+ }else{
  await page.evaluate(()=>dependencyProbe.stage('fixture-overlap','依赖刷新后保存'));
  await api.db.exec("UPDATE intel_live.costs SET version=version+1,erp=erp+1,tax=432.1,attrs=attrs||'{\"nasErpOverride\":true,\"nasTaxOverride\":true}' WHERE goodsid='100001'; UPDATE intel_live.sources SET version=version+1 WHERE source_id='fixture-local';");
  await page.locator('#save').click();await page.waitForFunction(()=>dependencyProbe.drafts().length===0);
@@ -188,4 +266,5 @@ try{
   nameFormatWithNewCost:true,serviceDefaultOnly:true,sharedLinkCost:true,hostTemplate:true,
   localizedStartup:true,localizedPriceShopSwitch:true,localizedSourceSheet:true,errors,saves:saves.map(row=>row.status)};
  await writeFile(join(out,'browser-result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));
+ }
 }finally{await browser?.close();await api.close();}

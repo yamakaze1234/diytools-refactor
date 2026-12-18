@@ -12,10 +12,11 @@ import {sheetTaxInput,sourceSheetCategories,sourceSheetCategory,sourceSheetDefau
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const badge=(text,type)=>`<span class="badge badge-${type}">${esc(text)}</span>`;
 const price=value=>Number.isFinite(value)?'¥'+value.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2}):'未知';
-function stockBadges(row){
+function stockBadges(row,detail=false){
  const available=row.stockAvailable,incoming=row.stockIncomingAvailable;
  // 待入可销包含现货；只有大于现货时才有额外可展示的待入量。
  const stock=badge('现货 '+(available??'未知'),available==null?'unk':available>0?'ok':'out');
+ if(detail&&incoming!=null)return stock+' '+badge('待入 '+incoming,'transit');
  return incoming!=null&&incoming>(available??0)?stock+' '+badge('待入 '+incoming,'transit'):stock;
 }
 const options=values=>values.map(value=>`<option>${esc(value)}</option>`).join('');
@@ -120,7 +121,7 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
  function renderPreview(row){
   const cat=sourceSheetCategory(row);
   preview.innerHTML=`<div class="ss-add-card-head">${badge('已匹配 ERP','ok')}${badge(cat,'cat')}<strong>${esc(row.erpName)}</strong><small>货号 #${esc(row.goodsId)}</small></div>
-  <div class="ss-add-market"><div><small>ERP 最新单价</small><b>${price(row.erp)}</b></div><div><small>现货可销 / 待入可销</small>${stockBadges(row)}</div><div><small>ERP 原分类</small><strong>${esc(row.erpCategory||'未知')} → 归类：${esc(cat)}</strong></div></div>`;
+  <div class="ss-add-market"><div><small>ERP 最新单价</small><b>${price(row.erp)}</b></div><div><small>现货可销 / 待入可销</small>${stockBadges(row,true)}</div><div><small>ERP 原分类</small><strong>${esc(row.erpCategory||'未知')} → 归类：${esc(cat)}</strong></div></div>`;
   preview.hidden=false;
  }
  async function applyMatch(row,token){
@@ -134,7 +135,7 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
   if(current(token)){
    defaultTax=sourceSheetDefaultTax(reference,candidate.erp);
    if(!manualTax)tax.value=defaultTax.tax??'';
-   info='已查到 ERP 商品。';
+   info='已查到 ERP 商品。'+([row.erp,row.stockAvailable,row.stockIncomingAvailable].some(v=>v==null)?'ERP 未提供的价格或库存将保留为未知。':'');
   }
  }
  async function select(row){
@@ -161,21 +162,26 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
  results.onmousedown=e=>e.preventDefault();
  results.onclick=e=>{const b=e.target.closest('[data-choice-index]');if(b)void select(choices[Number(b.dataset.choiceIndex)]);};
  id.onblur=()=>closeResults();
- lookup.onclick=async()=>{
+ async function lookupExact(adding=false){
   if(lookup.disabled)return;
   const goodsId=id.value.trim(),token=++revision;
-  clearTimeout(timer);closeResults();resetMatch(goodsId);loading=true;info='正在查询 ERP…';update();
+  clearTimeout(timer);closeResults();
+  // 直接添加时表单可能已有人工规格，只有显式重查才重新初始化。
+  if(!adding)resetMatch(goodsId);
+  loading=true;info='正在查询 ERP…';update();
   try{
    const result=await api.lookupProduct(goodsId);if(!current(token))return;
    let row=result?.row;
    // 原生连接选择取消时仍可使用当前授权范围内的 ERP 缓存候选。
-   if(result?.cancelled&&api.erpSearch){const rows=await api.erpSearch(goodsId,new Set());if(!current(token))return;row=rows.find(r=>String(r.goodsId)===goodsId);}
+   if(!adding&&result?.cancelled&&api.erpSearch){const rows=await api.erpSearch(goodsId,new Set());if(!current(token))return;row=rows.find(r=>String(r.goodsId)===goodsId);}
    if(!row||String(row.goodsId)!==goodsId||row.erpMissing||!(row.erpName||row.name)){
     miss=true;info=adoptOnly?'未查到 ERP 商品，单店建源需要有效候选。':'未查到 ERP 商品，可手动选择大类并填写展示名称。';
    }else await applyMatch(row,token);
-  }catch(e){if(current(token)){miss=!candidate;info=(candidate?'默认核算价读取失败：':'ERP 查询失败：')+e.message;}}
+  }catch(e){if(current(token)){miss=!candidate;info=(candidate?'默认核算价读取失败：':'ERP 查询失败：')+e.message;}return false;}
   finally{if(current(token)){loading=false;update();}}
- };
+  return current(token)&&!blocked;
+ }
+ lookup.onclick=()=>lookupExact();
  for(const b of host.querySelectorAll('[data-mode]'))b.onclick=()=>{
   const next=b.dataset.mode==='special';if(saving||next===special||next&&!canSpecial)return;
   clearTimeout(timer);revision++;loading=false;closeResults();info='';
@@ -192,10 +198,16 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
  $('[data-cancel]').onclick=$('[data-close]').onclick=()=>{if(!saving)api.closeDialog();};
  add.onclick=async()=>{
   update();if(add.disabled)return;
+  // 手输名称直接添加时也精确查询一次，保留手填的规格及核算价。
+  const manualSpecs=!special&&!candidate?{hardwareOverrides:readHardwareFields(specs),capacityOverrides:readCapacityFields(specs)}:null;
+  if(!special&&!candidate&&!miss&&api.lookupProduct){
+   if(!await lookupExact(true)||add.disabled)return;
+  }
+  if(!special&&candidate&&String(candidate.goodsId)!==id.value.trim())return;
   saving=true;update();host.inert=true;
   try{
    const data=special?{displayName:name.value.trim()}:{...candidate,goodsId:id.value.trim(),erpName:candidate?.erpName||'',erpCategory:candidate?.erpCategory||category.value||undefined,
-    displayName:name.value.trim(),hardwareOverrides:readHardwareFields(specs),capacityOverrides:readCapacityFields(specs)};
+    displayName:name.value.trim(),...(manualSpecs??{hardwareOverrides:readHardwareFields(specs),capacityOverrides:readCapacityFields(specs)})};
    const value=special?0:sheetTaxInput(tax.value);
    const taxMode=value==null||special?undefined:manualTax?'manual':defaultTax.taxMode;
    await submit(data,{tax:value,taxMode},special,!special&&$('[data-open-addons]').checked);

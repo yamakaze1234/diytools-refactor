@@ -204,6 +204,8 @@ Windows 独立包使用 `tauri.nas-intel-production.conf.json` 和 `--features f
 
 ### 三店成本表与 ERP 同步
 
+三店共用输出源首次建源时可随 `create` 提交精确货号的 `erpObservation`。先在已安装 035 的三店库执行 `sql/040-source-creation-erp.sql`，再部署 NAS API 和桌面端。迁移只更新函数与授权，不回填历史配件。新 API 在缺少迁移时会回滚带观察值的创建并返回 `NAS_SOURCE_CREATION_NOT_INSTALLED`。旧客户端未提交观察值时沿用原流程。
+
 迁移 `027-quotation-identity-invalidation.sql`、`028-cross-shop-cost-sync.sql`、`029-manual-tax-protection.sql` 与 `030-incoming-stock.sql` 要在三店 NAS 库由管理员依次安装，随后部署支持相应接口的 API，再更新客户端。重复执行只更新函数及授权。旧库的配置换码仍沿用原报价保护，缺少三店同步函数时新 API 返回 `NAS_COST_SYNC_NOT_INSTALLED`。
 
 ERP 商品类别上线顺序：
