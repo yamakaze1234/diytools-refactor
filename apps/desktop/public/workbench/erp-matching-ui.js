@@ -222,7 +222,17 @@ export function createErpMatchingUi(api){
   }}
   finally{if(token===revision)schedulePoll();}
  }
+ // 只在发起新操作前过滤，未知回执的恢复始终核对原任务全量身份。
+ function effectiveIds(ids,shopId){
+  if(!api.matchingScope)return ids;
+  const scope=api.matchingScope(ids,shopId);
+  if(scope.skipped)api.toast?.('已跳过 '+scope.skipped+' 套商品草稿，剩余 '+scope.ids.length+' 套。');
+  return scope.ids;
+ }
  async function direct(ids,{source=null,retry=null,panelGuard=null}={}){
+  const original=ids;
+  ids=effectiveIds(ids,source?.shopId);
+  if(!ids.length&&original.length)return;
   if(!ids.length||ids.length>500||new Set(ids).size!==ids.length)throw Error('请勾选 1–500 套不重复的已保存配置。');
   const session=await api.request({action:'status'});
   // 库存与换件记录仍只更新原套餐，重试沿用原回执授权。
@@ -231,7 +241,7 @@ export function createErpMatchingUi(api){
    throw Error('请连接 ERP 并更新支持直接匹配的组件。');
   const items=await api.snapshots(ids,{verifyFresh:true,allowIssues:true,shopId:source?.shopId});
   if(disposed||panelGuard&&(panel!==panelGuard||!panelGuard.closest('dialog[open]'))||items.length!==ids.length||
-   items.some((item,i)=>item.configId!==ids[i])||(!source&&!retry&&matchingStamp(api.selectedIds())!==matchingStamp(ids)))
+   items.some((item,i)=>item.configId!==ids[i])||(!source&&!retry&&matchingStamp(api.selectedIds())!==matchingStamp(original)))
    throw Error('匹配范围已变化，请重新选择。');
   // 提交前冻结选择和任务号。旧预览的摘要、确认及后台意图不会进入直接写入。
   const jobId=crypto.randomUUID().replaceAll('-','');
@@ -273,8 +283,9 @@ export function createErpMatchingUi(api){
    }
    await acceptJob(current);
    if(busy()||job?.phase==='needs_review')throw Error('已有 ERP 匹配任务待完成或核验。');
-   const ids=api.validTargets?.(configIds,shopId)??[];
-   if(!ids.length||ids.length!==configIds.length)throw Error('记录中的配置已移除、仍为草稿或不属于当前店铺。');
+   const ids=effectiveIds(configIds,shopId);
+   if(!ids.length)return;
+   source.ids=ids;
    const session=await api.request({action:'status'});
    if(!session.connected){background={...source,id:null};previewIds=ids;previewStamp=null;previewJobId=null;await open(false);return;}
    await direct(ids,{source});
@@ -395,7 +406,9 @@ export function createErpMatchingUi(api){
   if(!supportsShopMatching)throw Error('请更新支持单店匹配的 ERP 组件。');
   hideNotice();
   offset=0;filter='all';details.clear();previewStamp=null;previewJobId=null;validationError=null;renderJob();
-  const items=await api.snapshots(previewIds.length?previewIds:undefined,{allowIssues:supportsSkip});
+  const ids=effectiveIds(previewIds.length?previewIds:api.selectedIds(),background?.shopId);
+  if(!ids.length)return;
+  const items=await api.snapshots(ids,{allowIssues:supportsSkip});
   job=(await request('match_preview',{items,mode:'rematch',matchingProtocol:2})).job;
   previewIds=items.map(item=>item.configId);previewStamp=matchingStamp(items);previewJobId=job.id;
   update();

@@ -1,3 +1,4 @@
+import {isProductDraft} from './product-drafts.js';
 import {parseArrival, priceProfitRow} from './price-profit-model.js';
 import {readOverviewFeeRate} from './overview-table-model.js';
 import {readInstallment} from './pricing.js';
@@ -289,8 +290,8 @@ export function createLiteSession(api, shop) {
  const requireSaved = async () => {
   if (await api.hasDrafts(shop)) throw Error('工作台有未保存的草稿，请先保存，再同步轻量维护表。');
  };
- const read = async path => {
-  const sheet=await invoke('read',{expectedPath:path});
+ const read = async (path,draftKeys) => {
+  const sheet=await invoke('read',{expectedPath:path,draftKeys});
   state.rebuild=null;
   const structureError=sheet.structureError||(sheet.schema==='lite-maintenance-v1'&&sheet.extraSheets?.length?'旧版轻量表含额外工作表，升级重建会移除这些页面。':'');
   if(structureError){
@@ -338,12 +339,27 @@ export function createLiteSession(api, shop) {
    // 只读服务端已保存版本，允许为已发布链接补写，不要求处理其余链接草稿。
    const {path,exists}=await status();
    if(!path)throw Object.assign(Error('请先绑定本店轻量维护表路径。'),{code:'LITE_PATH_REQUIRED'});
-   const sheet=exists?await read(path):null;
    const snapshot=await api.loadSnapshot(shop);
+   // 只按本店已保存的商品标记保留草稿，移除、跨店及链接键变化仍走原保护。
+   const drafts=new Map(snapshot.configs.filter(c=>isProductDraft(c)&&!c.deletedAt&&c.shopId===shop).map(c=>[c.id,c]));
+   const sheet=exists?await read(path,[...drafts.keys()]):null;
+   const preserved=new Map();
+   const keyIndex=sheet?.headers?.indexOf('_配置键');
+   const main=new Map((sheet?.draftMain??[]).map(values=>[values[keyIndex],values]));
+   const costs=Map.groupBy(sheet?.draftCosts??[],cells=>cells[8]);
+   const addons=Map.groupBy(sheet?.draftAddons??[],cells=>cells[0]);
+   for(const row of sheet?.rows??[]){
+    const draft=drafts.get(row.key);
+    if(!draft||liteProductKey(draft)!==row.link)continue;
+    const values=main.get(row.key);
+    if(!values||sheet.schema!=='workbench-lite-maintenance-v3')
+     throw Error('无法完整保留原表草稿，请先核对维护表格式。');
+    preserved.set(row.key,{headers:sheet.headers,values,costs:costs.get(row.key)??[],addons:addons.get(row.key)??[]});
+   }
    if(receipt.deployment!==snapshot.deployment)throw Error('当前部署已变化，请回到原工作区补写轻量维护表。');
    if(sheet){
     checkDeployment(sheet,snapshot);
-    const edits=liteSheetEdits(sheet,shop);
+    const edits=liteSheetEdits(sheet,shop).filter(edit=>!preserved.has(edit.id));
     if(edits.length)throw Object.assign(Error(`表内有 ${edits.length} 项改价或编号尚未写回。请先在轻量维护表同步中处理，再补写。`),
      {code:'LITE_UNSAVED_EDITS'});
    }
@@ -353,6 +369,9 @@ export function createLiteSession(api, shop) {
     const versions=(actual,expected)=>actual.length===expected.length&&
      expected.every(row=>actual.some(item=>item.id===row.id&&item.version===row.version));
     const approved=new Map(receipt.products.map(row=>[row.product_id,row]));
+    const draftLinks=[...new Set([...drafts.values()].map(liteProductKey).filter(id=>approved.has(id)))];
+    if(draftLinks.length)
+     throw Object.assign(Error('候选中有链接已移入草稿。'),{code:'LITE_SALES_DRAFT',products:draftLinks});
     // 候选来自服务端锁内读取，此时销售仍保留旧稿。只允许同版本的已保存正文进入表格。
     const advanced=new Set();
     for(const proof of receipt.products){
@@ -379,6 +398,11 @@ export function createLiteSession(api, shop) {
     for(const config of scoped)documents.set(config.id,snapshot.documents?.get(config.id)??config);
     for(const proof of receipt.products)for(const addon of proof.addons??[])publishedAddons.set(addon.id,addon);
     for(const [id,row] of unselected){
+     if(preserved.has(id)){
+      const draft=drafts.get(id);
+      scoped.push({...draft,parts:[],actualParts:[],addons:[]});
+      continue;
+     }
      const matches=config=>config&&liteProductKey(config)===row.link&&String(config.nasVersion)===String(row.version);
      const frozen=publishedById.get(id),saved=savedById.get(id);
      const config=matches(frozen)?frozen:matches(saved)?saved:null;
@@ -391,7 +415,7 @@ export function createLiteSession(api, shop) {
     const salesCheck={operationId:receipt.operationId,deployment:snapshot.deployment,
      versions:Object.fromEntries(receipt.products.map(proof=>[proof.product_id,
       Object.fromEntries(proof.members.map(member=>[member.id,member.version]))]))};
-    await publish({...published,configs:scoped,documents,publishedAddons,pendingImageFreezes:[]},sheet,directions.pull,
+    await publish({...published,configs:scoped,documents,publishedAddons,preserved,pendingImageFreezes:[]},sheet,directions.pull,
      `销售端同步 · ${receipt.products.length} 条链接`,path,undefined,true,false,salesCheck);
     const verified=await read(path);
     checkDeployment(verified,snapshot);
@@ -402,8 +426,15 @@ export function createLiteSession(api, shop) {
      (byLink.get(proof.product_id)??[]).map(row=>({id:row.key,version:String(row.version)})),proof.members));
     return {...state.status,products:products.map(row=>row.product_id)};
    }
-   const summary=`销售端同步 · 已确认 ${receipt.productIds.length} 条链接`;
-   await publish(snapshot,sheet,directions.pull,summary,path,undefined,true);
+   const draftLinks=new Set([...drafts.values()].map(liteProductKey));
+   const count=receipt.productIds.filter(id=>!draftLinks.has(id)).length;
+   if(!count)return state.status;
+   const summary=`销售端同步 · 已确认 ${count} 条链接`;
+   const view=litePublishedSnapshot(snapshot);
+   // 旧回执补表也不带入新草稿，原表已有的草稿沿用原值。
+   const configs=view.configs.filter(c=>!drafts.has(c.id)&&!isProductDraft(c));
+   for(const id of preserved.keys())configs.push({...drafts.get(id),parts:[],actualParts:[],addons:[]});
+   await publish({...view,configs,preserved,pendingImageFreezes:[]},sheet,directions.pull,summary,path,undefined,true);
    return state.status;
   },
   async rebuild(){

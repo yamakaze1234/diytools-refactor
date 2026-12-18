@@ -1,3 +1,4 @@
+import {isProductDraft} from './product-drafts.js';
 import {pendingCrossBatchProducts} from './nas-operation-plan.js';
 import {readSalesRecoveryRecord,SALES_PROTOCOL,salesReceiptKey,salesRecoveryOutcome,salesRecoveryStorageKey,salesViewKey} from './sales-recovery-record.js';
 export {salesRecoveryStorageKey};
@@ -17,7 +18,7 @@ export function batchSalesHold(changes,{source,batchLabel,summary=batchLabel,bat
  const products=new Map();
  for(const row of changes){
   const document=row.after??row.document??row,productId=document.productId;
-  if(!productId)continue;
+  if(!productId||isProductDraft(document))continue;
   if(!products.has(productId))products.set(productId,{productId,configIds:[],configShortNames:[]});
   const product=products.get(productId);
   product.configIds.push(row.id??document.id);
@@ -34,7 +35,9 @@ export function salesHoldControl(id){
 const selectable=row=>!row.done&&!row.inDraft&&!row.locked&&row.members?.length&&
  row.members.every(member=>version(member.version))&&/^[a-f0-9]{32}$/i.test(row.sourceDigest??'')&&
  (row.settingsVersion===null||version(row.settingsVersion));
-const canDismiss=state=>!state.busy&&!state.pending.size&&!state.receipt&&!state.attempt&&!state.latest&&
+// 服务端仍保留草稿待办，本轮完成度只看有资格发布的正式链接。
+const hasPending=state=>[...state.pending.values()].some(row=>!row.inDraft);
+const canDismiss=state=>!state.busy&&!hasPending(state)&&!state.receipt&&!state.attempt&&!state.latest&&
  (state.complete||state.done.size>0||Boolean(state.message));
 
 function conflictText(result,row,errorText){
@@ -115,7 +118,7 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
    const row=state.pending.get(id);
    if(!selectable(row??{})){state.checked.delete(id);continue;}
   }
-  if(rows.length&&state.complete)state.complete=false;
+  if(hasPending(state)&&state.complete)state.complete=false;
   saveView();
  }
  function rows(){
@@ -269,6 +272,10 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
  }
  async function latestSync(selected){
   if(await refresh()!==SALES_PROTOCOL)throw Error(salesProtocolRequired);
+  // 刷新期间移入草稿的链接不再提交，消失的正式任务仍交由服务端核验。
+  const skipped=selected.filter(row=>state.pending.get(row.productId)?.inDraft===true);
+  selected=selected.filter(row=>!skipped.includes(row));
+  if(!selected.length){message('已跳过草稿 '+skipped.length+' 条，无需同步。');return;}
   if(!api.publishSheet||!api.settleSheet||!api.salesRecovery)throw Error('请使用支持维护表核验和恢复的桌面工作台同步。');
   if(selected.length>500)throw Error('单次最多核验 500 条链接，请减少勾选后分批同步。');
   const entries=new Map(selected.map(row=>[row.productId,row]));
@@ -328,6 +335,16 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
     const outcome=await resolveLatest();
     if(outcome==='complete')throw Error('原操作已提交销售端，请刷新并核对原维护表记录。');
     if([401,403].includes(error.status))throw error;
+    if(error.code==='LITE_SALES_DRAFT'){
+     // 预约后又被移入草稿时先撤销整笔预约，再只为余下正式链接重新预约。
+     for(const id of error.products){
+      if(!entries.has(id))throw error;
+      skipped.push(entries.get(id));entries.delete(id);
+      eligible.delete(id);proofs.delete(id);state.checked.delete(id);
+     }
+     restage=new Set();
+     continue;
+    }
     if(advanced(error)){
      restage=new Set(error.products??toWrite.map(row=>row.product_id));
      continue;
@@ -358,10 +375,10 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
    state.checked.delete(id);state.done.set(id,{...entries.get(id),done:true});state.issues.delete(id);
   }
   const failed=entries.size-confirmed.size;
-  state.complete=!state.pending.size&&!failed&&confirmed.size>0;
+  state.complete=!hasPending(state)&&!failed&&confirmed.size>0;
   const missing=[...entries].filter(([id])=>!state.pending.has(id)&&!confirmed.has(id));
   const details=missing.map(([id,row])=>`${row.productName||id}：${state.issues.get(id)?.text??'请刷新后核对。'}`);
-  message(`已同步 ${confirmed.size} 条链接和本机轻量维护表${failed?`，${failed} 条未完成，请查看行内原因`:''}。${details.join(' ')}`,failed?'error':'success');
+  message(`已同步 ${confirmed.size} 条链接和本机轻量维护表${skipped.length?`，跳过草稿 ${skipped.length} 条`:''}${failed?`，${failed} 条未完成，请查看行内原因`:''}。${details.join(' ')}`,failed?'error':'success');
  }
  async function sync(){
   if(state.busy)return;
@@ -378,7 +395,7 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
     const complete=outcome==='complete';
     await refresh();
     // 只读面板只核对本人原操作，不能根据空列表宣布全店待办完成。
-    state.complete=complete&&state.salesBatchVersion===SALES_PROTOCOL&&!state.pending.size;
+    state.complete=complete&&state.salesBatchVersion===SALES_PROTOCOL&&!hasPending(state);
     message(complete?`原操作已核验完成，共 ${count} 条链接。`:'原操作未解除冻结，维护表已恢复，请核对待办后重试。',
      complete?'success':'notice');
     return;
@@ -422,7 +439,7 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
     return;
    }
    saveReceipt([]);
-   state.complete=state.pending.size===0;
+   state.complete=!hasPending(state);
    message(state.complete?salesSyncComplete:published?
     `已同步 ${published} 条链接和本机轻量维护表${failed?`，${failed} 条留在待办`:''}。`:
     `已按回执补写轻量维护表，共 ${receipt.count} 条链接。`,'success');
@@ -472,7 +489,10 @@ export function mountPendingImageBar(root,controller,api,options){
   render();
  }
  function render(){
-  const rows=controller.rows().map(rowDisplay),pending=rows.filter(row=>!row.done),done=rows.filter(row=>row.done),
+  // 草稿仍留在服务端待办，移回正式区后可再次处理，不计入当前同步进度。
+  const allRows=controller.rows().map(rowDisplay),rows=allRows.filter(row=>!row.inDraft||row.done);
+  const skipped=allRows.length-rows.length;
+  const pending=rows.filter(row=>!row.done),done=rows.filter(row=>row.done),
    overdue=pending.filter(row=>row.overdue),checked=state.checked.size,receipt=state.receipt;
   const complete=state.complete&&!pending.length,closable=canDismiss(state);
   // 只在首次完成时收起，允许用户展开回看，收起后重新计时。
@@ -511,7 +531,7 @@ export function mountPendingImageBar(root,controller,api,options){
   const main=state.latest?'核对并恢复原同步':checked?`同步至销售端 (${checked})`:state.attempt?'同步至销售端（核对原回执）':
    receipt?'同步至销售端（补写轻量维护表）':'同步至销售端 (0)';
   root.innerHTML=`<div class="pib-line ${overdue.length?'pib-late':complete?'pib-good':''}">
-   <span class="pib-dot"></span><strong>${complete?salesSyncComplete:`批量任务待同步：剩余 ${pending.length} / ${total} 条链接`}</strong>
+   <span class="pib-dot"></span><strong>${complete?salesSyncComplete:`批量任务待同步：剩余 ${pending.length} / ${total} 条链接`}${skipped?` · 跳过草稿 ${skipped} 条`:''}</strong>
    <progress aria-label="销售端链接进度" max="100" value="${progress}"></progress><span class="pib-mono">${progress}%</span>
    ${overdue.length?`<strong>其中 ${overdue.length} 条超 24 小时</strong>`:''}${receipt?`<strong>${salesSheetPending}</strong>`:''}
    <div class="pib-actions pib-end">${button('toggle',expanded?'收起清单':'展开清单',`aria-expanded="${expanded}"`)}
@@ -536,7 +556,7 @@ export function mountPendingImageBar(root,controller,api,options){
     <td class="pib-mono">${i+1}</td><td><div class="pib-spu"><span class="pib-mono pib-truncate" title="${esc(row.spu)}">${esc(row.spu||'—')}</span>
     ${row.spu?`<button type="button" data-pending-copy="${esc(row.spu)}">复制</button>`:''}</div></td>
     <td><div class="pib-link"><strong class="pib-truncate" title="${esc(row.productName)}">${esc(row.productName||'未命名链接')}</strong>
-    ${row.overdue?'<span class="pib-tag pib-late">超24h</span>':''}${row.inDraft?'<span class="pib-tag">草稿区</span>':''}</div>
+    ${row.overdue?'<span class="pib-tag pib-late">超24h</span>':''}${row.inDraft?'<span class="pib-tag">草稿区 · 自动跳过</span>':''}</div>
     ${row.issue?`<small>${esc(row.issue.text)}</small>`:''}${row.locked?'<small>跨多批保存待确认，请先查回执</small>':''}</td>
     <td title="${esc(row.skuTip)}">${esc(row.names)||'—'}</td><td><div class="pib-truncate" title="${esc(row.summary)}">${esc(row.summary)}</div></td>
     <td class="pib-mono">${timeText(row.frozenAt)}</td>

@@ -441,7 +441,7 @@ fn real_excel_publish_read_republish_and_recover_history() {
     assert_eq!(status["records"][0]["summary"], "首次同步");
     assert!(status["records"][0]["backup"].is_null());
     assert!(!root.path().join("_backup").exists());
-    let read = rt.read("intel", &path).unwrap();
+    let read = rt.read("intel", &path, None).unwrap();
     let fingerprint = read["fingerprint"].as_str().unwrap();
     assert_eq!(fingerprint, digest(&path).unwrap());
     assert_eq!(read["rows"][0]["key"], "synthetic");
@@ -686,7 +686,7 @@ fn real_excel_preserves_custom_formats() {
     inject_threads();
     for stage in 1..=3 {
         fs::copy(&path, dir.join(format!("{}.xlsb", stage - 1))).unwrap();
-        let before = rt.read("intel", &path).unwrap();
+        let before = rt.read("intel", &path, None).unwrap();
         let plan = STANDARD.encode(fs::read(dir.join(stage.to_string())).unwrap());
         let status = rt
             .publish(
@@ -731,7 +731,7 @@ fn real_excel_preserves_custom_formats() {
     )
     .unwrap();
     probe(&old, 4);
-    let before = rt.read("jonsbo", &old).unwrap();
+    let before = rt.read("jonsbo", &old, None).unwrap();
     let plan = STANDARD.encode(fs::read(dir.join("old.plan")).unwrap());
     rt.publish(
         "jonsbo",
@@ -843,7 +843,7 @@ fn real_excel_rule_ownership_and_sparse_aux() {
         probe(seed);
         probe(seed + 1);
         for (i, next) in updates.iter().enumerate() {
-            let before = rt.read("intel", &path).unwrap();
+            let before = rt.read("intel", &path, None).unwrap();
             let plan = STANDARD.encode(fs::read(dir.join(format!("{next}.plan"))).unwrap());
             rt.publish(
                 "intel",

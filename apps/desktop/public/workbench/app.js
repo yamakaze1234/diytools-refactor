@@ -1,3 +1,4 @@
+import {isProductDraft,matchingScope} from './product-drafts.js';
 import {mountConfigRecycle} from './recycle-bin-ui.js';
 import {commonOverviewFeeRate,overviewFeeRate,readOverviewFeeRate} from './overview-table-model.js';
 import {matchingSnapshots,erpMatchingRequest} from './erp-matching-model.js';
@@ -2516,7 +2517,7 @@ async function openStockCheckFull(product=null,shopId=activeShopId){
   getShopLinkCount:()=>inventoryLinks(shopRateRows(shop.id),shop.id).length,toast,errorText:error=>nasErrorText(error,listConfigs()),
   openPlan:nasMain?openNasPlanStatus:null,
   openMatching:erpMatching?()=>erpMatching.open(false):null,
-  rematch:erpMatching?payload=>erpMatching.startBackgroundRematch(payload):null,
+  matchingConfigs:ordinaryAvailable,rematch:erpMatching?payload=>erpMatching.startBackgroundRematch(payload):null,
   back:()=>{
    if(!leaveInventoryPage())return;
    if(fromPrice)price.show({resume:true});
@@ -2801,11 +2802,16 @@ function openUpgradeDescriptionsFull(local=false,field='upgrade'){
 // 预览并应用链接内配件更换，支持导出本次发生变化的配置图片。
 let savedMatchingSnapshots;
 // 两个换件入口共用已保存配置核验，历史补图始终用原快照。
+// 区分已知商品草稿和身份异常，历史记录不能因少了一行而缩小授权范围。
+function erpScope(ids,shopId=activeShopId){
+ if(shopId!==activeShopId)throw Error('店铺已切换，请重新选择。');
+ return matchingScope(ids,ordinaryAvailable(),shopId);
+}
 function batchRecordApi(){
  const shopId=activeShopId;
  if(!nasMain||webLite||!canHoldSales())return {};
  return {shopId,shopName:currentShop().name,history:{
-  request:erpMatchingRequest,snapshots:(...args)=>savedMatchingSnapshots(...args),
+  matchingScope:erpScope,request:erpMatchingRequest,snapshots:(...args)=>savedMatchingSnapshots(...args),
   export:(links,status,options)=>{
    if(activeShopId!==shopId)throw Error('店铺已切换，请重新打开任务。');
    return exportBatchImages({draftFirst:true,memoryGuard,download:downloadBlob,loadExportConfigs:loadPartExportConfigs,
@@ -5329,10 +5335,7 @@ function bind(){
    else await locatePriceConfig(target);
   },
   partName:id=>matchingPartNames.get(id),
-  validTargets:(ids,shopId)=>{
-   const wanted=new Set(ids);
-   return shopId===activeShopId?ordinaryAvailable().filter(c=>wanted.has(c.id)&&!c.productDraft&&!c.emptyLinkDraft).map(c=>c.id):[];
-  },
+  matchingScope:erpScope,toast,
   onLabel:(label,disabled)=>{const button=$('#pp-erp-match');button.textContent=label;button.disabled=disabled||priceProfitView.detailsPending();},
   snapshots:(savedMatchingSnapshots=async (selectedIds,{verifyFresh=false,shopId=activeShopId,allowIssues=false}={})=>{
    await priceProfitView.flush();const ids=selectedIds??priceProfitView.selectedIds();
@@ -5350,7 +5353,7 @@ function bind(){
    const costs=nasMain&&fresh?fresh.costs:state.costSource;
    const entries=ids.map(id=>{
     const saved=nasMain?nasWorkspace.acceptedDocument(id):acceptedState.configs.find(c=>c.id===id);
-    if(!saved||saved.deletedAt)throw Error('配置尚未保存或已移入回收站，请重新选择。');
+    if(!saved||saved.deletedAt||saved.shopId!==shopId||isProductDraft(saved))throw Error('配置尚未保存或已移入回收站，请重新选择。');
     const version=nasMain?nasWorkspace.configurationVersion(id):acceptedState.revision;
     if(nasMain&&fresh&&(!version||fresh.versions.get(id)!==version))
      throw Error('服务端配置已变化，请刷新后重新预览。');

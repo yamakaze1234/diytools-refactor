@@ -1,3 +1,4 @@
+import {replaceable} from './product-drafts.js';
 import {mountRecords} from './batch-records.js';
 /** 单链接配件批量维护：支持展示与实际 BOM 范围、多条任务和变更后图片导出。 */
 import {syncAutoShortName,shortNameDiff} from './short-name-poster.js';
@@ -29,7 +30,7 @@ export function additionPlan(configs,productId,row,slot,qty){
  if(!row||row.deletedAt)throw Error('请选择有效的新配件');
  if(!slots.includes(slot))throw Error('请选择配件槽位');
  if(!Number.isInteger(qty)||qty<1)throw Error('数量必须是正整数');
- const targets=configs.filter(c=>!c.deletedAt&&(productId===null||c.productId===productId));
+ const targets=configs.filter(c=>replaceable(c)&&(productId===null||c.productId===productId));
  if(targets.some(c=>row.shopId&&c.shopId!==row.shopId))throw Error('请选择当前店铺的配件');
  const occupied=targets.filter(c=>c.parts.some(p=>p.slot===slot&&(p.name||p.goodsId)));
  if(occupied.length)throw Error(`${occupied.map(c=>c.name).join('、')} 的 ${slot} 已有配件，请使用查找替换或选择空槽位`);
@@ -54,10 +55,11 @@ export function scopedPartUsage(configs,query,scope){
 const partIdentity=p=>String(p.goodsId||'').trim()&&String(p.goodsId)!=='0'?`id:${p.goodsId}`:`name:${p.name}`;
 function removalPlan(configs,partKey){
  if(!partKey)throw Error('请选择原配件');
- return {changes:configs.filter(c=>!c.deletedAt&&c.parts.some(p=>partIdentity(p)===partKey)).map(c=>({id:c.id,name:c.name,product:c.product,before:clone(c),after:{...clone(c),parts:c.parts.filter(p=>partIdentity(p)!==partKey).map(p=>clone(p))}}))};
+ return {changes:configs.filter(c=>replaceable(c)&&c.parts.some(p=>partIdentity(p)===partKey)).map(c=>({id:c.id,name:c.name,product:c.product,before:clone(c),after:{...clone(c),parts:c.parts.filter(p=>partIdentity(p)!==partKey).map(p=>clone(p))}}))};
 }
 /** 依据选定范围和任务生成一条配件增删换计划。 */
 export function linkPartsPlan(configs,{scope={parts:true,actualParts:true},mode='replace',partKey,row,slot,qty=null,syncShortName=true}){
+ configs=configs.filter(replaceable);
  const fields=targetFields(scope),changes=new Map(),productIds=[...new Set(configs.map(c=>c.productId))],byId=new Map(configs.map(c=>[c.id,c]));
  for(const field of fields){
   // Field plans only edit parts/addons; full snapshots are captured once when merging.
@@ -82,7 +84,7 @@ export function linkPartsDiff(plan){
 export function linkPartsBatchPlan(configs,{scope={parts:true,actualParts:true},rules=[]}){
  targetFields(scope);
  if(!rules.length)throw Error('请至少添加一条修改任务');
- const originals=configs.filter(c=>!c.deletedAt),working=clone(originals),results=[];
+ const originals=configs.filter(c=>replaceable(c)),working=clone(originals),results=[];
  if(!working.length)throw Error('请选择需要修改的配置');
  for(const [index,rule] of rules.entries()){
   try{
@@ -116,9 +118,9 @@ export function linkPartsExportScope(plan,configs){
  const changed=plan.changes.filter(change=>JSON.stringify(change.before)!==JSON.stringify(change.after));
  if(!changed.length)return null;
  const changedIds=new Set(changed.map(change=>change.id));
- for(const change of changed){const live=configs.find(c=>c.id===change.id&&!c.deletedAt&&c.shopId===change.after.shopId);if(!live)throw Error('已更换配置不在当前店铺，请重新打开链接后导出');}
+ for(const change of changed){const live=configs.find(c=>c.id===change.id&&replaceable(c)&&c.shopId===change.after.shopId);if(!live)throw Error('已更换配置不在当前店铺，请重新打开链接后导出');}
  const shops=new Set(changed.map(change=>change.after.shopId));
- const groups=productGroups(configs.filter(c=>!c.deletedAt&&shops.has(c.shopId))).filter(group=>group.configs.some(c=>changedIds.has(c.id)));
+ const groups=productGroups(configs.filter(c=>replaceable(c)&&shops.has(c.shopId))).filter(group=>group.configs.some(c=>changedIds.has(c.id)));
  const snapshots=groups.flatMap(group=>group.configs).map(c=>clone(c));
  return {productIds:groups.map(group=>group.id),changedConfigIds:[...changedIds],exportConfigIds:snapshots.map(c=>c.id),snapshots};
 }
@@ -218,8 +220,8 @@ export function openLinkParts(api){
    $('#link-part-sku-mode').add(new Option('按配置链接样式','saved'));
   range.add(new Option('全店关联链接（按勾选）','shop'),0);range.value='shop';
   chooser=document.createElement('details');chooser.className='batch-scope';
-  const groups=productGroups(getConfigs().filter(c=>!c.deletedAt));
-  chooser.innerHTML='<summary>勾选链接与配置</summary><select><option value="">全部分区</option><option value="live">仅链接区</option><option value="draft">仅草稿区</option></select><button type="button">全选</button><button type="button">清空</button>'+
+  const groups=productGroups(getConfigs().filter(c=>replaceable(c)));
+  chooser.innerHTML='<summary>勾选链接与配置（自动跳过草稿）</summary><select><option value="">全部分区</option><option value="live">仅链接区</option></select><button type="button">全选</button><button type="button">清空</button>'+
    groups.map(g=>`<details data-zone="${g.configs.some(c=>c.productDraft||c.emptyLinkDraft)?'draft':'live'}"><summary><input type="checkbox">${esc(g.name)} · SPU ${esc(g.spu||'—')} · ${g.configs.length} 套</summary>
    ${g.configs.map(c=>`<label><input type="checkbox" value="${esc(c.id)}">${esc(c.name)} · ${esc(c.skuId||'—')}</label>`).join('')}</details>`).join('');
   $('#link-part-scope-summary').after(chooser);
@@ -242,8 +244,8 @@ export function openLinkParts(api){
   chooser.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>sync(null,i===0));
   chooser.open=true;
  }
- const configs=()=>{if(range.value==='shop')return getConfigs().filter(c=>included.has(c.id)&&!c.deletedAt);
-  const selected=$('#link-part-scope').value==='selected'?new Set(api.getSelectedIds?.()||[]):null;return getConfigs().filter(c=>!c.deletedAt&&(selected?selected.has(c.id):c.productId===product.id));};
+ const configs=()=>{if(range.value==='shop')return getConfigs().filter(c=>included.has(c.id)&&replaceable(c));
+  const selected=$('#link-part-scope').value==='selected'?new Set(api.getSelectedIds?.()||[]):null;return getConfigs().filter(c=>replaceable(c)&&(selected?selected.has(c.id):c.productId===product.id));};
  const scopeSummary=()=>{const rows=configs();$('#link-part-scope-summary').textContent=rows.length?`范围内 ${rows.length} 套配置 · ${new Set(rows.map(c=>c.productId)).size} 个链接`:'尚未勾选配置，请先在左侧勾选';$('#link-part-apply').textContent=api.draftFirst?'应用到本机草稿':$('#link-part-scope').value==='selected'?'应用到勾选配置':'应用到本链接';};
  const invalidate=()=>{api.release?.($('#link-part-diff'));plan=null;enableApply(false);$('#link-part-diff').innerHTML='<p class="hint">任务已变化，请重新预览全部修改。</p>';$('#link-part-status').textContent='';};
  const renumber=()=>rules.forEach((rule,i)=>{rule.root.querySelector('[data-rule-title]').textContent=`任务 ${i+1}`;});

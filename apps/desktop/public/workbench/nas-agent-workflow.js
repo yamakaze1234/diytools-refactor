@@ -1,5 +1,6 @@
 /** NAS Agent 长任务只消费正式服务端文档；与人工前台共用权限和图片渲染。 */
 import {agentProgress} from './task-progress.js';
+import {isProductDraft} from './product-drafts.js';
 import {previewActual,readActual,applyRematch,previewRemoval,readRemovals,previewBound,applyBound} from './agent-actual.js';
 import {buildAgentPlan} from './agent-changes.js';
 import {exportAgentSnapshot} from './agent-export.js';
@@ -82,13 +83,34 @@ export function createNasAgentWorkflow(api){
    counts:inventoryCounts(report.issues),total:items.length,items};
  }
  async function preview(params,api){
-  const request=params.request,shop=request.shopId,{client,assertWritable,assertDrafts}=await api.access(shop);
+  let request=params.request;
+  const shop=request.shopId,{client,assertWritable,assertDrafts}=await api.access(shop);
   assertWritable();
-  const ids=[...new Set(request.targets.map(row=>row.configId))];
+  let ids=[...new Set(request.targets.map(row=>row.configId))];
   await assertDrafts(ids);
   const head=await client.workspaceIndex();
-  const details=await readDocuments(client,shop,ids,head),versions=new Map(details.map(row=>[row.document.id,row]));
-  if(request.action.type==='updateBoundErp')return previewBound(api,client,request,details,await agentRevision([[shop,head]]));
+  let details=await readDocuments(client,shop,ids,head);
+  // 先核对全部原始身份，再从新预览移除草稿。已生成的操作及其回执不改写。
+  const skippedDraftIds=[];
+  if(['replace','rematchActual','updateBoundErp'].includes(request.action.type)){
+   for(const {document} of details){
+    if(document.deletedAt)stale();
+    if(isProductDraft(document))skippedDraftIds.push(document.id);
+   }
+   if(skippedDraftIds.length){
+    const skip=new Set(skippedDraftIds);
+    ids=ids.filter(id=>!skip.has(id));
+    details=details.filter(row=>!skip.has(row.document.id));
+    request={...request,targets:request.targets.filter(t=>!skip.has(t.configId))};
+    if(!ids.length)fail('INVALID_PLAN','全部为商品草稿，已跳过 '+skip.size+' 套。');
+   }
+  }
+  const versions=new Map(details.map(row=>[row.document.id,row]));
+  if(request.action.type==='updateBoundErp'){
+   const result=await previewBound(api,client,request,details,await agentRevision([[shop,head]]));
+   if(skippedDraftIds.length)result.summary.skippedDraftIds=skippedDraftIds;
+   return result;
+  }
   if(request.action.type==='removePart'){
    const result=await previewRemoval(client,request,details,await agentRevision([[shop,head]]));
    if(size(saveBody(params.operationId,result.plan.changes))>1024*1024)fail('PLAN_TOO_LARGE','请缩小删除批次');
@@ -96,6 +118,7 @@ export function createNasAgentWorkflow(api){
   }
   if(['appendActual','rematchActual'].includes(request.action.type)){
    const result=await previewActual(api,client,request,details,await agentRevision([[shop,head]]));
+   if(skippedDraftIds.length)result.summary.skippedDraftIds=skippedDraftIds;
    if(size(saveBody(params.operationId,result.plan.changes))>1024*1024)fail('PLAN_TOO_LARGE','请缩小补件批次');
    return result;
   }
@@ -126,7 +149,7 @@ export function createNasAgentWorkflow(api){
   if(size(saveBody(params.operationId,changes,hold))>1024*1024)
    fail('PLAN_TOO_LARGE','单笔 NAS 修改超过 1 MiB，请缩小批次');
   // 冻结完整正文及原版本。同 operationId 回查失败后也只能显式重放原正文。
-  return {plan:{shop,revision,ids,changes,...(hold?{hold_sales_products:hold}:{})},summary:{...proposed.summary,shopId:shop,revision,holdSales,batchLabel,
+  return {plan:{shop,revision,ids,changes,...(hold?{hold_sales_products:hold}:{})},summary:{...proposed.summary,shopId:shop,revision,holdSales,batchLabel,...(skippedDraftIds.length?{skippedDraftIds}:{}),
    configs:changes.map(change=>({id:change.id,nasVersion:change.expected_version}))}};
  }
 

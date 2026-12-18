@@ -493,7 +493,11 @@ impl Runtime {
                     return Err(CHANGED.into());
                 }
                 if command == "lite_maintenance_read" {
-                    return self.read(shop, &path);
+                    return self.read(
+                        shop,
+                        &path,
+                        serde_json::from_value(args["draftKeys"].clone()).map_err(|_| CHANGED)?,
+                    );
                 }
                 if command == "lite_maintenance_verify" {
                     self.verify(
@@ -1017,7 +1021,12 @@ impl Runtime {
         self.require_read_proof(shop, path, expected)
     }
 
-    fn read(&self, shop: &str, expected_path: &Path) -> Result<Value> {
+    fn read(
+        &self,
+        shop: &str,
+        expected_path: &Path,
+        draft_keys: Option<Vec<String>>,
+    ) -> Result<Value> {
         let path = self.bound(shop, expected_path)?;
         let _lock = PathLock::acquire(&path)?;
         let stage = TempDir::new().map_err(file_error)?;
@@ -1031,7 +1040,8 @@ impl Runtime {
         inspect_package(&source, true)?;
         #[cfg(feature = "review-host")]
         let started = std::time::Instant::now();
-        let mut result = xlsb_reader::read_for_sync(&source, shop)?;
+        let mut result =
+            xlsb_reader::read_with_drafts(&source, shop, draft_keys.unwrap_or_default())?;
         #[cfg(feature = "review-host")]
         {
             result["nativeReadMs"] = json!(started.elapsed().as_secs_f64() * 1000.0);
@@ -1326,12 +1336,13 @@ pub async fn lite_maintenance_pick_file(
 }
 #[tauri::command]
 pub async fn lite_maintenance_read(
+    draft_keys: Option<Vec<String>>,
     state: State<'_, Runtime>,
     shop: String,
     expected_path: PathBuf,
 ) -> Result<Value> {
     let runtime = state.inner().clone();
-    blocking(move || runtime.read(&shop, &expected_path)).await
+    blocking(move || runtime.read(&shop, &expected_path, draft_keys)).await
 }
 #[tauri::command]
 pub async fn lite_maintenance_verify(

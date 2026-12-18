@@ -31,7 +31,7 @@ function validBlocks(blocks){
   Array.isArray(ids)&&ids.every(id=>typeof id==='string'&&/^\d{1,24}$/.test(id)));
 }
 
-export async function matchRecord(record,picked,{request,snapshots,save,signal,progress}){
+export async function matchRecord(record,picked,{request,snapshots,save,signal,progress,matchingScope}){
  // 旧版的 retry 没有可信的未写证明，保留原原因，并保护原记录不再提交这行。
  const legacy=record.rows.filter(row=>row.state==='retry'&&row.recordProtocol!==recordProtocol);
  for(const row of legacy){
@@ -39,7 +39,16 @@ export async function matchRecord(record,picked,{request,snapshots,save,signal,p
   row.reason=row.reason||'旧回执无法确认是否存在共用或既有写入。';
  }
  if(legacy.length)await save();
- const {rows,read}=matchChoice(record.rows,picked);
+ let {rows,read}=matchChoice(record.rows,picked);
+ // 回读未知结果不能裁剪。新提交和重试只登记实际发送的正式配置。
+ if(!read&&matchingScope&&rows.length){
+  const {ids,skipped}=matchingScope(rows.map(row=>row.id),record.shopId);
+  if(skipped){
+   const keep=new Set(ids);
+   rows=rows.filter(row=>keep.has(row.id));
+   progress?.('已跳过 '+skipped+' 套商品草稿。');
+  }
+ }
  if(!rows.length)return;
  check(typeof record.id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(record.id),'原批量记录编号无效。');
  const recordId=record.id;

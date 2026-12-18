@@ -401,3 +401,28 @@ test('统一元数据按链接聚合涉及配置 ID 和简称',()=>{
   {productId:'q',configIds:['three'],configShortNames:['配置1']},
  ]});
 });
+
+test('勾选后移入草稿，刷新时跳过且不提交空批次',async()=>{
+ const {source,connect}=fixture();
+ const controller=connect();controller.select(['link-0','link-1'],true);
+ source.freezes=source.freezes.map(row=>({...row,inDraft:true}));
+ await controller.sync();
+ assert.equal(source.calls.length,0);
+ assert.equal(source.sheet.length,0);
+ assert.match(controller.state.message,/跳过草稿 2/);
+});
+
+test('预约后移入草稿先撤销原预约，仅核验正式链接',async()=>{
+ const {source,connect}=fixture();
+ const controller=connect();controller.select(['link-0','link-1'],true);
+ source.writeError=receipt=>{
+  if(!receipt.productIds.includes('link-1'))return;
+  source.freezes[1].inDraft=true;
+  return Object.assign(Error('移入草稿'),{code:'LITE_SALES_DRAFT',products:['link-1']});
+ };
+ await controller.sync();
+ assert.equal(source.recovery.get(source.sheet[0].operationId),'canceled');
+ assert.deepEqual(source.calls.filter(c=>c.mode==='finish').map(c=>c.products.map(p=>p.product_id)),[['link-0']]);
+ assert.equal(controller.state.complete,true);
+ assert.match(controller.state.message,/已同步 1.*跳过草稿 1/);
+});

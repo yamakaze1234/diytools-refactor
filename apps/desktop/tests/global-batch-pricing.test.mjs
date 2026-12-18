@@ -32,3 +32,22 @@ test('同一套独立任务合并调价后只取整一次，重复任务不累�
  assert.equal(replacementTasksPlan(baseline,[task,task]).changes[0].after.price,7099);
  assert.throws(()=>replacementTasksPlan(configs,[task,{...task,pricing:{mode:'tax'}}]),/冲突/);
 });
+
+import {matchingScope} from '../public/workbench/product-drafts.js';
+import {batchSalesHold} from '../public/workbench/pending-image-bar.js';
+test('三店换件和旧匹配记录由17链接63套缩为16链接62套，草稿不影响正式异常保护',()=>{
+ for(const shopId of ['intel','gigabyte','jonsbo']){
+  const rows=Array.from({length:63},(_,i)=>({...configs[0],shopId,id:String(i),productId:'p'+(i===62?16:i%16),productDraft:i===62}));
+  const ids=rows.map(c=>c.id),links=[...new Set(rows.map(c=>c.productId))];
+  const plan=replacementPlan(rows,'id:101',links,next,null,null);
+  assert.equal(plan.changes.length,62);
+  assert.equal(batchSalesHold(plan.changes,{source:'test',batchLabel:'测试'}).products.length,16);
+  assert.deepEqual(matchingScope(ids,rows,shopId),{ids:ids.slice(0,62),skipped:1});
+  assert.throws(()=>matchingScope([...ids,'removed'],rows,shopId));
+  assert.throws(()=>matchingScope(ids,[{...rows[0],shopId:'other'},...rows.slice(1)],shopId));
+  assert.throws(()=>matchingScope(ids,[{...rows[0],deletedAt:1},...rows.slice(1)],shopId));
+  const drafts=rows.map(c=>({...c,emptyLinkDraft:true}));
+  assert.equal(matchingScope(ids,drafts,shopId).ids.length,0);
+  assert.equal(replacementPlan(drafts,'id:101',links,next,null,null).changes.length,0);
+ }
+});

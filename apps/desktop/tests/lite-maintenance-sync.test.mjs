@@ -358,3 +358,26 @@ test('close_hint_and_sync_report_banner：明确重建与待调价强制覆盖�
  assert.ok(model.publications[0].forceRebuild&&model.publications[0].bytesBase64);
  assert.match(liteSyncSummary({updated:1,inserted:2,deleted:3,archived:4,bomAdded:9,bomRemoved:0,userColumns:3,preservedExtraSheets:['分析']}),/更新 1 行.*新增 2 行.*删除 3 行.*归档保护 4 行.*增加 9 列.*扩展列 3 列.*额外工作表 1 张/);
 });
+
+import {buildLiteWorkbookModel} from '../public/workbench/lite-maintenance-workbook.js';
+import {gunzipSync} from 'node:zlib';
+test('销售补写沿用批外草稿原版、配件及手工价格，正式行版本差异仍拦截',async()=>{
+ const one=config('selected',{nasVersion:'1'}),other=config('other',{productId:'draft',productDraft:true,nasVersion:'1'});
+ const {model,session}=fixture([one,other]);
+ const {sheets}=buildLiteWorkbookModel({...model,shopId:'intel',plan:true,mode:'nas'});
+ const [main,, ,cost]=sheets.map(s=>s.xml.rows.map(r=>r.values));
+ const headers=main[1],old=main.at(-1).map(v=>v?.expr?null:v);
+ old[headers.indexOf('到手价')]=4321;
+ Object.assign(model.sheet,{schema:'workbench-lite-maintenance-v3',headers,draftMain:[old],draftCosts:[cost.at(-1).map(v=>v?.expr?null:v)]});
+ model.sheet.rows[1].price=4321;
+ model.configs[1]={...other,nasVersion:'2',actualParts:[]};
+ const receipt={deployment:model.deployment,operationId:'test',products:[{product_id:'one',members:[{id:one.id,version:'1'}]}]};
+ model.publishError='截取隔离写表计划';
+ await assert.rejects(session.publishSales(receipt),/截取隔离/);
+ const plan=JSON.parse(gunzipSync(Buffer.from(model.publications[0].planGzipBase64,'base64')));
+ const cells=plan.mainSheet.rows.at(-1),field=k=>cells[headers.indexOf(k)].v;
+ assert.deepEqual([field('_版本'),field('CPU_id'),field('到手价')],['1','101',4321]);
+ assert.equal(plan.costDetailsSheet.rows.at(-1)[8].v,'other');
+ model.configs[1].productDraft=false;
+ await assert.rejects(session.publishSales(receipt),{code:'LITE_UNSAVED_EDITS'});
+});

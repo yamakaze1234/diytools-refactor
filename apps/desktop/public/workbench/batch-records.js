@@ -263,8 +263,13 @@ export function mountRecords(api,host,diff){
    };
    function button(){
     const choice=matchChoice(record.rows,picked);
-    match.disabled=!!controller||!choice.rows.length;
-    match.textContent=choice.label+'（'+choice.rows.length+' 套）';
+    let skipped=0;
+    if(!choice.read&&history.matchingScope){
+     // 失效身份仍由提交入口给出错误，不能在按钮统计时静默忽略。
+     try{skipped=history.matchingScope(choice.rows.map(row=>row.id),record.shopId).skipped;}catch{}
+    }
+    match.disabled=!!controller||choice.rows.length===skipped;
+    match.textContent=choice.label+'（'+(choice.rows.length-skipped)+' 套）'+(skipped?' · 跳过草稿 '+skipped+' 套':'');
    }
    function draw(){
     $('[data-fill-images]').hidden=!record.imageBatch?.files.some(file=>!delivered(file));

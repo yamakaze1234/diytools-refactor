@@ -1,3 +1,4 @@
+import {isProductDraft} from './product-drafts.js';
 import {latestErpName} from './erp-part-description.js';
 import {componentStock,inventoryCategory,stockMoney,stockPrice,stockErp,replacementDelta} from './inventory-check-data.js';
 import {categoryFromErp} from './component-category.js';
@@ -85,7 +86,7 @@ export function stockTaskEditor({$,esc,getCatalog,getCosts,getConfigs,shop,inval
   // 历史来源可能没有大类；只有本店实际用过的部位一致时，才用该部位辅助识别。
   const slots=new Map();
   for(const config of getConfigs()){
-   if((config.shopId||'intel')!==shop.id||config.deletedAt||config.emptyLinkDraft)continue;
+   if((config.shopId||'intel')!==shop.id||config.deletedAt||isProductDraft(config))continue;
    for(const part of actualParts(config)){
     const slot=categoryFromErp(part.slot);
     if(!part.goodsId||!slot)continue;

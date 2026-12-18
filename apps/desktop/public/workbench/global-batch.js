@@ -1,3 +1,4 @@
+import {replaceable} from './product-drafts.js';
 import {mountRecords} from './batch-records.js';
 import {syncAutoShortName,shortNameDiff} from './short-name-poster.js';
 import {skuImageConfig} from './sku-image-mode.js';
@@ -22,7 +23,7 @@ const key=p=>String(p.goodsId||'').trim()&&String(p.goodsId)!=='0'?`id:${p.goods
 /** 汇总配件在配置中的使用情况，供批量操作选择范围。 */
 export function partUsageSummary(configs,query='',slot=''){
  const tokens=query.trim().toLowerCase().split(/\s+/).filter(Boolean),groups=new Map();
- for(const c of configs.filter(c=>!c.deletedAt))for(const p of c.parts||[]){
+ for(const c of configs.filter(replaceable))for(const p of c.parts||[]){
   if(!p.name||slot&&p.slot!==slot)continue;
   const haystack=[p.name,p.goodsId,p.slot,c.product,c.spu,c.name].join(' ').toLowerCase();
   if(!tokens.every(token=>haystack.includes(token)))continue;
@@ -34,12 +35,12 @@ export function partUsageSummary(configs,query='',slot=''){
 const matchesUpgrade=(part,query)=>String(part.upgrade||'').toLowerCase().includes(query.trim().toLowerCase());
 export function findPartUsage(configs,query,descriptionQuery='',slot='',showAll=false){
  const q=query.trim().toLowerCase(),found=new Map();if(!q&&!descriptionQuery.trim()&&!slot&&!showAll)return [];
- for(const c of configs.filter(c=>!c.deletedAt))for(const p of c.parts){if(!p.name||(slot&&p.slot!==slot)||![p.name,p.goodsId].some(v=>String(v||'').toLowerCase().includes(q))||!matchesUpgrade(p,descriptionQuery))continue;const k=key(p);if(!found.has(k))found.set(k,{key:k,goodsId:p.goodsId,name:p.name,ids:new Set()});found.get(k).ids.add(c.id);}
+ for(const c of configs.filter(replaceable))for(const p of c.parts){if(!p.name||(slot&&p.slot!==slot)||![p.name,p.goodsId].some(v=>String(v||'').toLowerCase().includes(q))||!matchesUpgrade(p,descriptionQuery))continue;const k=key(p);if(!found.has(k))found.set(k,{key:k,goodsId:p.goodsId,name:p.name,ids:new Set()});found.get(k).ids.add(c.id);}
  return [...found.values()].map(r=>({...r,count:r.ids.size,ids:undefined}));
 }
 const selectedPart=(part,partKeys,slot='')=>(Array.isArray(partKeys)?partKeys:[partKeys]).includes(key(part))&&(!slot||part.slot===slot);
 const inUsageScope=(config,part,occurrences)=>!occurrences||occurrences.some(item=>item.configId===config.id&&item.slot===part.slot);
-export function usageGroups(configs,partKey,descriptionQuery='',occurrences=null,slot=''){return productGroups(configs.filter(c=>!c.deletedAt)).map(g=>({...g,matches:g.configs.filter(c=>c.parts.some(p=>selectedPart(p,partKey,slot)&&matchesUpgrade(p,descriptionQuery)&&inUsageScope(c,p,occurrences)))})).filter(g=>g.matches.length);}
+export function usageGroups(configs,partKey,descriptionQuery='',occurrences=null,slot=''){return productGroups(configs.filter(replaceable)).map(g=>({...g,matches:g.configs.filter(c=>c.parts.some(p=>selectedPart(p,partKey,slot)&&matchesUpgrade(p,descriptionQuery)&&inUsageScope(c,p,occurrences)))})).filter(g=>g.matches.length);}
 const number=value=>value==null||typeof value==='string'&&!value.trim()||!Number.isFinite(Number(value))?null:Number(value);
 const partPrice=(part,field)=>field==='tax'?number(part?.taxOverride?.value??part?.tax):
  part?.erpUnknown||part?.erpMissing?null:number(part?.erp);
@@ -138,7 +139,7 @@ export function replacementTasksPlan(configs,tasks){
 /** 应用前核验计划中的旧配件仍与当前配置一致。 */
 export function validateReplacement(plan,configs){
  const byId=new Map(configs.map(c=>[c.id,c]));
- return plan.changes.map(change=>{const c=byId.get(change.id);if(!c||JSON.stringify(c)!==JSON.stringify(change.before))throw Error('配置已变化，请重新预览');return c;});
+ return plan.changes.map(change=>{const c=byId.get(change.id);if(!c||!replaceable(c)||JSON.stringify(c)!==JSON.stringify(change.before))throw Error('配置已变化，请重新预览');return c;});
 }
 /** 仅修改已核验计划指向的配置和配件。 */
 export function applyReplacement(plan,configs){
@@ -215,7 +216,7 @@ export function batchTextDiff(change,field,{global=false}={}){
 
 export function openUpgradeDescriptionBatch(api){
  const {openDialog,apply,esc}=api,isName=api.field==='displayName';
- const getConfigs=(scope=$('#upgrade-batch-scope')?.value)=>api.getConfigs().filter(c=>!c.deletedAt&&(!api.productId||(scope==='selected'?(api.getSelectedIds?.()||[]).includes(c.id):c.productId===api.productId)));
+ const getConfigs=(scope=$('#upgrade-batch-scope')?.value)=>api.getConfigs().filter(c=>replaceable(c)&&(!api.productId||(scope==='selected'?(api.getSelectedIds?.()||[]).includes(c.id):c.productId===api.productId)));
  const descriptionQuery=()=>isName?'':$('#upgrade-batch-description-query').value;
  openDialog(isName?'批量修改配件展示名称':api.productId?'批量修改加购描述':'批量修改全店加购说明',`${api.productId?'<label class="field">修改范围<select id="upgrade-batch-scope"><option value="link">当前链接全部配置</option><option value="selected">勾选配置（本店，可跨链接）</option></select></label>':''}<p class="hint">按配件或加购描述查找，只修改范围内符合搜索条件的逐项升级说明。手动添加的“加购与选配”、实际配置和输出源均保留。</p><label class="field">查找原配件<input id="upgrade-batch-query" placeholder="输入配件名称或 ERP ID"></label><label class="field">只搜索加购描述<input id="upgrade-batch-description-query" placeholder="输入逐项升级说明关键词，可单独搜索"></label><div id="upgrade-batch-candidates" class="global-list"></div><div id="upgrade-batch-work" class="hidden"><details open><summary>选择影响的链接</summary><label class="global-all"><input id="upgrade-batch-all" type="checkbox" checked> 全选关联链接</label><div id="upgrade-batch-links" class="global-list"></div></details><label class="field">新的配件加购描述<textarea id="upgrade-batch-text" rows="3" placeholder="留空可清除所选配件的说明"></textarea></label><label class="global-export"><input id="upgrade-batch-export" type="checkbox"> 保存后导出对应修改链接的配置清单图和 SKU 图</label><label class="field">导出范围<select id="upgrade-batch-export-scope"><option value="all">所选链接全部配置</option><option value="changed">仅本次有变动的配置</option></select></label><label class="field">SKU 图样式<select id="upgrade-batch-sku-mode"><option value="saved" selected>按配置样式（默认详情图补白）</option><option value="dedicated">缩略图（专用 SKU 排版）</option><option value="padded">详情图补白至 1:1</option></select></label><p class="hint">每套导出配置图和 SKU 图，保留各套主题；桌面版保存到文件夹，网页版下载 ZIP。</p><div class="actions"><button id="upgrade-batch-preview">预览修改</button><button id="upgrade-batch-apply" class="primary" disabled>应用修改</button></div><details id="upgrade-batch-diff-details"><summary>查看修改明细</summary><pre id="upgrade-batch-diff"></pre></details></div><p id="upgrade-batch-status" role="status"></p><button id="upgrade-batch-retry" class="hidden">导出刚修改的链接图片</button><button id="upgrade-batch-undo" class="hidden">一键还原本次修改</button>`);
  api.render?.({hasScope:Boolean(api.productId),multiTask:true,draftHint:api.draftFirst?batchDraftHint:''});
@@ -418,7 +419,7 @@ export function openGlobalBatch(api){
    <div class="gb-section" hidden>
     <div class="gb-row gb-wrap"><strong>② 受影响链接 <span id="global-summary"></span></strong>
      <label><input id="global-all" type="checkbox"> 全选</label></div>
-    <div class="gb-row gb-filter"><input id="global-link-q" type="search" placeholder="筛选链接名称或 SPU" aria-label="筛选受影响链接"><select id="global-zone" aria-label="链接分区"><option value="all">全部分区</option><option value="live">仅链接区（在售）</option><option value="draft">仅草稿区</option></select></div>
+    <div class="gb-row gb-filter"><input id="global-link-q" type="search" placeholder="筛选链接名称或 SPU" aria-label="筛选受影响链接"><select id="global-zone" aria-label="链接分区"><option value="all">全部分区</option><option value="live">仅链接区（在售）</option></select></div>
     <div id="global-links" class="gb-list"></div>
    </div>
   </div>
@@ -488,7 +489,7 @@ export function openGlobalBatch(api){
  const chosen=()=>groups.filter(row=>productIds.has(row.id)&&inZone(row,$('#global-zone').value));
  const summary=()=>{
   const links=chosen(),hit=new Set(links.flatMap(g=>g.matches.map(c=>c.id))).size;
-  $('#global-summary').textContent=`（已选 ${links.length} 链 · ${hit} 套）`;
+  $('#global-summary').textContent=`（已选 ${links.length} 链 · ${hit} 套，自动跳过草稿）`;
   const currentMode=mode==='replace'?'批量换件':mode==='upgrade'?'手工改加购描述':'手工改展示名称';
   $('#global-foot-summary').textContent=`${currentMode} · ${plan?new Set(plan.changes.map(row=>row.productId)).size:links.length} 个链接 · ${plan?.changes.length??hit} 套配置${api.saveBatch?(hold()?' · 服务端确认后进入任务清单':' · 保存后更新销售端'):''}`;
   if(api.saveBatch)$('#global-save').textContent='应用并保存到服务端'+(hold()?' → 进入任务清单':'');

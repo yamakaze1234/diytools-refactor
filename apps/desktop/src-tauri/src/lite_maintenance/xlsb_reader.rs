@@ -908,6 +908,15 @@ pub(super) fn read(source: &Path, shop: &str) -> Result<Value> {
 
 // 仅当店铺、格式、部署和主表均存在且通过检查，才允许针对列结构问题返回专用的重建证明。
 pub(super) fn read_for_sync(source: &Path, shop: &str) -> Result<Value> {
+    read_with_drafts(source, shop, Vec::new())
+}
+
+// 销售补写只取同一指纹副本内的原草稿值，不读取用户扩展列，不传递来源公式。
+pub(super) fn read_with_drafts(
+    source: &Path,
+    shop: &str,
+    draft_keys: Vec<String>,
+) -> Result<Value> {
     // 调用方已检查宏、外链和包类型，并持有此副本的来源指纹。
     let mut zip = ZipArchive::new(File::open(source).map_err(file_error)?).map_err(|_| INVALID)?;
     let targets = sheet_targets(&part(&mut zip, "xl/_rels/workbook.bin.rels")?)?;
@@ -972,6 +981,42 @@ pub(super) fn read_for_sync(source: &Path, shop: &str) -> Result<Value> {
             return Ok(
                 json!({"structureError":error,"deployment":params["部署标识"],"schema":params["同步格式"]}),
             );
+        }
+    }
+    if !draft_keys.is_empty() {
+        let keys: HashSet<String> = draft_keys.into_iter().collect();
+        let labels: Vec<String> =
+            serde_json::from_value(data["headers"].clone()).map_err(|_| INVALID)?;
+        let key_col = labels.iter().position(|s| s == "_配置键").ok_or(INVALID)?;
+        let end = labels
+            .iter()
+            .position(|s| s == "_归档SPU")
+            .unwrap_or(key_col + 4)
+            + 1;
+        let capture = |bytes: &[u8], column: usize, width: usize, start: usize| -> Result<Value> {
+            let mut rows = vec![];
+            visit_rows(bytes, |r, cells, _| {
+                if r as usize >= start
+                    && keys.contains(&scalar_text(&value_at(cells, column, &sst)?))
+                {
+                    rows.push(
+                        (0..width)
+                            .map(|i| value_at(cells, i, &sst))
+                            .collect::<Result<Vec<_>>>()?,
+                    );
+                }
+                Ok(())
+            })?;
+            Ok(json!(rows))
+        };
+        data["draftMain"] = capture(&main, key_col, end, 2)?;
+        for (name, field, column, width) in [
+            ("成本明细", "draftCosts", 8, 14),
+            ("加购明细", "draftAddons", 0, 19),
+        ] {
+            if let Some(path) = names.get(name) {
+                data[field] = capture(&part(&mut zip, path)?, column, width, 1)?;
+            }
         }
     }
     data["extraSheets"] = json!(

@@ -1,3 +1,4 @@
+import {isProductDraft} from './product-drafts.js';
 // 库存全屏页按同一报告筛选和分组，替换业务继续使用统一预览与保存校验。
 import {replacementDiff} from './global-batch.js';
 import {checkInventory,stockReplacementTasksPlan,validateStockReplacement,inventoryThreshold,savedInventoryThreshold,inventoryCategories,stockMoney} from './inventory-check-data.js';
@@ -24,7 +25,7 @@ export function openInventoryCheck(api){
   $('.stock-heading').append($('#stock-message'));
   $('.stock-side').hidden=true;
  }
- const message=text=>$('#stock-message').textContent=text;
+ const message=text=>$('#stock-message').textContent=text+(text&&getConfigs().some(c=>c.shopId===shop.id&&!c.deletedAt&&isProductDraft(c))?' · 自动跳过商品草稿':'');
  const errorText=error=>api.errorText?.(error)??error?.message??String(error);
  const invalidate=()=>{plan=null;$('#stock-apply').disabled=true;$('#stock-diff').replaceChildren();};
  const layouts=()=>[...root.querySelectorAll('[data-stock-layout]:checked')].map(el=>el.dataset.stockLayout);
@@ -55,12 +56,19 @@ export function openInventoryCheck(api){
  const tasks=stockTaskEditor({$,esc,getCatalog,getCosts,getConfigs:getAllConfigs,shop,invalidate,drawReport});
  // 当前保存结果和历史记录共享同一个编号、回执和未完成清单。
  const currentButton=$('#stock-direct');
+ // 历史原文保留，按钮只统计当前可提交范围。未知回执始终沿用原任务。
+ function effective(row){
+  const skip=new Set((api.matchingConfigs??getAllConfigs)().filter(c=>c.shopId===shop.id&&!c.deletedAt&&isProductDraft(c)).map(c=>c.id));
+  return row.configs.filter(c=>!skip.has(c.id));
+ }
  function matchLabel(row){
   const task=row.matching;
   if(task?.unknown)return '查看任务 / 回读未确认结果';
   if(task&&!Array.isArray(task.ids))return '记录异常，请核验';
-  if(task)return task.ids.length?'直接重试未完成项（'+task.ids.length+' 套）':'已全部核验';
-  return '直接匹配（'+row.configs.length+' 套）';
+  if(task&&!task.ids.length)return '已全部核验';
+  const live=effective(row).filter(c=>!task||task.ids.includes(c.id));
+  const skipped=(task?.ids??row.configs).length-live.length;
+  return (task?'直接重试未完成项':'直接匹配')+'（'+live.length+' 套）'+(skipped?' · 跳过草稿 '+skipped+' 套':'');
  }
  function drawHistory(){
   if(!history)return;
@@ -76,9 +84,9 @@ export function openInventoryCheck(api){
   }
   const cards=records.map(row=>{
    // 同名链接按 ID 区分，旧记录缺少 ID 时仍能按链接名展示。
-   const links=Map.groupBy(row.configs,c=>c.productId??c.product);
+   const live=effective(row),links=Map.groupBy(live,c=>c.productId??c.product);
    return `<article class="history-card"><header class="history-card-head"><div><strong>${esc(stockTime(Date.parse(row.savedAt)))}</strong>
-    ${row.shopName?`<span class="badge badge-cat">${esc(row.shopName)}</span>`:''}</div><small>${links.size} 个链接 · ${row.configs.length} 套</small></header>
+    ${row.shopName?`<span class="badge badge-cat">${esc(row.shopName)}</span>`:''}</div><small>${links.size} 个链接 · ${live.length} 套${row.configs.length>live.length?` · 跳过草稿 ${row.configs.length-live.length} 套`:''}</small></header>
     <div class="history-card-body">${row.tasks.map(task=>{
      const sample=task.comparisons[0];
      return `<div class="history-item-box"><div><b>${cost(task.before)}</b></div><div class="history-arrow">↳ 替换为：<b>${cost(task.after)}</b></div>

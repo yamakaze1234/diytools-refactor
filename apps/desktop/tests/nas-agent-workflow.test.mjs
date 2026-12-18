@@ -117,3 +117,15 @@ test('AI 计算包含冻结字段的 UTF-8 请求大小，附加元数据超过�
  await assert.rejects(f.preview(request),{code:'PLAN_TOO_LARGE'});
  assert.equal(f.calls.writes.length,0);
 });
+
+test('换件预览先查全量身份，草稿不进保存计划',async()=>{
+ const {configs,preview,calls}=fixture();
+ configs[1].productDraft=true;
+ const task={shopId:'intel',action:{type:'replace',sourceId:'new'},targets:[partTarget,{...partTarget,configId:'b'}]};
+ const result=await preview(task);
+ assert.deepEqual(result.plan.ids,['a']);
+ assert.deepEqual(result.summary.skippedDraftIds,['b']);
+ configs[0].productDraft=true;
+ await assert.rejects(preview(task),/全部为商品草稿/);
+ assert.equal(calls.writes.length,0);
+});

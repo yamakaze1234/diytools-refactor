@@ -400,7 +400,7 @@ function mainExtras(count,term,status,total){
 }
 
 /** 根据单店已保存的成本投影生成独立 XLSX；传入的 pending 只覆盖尚待处理的 Excel 原始单元格。 */
-export function buildLiteWorkbookModel({plan=false,minSlots=14,shopId,configs,settings={},costs=[],sources=[],addonSources=sources,documents,publishedAddons,mode='local',deployment,pending=new Map(),direction='工作台 → 表格',summary='同步已保存配置'}){
+export function buildLiteWorkbookModel({preserved=new Map(),plan=false,minSlots=14,shopId,configs,settings={},costs=[],sources=[],addonSources=sources,documents,publishedAddons,mode='local',deployment,pending=new Map(),direction='工作台 → 表格',summary='同步已保存配置'}){
  if(!['intel','gigabyte','jonsbo'].includes(shopId))throw Error('请选择单个店铺。');
  if(mode==='nas'&&!deployment)throw Error('缺少 NAS 部署标识，请重新读取工作台。');
  const live=restoreConfigOrder(configs.filter(c=>(c.shopId||'intel')===shopId&&!c.archived&&!c.deletedAt));
@@ -414,6 +414,10 @@ export function buildLiteWorkbookModel({plan=false,minSlots=14,shopId,configs,se
  for(const c of live){
   const layout=layoutParts(c,slotNames);layouts.set(c.id,layout);
   for(const s of layout.keys())allSlots.add(s);
+ }
+ // 保留旧草稿独有的槽位，避免补写正式配置时收回仍有值的 BOM 列。
+ for(const {headers} of preserved.values()){
+  for(let i=left.length;i<headers.indexOf('含税成本');i+=3)allSlots.add(headers[i+1]);
  }
  const partHeaders=[...allSlots].flatMap(s=>[s+'_id',s,s+'_数量']);
  const headers=[...left,...partHeaders,...right,...addonHeaders,...meta],tail=left.length+partHeaders.length;
@@ -436,6 +440,25 @@ export function buildLiteWorkbookModel({plan=false,minSlots=14,shopId,configs,se
   if(index){const sep=Array(metaStart).fill(null);sep[1]=sep[5]=group.name;rows.push(row(rows.length+1,sep,sep.map(()=>headerStyles['A6A6A6']),19));}
   for(const c of group.configs){
    const n=rows.length+1,first=details.length+1;
+   const old=preserved.get(c.id);
+   if(old){
+    // 使用同一原表的受控值，按新行号重建公式，禁止把来源文本当成公式。
+    for(const cells of old.costs){
+     const d=details.length+1,values=[...cells];
+     const computed=detailValues(c,{slot:cells[9],goodsId:cells[10],qty:cells[0]},d,new Map());
+     for(const i of [4,5,13])values[i]=computed[i];
+     details.push(row(d,values));
+    }
+    for(const cells of old.addons)addonDetails.push(row(addonDetails.length+1,cells,addonStyles));
+    const values=headers.map((key,i)=>old.values[i<left.length?i:old.headers.indexOf(key,left.length)]);
+    const raw=values[headers.indexOf('_基线摘要')],base=decodeLiteBaseline(raw,schemaV3);
+    if(base.key!==c.id||base.link!==liteProductKey(c))throw Error('草稿原行身份不符。');
+    baselines.push(raw);
+    const computed=formulas(k=>address.get(k)+(plan?'{row}':n),first,details.length,entire('_链接键'),entire('分期'),true);
+    for(const [key,value] of Object.entries(computed))values[headers.indexOf(key)]=value;
+    rows.push({...row(n,values,dataStyles,19.5),linkName:group.name});
+    seq++;continue;
+   }
    for(const part of bomParts(c)){const d=details.length+1;details.push(row(d,detailValues(c,part,d,catalog.byId)));}
    const keep=pending.get(c.id),base=exportBaseline(keep,c,mode),raw=JSON.stringify(base);
    baselines.push(raw);

@@ -1,3 +1,4 @@
+import {isProductDraft} from './product-drafts.js';
 /** 库存检查及缺货替换规则：从配置实际用量构造报告，再校验替换计划是否仍可应用。 */
 import {categoryFromErp,categoryFromName,observedErpCategory} from './component-category.js';
 import {latestErpName} from './erp-part-description.js';
@@ -98,7 +99,7 @@ export function checkInventory(configs,costs,shopId,threshold=5,catalog=[]){
   if(!goodsCategories.has(row.goodsId))goodsCategories.set(row.goodsId,category);
   else if(goodsCategories.get(row.goodsId)!==category)goodsCategories.set(row.goodsId,undefined);
  }
- threshold=inventoryThreshold(threshold);const groups=inventoryLinks(configs,shopId),map=new Map(),stocks=new Map();let skippedSpecial=0;
+ threshold=inventoryThreshold(threshold);const groups=inventoryLinks(configs.filter(c=>!isProductDraft(c)),shopId),map=new Map(),stocks=new Map();let skippedSpecial=0;
  for(const row of costs){if(!stocks.has(row.goodsId))stocks.set(row.goodsId,[]);stocks.get(row.goodsId).push(row);}
  for(const group of groups)for(const config of group.configs)for(const [index,part] of actualParts(config).entries()){
   if(isSpecialComponent(part)){skippedSpecial++;continue;}if(!part.name&&!part.goodsId)continue;
@@ -130,7 +131,7 @@ export function stockReplacementPlan(configs,costs,catalog,report,key,productIds
  const costRows=Map.groupBy(costs,row=>row.goodsId);
  const cost=id=>costById(costRows,id);
  const selected=new Set(productIds),changes=[];
- for(const config of configs.filter(c=>!c.deletedAt&&!c.emptyLinkDraft&&c.shopId===report.shopId)){
+ for(const config of configs.filter(c=>!c.deletedAt&&!isProductDraft(c)&&c.shopId===report.shopId)){
   const targets=original.sources.filter(s=>s.configId===config.id&&selected.has(s.productId));if(!targets.length)continue;
   const after=structuredClone(config),comparisons=[];
   for(const target of targets){
