@@ -67,7 +67,7 @@ export function stockBadge(stock){
  return `<span class="badge badge-${tones[stock.status]}" data-status="${stock.status}">${labels[stock.status]}${stock.value==null?'':' · '+stock.value}</span>`;
 }
 // 搜索与在途条件作用于整个报告，类别数量再跟随当前库存状态。
-export function drawInventoryResults({$,esc,issues,threshold,filters,categories,expanded,drafts,active}){
+export function drawInventoryResults({$,esc,emptyText='当前筛选条件下暂无异常库存配件。',issues,threshold,filters,categories,expanded,drafts,active}){
  const query=$('#stock-result-search').value.trim().toLowerCase();
  const matches=row=>(!$('#stock-only-transit').checked||transit(row))&&(!query||
   [row.name,row.category,row.goodsId,...row.sources.flatMap(s=>[s.product,s.spu,s.config,s.name])].some(v=>String(v??'').toLowerCase().includes(query)));
@@ -106,6 +106,6 @@ export function drawInventoryResults({$,esc,issues,threshold,filters,categories,
      ${row.status==='unknown'?'<small>仅支持定位核对</small>':`<button class="wb-btn ${added?'wb-btn-active':''}" data-stock-edit="${key}">${added?'编辑替换任务':'展示和实际一起替换'}</button>`}</div>
      ${open?`<div class="stock-occurrences">${row.sources.map(s=>`<div><span><strong>${esc(s.product)}</strong><small>· ${esc(s.config)}</small><span class="badge badge-cat">${esc(s.slot)} ×${esc(s.qty)}</span><small>SPU ${esc(s.spu||'未填写')}</small></span><button class="wb-btn" data-stock-locate="${esc(s.configId)}">定位配置</button></div>`).join('')}</div>`:''}</article>`;
    }).join('')}</section>`;
- }).join('')||'<div class="stock-no-results">当前筛选条件下暂无异常库存配件。</div>';
+ }).join('')||`<div class="stock-no-results">${esc(emptyText)}</div>`;
  return cards;
 }

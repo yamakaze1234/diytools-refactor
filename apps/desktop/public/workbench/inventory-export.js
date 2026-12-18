@@ -1,11 +1,12 @@
 /** 链接库存表导出：选择链接、计算配件需求，并生成供库存维护使用的 CSV。 */
+import {replaceable,isProductDraft} from './product-drafts.js';
 import {actualParts} from './actual-parts.js';
 import {productGroups} from './core.js';
 
 // Keep IDs as text: names and quantities never establish product identity.
 /** 按店铺列出可参与库存导出的链接。 */
 export function inventoryLinks(configs, shopId) {
-  return productGroups(configs.filter(c => !c.deletedAt && !c.emptyLinkDraft && (c.shopId || 'intel') === shopId));
+  return productGroups(configs.filter(c => replaceable(c) && (c.shopId || 'intel') === shopId));
 }
 
 /** 将选中链接的配置转成库存导出计划。 */
@@ -57,9 +58,12 @@ export function inventoryCsv(plan, threshold = 10) {
 
 /** 展示链接选择和导出参数，确认后由下载回调输出文件。 */
 export function openInventoryExport({openDialog, esc, getConfigs, shop, download, toast}) {
-  const groups = inventoryLinks(getConfigs(), shop.id), selected = new Set();
+  // 列表、预览与下载都按同一店铺和正式分区取数，同名或未填写 SPU 不参与关联。
+  const configs=getConfigs(),groups=inventoryLinks(configs,shop.id),selected=new Set();
+  const drafts=configs.filter(c=>!c.deletedAt&&(c.shopId||'intel')===shop.id&&isProductDraft(c));
+  const skipped=new Set(drafts.map(c=>c.productId)).size;
   openDialog('库存监控导出', `
-    <p class="hint">${esc(shop.name)} · 勾选商品链接，汇总链接内全部配置的配件。同一 goodsid 只导出一行，图片中隐藏的配件也会计入。</p>
+    <p class="hint">${esc(shop.name)} · 可选正式链接 ${groups.length} 个，已跳过商品草稿及空链接 ${skipped} 个（${drafts.length} 套配置）。勾选商品链接，汇总链接内全部配置的配件。同一 goodsid 只导出一行，图片中隐藏的配件也会计入。</p>
     <div class="inventory-export-layout">
       <section aria-label="选择商品链接">
         <label class="field">搜索链接<input id="inventory-search" type="search" placeholder="链接名称、分类或 SPU"></label>

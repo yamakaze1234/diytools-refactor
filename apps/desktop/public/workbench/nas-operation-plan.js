@@ -201,7 +201,9 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
    !Array.isArray(value.changes)||value.changes.length!==members.length||
    !value.changes.every((row,i)=>{
     const expected=members[i];
-    return (row.configuration_id??row.id)===expected.id&&typeof row.version==='string'&&/^[1-9]\d{0,18}$/.test(row.version)&&
+    return (row?.configuration_id??row?.id)===expected.id&&typeof row.version==='string'&&/^[1-9]\d{0,18}$/.test(row.version)&&
+     (!plan.draftDocuments||expected.action==='replace'&&/^[1-9]\d{0,18}$/.test(expected.expected_version)&&
+      BigInt(row.version)>BigInt(expected.expected_version)&&(!row.shop_id||row.shop_id===shopId))&&
      (plan.kind!=='configurations'||(expected.action==='purge'?row.purged===true:row.archived===(zone?batch.body.action==='delete':['archive','archive_numbered'].includes(expected.action))&&!row.purged));
    }))throw new NasApiError('SAVE_STATUS_UNKNOWN');
   return value;
@@ -291,5 +293,18 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   if(plan?.batches.some(row=>row.status==='unknown'))throw new NasApiError('SAVE_STATUS_UNKNOWN');
   if(plan)await finishPlan(plan);
  });}
- return {read,add,submit,receipt,retry,clear,clearDependencyConflict};
+ // 进程可能退出在回执落盘与草稿清理之间。按原队列锁复核，切勿重放写请求。
+ function recoverDrafts(consume){return run(async()=>{
+  const plan=await read();
+  if(!plan?.draftDocuments||plan.kind!=='configurations'||plan.route||!plan.batches.length||
+   !plan.batches.every(batch=>batch.status==='done')||nasPlanProgress(plan).confirmed!==plan.total)return;
+  for(const batch of plan.batches){
+   verify(plan,batch,batch.result);
+   if(!batch.body.changes.every(change=>change.action==='replace'&&change.document?.shopId===shopId&&
+    change.document.id===change.id&&plan.draftDocuments[change.id]?.id===change.id))return;
+  }
+  if(await consume(plan)===false)return;
+  await finishPlan(plan);
+ });}
+ return {read,add,submit,receipt,retry,clear,clearDependencyConflict,recoverDrafts};
 }

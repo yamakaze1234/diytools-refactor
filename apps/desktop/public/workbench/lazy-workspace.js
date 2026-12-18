@@ -59,7 +59,17 @@ export function createLazyWorkspace({request,limit=16}){
  function confirm(revision,updatedAt,configs){generation++;pending.clear();index={...index,revision,updatedAt};const updated=new Map(configs.map(c=>[c.id,c]));index.summaries=index.summaries.map(summary=>updated.has(summary.id)?summaryOf(updated.get(summary.id)):summary);for(const row of configs){loadedRecords.add(row);cache.delete(row.id);cache.set(row.id,row);}}
  /** 为确实需要全量的操作分批读取详情，不把全库永久塞入交互缓存。 */
  async function full(){const configs=await load(index.summaries.map(c=>c.id),{cacheResults:false});return{...index.metadata,revision:index.revision,updatedAt:index.updatedAt,configs};}
- return{refresh,install,load,prune,confirm,full,index:()=>index,cachedIds:()=>[...cache.keys()]};
+ // NAS 回执没有全店 revision。只更新这次提交的摘要并淘汰其旧详情，不伪造整店快照。
+ function confirmNas(saved){
+  generation++;pending.clear();
+  index={...index,summaries:index.summaries.map(row=>{
+   const entry=saved.get(row.id);
+   if(!entry)return row;
+   cache.delete(row.id);
+   return entry.summary;
+  })};
+ }
+ return{refresh,install,load,prune,confirm,confirmNas,full,index:()=>index,cachedIds:()=>[...cache.keys()]};
 }
 
 /** 只提取列表展示与定位需要的字段，摘要不能代替详情参与保存。 */

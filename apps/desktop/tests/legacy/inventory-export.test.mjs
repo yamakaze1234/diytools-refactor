@@ -18,7 +18,8 @@ test('merge by exact ID across all configurations of selected links, retaining h
 
 test('exclude other shops, deleted configurations, draft links and unselected links', () => {
   const configs = [config('a', 'one', [part('1')]), config('b', 'one', [part('2')], {shopId: 'jonsbo'}),
-    config('c', 'one', [part('3')], {deletedAt: 'today'}), config('d', 'draft', [part('4')], {emptyLinkDraft: true})];
+    config('c', 'one', [part('3')], {deletedAt: 'today'}), config('d', 'empty', [part('4')], {emptyLinkDraft: true}),
+    config('e', 'draft', [part('5')], {productDraft:true,product:'链接one'})];
   assert.equal(inventoryLinks(configs, 'intel').length, 1);
   assert.deepEqual(inventoryPlan(configs, 'intel', ['one', 'draft']).rows.map(r => r.goodsId), ['1']);
   assert.equal(inventoryPlan(configs, 'intel', []).rows.length, 0);

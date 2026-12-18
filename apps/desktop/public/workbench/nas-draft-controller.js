@@ -436,15 +436,27 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   return commit?commit.then(accept):accept();
  }
  // 批量回执仅消费与提交时内容完全一致的持久草稿，其他窗口的新改动继续保留。
- async function acceptBatchDraft(change,original){
+ async function acceptBatchDraft(change,original,confirmed=null){
   if(!owner||viewer)return;
   const name=prefix()+JSON.stringify(change.id);
   const matches=text=>{
    const value=JSON.parse(text||'null');
    return !!value&&!isForeign(value)&&!value.pending&&value.version===change.expected_version&&same(value.document,original);
   };
-  if(draftStorage)await draftStorage.discardIf(name,matches);
-  else if(matches(storage.getItem(name)))storage.removeItem(name);
+  const before=record;
+  if(draftStorage){
+   if(!await draftStorage.discardIf(name,matches))return false;
+  }else{
+   if(!matches(storage.getItem(name)))return false;
+   storage.removeItem(name);
+  }
+  // 只有持久层和本窗口仍为送出时的同一份草稿，才接续原提交正文和版本。
+  if(!confirmed||key!==name||working||record!==before||!matches(serialized))return false;
+  const document=clone(change.document);
+  serialized=null;
+  remote={document,version:confirmed.version,dependencies:clone(change.dependencies)};
+  record={format:1,id:change.id,...remote,base:document,pending:null};
+  return true;
  }
  // 明确同步输出源时只接续本次预览核实的来源依赖；配置版本、其它成本和本机输入保持原样。
  function acceptSourceVersions(versions){

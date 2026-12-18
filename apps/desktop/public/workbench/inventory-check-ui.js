@@ -18,14 +18,17 @@ export function openInventoryCheck(api){
  let single=!!api.single,threshold=savedInventoryThreshold(),report,plan,retry,busy=false,visible=[],folder=null,retainedPlan=false;
  const history=readOnly?null:stockHistory(shop.id);
  const filters={status:'issues',category:'',group:'status'},expanded=new Set();
- const getConfigs=()=>single?inventoryLinks(getAllConfigs(),shop.id).find(g=>g.id===product?.id)?.configs||[]:getAllConfigs();
+ // 保留检查前的分区信息，区分“跳过草稿”和“检查过且无异常”。
+ const getConfigs=()=>single?getAllConfigs().filter(c=>c.productId===product?.id&&c.shopId===shop.id&&!c.deletedAt):getAllConfigs();
+ const skippedDrafts=()=>getConfigs().some(c=>c.shopId===shop.id&&!c.deletedAt&&isProductDraft(c));
+ const emptyReason=()=>skippedDrafts()?'已跳过商品草稿及空链接，当前范围没有可检查的商品。':'当前范围没有可检查的商品。';
  root.innerHTML=inventoryShell(api,threshold);
  if(readOnly){
   $('.stock-body').setAttribute('data-stock-readonly','');
   $('.stock-heading').append($('#stock-message'));
   $('.stock-side').hidden=true;
  }
- const message=text=>$('#stock-message').textContent=text+(text&&getConfigs().some(c=>c.shopId===shop.id&&!c.deletedAt&&isProductDraft(c))?' · 自动跳过商品草稿':'');
+ const message=text=>$('#stock-message').textContent=text+(text&&report?.linkCount&&skippedDrafts()?' · 自动跳过商品草稿':'');
  const errorText=error=>api.errorText?.(error)??error?.message??String(error);
  const invalidate=()=>{plan=null;$('#stock-apply').disabled=true;$('#stock-diff').replaceChildren();};
  const layouts=()=>[...root.querySelectorAll('[data-stock-layout]:checked')].map(el=>el.dataset.stockLayout);
@@ -138,7 +141,8 @@ export function openInventoryCheck(api){
  };
  drawHistory();
  function drawReport(){
-  visible=drawInventoryResults({$,esc,issues:report?.issues||[],threshold,filters,categories:inventoryCategories,expanded,drafts:tasks.drafts,active:tasks.active});
+  const emptyText=report?.linkCount===0?emptyReason():!report?'请先检查库存。':undefined;
+  visible=drawInventoryResults({$,esc,emptyText,issues:report?.issues||[],threshold,filters,categories:inventoryCategories,expanded,drafts:tasks.drafts,active:tasks.active});
   if(readOnly)for(const button of root.querySelectorAll('[data-stock-edit]'))button.hidden=true;
  }
  function showSnapshot(){
@@ -157,7 +161,7 @@ export function openInventoryCheck(api){
    threshold=inventoryThreshold($('#stock-threshold').value);
    lock(true);await api.load(single?product?.id:null);
    showSnapshot();clearRetry();try{localStorage.setItem('diy-stock-threshold',String(threshold));}catch{}
-   message(readOnly?'库存检查完成。':'检查完成。点击中间配件的「展示和实际一起替换」即可开始。');
+   message(!report.linkCount?emptyReason():readOnly?'库存检查完成。':'检查完成。点击中间配件的「展示和实际一起替换」即可开始。');
   }catch(error){message(errorText(error));}finally{lock(false);}
  }
  function resetReport(){

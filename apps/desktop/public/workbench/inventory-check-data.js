@@ -99,7 +99,7 @@ export function checkInventory(configs,costs,shopId,threshold=5,catalog=[]){
   if(!goodsCategories.has(row.goodsId))goodsCategories.set(row.goodsId,category);
   else if(goodsCategories.get(row.goodsId)!==category)goodsCategories.set(row.goodsId,undefined);
  }
- threshold=inventoryThreshold(threshold);const groups=inventoryLinks(configs.filter(c=>!isProductDraft(c)),shopId),map=new Map(),stocks=new Map();let skippedSpecial=0;
+ threshold=inventoryThreshold(threshold);const groups=inventoryLinks(configs,shopId),map=new Map(),stocks=new Map();let skippedSpecial=0;
  for(const row of costs){if(!stocks.has(row.goodsId))stocks.set(row.goodsId,[]);stocks.get(row.goodsId).push(row);}
  for(const group of groups)for(const config of group.configs)for(const [index,part] of actualParts(config).entries()){
   if(isSpecialComponent(part)){skippedSpecial++;continue;}if(!part.name&&!part.goodsId)continue;

@@ -66,6 +66,7 @@ async function flushConfigDrafts(){
  catch(error){throw Error(nasErrorText(error));}
 }
 let nasBusy=false,nasDraftFailure=null,nasSaveSummary=null;
+let nasRefreshJob=null,nasRefreshMessage='';
 let pendingImageSync,pendingImageView,liteSalesSheetApi,pendingImageRefresh=0;
 let nasDataTime={updatedAt:null,firstImport:false,state:'checking'},nasDataTimeGeneration=0,nasDataTimeTimer;
 let nasAutosave;
@@ -921,7 +922,7 @@ async function applyBatchChanges(plan,message,agentOptions=null,{partHistory=nul
    // 显式提交被换掉的旧行以及候选货号。最终 BOM 的依赖看不到这些旧引用与缺项。
    observed:nasWorkspace.observeDependencies(basis?.candidates?basis:null,[before,after],{candidates:true,
     goodsIds:candidates.map(row=>row.goodsId),sourceIds:candidates.map(row=>row.sourceId)}),
-  })),{title:message,partHistory,dependencySnapshot:basis,holdSales,coverage:plan.coverage});
+  })),{title:message,partHistory,dependencySnapshot:basis,holdSales,coverage:plan.coverage,checkRange:plan.checkRange&&(()=>plan.checkRange(plan.changes))});
   if(!outcome)throw Error('已取消批量提交。');
   return partHistory?outcome:nasApplied(outcome).map(row=>row.configuration_id);
  }
@@ -979,6 +980,7 @@ async function loadPartExportConfigs(ids){
 }
 // 直接保存使用预览前的整链副本补齐导图范围，确认写入后只取本次已保存内容。
 async function savePartBatch(plan,source,batchLabel,{holdSales,summary}={}){
+ if(plan.linkScope?.draft)throw Error('商品草稿仅可应用到本机，请手动保存。');
  const ids=new Set(plan.changes.map(row=>row.after.productId)),after=new Map(plan.changes.map(row=>[row.id,row.after]));
  const configs=available().filter(c=>ids.has(c.productId)).map(c=>clone(after.get(c.id)??c));
  const hold=salesHoldFor(holdSales,plan.changes,source,batchLabel,summary);
@@ -2800,7 +2802,7 @@ function openUpgradeDescriptionsFull(local=false,field='upgrade'){
   }:null,
   render:model=>reactWorkbench.dialog($('#dialog-body'),'batch-description',model),openDialog,esc,save,saveSkuMode,download:downloadBlob,field,
   openSources:()=>{closeDialog();openSources();},openDisplayNames:()=>openUpgradeDescriptions(local,'displayName'),getConfigs:scope,
-  ...(local?{productId:currentProduct()?.id,getSelectedIds:()=>chosen().map(c=>c.id)}:{}),
+  ...(local?{productId:currentProduct()?.id,getSelectedIds:()=>[...selected],shopId:shop,currentShopId:()=>activeShopId,currentProductId:()=>currentProduct()?.id}:{}),
   apply:plan=>applyPartDraftBatch(plan,`${plan.undo?'还原批量':'批量修改'}${name}：${plan.changes.length} 套配置`),
   saveBatch:canHoldSales()?(plan,options)=>savePartBatch(plan,'text_override','手工覆写'+name,options):null});
 }
@@ -2826,7 +2828,7 @@ function batchRecordApi(){
 }
 function openLinkPartsDialogFull(allLinks=false){
  const openedShop=activeShopId;
- openLinkParts({...batchRecordApi(),allLinks:allLinks===true,memoryGuard,draftFirst:nasMain,render:model=>reactWorkbench.dialog($('#dialog-body'),'link-parts',model),renderRule:(container,model)=>reactWorkbench.dialog(container,'link-parts-rule',model),renderOverview:(container,model)=>reactWorkbench.dialog(container,'link-parts-overview',model),release:container=>reactWorkbench.release(container),product:currentProduct()||{name:currentShop().name},openDialog,esc,toast,getConfigs:allLinks===true?ordinaryAvailable:available,getSelectedIds:()=>chosen().map(c=>c.id),getCatalog:currentCatalog,getCosts:()=>state.costSource,loadScope:nasMain?loadNasScope:null,errorText:error=>nasErrorText(error,listConfigs()),capturePreview:nasMain?captureNasPreview:null,
+ openLinkParts({...batchRecordApi(),allLinks:allLinks===true,memoryGuard,draftFirst:nasMain,render:model=>reactWorkbench.dialog($('#dialog-body'),'link-parts',model),renderRule:(container,model)=>reactWorkbench.dialog(container,'link-parts-rule',model),renderOverview:(container,model)=>reactWorkbench.dialog(container,'link-parts-overview',model),release:container=>reactWorkbench.release(container),product:currentProduct()||{name:currentShop().name},openDialog,esc,toast,getConfigs:allLinks===true?ordinaryAvailable:available,getSelectedIds:()=>[...selected],shopId:openedShop,currentShopId:()=>activeShopId,currentProductId:()=>currentProduct()?.id,getCatalog:currentCatalog,getCosts:()=>state.costSource,loadScope:nasMain?loadNasScope:null,errorText:error=>nasErrorText(error,listConfigs()),capturePreview:nasMain?captureNasPreview:null,
   saveBatch:canHoldSales()?(plan,options)=>savePartBatch(plan,'link_parts','链接内配件批量修改',
    {...options,summary:plan.replacements.map(row=>row.name).join('、')||'链接内移除配件'}):null,
   apply:async plan=>{
@@ -2836,9 +2838,9 @@ function openLinkPartsDialogFull(allLinks=false){
     const prepared=await prepareWorkspaceState(acceptedState,baseCatalog);const configs=prepared.state.configs.filter(c=>c.shopId===openedShop);for(const c of configs){c.modules=posterModules(c);c.upgradeWeight??=400;}return {configs};}
    catch(error){error.saved=true;throw error;}
   },
-  exportImages:webLite?null:async(scope,kind,status,{signal,skuMode,prepareImageTask})=>{
+  exportImages:webLite?null:async(scope,kind,status,{signal,skuMode,prepareImageTask,linkScope})=>{
    exportJobs++;clearTimeout(imageTimer);
-   try{return await exportBatchImages({loadExportConfigs:nasMain?loadPartExportConfigs:null,memoryGuard,draftFirst:nasMain,getSkuModes:()=>new Map(ordinaryAvailable().map(c=>[c.id,skuImageMode(c)])),saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:c=>withAddonPackText(c,false),renderImage:(c,width)=>imageRenderGate.run(({beforeDraw})=>drawPoster(c,width,{beforeDraw}))},scope.productIds,status,{imageKind:kind,skuMode,signal,prepareImageTask,snapshots:scope.snapshots,configIds:scope.exportConfigIds,deduplicateNames:true});}
+   try{return await exportBatchImages({loadExportConfigs:nasMain?loadPartExportConfigs:null,memoryGuard,draftFirst:nasMain,getSkuModes:()=>new Map(ordinaryAvailable().map(c=>[c.id,skuImageMode(c)])),saveSkuMode,download:downloadBlob,projectExportConfig:nasMain?null:c=>withAddonPackText(c,false),renderImage:(c,width)=>imageRenderGate.run(({beforeDraw})=>drawPoster(c,width,{beforeDraw}))},scope.productIds,status,{imageKind:kind,skuMode,signal,prepareImageTask,linkScope,snapshots:scope.snapshots,configIds:scope.exportConfigIds,deduplicateNames:true});}
    finally{exportJobs--;scheduleImageSave();}
   }
  });
@@ -3114,6 +3116,12 @@ async function refreshSourceSyncDependencies(shop){
 }
 async function readNasIndex(){
  const index=await lazyWorkspace.refresh();
+ applyNasIndex(index);
+ void refreshPendingImageBar();
+ void refreshNasDataTime();
+ return index;
+}
+function applyNasIndex(index){
  state.revision=index.revision;state.updatedAt=index.updatedAt;
  if(nasWorkspace.canPlan()){
   // 新协议的复核摘要与本次展示的来源、组合包取自同一份目录响应。
@@ -3124,9 +3132,6 @@ async function readNasIndex(){
   state.shopSettings={...state.shopSettings,[activeShopId]:index.metadata.shopSettings[activeShopId]};
  }
  acceptedState={...acceptedState,revision:index.revision,updatedAt:index.updatedAt};
- void refreshPendingImageBar();
- void refreshNasDataTime();
- return index;
 }
 const canHoldSales=()=>Boolean(nasMain&&nasWorkspace.canWrite()&&nasWorkspace.canPlan());
 function salesHoldFor(enabled,changes,source,batchLabel,summary){
@@ -3504,10 +3509,61 @@ async function acceptNasPlan(plan,{selectId=null}={}){
  }
  if(removed.length)requestAnimationFrame(()=>{$('#config-list').scrollTop=listScroll;const sheet=$('.ov-sheet-scroll');if(sheet){sheet.scrollTop=sheetScroll;sheet.scrollLeft=sheetLeft;}if(selectId)continuousWorkbench?.locate(selectId);});
 }
+// 本机只接续已经核对过操作号、成员顺序和版本的完整替换，不把草稿当作服务端返回的详情。
+async function finishNasDraftPlan(plan){
+ const visible=new Map(state.configs.map(row=>[row.id,row]));
+ const saved=await nasWorkspace.acceptBatchDrafts(plan,visible);
+ lazyWorkspace.confirmNas(saved);
+ acceptedState={...acceptedState,configs:acceptedState.configs.map(row=>{
+  const entry=saved.get(row.id);
+  return entry?.consumed?clone(entry.document):row;
+ })};
+ for(const [id,entry] of saved)if(entry.consumed)nasSavedVersions.set(id,entry.version);
+ // 等待范围只含本机持久化。清理按原计划号执行，不会删除另一窗口新建的计划。
+ await nasWorkspace.queue().clear(plan.id);
+ nasSaveSummary=null;
+ nasRefreshMessage='';
+ scheduleConfirmedDraftRefresh(saved);
+ scheduleNasDataTime();
+}
+function scheduleConfirmedDraftRefresh(saved){
+ const previous=nasRefreshJob;
+ previous?.controller.abort();
+ const controller=new AbortController(),shop=activeShopId;
+ const job={controller,signal:controller.signal,saved:new Map([...(previous?.saved??[]),...saved]),
+  current:()=>nasRefreshJob===job&&!controller.signal.aborted&&activeShopId===shop&&!!nasWorkspace.agentActor(),
+  canApply:()=>!nasBusy&&!detailLoads.size&&!nasWorkspace.isCommitting(),
+  retry:()=>{
+   if(!job.current()||nasRefreshMessage)return;
+   nasRefreshMessage='保存成功，后台刷新重试中';syncNasControls();toast(nasRefreshMessage);
+  }};
+ nasRefreshJob=job;
+}
+// 复用顶部时间查询。活动记录完整且仅含本次写入时，不再下载整店索引和目录。
+async function refreshConfirmedDrafts(job,value,previousTime){
+ const rows=value.activity,cut=Date.parse(previousTime);
+ const own=row=>row.kind==='configurations'&&job.saved.get(row.resource_id)?.version===String(row.next_version);
+ const covered=Number.isFinite(cut)&&rows.some(row=>Date.parse(row.created_at)<=cut)&&rows.some(own);
+ const external=rows.filter(row=>Date.parse(row.created_at)>cut&&!own(row));
+ const index=!covered||external.some(row=>row.kind==='configurations');
+ const catalog=!covered||external.some(row=>row.kind!=='configurations')||[...job.saved.values()].some(row=>row.needsCatalog);
+ if(index||catalog){
+  const head=await nasWorkspace.refreshAfterSave({...job,index,catalog});
+  if(!job.current())return;
+  applyNasIndex(lazyWorkspace.install(head));
+  void refreshPendingImageBar();
+ }
+ for(const [id,entry] of job.saved){
+  if(!job.current())return;
+  if(entry.consumed&&(entry.document.addons.some(row=>row.followPolicy==='follow')||
+   entry.document.parts.some(row=>row.sourceFollow?.upgrade?.mode==='follow'&&row.sourceFollow.upgrade.structured===true)))
+   await nasWorkspace.refreshSavedAddon(id,entry.version,job);
+ }
+}
 async function runNasQueue(action,{selectId=null,prepare=null}={}){
  if(nasBusy)throw Error('请等待正在进行的 NAS 操作。');
  nasBusy=true;const workspace=$('.workspace'),wasInert=workspace.inert;workspace.inert=true;syncNasControls();
- const queue=nasWorkspace.queue();let attempted=null;
+ const queue=nasWorkspace.queue();let attempted=null,confirmedDrafts=false;
  try{
   // 整链操作在禁止编辑后核对未提交草稿，并在首次请求前写入本地回执队列。
   if(prepare)attempted=await prepare(queue);else attempted=await queue.read();
@@ -3515,6 +3571,14 @@ async function runNasQueue(action,{selectId=null,prepare=null}={}){
   const plan=action==='receipt'?await queue.receipt(attempted.id):action==='retry'?await queue.retry(attempted.id):await queue.submit(plan=>{
    $('#save-status').textContent=`批量已确认 ${nasApplied(plan).length} / ${plan.total} 项`;
   },attempted.id);
+  if(plan.draftDocuments&&plan.kind==='configurations'&&!plan.route&&plan.batches.every(batch=>
+   batch.status==='done'&&batch.body.changes.every(change=>change.action==='replace')&&
+   batch.result.changes.every(row=>!row.reordered?.length))){
+   confirmedDrafts=true;
+   await finishNasDraftPlan(plan);
+   toast(`保存成功，已确认 ${plan.total} / ${plan.total} 项`);
+   return plan;
+  }
   await acceptNasPlan(plan,{selectId});
   if(plan.batches.every(batch=>batch.status==='done')){
    await queue.clear(plan.id);
@@ -3545,7 +3609,7 @@ async function runNasQueue(action,{selectId=null,prepare=null}={}){
    if(['DEPENDENCY_CONFLICT','VERSION_CONFLICT','PRODUCT_MEMBERS_CHANGED'].includes(error.code))
     throw Error('链接配置、加购包或配件来源已变化，请刷新工作台并复核后再操作。');
   }
-  if(applied&&attempted?.id===plan.id){
+  if(!confirmedDrafts&&applied&&attempted?.id===plan.id){
    if(error.code!=='NAS_PLAN_CLEANUP_FAILED')await acceptNasPlan(plan).catch(()=>{});
    await registerNasPartUndo(plan);
    toast(nasErrorText(error,listConfigs()));
@@ -3553,10 +3617,11 @@ async function runNasQueue(action,{selectId=null,prepare=null}={}){
   throw error;
  }finally{nasBusy=false;workspace.inert=wasInert;syncNasControls();await refreshNasPlanButton();void refreshPendingImageBar();}
 }
-async function startNasPlan(kind,changes,{title,group=null,selectId=null,partHistory=null,holdSales=null,coverage=null}={}){
+async function startNasPlan(kind,changes,{title,group=null,selectId=null,partHistory=null,holdSales=null,coverage=null,checkRange=null}={}){
  if(!nasWorkspace.canPlan())throw Error('当前 NAS 服务没有开放批量维护。');
  const queue=nasWorkspace.queue();
  await ensureNasPlanAvailable(queue);
+ checkRange?.();
  const plan=buildNasOperationPlan(kind,changes,{group,title,holdSales,coverage});
  if(partHistory)plan.partHistory=partHistory;
  if(plan.batches.length>1&&!confirm(`${title}含 ${plan.total} 项，将分 ${plan.batches.length} 批保存，每批单独生效。如果某批失败或结果未知，其余批次会暂停。继续？`))return null;
@@ -4624,6 +4689,7 @@ function restoreNasDataTime(){
 async function refreshNasDataTime(poll=false){
  if(!stopNasUpdateWatch)return;
  nasPollDue||=poll;
+ if(nasRefreshJob?.reading)return;
  clearTimeout(nasDataTimeTimer);
  const generation=++nasDataTimeGeneration;
  const waitForReceipt=()=>{
@@ -4632,31 +4698,52 @@ async function refreshNasDataTime(poll=false){
  };
  if(waitForReceipt())return;
  if(!poll){nasDataTime={...nasDataTime,state:'checking'};drawNasServerStatus();}
+ const job=nasRefreshJob;
+ if(job)job.reading=true;
  try{
-  const value=await nasWorkspace.serverDataTime({includeActivity:true});
+  const value=await nasWorkspace.serverDataTime({includeActivity:true,background:job});
   if(generation!==nasDataTimeGeneration)return;
   // 审计可能先于本机保存回执到达；等这次提交返回后再判断是谁的改动。
   if(waitForReceipt())return;
+  const previousTime=nasDataTime.updatedAt;
   nasUpdateHint.observe(value,nasPollDue);
   nasPollDue=false;
   nasDataTime={updatedAt:value.updatedAt,firstImport:value.firstImport,state:'confirmed'};
   try{sessionStorage.setItem(nasServerDisplayKey(),JSON.stringify(nasDataTime));}catch{}
+  if(job?.current()){
+   await refreshConfirmedDrafts(job,value,previousTime);
+   if(job.current()){
+    if(nasRefreshMessage&&$('#toast').textContent===nasRefreshMessage)toast('保存成功，后台刷新已完成');
+    nasRefreshJob=null;nasRefreshMessage='';syncNasControls();
+   }
+  }
  }catch{
   if(generation!==nasDataTimeGeneration)return;
+  if(job?.current()){
+   nasRefreshJob=null;nasRefreshMessage='保存成功，后台刷新未完成，请点击「刷新工作台」。';
+   syncNasControls();toast(nasRefreshMessage);
+  }
   nasPollDue=false;
   if(poll)return;
-  nasDataTime={...nasDataTime,state:'failed'};
+  if(nasDataTime.state==='checking')nasDataTime={...nasDataTime,state:'failed'};
+ }finally{
+  if(job)job.reading=false;
  }
  drawNasServerStatus();
 }
 function scheduleNasDataTime(){
  if(!stopNasUpdateWatch)return;
+ // 新回执使已发出的后台快照失效。下一次批量收尾会重新合并所需读取。
+ if(nasRefreshJob?.reading){
+  scheduleConfirmedDraftRefresh(new Map());nasRefreshMessage='';
+ }
  // 连续目录保存或图片加登记时合并只读查询，不让旧的飞行响应覆盖新确认。
  ++nasDataTimeGeneration;clearTimeout(nasDataTimeTimer);
  nasDataTime={...nasDataTime,state:'checking'};drawNasServerStatus();
  nasDataTimeTimer=setTimeout(()=>void refreshNasDataTime(),400);
 }
 function stopNasUpdateChecks(){
+ nasRefreshJob?.controller.abort();nasRefreshJob=null;
  stopNasUpdateWatch?.();stopNasUpdateWatch=null;
  ++nasDataTimeGeneration;clearTimeout(nasDataTimeTimer);
 }
@@ -4705,6 +4792,7 @@ function syncNasControls(){
  if(nasBusy)$('#save-status').textContent='正在处理 NAS 请求…';
  else if(nasDraftFailure||draftReadError)$('#save-status').textContent=nasErrorText(nasDraftFailure||draftReadError);
  else if(pending)$('#save-status').textContent='本套保存回执待核对，暂时只读。点击保存可继续原提交。';
+ else if(nasRefreshMessage&&!drafts.length)$('#save-status').textContent=nasRefreshMessage;
  else if(nasSaveSummary)$('#save-status').textContent=nasSaveSummary;
  else if(c&&nasWorkspace.conflict(c.id))$('#save-status').textContent='服务器版本已更新 · 草稿保留';
  else $('#save-status').textContent=drafts.length?`本机有 ${drafts.length} 套配置待保存`:!nasWorkspace.canWrite()?'NAS 只读':nasSavedVersions.has(c?.id)?'NAS 已保存 · 版本 '+nasSavedVersions.get(c.id):'已载入服务端配置';

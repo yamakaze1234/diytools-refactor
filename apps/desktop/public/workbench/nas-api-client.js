@@ -100,7 +100,7 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    throw new NasApiError(write?'SAVE_STATUS_UNKNOWN':controller.signal.aborted?'REQUEST_TIMEOUT':'NETWORK_OR_RESPONSE_ERROR');
   }finally{clearTimeout(timer);if(commit)pendingCommits--;}
  };
- // 仅首屏三类 GET 接入退避；每页独立处理，避免重读前面已成功的分页。
+ // 首屏与保存后的后台 GET 按页独立退避，避免重读前面已成功的分页。
  const readOnce=task=>task();
  async function workspaceIndex({signal,startupRead=readOnce}={}){
   const expectedOwner=identityHeader;
@@ -184,7 +184,7 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   },
   async workspaceReceipt(op){return (await request('operations/workspace/receipts/'+segment(op),{shop_id:shopId})).data;},
   async quotation(id){return (await request('operations/workspace/quotations/'+segment(id),{shop_id:shopId})).data;},
-  async activity(){return (await request('operations/workspace/activity',{shop_id:shopId})).data;},
+  async activity({signal}={}){return (await request('operations/workspace/activity',{shop_id:shopId},'GET',undefined,{signal})).data;},
   async activityPage({page,pageSize,from,to,actor,kind}){
    return (await request('operations/workspace/activity',{shop_id:shopId,page,page_size:pageSize,
     from:from||undefined,to:to||undefined,actor:actor||undefined,kind:kind||undefined})).data;
@@ -218,9 +218,9 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    const {path,parameters}=scope(role,shop);
    return (await request(path,{...parameters,limit,offset,search,archived:archived?true:undefined})).data;
   },
-  async detail(id,{shop=shopId,role='operations',archived=false}={}){
+  async detail(id,{shop=shopId,role='operations',archived=false,signal}={}){
    const {path,parameters}=scope(role,shop);
-   return (await request(path+'/'+segment(id),{...parameters,archived:archived?true:undefined})).data;
+   return (await request(path+'/'+segment(id),{...parameters,archived:archived?true:undefined},'GET',undefined,{signal})).data;
   },
   async addons(id,{shop=shopId,role='operations'}={}){
    const {path,parameters}=scope(role,shop);

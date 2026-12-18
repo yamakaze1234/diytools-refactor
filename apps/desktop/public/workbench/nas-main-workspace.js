@@ -13,6 +13,7 @@ import {isSpecialComponent} from './special-components.js';
 import {actualParts} from './actual-parts.js';
 import {totals} from './core.js';
 import {targetArrival} from './profit-target-price.js';
+import {summaryOf} from './lazy-workspace.js';
 import {restoreConfigNumbering,numberedBaseAction} from './config-order.js';
 const dup=value=>structuredClone(value);
 const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x);
@@ -130,7 +131,7 @@ export async function submitNasDraftSet(rows,{submit,isPending,onProgress=()=>{}
  return results;
 }
 
-// 每个首屏读取最多尝试三次，首页协议协商属于同一次尝试。
+// 首屏和保存后后台读取各最多尝试三次，首页协议协商属于同一次尝试。
 // 原生桥接撤销在途读取后，仍由当前世代确认返回值，防止迟到回包覆盖新店铺。
 function startupOptions(signal,onProgress,subject){
  return {signal,async startupRead(read){
@@ -166,7 +167,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  let client=createClient({nativeRequest,onSaved:recordSave});
  let costById=new Map(),sourceById=new Map(),indexById=new Map(),refreshSequence=0,indexRefresh=null;
  const observedVersions=new Map();
- let cachedIds=null,cacheFence,catalogGeneration=0;
+ let cachedIds=null,cacheFence,catalogGeneration=0,backgroundRead=null;
  function observeVersion(id,version){
   if(newer(version,observedVersions.get(id)))observedVersions.set(id,version);
  }
@@ -290,6 +291,13 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    catalogController=createNasCatalogController({client:owned,storage,scope:[endpoint,me.workspace_id,me.uid],shopId});
    queue=createNasOperationQueue({client:owned,storage:planStorage,key:JSON.stringify([endpoint,me.workspace_id,me.uid]),shopId});
    await lookup.verify({verified:me});
+   // 仅消费已确认且正文仍匹配的持久记录。存储不可用时保留计划供手动核对。
+   if(capability.workspace_writes&&capability.configuration_writes)
+    await queue.recoverDrafts(async plan=>{
+     const ids=new Set(Object.keys(plan.draftDocuments));
+     if((await lookup.draftsFresh()).some(row=>ids.has(row.id)&&row.foreign))return false;
+     await acceptBatchDrafts(plan);
+    }).catch(()=>{});
    signal.throwIfAborted();
    return member;
   })().catch(error=>{if(begin===pending)begin=null;throw error;});
@@ -403,7 +411,9 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   }
   await Promise.all(Array.from({length:Math.min(6,remaining.size)},()=>run()));
  }
+ let activeReads=0;
  function readContext(current){
+  activeReads++;
   const epoch=detailCache?.epoch(),scope=cacheScope(),writes=new Set(),generation=catalogGeneration,fence=cacheFence;
   let stopped=false,batch=[];
   const valid=()=>!stopped&&!closed&&current()&&detailCache?.epoch()===epoch&&generation===catalogGeneration;
@@ -422,7 +432,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    // 同一事务落多套原文，不占用正在接续 NAS 请求的工人。
    if(batch.length>=32)flush();
   },async finish(){check();flush();await Promise.all(writes);check();},
-  async stop(){stopped=true;batch=[];await Promise.all(writes);}};
+  async stop(){if(!stopped)activeReads--;stopped=true;batch=[];await Promise.all(writes);}};
  }
  // 对照窗按索引版本读取已保存正文，沿用同一缓存、身份锁和并发池，跳过主窗草稿。
  async function loadSavedPriceDetails(ids,{revision,signal,onRow,priority}={}){
@@ -496,8 +506,9 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
    await ctx.finish();
   }finally{await ctx.stop();}
  }
- async function refresh(){
+ async function refresh(background=null){
   validate();
+  if(background&&indexRefresh)throw new DOMException('已有更新的工作台读取','AbortError');
   const generation=++refreshSequence;
   if(indexRefresh){
    indexRefresh.abort();
@@ -505,23 +516,44 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   }
   const initial=!index;
   const controller=initial?startup:new AbortController();
-  const options=subject=>initial?startupOptions(controller.signal,onStartupProgress,subject):{signal:controller.signal};
+  const signal=background?AbortSignal.any([controller.signal,background.signal]):controller.signal;
+  const options=subject=>initial||background?startupOptions(signal,background?.retry??onStartupProgress,subject):{signal};
+  const current=()=>!closed&&generation===refreshSequence&&!controller.signal.aborted&&(!background||background.current());
   indexRefresh=controller;
+  if(background)backgroundRead=controller;
   try{
    await initialize();
    controller.signal.throwIfAborted();
    const ticket=await detailCache?.beginCatalogRead?.(cacheScope()).catch(()=>undefined);
    controller.signal.throwIfAborted();
-   const [head,catalog]=await Promise.all([call(()=>client.workspaceIndex(options('配置索引'))),call(()=>client.workspaceCatalog(options('店铺目录')))]);
+   const [head,catalog]=await Promise.all([
+    background?.index===false?index:call(()=>client.workspaceIndex(options('配置索引'))),
+    background?.catalog===false?meta:call(()=>client.workspaceCatalog(options('店铺目录')))]);
    guard('INVALID_API_RESPONSE',typeof head?.revision==='string'&&Array.isArray(head.summaries)&&
      head.summaries.every(c=>c?.shopId===shopId&&typeof c.id==='string'&&Array.isArray(c.parts))&&
      new Set(head.summaries.map(row=>row.id)).size===head.summaries.length,{field:'workspaceIndex'});
    guard('INVALID_API_RESPONSE',catalog?.shopSettings?.[shopId]&&Array.isArray(catalog.sourceCatalog)&&Array.isArray(catalog.costSource),
     {field:'workspaceCatalog'});
    controller.signal.throwIfAborted();
-   await adoptCatalog(catalog,{ticket,head,current:()=>!closed&&generation===refreshSequence});
+   if(!current())throw new DOMException('工作台已变化','AbortError');
+   if(background){
+    // 前台版本预检、详情和导出共用目录代次，后台不抢占其读取上下文。
+    if(activeReads||!background.canApply())throw new DOMException('前台正在使用当前索引','AbortError');
+    // 后台快照不得倒退已确认版本。被他人移除的草稿仍在当前列表中等待手动复核。
+    const present=new Set(head.summaries.map(row=>row.id));
+    if(head.summaries.some(row=>newer(knownVersion(row.id),row.nasVersion))||
+     [...editors.keys()].some(id=>!present.has(id))||
+     lookup.drafts().some(row=>indexById.has(row.id)&&!present.has(row.id)))
+     throw new NasApiError('VERSION_CONFLICT',409);
+   }
+   await adoptCatalog(catalog,{ticket,head,current});
    controller.signal.throwIfAborted();
    index=head;indexById=new Map(head.summaries.map(row=>[row.id,row]));
+   if(background){
+    // 保持两层索引同步，后台不为清理整店磁盘缓存阻塞交互。
+    cachedIds=null;
+    return {...head,metadata:meta};
+   }
    const retained=await detailCache?.prune(cacheScope(),new Set(indexById.keys()),()=>!closed&&index===head,cacheFence).catch(()=>null);
    validate();
    if(generation!==refreshSequence||index!==head)throw new DOMException('索引读取已被刷新','AbortError');
@@ -530,6 +562,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   }finally{
    // 目录读取失败或退出时，停止请求尚未读取的索引页。
    controller.abort();
+   if(backgroundRead===controller)backgroundRead=null;
    if(indexRefresh===controller){
     indexRefresh=null;
     if(initial&&!index){startup=new AbortController();begin=null;}
@@ -539,6 +572,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
  // 依赖自动刷新后只重读目录；不重开详情、不覆盖其它配置的显示态和持久草稿。
  async function refreshDependencies({adopt=true}={}){
   ready();
+  if(adopt)backgroundRead?.abort();
   const ticket=adopt?await detailCache?.beginCatalogRead?.(cacheScope()).catch(()=>undefined):undefined;
   const catalog=await call(()=>client.workspaceCatalog());
   guard('INVALID_API_RESPONSE',catalog?.shopSettings?.[shopId]&&Array.isArray(catalog.sourceCatalog)&&Array.isArray(catalog.costSource),
@@ -621,9 +655,9 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   // 配置原文里的 version 是业务版号，草稿基线也可能落后；显示值只取服务端观测。
   return latestVersion(editors.get(id)?.remoteVersion,knownVersion(id));
  }
- async function serverDataTime({includeActivity=false}={}){
+ async function serverDataTime({includeActivity=false,background=null}={}){
   if(capability?.viewer)return {updatedAt:nasTimeStamp(index?.updatedAt),firstImport:true,...(includeActivity?{activity:[]}:{})};
-  const activity=await call(()=>client.activity());
+  const activity=await call(()=>background?startupOptions(background.signal,background.retry,'操作记录').startupRead(()=>client.activity({signal:background.signal})):client.activity());
   guard('INVALID_API_RESPONSE',Array.isArray(activity));
   // 审计首条覆盖同工作区所有运营的已入库写入；仅在成功确认没有操作时才采用导入时间。
   const firstImport=activity.length===0;
@@ -935,11 +969,46 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   }finally{await ctx.stop();}
   return {changes,draftDocuments};
  }
- async function acceptBatchDrafts(plan){
+ async function acceptBatchDrafts(plan,visible=null){
   if(!plan.draftDocuments)return;
+  const saved=new Map();
   for(const batch of plan.batches.filter(batch=>batch.status==='done')){
-   for(const change of batch.body.changes)await lookup.acceptBatchDraft(change,plan.draftDocuments[change.id]);
+   for(const [i,change] of batch.body.changes.entries()){
+    const {id,document,dependencies}=change,row=batch.result.changes[i],ctrl=controllers.get(id);
+    const trusted=visible&&change.action==='replace'&&validDetail({document},id)&&
+     (row.configuration_id??row.id)===id&&newer(row.version,change.expected_version)&&
+     obj(dependencies?.sources)&&obj(dependencies?.costs);
+    const consumed=await (ctrl??lookup).acceptBatchDraft(change,plan.draftDocuments[id],trusted?row:null);
+    if(!trusted||newer(indexById.get(id)?.nasVersion,row.version))continue;
+    observeVersion(id,row.version);
+    // 回执只证明提交的版本。若已获知更新版本，保留版本差异供冲突检查。
+    if(consumed&&editors.has(id)){
+     editors.set(id,{raw:dup(document),visible:dup(visible.get(id)??null),remoteVersion:row.version,dependencies});
+    }
+    const summary={...summaryOf(document),nasVersion:row.version};
+    saved.set(id,{document,summary,version:row.version,consumed,needsCatalog:!dependenciesCurrent(change,meta)});
+   }
   }
+  if(saved.size){
+   index={...index,summaries:index.summaries.map(row=>{
+    const entry=saved.get(row.id);
+    if(!entry||newer(row.nasVersion,entry.version))return row;
+    const {summary}=entry;
+    indexById.set(row.id,summary);
+    return summary;
+   })};
+  }
+  return saved;
+ }
+ // 跟随来源的加购展开值不在写回执里。只补这一套，且不覆盖后续输入或更高版本。
+ async function refreshSavedAddon(id,version,background){
+  const editor=editors.get(id),ctrl=controllers.get(id);
+  const current=()=>background.current()&&editor&&editors.get(id)===editor&&!ctrl.hasEdits()&&ctrl.baseVersion()===version;
+  if(!current())return;
+  const detail=await startupOptions(background.signal,background.retry,'加购详情').startupRead(()=>owned.detail(id,{signal:background.signal}));
+  guard('INVALID_API_RESPONSE',validDetail(detail,id)&&versionNumber(detail.version));
+  observeVersion(id,detail.version);
+  if(current()&&detail.version===version&&serverVersion(id)===version)editor.effective=detail.effective_addons;
  }
  async function archived(){
   const result=[];
@@ -1023,7 +1092,7 @@ export function createNasMainWorkspace({nativeRequest,storage,draftStorage=null,
   acceptObservedDependencies,
   agentAccess,agentIndexes,agentActor:()=>closed||!member?null:[member.workspace_id,member.uid],
   shop:()=>shopId,shops:()=>[...availableShops],isViewer:()=>capability?.viewer===true,
-  serverVersion,serverDataTime,isCommitting:()=>client.isCommitting?.()===true,serverDisplayScope:()=>JSON.stringify([endpoint,identity]),
+  serverVersion,serverDataTime,refreshSavedAddon,refreshAfterSave:refresh,isCommitting:()=>client.isCommitting?.()===true,serverDisplayScope:()=>JSON.stringify([endpoint,identity]),
   deploymentId:()=>ready().deployment_id,
   editorAddons,configurationVersion:id=>controllers.get(id)?.baseVersion(),
   configurationChanges,dependencyBasis,advanceDependencyBasis,observeDependencies,savedFieldChanges,draftBatchChanges,acceptBatchDrafts,checkLinkDrafts,archived,discardArchivedDrafts,checkImportImages:images=>call(()=>client.importPreview(images)),

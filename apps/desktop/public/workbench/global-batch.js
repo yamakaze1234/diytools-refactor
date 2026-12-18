@@ -1,3 +1,4 @@
+import {linkBatchScope} from './link-batch-scope.js';
 import {replaceable} from './product-drafts.js';
 import {mountRecords} from './batch-records.js';
 import {syncAutoShortName,shortNameDiff} from './short-name-poster.js';
@@ -33,14 +34,14 @@ export function partUsageSummary(configs,query='',slot=''){
  return [...groups.values()].map(item=>({key:item.key,name:item.name,goodsId:item.goodsId,slots:[...item.slots],count:item.configs.size,linkCount:item.products.size,occurrences:item.occurrences})).sort((a,b)=>b.count-a.count||a.name.localeCompare(b.name,'zh-CN'));
 }
 const matchesUpgrade=(part,query)=>String(part.upgrade||'').toLowerCase().includes(query.trim().toLowerCase());
-export function findPartUsage(configs,query,descriptionQuery='',slot='',showAll=false){
+export function findPartUsage(configs,query,descriptionQuery='',slot='',showAll=false,allowed=replaceable){
  const q=query.trim().toLowerCase(),found=new Map();if(!q&&!descriptionQuery.trim()&&!slot&&!showAll)return [];
- for(const c of configs.filter(replaceable))for(const p of c.parts){if(!p.name||(slot&&p.slot!==slot)||![p.name,p.goodsId].some(v=>String(v||'').toLowerCase().includes(q))||!matchesUpgrade(p,descriptionQuery))continue;const k=key(p);if(!found.has(k))found.set(k,{key:k,goodsId:p.goodsId,name:p.name,ids:new Set()});found.get(k).ids.add(c.id);}
+ for(const c of configs.filter(allowed))for(const p of c.parts){if(!p.name||(slot&&p.slot!==slot)||![p.name,p.goodsId].some(v=>String(v||'').toLowerCase().includes(q))||!matchesUpgrade(p,descriptionQuery))continue;const k=key(p);if(!found.has(k))found.set(k,{key:k,goodsId:p.goodsId,name:p.name,ids:new Set()});found.get(k).ids.add(c.id);}
  return [...found.values()].map(r=>({...r,count:r.ids.size,ids:undefined}));
 }
 const selectedPart=(part,partKeys,slot='')=>(Array.isArray(partKeys)?partKeys:[partKeys]).includes(key(part))&&(!slot||part.slot===slot);
 const inUsageScope=(config,part,occurrences)=>!occurrences||occurrences.some(item=>item.configId===config.id&&item.slot===part.slot);
-export function usageGroups(configs,partKey,descriptionQuery='',occurrences=null,slot=''){return productGroups(configs.filter(replaceable)).map(g=>({...g,matches:g.configs.filter(c=>c.parts.some(p=>selectedPart(p,partKey,slot)&&matchesUpgrade(p,descriptionQuery)&&inUsageScope(c,p,occurrences)))})).filter(g=>g.matches.length);}
+export function usageGroups(configs,partKey,descriptionQuery='',occurrences=null,slot='',allowed=replaceable){return productGroups(configs.filter(allowed)).map(g=>({...g,matches:g.configs.filter(c=>c.parts.some(p=>selectedPart(p,partKey,slot)&&matchesUpgrade(p,descriptionQuery)&&inUsageScope(c,p,occurrences)))})).filter(g=>g.matches.length);}
 const number=value=>value==null||typeof value==='string'&&!value.trim()||!Number.isFinite(Number(value))?null:Number(value);
 const partPrice=(part,field)=>field==='tax'?number(part?.taxOverride?.value??part?.tax):
  part?.erpUnknown||part?.erpMissing?null:number(part?.erp);
@@ -138,8 +139,9 @@ export function replacementTasksPlan(configs,tasks){
 }
 /** 应用前核验计划中的旧配件仍与当前配置一致。 */
 export function validateReplacement(plan,configs){
+ plan.checkRange?.(plan.changes);
  const byId=new Map(configs.map(c=>[c.id,c]));
- return plan.changes.map(change=>{const c=byId.get(change.id);if(!c||!replaceable(c)||JSON.stringify(c)!==JSON.stringify(change.before))throw Error('配置已变化，请重新预览');return c;});
+ return plan.changes.map(change=>{const c=byId.get(change.id);if(!c||!(plan.linkScope?.allowed??replaceable)(c)||JSON.stringify(c)!==JSON.stringify(change.before))throw Error('配置已变化，请重新预览');return c;});
 }
 /** 仅修改已核验计划指向的配置和配件。 */
 export function applyReplacement(plan,configs){
@@ -170,7 +172,7 @@ export function displayNamePlan(configs,partKey,productIds,displayName){
  return {changes,partKey,productIds:groups.map(g=>g.id),displayName:name};
 }
 /** 各任务按同一份原始配置匹配，合并为一次保存，重叠目标不得写入不同文案。 */
-export function upgradeDescriptionTasksPlan(configs,tasks,field='upgrade'){
+export function upgradeDescriptionTasksPlan(configs,tasks,field='upgrade',linkScope){
  if(!tasks.length)throw Error('请先添加修改任务');
  const changes=new Map(),targets=new Map();
  for(const [index,task] of tasks.entries()){
@@ -179,7 +181,7 @@ export function upgradeDescriptionTasksPlan(configs,tasks,field='upgrade'){
   if(!task.partKeys?.length)throw Error(`${label}：请选择原配件`);
   if(!task.productIds?.length)throw Error(`${label}：请选择影响的链接`);
   const configIds=task.configIds?new Set(task.configIds):null;
-  const groups=usageGroups(configIds?configs.filter(c=>configIds.has(c.id)):configs,task.partKeys,task.descriptionQuery||'',task.occurrences??null,task.slot||'').filter(g=>task.productIds.includes(g.id));
+  const groups=usageGroups(configIds?configs.filter(c=>configIds.has(c.id)):configs,task.partKeys,task.descriptionQuery||'',task.occurrences??null,task.slot||'',linkScope?.allowed).filter(g=>task.productIds.includes(g.id));
   if(!groups.length)throw Error(`${label}：当前范围没有匹配配置，请重新选择配件或链接`);
   for(const group of groups)for(const config of group.matches){
    if(!changes.has(config.id))changes.set(config.id,{id:config.id,productId:group.id,product:group.name,name:config.name,before:clone(config),after:clone(config)});
@@ -216,7 +218,10 @@ export function batchTextDiff(change,field,{global=false}={}){
 
 export function openUpgradeDescriptionBatch(api){
  const {openDialog,apply,esc}=api,isName=api.field==='displayName';
- const getConfigs=(scope=$('#upgrade-batch-scope')?.value)=>api.getConfigs().filter(c=>replaceable(c)&&(!api.productId||(scope==='selected'?(api.getSelectedIds?.()||[]).includes(c.id):c.productId===api.productId)));
+ const bounds=api.productId?linkBatchScope(api,api.productId):null;
+ // 草稿不创建批量保存或销售任务，只写当前工作台的本机编辑。
+ if(bounds?.draft)api={...api,saveBatch:null};
+ const getConfigs=(scope=$('#upgrade-batch-scope')?.value)=>bounds?bounds.read(scope).rows:api.getConfigs().filter(replaceable);
  const descriptionQuery=()=>isName?'':$('#upgrade-batch-description-query').value;
  openDialog(isName?'批量修改配件展示名称':api.productId?'批量修改加购描述':'批量修改全店加购说明',`${api.productId?'<label class="field">修改范围<select id="upgrade-batch-scope"><option value="link">当前链接全部配置</option><option value="selected">勾选配置（本店，可跨链接）</option></select></label>':''}<p class="hint">按配件或加购描述查找，只修改范围内符合搜索条件的逐项升级说明。手动添加的“加购与选配”、实际配置和输出源均保留。</p><label class="field">查找原配件<input id="upgrade-batch-query" placeholder="输入配件名称或 ERP ID"></label><label class="field">只搜索加购描述<input id="upgrade-batch-description-query" placeholder="输入逐项升级说明关键词，可单独搜索"></label><div id="upgrade-batch-candidates" class="global-list"></div><div id="upgrade-batch-work" class="hidden"><details open><summary>选择影响的链接</summary><label class="global-all"><input id="upgrade-batch-all" type="checkbox" checked> 全选关联链接</label><div id="upgrade-batch-links" class="global-list"></div></details><label class="field">新的配件加购描述<textarea id="upgrade-batch-text" rows="3" placeholder="留空可清除所选配件的说明"></textarea></label><label class="global-export"><input id="upgrade-batch-export" type="checkbox"> 保存后导出对应修改链接的配置清单图和 SKU 图</label><label class="field">导出范围<select id="upgrade-batch-export-scope"><option value="all">所选链接全部配置</option><option value="changed">仅本次有变动的配置</option></select></label><label class="field">SKU 图样式<select id="upgrade-batch-sku-mode"><option value="saved" selected>按配置样式（默认详情图补白）</option><option value="dedicated">缩略图（专用 SKU 排版）</option><option value="padded">详情图补白至 1:1</option></select></label><p class="hint">每套导出配置图和 SKU 图，保留各套主题；桌面版保存到文件夹，网页版下载 ZIP。</p><div class="actions"><button id="upgrade-batch-preview">预览修改</button><button id="upgrade-batch-apply" class="primary" disabled>应用修改</button></div><details id="upgrade-batch-diff-details"><summary>查看修改明细</summary><pre id="upgrade-batch-diff"></pre></details></div><p id="upgrade-batch-status" role="status"></p><button id="upgrade-batch-retry" class="hidden">导出刚修改的链接图片</button><button id="upgrade-batch-undo" class="hidden">一键还原本次修改</button>`);
  api.render?.({hasScope:Boolean(api.productId),multiTask:true,draftHint:api.draftFirst?batchDraftHint:''});
@@ -226,7 +231,9 @@ export function openUpgradeDescriptionBatch(api){
  ($('#upgrade-batch-hint')||$('#upgrade-batch-query').closest('label').previousElementSibling).textContent='按原配件名称或 ERP ID 查找，只修改所选配件的展示名称，用于配置图；留空恢复原配件名称。原配件、实际配置、加购描述和输出源均保留。';
  const input=$('#upgrade-batch-text');input.closest('label').firstChild.textContent='新的配件展示名称';input.placeholder='留空恢复原配件名称';input.maxLength=200;input.rows=2;
  }else if(api.openDisplayNames){const button=document.createElement('button');button.type='button';button.id='upgrade-batch-display-names';button.textContent='批量修改配件展示名称';button.onclick=api.openDisplayNames;const shortcuts=$('#upgrade-batch-shortcuts');if(shortcuts)shortcuts.append(button);else $('#upgrade-batch-query').closest('label').before(button);}
- let selectedParts=new Set(),plan=null,busy=false,exportIds=null,changedConfigIds=null,undoRecords=null,draftSnapshots=null;
+ if(bounds?.draft)$('#upgrade-batch-scope option[value="selected"]').textContent='勾选配置（仅当前草稿链接）';
+ if(bounds)$('#upgrade-batch-scope').closest('label').after(Object.assign(document.createElement('p'),{id:'upgrade-scope-summary',className:'hint'}));
+ let selectedParts=new Set(),plan=null,busy=false,exportIds=null,changedConfigIds=null,undoRecords=null,undoRange=null,draftSnapshots=null;
  let tasks=[{partKeys:[],productIds:[],description:'',query:'',descriptionQuery:'',slot:'',scope:'link',names:[]}],taskIndex=0;
  const root=$('#upgrade-batch-status'),dialog=root.closest('dialog'),status=text=>{if(root.isConnected)root.textContent=text;};dialog.classList.add('global-batch-dialog');
  dialog.querySelector('#dialog-body')?.insertAdjacentHTML('afterbegin',batchTextWarning('upgrade-batch',Boolean(api.openSources)));
@@ -245,7 +252,7 @@ export function openUpgradeDescriptionBatch(api){
  let lockedControls=[];
  const lock=value=>{busy=value;if(value){lockedControls=[...dialog.querySelectorAll('input,textarea,select,button')].map(el=>({el,disabled:el.disabled}));lockedControls.forEach(({el})=>el.disabled=true);}else{lockedControls.forEach(({el,disabled})=>{if(el.isConnected)el.disabled=disabled;});lockedControls=[];}};
  const controller=new AbortController();dialog.addEventListener('cancel',event=>{if(busy)event.preventDefault();},{signal:controller.signal});dialog.addEventListener('close',()=>{controller.abort();dialog.classList.remove('global-batch-dialog');},{once:true,signal:controller.signal});
- const exportOptions=ids=>({configIds:$('#upgrade-batch-export-scope').value==='changed'?ids:null,skuMode:$('#upgrade-batch-sku-mode').value});
+ const exportOptions=ids=>({linkScope:bounds,configIds:$('#upgrade-batch-export-scope').value==='changed'?ids:null,skuMode:$('#upgrade-batch-sku-mode').value});
  const exportImages=()=>exportBatchImages(api,exportIds,status,{...exportOptions(changedConfigIds),snapshots:draftSnapshots});
  const invalidate=()=>{plan=null;enableApply(false);$('#upgrade-batch-diff').textContent='';};
  const updateAll=()=>{const rows=[...dialog.querySelectorAll('[data-upgrade-link]')],count=rows.filter(el=>el.checked).length;$('#upgrade-batch-all').checked=rows.length>0&&count===rows.length;$('#upgrade-batch-all').indeterminate=count>0&&count<rows.length;invalidate();};
@@ -257,7 +264,7 @@ export function openUpgradeDescriptionBatch(api){
  }
  const renderLinks=()=>{
   const previous=[...dialog.querySelectorAll('[data-upgrade-link]')],unchecked=new Set(previous.filter(el=>!el.checked).map(el=>el.value));
-  const groups=usageGroups(getConfigs(),[...selectedParts],descriptionQuery(),null,slot());
+  const groups=usageGroups(getConfigs(),[...selectedParts],descriptionQuery(),null,slot(),bounds?.allowed);
   $('#upgrade-batch-links').innerHTML=groups.map(g=>`<label><input type="checkbox" data-upgrade-link value="${esc(g.id)}" ${unchecked.has(g.id)?'':'checked'}><span><strong>${esc(g.name)}</strong><small>SPU ${esc(g.spu||'未绑定')} · ${g.matches.length}/${g.configs.length} 套命中</small><details><summary>查看配置</summary>${g.matches.map(c=>`<small>${esc(c.shortName||c.name)}</small>`).join('')}</details></span></label>`).join('');
   $('#upgrade-batch-work').classList.toggle('hidden',!groups.length);
   dialog.querySelectorAll('[data-upgrade-link]').forEach(input=>input.onchange=updateAll);updateAll();
@@ -266,7 +273,8 @@ export function openUpgradeDescriptionBatch(api){
  };
  const listParts=(restored=null)=>{
   invalidate();selectedParts=new Set(restored?.partKeys||[]);$('#upgrade-batch-links').innerHTML='';$('#upgrade-batch-work').classList.add('hidden');
-  const rows=findPartUsage(getConfigs(),$('#upgrade-batch-query').value,descriptionQuery(),slot(),true);
+  if(bounds)$('#upgrade-scope-summary').textContent=bounds.read($('#upgrade-batch-scope').value).label;
+  const rows=findPartUsage(getConfigs(),$('#upgrade-batch-query').value,descriptionQuery(),slot(),true,bounds?.allowed);
   {
    // 不截断筛选结果，确保“全选”包含当前类型和搜索条件下的全部配件。
    $('#upgrade-batch-candidates').innerHTML=`<label class="global-all"><input id="upgrade-batch-parts-all" type="checkbox" ${rows.length?'':'disabled'}> 全选筛选结果（${rows.length} 种配件）</label><div style="max-height:280px;overflow:auto">${rows.map((r,i)=>`<label><input type="checkbox" data-upgrade-part="${i}" ${selectedParts.has(r.key)?'checked':''}><span><strong>${esc(r.name)}</strong><small>ERP ID ${esc(r.goodsId||'无')} · ${r.count} 套配置</small></span></label>`).join('')}</div>`;
@@ -316,6 +324,8 @@ export function openUpgradeDescriptionBatch(api){
  $('#upgrade-batch-export-scope').onchange=invalidate;
  $('#upgrade-batch-sku-mode').onchange=invalidate;
  $('#upgrade-batch-preview').onclick=async()=>{if(busy)return;try{
+  captureTask();
+  const checkRange=bounds?.capture(tasks.map(t=>t.scope));
   if(api.refreshPreview){
    invalidate();lock(true);status('正在读取本店最新配件与配置…');
    await api.refreshPreview();
@@ -323,7 +333,9 @@ export function openUpgradeDescriptionBatch(api){
    lock(false);
   }
   $('#upgrade-batch-diff-details').open=true;
-  captureTask();plan=upgradeDescriptionTasksPlan(api.getConfigs(),tasks.map(task=>({...task,configIds:getConfigs(task.scope).map(c=>c.id)})),isName?'displayName':'upgrade');
+  captureTask();plan=upgradeDescriptionTasksPlan(api.getConfigs(),tasks.map(task=>({...task,configIds:getConfigs(task.scope).map(c=>c.id)})),isName?'displayName':'upgrade',bounds);
+  plan.linkScope=bounds;
+  checkRange?.(plan.changes);plan.checkRange=checkRange;
   // 预览正文、配置版本与配件读集来自同一次加载，直存时按原版本提交。
   if(api.capturePreview)plan.nasPreview=api.capturePreview(plan.changes.map(row=>row.before));
   if(isName&&api.memoryGuard&&!await api.memoryGuard.preview(plan)){invalidate();return;}
@@ -344,7 +356,7 @@ export function openUpgradeDescriptionBatch(api){
    status(`正在${api.draftFirst&&!server?'暂存':'保存'} ${approved.changes.length} 套配置…`);
    const result=await (server?api.saveBatch(approved,{holdSales,summary:tasks.map(task=>`${task.names.join('、')} → ${task.description||'清空'}`).join('；')}):apply(approved));
    saved=true;appliedLabel=label;draftSnapshots=api.draftFirst?result.configs:null;exportIds=changedLinks(approved);changedConfigIds=approved.changes.map(c=>c.id);
-   undoRecords=server?null:captureBatchRevert(approved,api.getConfigs());$('#upgrade-batch-undo').classList.toggle('hidden',!undoRecords);
+   undoRange=approved.checkRange;undoRecords=server?null:captureBatchRevert(approved,api.getConfigs());$('#upgrade-batch-undo').classList.toggle('hidden',!undoRecords);
    $('#upgrade-batch-undo').textContent='一键还原本次修改';plan=null;$('#upgrade-batch-retry').classList.remove('hidden');
    if(auto){lock(false);await exportImages();}else status(`${label}${api.draftFirst?' ·':''} ${approved.changes.length} 套配置，可继续修改或导出图片。`);
   }
@@ -355,7 +367,9 @@ export function openUpgradeDescriptionBatch(api){
  $('#upgrade-batch-save')?.addEventListener('click',()=>execute(true));
  $('#upgrade-batch-undo').onclick=async()=>{
   if(busy||!undoRecords)return;
-  try{lock(true);const reversal=batchRevertPlan(undoRecords,api.getConfigs());if(reversal.changes.length)await apply(reversal);undoRecords=null;status(api.draftFirst?'已还原到本机草稿。':'已还原本次批量修改并保存，可继续修改或导出图片。');$('#upgrade-batch-undo').textContent='本次修改已还原';}
+  try{lock(true);const reversal=batchRevertPlan(undoRecords,api.getConfigs());
+   if(reversal.changes.length)await apply({...reversal,linkScope:bounds,checkRange:undoRange});
+   undoRecords=null;status(api.draftFirst?'已还原到本机草稿。':'已还原本次批量修改并保存，可继续修改或导出图片。');$('#upgrade-batch-undo').textContent='本次修改已还原';}
   catch(error){status('还原未完成：'+batchError(api,error));}
   finally{lock(false);if(root.isConnected){invalidate();$('#upgrade-batch-undo').disabled=!undoRecords;}}
  };
@@ -388,13 +402,15 @@ export function replacementDiff(plan){
 }
 const safe=s=>String(s).replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').replace(/[. ]+$/g,'').slice(0,90)||'未命名';
 /** 根据图片种类和链接范围列出导出任务，并按需处理重复文件名。 */
-export function exportEntries(configs,productIds,imageKind='both',{configIds=null,skuMode=null}={}){
+export function exportEntries(configs,productIds,imageKind='both',{configIds=null,skuMode=null,linkScope=null}={}){
  // 先按完整链接编号再筛选，增量导图与全量导图使用同一个文件名。
  const selected=configIds===null?null:new Set(configIds);
  const layouts=imageKind==='both'?['long','square']:['long','square'].includes(imageKind)?[imageKind]:null;
  if(!layouts)throw Error('请选择配置图、SKU 图或两者');
  const groups=productGroups(configs.filter(c=>!c.deletedAt)).filter(g=>productIds.includes(g.id)),entries=[],folders=new Set(),paths=new Set();
- for(const g of groups){if(g.configs.some(c=>(!selected||selected.has(c.id))&&!/^\d+$/.test(c.spu||'')))throw Error(`“${g.name}”缺少有效 SPU，请先补齐，或取消自动导出`);// 同名链接保留独立目录，比较时忽略大小写以符合 Windows 文件系统。
+ for(const g of groups){// 无 SPU 草稿只按本链快照和原序号导图，不改变正式链接的校验。
+ if(linkScope?.draft&&g.configs.some(c=>!linkScope.allowed(c)))throw Error('草稿导图范围已变化，请重新应用');
+ if(!linkScope?.draft&&g.configs.some(c=>(!selected||selected.has(c.id))&&!/^\d+$/.test(c.spu||'')))throw Error(`“${g.name}”缺少有效 SPU，请先补齐，或取消自动导出`);// 同名链接保留独立目录，比较时忽略大小写以符合 Windows 文件系统。
  let folder=safe(g.name).slice(0,80),base=folder,n=1;while(folders.has(folder.toLowerCase()))folder=`${base}_${++n}`;folders.add(folder.toLowerCase());
   g.configs.forEach((c,i)=>{if(selected&&!selected.has(c.id))return;for(const layout of layouts){const base=`${imageFolderName(folder,layout)}/${imageConfigFilename(c,i).slice(0,-4)}`;let name=base+'.png',duplicate=1;while(paths.has(name))name=base+'_'+(++duplicate)+'.png';paths.add(name);entries.push({name,config:{...(layout==='square'?skuImageConfig(c,skuMode):clone(c)),layout}});}});
  }return entries;
@@ -748,7 +764,7 @@ export async function exportBatchImages(api,exportIds,status=()=>{},options={}){
  // 重试保留业务快照，但固定样式采用本次点击时的已保存选择。
  if(!api.draftFirst&&options.snapshots&&api.getSkuModes){const modes=api.getSkuModes();for(const c of snapshots){if(modes.has(c.id))c.skuExportMode=modes.get(c.id);}}
  if(!options.snapshots)await api.save?.();active();
- const entries=exportEntries(snapshots,exportIds,options.imageKind||'both',{configIds:options.configIds??null,skuMode:options.skuMode});
+ const entries=exportEntries(snapshots,exportIds,options.imageKind||'both',{configIds:options.configIds??null,skuMode:options.skuMode,linkScope:options.linkScope});
  // 导图任务只捕获本次点击时的链接文案，后续编辑不改变队列。
  if(api.projectExportConfig)for(const entry of entries)entry.config=api.projectExportConfig(entry.config);
  if(!entries.length)throw Error('本次没有可导出的链接配置');
