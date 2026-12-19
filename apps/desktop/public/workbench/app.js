@@ -1767,7 +1767,7 @@ function setOverviewPreviewLayout(layout){
 // 在生成预览和冻结导出快照时取当前店铺设置，不写回模板或商品。
 function withTemplateService(config){
  if(!usesTemplateService(config))return config;
- return templateService(config,posterModules(config),state.shopSettings?.[config.shopId]);
+ return templateService(config,posterModules(config),state);
 }
 function previewConfigForLayout(){
  // 撤销或目录更新后，机箱资料仍跟随当前输出源，预览与总表按同一板型过滤。

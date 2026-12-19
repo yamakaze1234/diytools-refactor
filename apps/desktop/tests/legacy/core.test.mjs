@@ -149,18 +149,26 @@ test('新配置继承链接最常用运营费率并兼容未设置费率的旧�
 });
 
 import {templateService,usesTemplateService,DEFAULT_SERVICE_TEXT,LEGACY_SERVICE_TEXT,INTEL_SERVICE_TEXT} from '../../public/workbench/service-promises.js';
-test('英特尔主机模板按当前设置绘图，旧样式不遮挡，其他店和商品不参与',()=>{
- const c={shopId:'intel',productCategory:'主机模板',textStyles:{'service.text':{text:LEGACY_SERVICE_TEXT,size:22}},
-  modules:[{id:'service',type:'service',visible:false,text:DEFAULT_SERVICE_TEXT}]};
- const before=structuredClone(c);
- assert.ok(usesTemplateService(c));
- for(const patch of [{shopId:'gigabyte'},{shopId:'jonsbo'},{productCategory:''}])assert.ok(!usesTemplateService({...c,...patch}));
- for(const text of [undefined,'新承诺','',INTEL_SERVICE_TEXT]){
-  const image=templateService(c,c.modules,{serviceText:text});
-  assert.deepEqual(image.modules,[{...c.modules[0],text:text??INTEL_SERVICE_TEXT}]);
+test('历史和新主机模板使用所属店铺的实时承诺，商品和自定义内容不变',()=>{
+ const state={shopSettings:{intel:{serviceText:INTEL_SERVICE_TEXT},gigabyte:{serviceText:'技嘉承诺'},jonsbo:{serviceText:''},future:{serviceText:'新店承诺'}}};
+ for(const shopId of ['intel','gigabyte','jonsbo','future','missing'])for(const flag of [{productCategory:'主机模板'},{isTemplate:true}]){
+  const c={shopId,...flag,textStyles:{'service.text':{text:LEGACY_SERVICE_TEXT,size:22}},
+   modules:[{id:'service',type:'service',visible:false,text:DEFAULT_SERVICE_TEXT}]};
+  const before=structuredClone(c);
+  assert.ok(usesTemplateService(c));
+  const image=templateService(c,c.modules,state);
+  assert.deepEqual(image.modules,[{...c.modules[0],text:state.shopSettings[shopId]?.serviceText??DEFAULT_SERVICE_TEXT}]);
   assert.deepEqual(image.textStyles,{'service.text':{size:22}});
+  const changed=templateService(c,c.modules,{shopSettings:{[shopId]:{serviceText:'变更'}}});
+  assert.equal(changed.modules[0].text,'变更');
+  assert.deepEqual(c,before);
+  for(const text of ['单独承诺','']){
+   c.modules[0].text=text;
+   assert.equal(templateService(c,c.modules,state).modules[0].text,text);
+  }
+  c.textStyles['service.text'].text='手工排版';
+  assert.deepEqual(templateService(c,c.modules,state),c);
  }
- assert.deepEqual(c,before);
- c.modules[0].text='单独承诺';c.textStyles['service.text'].text='手工排版';
- assert.deepEqual(templateService(c,c.modules,{serviceText:'店铺文案'}),c);
+ const product={shopId:'intel',modules:[{type:'service',text:DEFAULT_SERVICE_TEXT}]};
+ assert.equal(templateService(product,product.modules,state),product);
 });

@@ -4,11 +4,13 @@ export const LEGACY_SERVICE_TEXT='官方直营 | 直播装机 | 顺丰包邮 | �
 export const INTEL_SERVICE_TEXT='官方直营 | 直播装机 | 顺丰包邮 | 保价15天';
 const builtins=new Set([DEFAULT_SERVICE_TEXT,LEGACY_SERVICE_TEXT,INTEL_SERVICE_TEXT]);
 
-export const usesTemplateService=c=>c?.shopId==='intel'&&(c.productCategory==='主机模板'||c.isTemplate===true);
+export const usesTemplateService=c=>!!c?.shopId&&(c.productCategory==='主机模板'||c.isTemplate===true);
 
 // 只替换模板中的完整内置值。旧版可能还在文字样式里保存了一份覆盖值。
-export function templateService(config,modules,settings){
- const text=settings?.serviceText??INTEL_SERVICE_TEXT;
+export function templateService(config,modules,state){
+ // 始终使用模板所属店铺，包括新增店铺。沿用店铺设置的缺省规则并保留显式空串。
+ if(!usesTemplateService(config))return config;
+ const text=defaultServiceText(state,config.shopId);
  const styles={...config.textStyles};
  const rows=modules.map(m=>{
   if(m.type!=='service')return m;
