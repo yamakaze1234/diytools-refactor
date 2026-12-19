@@ -75,3 +75,5 @@ Windows release 构建前执行 `pwsh -File tools/build-cost-reader.ps1`，设�
 本链勾选范围由 link-batch-scope.js 在预览和入队前核对。批量手动保存由 nas-operation-plan.js 核对原操作号和版本，nas-main-workspace.js 仅接续与提交快照一致的草稿。全部确认后按活动记录和依赖变化刷新索引或目录，读取重试不重放写请求。联验入口为 draft-link-batch.browser.mjs 和 nas-confirmed-save.browser.mjs。
 
 轻量表在替换前核验同目录候选文件，Windows 按已锁定句柄原子改名，销售回执沿用该句柄，异常恢复重新校验指纹。商品草稿识别见 product-drafts.js。销售补写通过 xlsb_reader.rs 从同一指纹副本回读草稿主行和明细，lite-maintenance-workbook.js 按新位置生成受控公式。ERP 回读未知结果必须使用原任务范围。
+
+主机模板在 Canvas 绘制前按店铺解析服务承诺，历史默认文字只在绘图副本中替换。

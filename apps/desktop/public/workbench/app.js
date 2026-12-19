@@ -125,7 +125,7 @@ import {uploadImage as uploadImageFile,readImageFile} from './image-upload.js';
 import {rememberImage,clearImageCache} from './image-cache.js';
 import {normalizePosterDesign,posterEditorConfig} from './poster-design.js';
 import {componentStockView} from './component-stock-view.js';
-import {DEFAULT_SERVICE_TEXT,defaultServiceText,saveServiceDefault} from './service-promises.js';
+import {usesTemplateService,templateService,DEFAULT_SERVICE_TEXT,defaultServiceText,saveServiceDefault} from './service-promises.js';
 import {actualParts,ensureActualParts} from './actual-parts.js';
 import {syncDisplayParts,cloneEditorState,mergeEditorState,prepareSavedReceipt,applySavedReceiptDraft,captureHistorySnapshot,captureWorkspaceHistorySnapshot,rebaseWorkspaceHistorySnapshot,captureConfigHistorySnapshot,isConfigHistorySnapshot,compactConfigHistory,sameHistorySnapshot,restoreHistorySnapshot,rebaseHistorySnapshot,historySnapshotBytes} from './editor-performance.js';
 import {prepareWorkspaceState} from './workspace-state-apply.js';
@@ -1764,6 +1764,11 @@ function setOverviewPreviewLayout(layout){
  schedulePreview();
 }
 // 只覆盖渲染用副本的版式，展开自由编辑时继续读取配置本身。
+// 在生成预览和冻结导出快照时取当前店铺设置，不写回模板或商品。
+function withTemplateService(config){
+ if(!usesTemplateService(config))return config;
+ return templateService(config,posterModules(config),state.shopSettings?.[config.shopId]);
+}
 function previewConfigForLayout(){
  // 撤销或目录更新后，机箱资料仍跟随当前输出源，预览与总表按同一板型过滤。
  const config=withAddonPackText(withUpgradeHardware(clone(current()),upgradeCatalog()));
@@ -1772,7 +1777,7 @@ function previewConfigForLayout(){
   config.layout=overviewPreviewLayout;
   if(mode!=='long')config.skuMode=config.skuExportMode=mode;
  }
- return config;
+ return withTemplateService(config);
 }
 // 合并连续输入的预览请求，避免每个按键都排队生成完整画布。
 // 同店切换时保留屏幕上的旧图，释放编辑对象并锁住操作，等新图完成后一次换上。
@@ -2411,7 +2416,7 @@ async function exportConfiguredImages(configs,batch){
  configs=clone(configs).map(config=>{
   const projected=withAddonPackText(config);
   if(!draft&&addonPackDrafts?.size)draft=JSON.stringify(projected.posterAddonPacks)!==JSON.stringify(withAddonPackText(config,false).posterAddonPacks);
-  return projected;
+  return withTemplateService(projected);
  });
  // 多链接条目已含链接和图种目录；不再套图种目录，保持原生导出支持的一层子目录。
  const entries=layouts.flatMap(layout=>numberedImageEntries(configs,layout).map(({config,name})=>({config:{...(layout==='square'?skuImageConfig(config,skuMode):clone(config)),layout},name:layouts.length>1&&!name.includes('/')?(layout==='long'?'配置图/':'SKU图/')+name:batch?name:filename({...config,layout})})));
@@ -3129,7 +3134,10 @@ function applyNasIndex(index){
    state.sourceCatalog=index.metadata.sourceCatalog;catalog=sourceCatalog(state.sourceCatalog);nasCatalogRows.delete('sources');
   }
   state.costSource=index.metadata.costSource;
+  const previousService=currentSettings().serviceText;
   state.shopSettings={...state.shopSettings,[activeShopId]:index.metadata.shopSettings[activeShopId]};
+  // 已打开的模板未切换配置，设置回读变化时也需废弃旧画布。
+  if(previousService!==currentSettings().serviceText&&usesTemplateService(current()))schedulePreview();
  }
  acceptedState={...acceptedState,revision:index.revision,updatedAt:index.updatedAt};
 }
