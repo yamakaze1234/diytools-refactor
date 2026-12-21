@@ -91,6 +91,7 @@ export async function matchRecord(record,picked,{request,snapshots,save,signal,p
    row.reason=item.reason||job.message||'';
    row.goodsId=item.goodsId??row.goodsId;
    check(!item.blockCode||item.blockCode===bindingConflict);
+   if(item.state==='manual_closed'){row.state='blocked';row.reason='已人工结束，未核验成功。';continue;}
    if(item.blockCode===bindingConflict){
     blockBinding(row,item.reason);
     // 已发出的写入继续只读回读，只有明确未写的绑定冲突才转为已阻断。
@@ -107,16 +108,23 @@ export async function matchRecord(record,picked,{request,snapshots,save,signal,p
   applyBindingBlocks(record,job);
   await save();
  }
- const previous=await call('match_status');
+ // 重开原记录时按账号、原任务和记录编号取回冻结回执。
+ const status=await request({action:'match_status',payload:{probeReviews:true}});
+ let previous=status.job;
  if(read){
   const id=rows[0].jobId;
+  if(id&&previous?.id!==id&&!previous?.active&&status.supportsReviewQueue){
+   const list=await request({action:'match_recover',payload:{reviewCommand:'list'}});
+   const entry=list.reviews.find(r=>r.jobId===id&&r.recordId===recordId);
+   if(entry)previous=await call('match_recover',{reviewCommand:'open',jobId:id,recordId,revision:entry.revision});
+  }
   check(id&&previous?.id===id&&rows.every(r=>r.jobId===id),'原回执不可用，请人工核验，禁止重复写入。');
   const {job}=await collect(previous,id);
   if(signal.aborted)return;
   await receipt(['needs_review','failed','partial','stopped'].includes(job.phase)?await call('match_recover',{jobId:id,recordId}):job,id);
   return;
  }
- check(!previous?.active&&previous?.phase!=='needs_review','请先完成 ERP 在途任务或回读未知结果。');
+ check(!previous?.active&&(previous?.phase!=='needs_review'||status.supportsReviewQueue),'请先完成 ERP 在途任务或回读未知结果。');
  check(rows.length<=500,'请分批勾选，每次最多 500 套。');
  const ids=rows.map(r=>r.id);
  const items=await snapshots(ids,{verifyFresh:true,shopId:record.shopId,allowIssues:true});

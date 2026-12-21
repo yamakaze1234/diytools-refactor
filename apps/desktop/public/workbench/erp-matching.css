@@ -115,3 +115,19 @@ html body .erp-match-floating.is-done-toast {gap:12px;border-color:var(--erp-ok)
 }
 
 /* 关联核实独立于批量按钮，长清单可滚动检查，复选项默认均不选中。 */
+
+/* 核验记录与当前勾选独立，长 SKU 在窄窗口内收缩。 */
+#erp-review-tools[hidden] {display:none;}
+#erp-review-tools {margin-top:6px;}
+#erp-review-select {max-width:100%;min-width:0;flex:1;padding:5px;}
+
+/* 行内指引紧邻异常，长文本随列宽换行。 */
+.erp-advice {color:var(--erp-warn);margin:4px 0 6px;line-height:1.5;overflow-wrap:anywhere;}
+
+/* 人工结束与表格原有配置选择独立，明确全选范围。 */
+#erp-review-choice {background:var(--erp-warn-bg);padding:6px 10px;color:var(--erp-warn);}
+#erp-review-choice label,.erp-review-row {display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600;}
+#erp-match-panel input[type=checkbox] {width:16px;height:16px;min-height:0;margin:0;accent-color:var(--erp-ink);}
+#erp-review-close {margin-left:auto;}
+.erp-review-row {margin-bottom:6px;}
+#erp-review-choice[hidden] {display:none;}

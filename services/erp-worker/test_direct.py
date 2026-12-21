@@ -76,13 +76,231 @@ class DirectTests(unittest.TestCase):
         g.read = unavailable
         service.direct(request([snapshot(),snapshot('101')]))
         job = self.wait('needs_review')
-        with self.assertRaises(MatchError):
-            service.direct(request([snapshot()]))
+        self.assertIn('套餐明细查询',job['items'][0]['firstFailure'])
         g.read = read
+        service.direct(request([snapshot()]))
+        self.assertEqual(self.wait('partial')['actionCounts'],{'conflict':1})
+        entry=service.review({'reviewCommand':'list'})['reviews'][0]
+        service.review(dict(entry,reviewCommand='open'))
         service.recover({'jobId':job['id']})
         self.assertEqual(self.wait('partial')['unfinishedIds'], ['c101'])
         self.assertEqual(len(g.writes),1)
         self.assertNotIn('shop_package_links',[op for op,*_ in g.calls])
+
+    def test_resume_441_from_legacy_receipt(self):
+        # 复现技嘉旧批次：36 套成功、61 套跳过、1 套回执未知、343 套尚无动作。
+        g,s=self.gateway,self.service
+        snaps=[snapshot(str(i),shopId='32',localShopId='gigabyte',savedVersion=8,spu=str(i)) for i in range(100,541)]
+        g.platform=[dict(shopId='32',spu=i['spu'],sku=i['sku'],goodsId=None,onSale=True,name='模拟') for i in snaps]
+        g.platform[97]['goodsId']='90'
+        g.products['90']['bom']={'1':1}
+        g.platform[98]['goodsId']='91'
+        g.platform[99]['goodsId']='92'
+        g.package('92',parts={'1':4})
+        g.platform[100]['goodsId']='93'
+        g.package('93',parts={'1':3})
+        g.platform.append(dict(g.platform[100],sku='999',spu='999',onSale=False))
+        # 仅生成冻结快照，不执行原批写入。
+        from unittest.mock import patch
+        with patch.object(s,'_direct_batch',return_value='stopped'):
+            s.direct(request(snaps,recordId='stock-old'))
+            self.wait('stopped')
+        j=s.job
+        for n,row in enumerate(j['items'][:98]):
+            if n<36:row.update(action='update',state='verified')
+            elif n<97:row.update(action='unbound',state='skipped')
+            else:row.update(action='update',state='needs_review',goodsId='90',pendingStep={'operation':'save_bom'})
+        j['phase']='needs_review'
+        s._save()
+        def reopen():
+            self.service=service=MatchingService(g,g.root,'test')
+            entry=service.review(dict(reviewCommand='list'))['reviews'][0]
+            return service,service.review(dict(entry,reviewCommand='open'))['job']
+        s,view=reopen()
+        self.assertEqual((view['finished'],view['remainingCount'],view['reviewCount']),(97,343,1))
+        page=s.status(action_filter='remaining',offset=300)['job']
+        self.assertEqual((page['filteredTotal'],len(page['items'])),(343,43))
+        s.recover(dict(jobId=j['id'],recordId='stock-old'))
+        view=self.wait('partial')
+        self.assertEqual(view['recoveryProgress'],dict(finished=1,total=1,verified=1,errors=0,unconfirmed=0))
+        self.assertEqual((view['finished'],view['remainingCount'],len(g.writes)),(98,343,0))
+        s,view=reopen()
+        payload=request(snaps[98:],recordId='stock-old',jobId=j['id'],resumeRevision=view['resumeRevision'],confirmed=True)
+        for change in [dict(confirmed=False),dict(recordId='other'),dict(updateOnly=False,allowCreate=True),
+                       dict(items=snaps[97:]),dict(items=[dict(snaps[98],savedVersion=9),*snaps[99:]])]:
+            with self.assertRaises(MatchError):s.direct(payload|change)
+        s.owner='wrong'
+        with self.assertRaises(MatchError):s.direct(payload)
+        s.owner='test'
+        g.pause=('save_bom',threading.Event())
+        s.direct(payload)
+        self.assertTrue(g.at_step.wait(3))
+        with self.assertRaises(MatchError):s.direct(payload)
+        s.cancel();g.pause[1].set()
+        self.assertEqual(self.wait('stopped')['remainingCount'],342)
+        s,view=reopen()
+        with self.assertRaises(MatchError):s.direct(payload)
+        g.pause=None
+        s.direct(payload|dict(items=snaps[99:],resumeRevision=view['resumeRevision']))
+        result=self.wait('partial')
+        self.assertEqual((result['remainingCount'],result['skippedCount'],result['actionCounts']['conflict']),(0,401,1))
+        self.assertEqual([p['goodsId'] for _,p,_ in g.writes],['91','92'])
+        self.assertEqual(s.review(dict(reviewCommand='list'))['reviews'],[])
+
+    def test_resume_changes_and_unknown(self):
+        # 旧批次存在未确认项时，不能再次发送该项；原 SPU 内后来改绑的 SKU 也不能更新。
+        g,s=self.gateway,self.service
+        g.fail='save_bom'
+        g.pause=('save_bom',threading.Event())
+        items=[snapshot(sku,savedVersion=1) for sku in ('100','101','102')]
+        s.direct(request(items))
+        self.assertTrue(g.at_step.wait(3))
+        s.cancel();g.pause[1].set()
+        job=self.wait('needs_review')
+        g.platform[1]['goodsId']='92'
+        g.package('92',parts={'1':4})
+        g.pause=None
+        s.direct(request(items[1:],jobId=job['id'],resumeRevision=job['resumeRevision'],confirmed=True))
+        result=self.wait('needs_review')
+        self.assertEqual([r['state'] for r in result['items']],['needs_review','conflict','skipped'])
+        self.assertEqual(len(g.writes),1)
+        self.assertIn('改绑',result['items'][1]['reason'])
+
+    def test_review_queue(self):
+        # A 店旧 SKU 已改绑，B 店另一 SKU 仍共用旧套餐；两条路径均不能绕过。
+        g,s=self.gateway,self.service
+        g.fail='save_bom'
+        s.direct(request([snapshot()]))
+        first=self.wait('needs_review')
+        g.platform[0]['goodsId']='92'
+        g.package('92',parts={'1':4})
+        g.platform[2].update(shopId='33',goodsId='90')
+        s.direct(request([snapshot('102',shopId='33')]))
+        self.assertIn('待核验',self.wait('partial')['items'][0]['reason'])
+        s.direct(request([snapshot(),snapshot('101')]))
+        second=self.wait('needs_review')
+        self.assertEqual([r['state'] for r in second['items']],['conflict','needs_review'])
+        self.assertEqual([a[1]['goodsId'] for a in g.writes],['90','91'])
+        s=self.service=MatchingService(g,g.root,'another')
+        self.assertEqual(s.review(dict(reviewCommand='list'))['reviews'],[])
+        s.owner='test'
+        entries=s.review(dict(reviewCommand='list'))['reviews']
+        self.assertEqual(len(entries),2)
+        entry=next(e for e in entries if e['jobId']==first['id'])
+        s.owner='another'
+        with self.assertRaises(MatchError):s.review(dict(entry,reviewCommand='open'))
+        s.owner='test'
+        s.review(dict(entry,reviewCommand='open'))
+        s.recover(dict(jobId=first['id']))
+        row=self.wait('needs_review')['items'][0]
+        self.assertIn('改绑',row['reviewResult'])
+        self.assertIn('超时',row['firstFailure'])
+        with self.assertRaises(MatchError):s.review(dict(entry,reviewCommand='close',confirmed=True))
+        entry=next(e for e in s.review(dict(reviewCommand='list'))['reviews'] if e['jobId']==first['id'])
+        with self.assertRaises(MatchError):s.review(dict(entry,reviewCommand='close'))
+        closed=s.review(dict(entry,reviewCommand='close_selected',confirmed=True,filter='all',selectedIds=[row['configId']]))['job']
+        self.assertEqual((closed['phase'],closed['verifiedCount']),('manual_closed',0))
+        self.assertEqual(len(s.review(dict(reviewCommand='list'))['reviews']),1)
+        self.assertEqual(len(g.writes),2)
+
+    def test_partial_unknown_and_stale_window(self):
+        # 同批首项回执丢失，第二项正常完成。旧窗口不能复活已人工结束的任务。
+        g,s=self.gateway,self.service
+        write=g.write
+        def lose_first(op,payload,timeout):
+            result=write(op,payload,timeout)
+            if len(g.writes)==1:raise TimeoutError('private')
+            return result
+        g.write=lose_first
+        s.direct(request([snapshot(),snapshot('101')]))
+        j=self.wait('needs_review')
+        self.assertEqual([r['state'] for r in j['items']],['needs_review','verified'])
+        self.assertEqual(len(g.writes),2)
+        other=MatchingService(g,g.root,'test')
+        entry=other.review(dict(reviewCommand='list'))['reviews'][0]
+        other.review(dict(entry,reviewCommand='open'))
+        other.review(dict(entry,reviewCommand='close_selected',confirmed=True,filter='all',selectedIds=['c100']))
+        with self.assertRaises(MatchError):s.recover(dict(jobId=j['id']))
+        s.direct(request([snapshot()]))
+        self.assertEqual(self.wait('done')['actionCounts'],{'already':1})
+        self.assertEqual(len(g.writes),2)
+
+    def test_selected_review_scope(self):
+        # 两个未知写入共享同一套餐，人工结束其中一项仍须保护另一项。
+        g,s=self.gateway,self.service
+        def lost(*args,**kwargs):
+            raise TimeoutError()
+        g.write=lost
+        s.direct(request([snapshot(),snapshot('101')]))
+        job=self.wait('needs_review')
+        import json
+        path=s.root/('job-'+job['id']+'.json')
+        record=json.loads(path.read_text(encoding='utf-8'))
+        record['items'][1]['goodsId']='90'
+        record['items'][1]['action']='create'
+        s._write_json(path,record)
+        entry=s.review(dict(reviewCommand='list'))['reviews'][0]
+        opened=s.review(dict(entry,reviewCommand='open'))['job']
+        self.assertEqual(len(opened['reviewTargets']),2)
+        cmd=dict(entry,reviewCommand='close_selected',confirmed=True,filter='update',selectedIds=['c100'])
+        for change in [dict(selectedIds=x) for x in ([],None,['c101'],['bad'],['c100','c100'],[1])]+[
+                dict(confirmed=False),dict(revision='old'),dict(reviewCommand='close'),dict(recordId='other')]:
+            with self.assertRaises(MatchError):s.review(cmd|change)
+        s.owner='other'
+        with self.assertRaises(MatchError):s.review(cmd)
+        s.owner='test'
+        result=s.review(cmd)['job']
+        self.assertEqual((result['reviewCount'],result['phase'],result['verifiedCount']),(1,'needs_review',0))
+        self.assertEqual(result['items'][0]['state'],'manual_closed')
+        self.assertEqual(result['unfinishedIds'],['c101'])
+        self.assertEqual(result['manualClosedCount'],1)
+        with self.assertRaises(MatchError):s.review(cmd)
+        s=MatchingService(g,g.root,'test')
+        s._load_reviews()
+        self.assertIn('90',s.review_goods)
+        self.assertEqual(s.review_skus,{('76','101')})
+        entry=s.review(dict(reviewCommand='list'))['reviews'][0]
+        s.review(dict(entry,reviewCommand='open'))
+        cmd.update(entry)
+        cmd.update(filter='all')
+        with self.assertRaises(MatchError):s.review(cmd)
+        result=s.review(cmd|dict(selectedIds=['c101']))['job']
+        self.assertEqual(result['phase'],'manual_closed')
+        self.assertEqual(result['verifiedCount'],0)
+        self.assertEqual(len(g.writes),0)
+
+    def test_review_old_receipt_and_failure(self):
+        import json
+        g,s=self.gateway,self.service
+        g.fail='save_bom'
+        s.direct(request([snapshot()]))
+        j=self.wait('needs_review')
+        path=g.root/('job-'+j['id']+'.json')
+        old=json.loads(path.read_text(encoding='utf8'))
+        for key in ('firstFailure','firstStep'):old['items'][0].pop(key)
+        old['phase']='running'
+        old['items'][0]['state']='running'
+        path.write_text(json.dumps(old),encoding='utf8')
+        s=self.service=MatchingService(g,g.root,'test')
+        entry=s.review(dict(reviewCommand='list'))['reviews'][0]
+        s.review(dict(entry,reviewCommand='open'))
+        read=g.read
+        def failed(*args,**kwargs):raise TimeoutError('private-token')
+        g.read=failed
+        s.recover(dict(jobId=j['id']))
+        result=self.wait('needs_review')
+        self.assertIn('超时',result['items'][0]['reviewResult'])
+        self.assertNotIn('private-token',str(result))
+        g.read=read
+        g.products['90']['bom']={'1':2}
+        s.recover(dict(jobId=j['id']))
+        row=self.wait('needs_review')['items'][0]
+        self.assertEqual(row['reviewDiff'],[dict(goodsId='1',before=2,after=1)])
+        g.products['90']['bom']={'1':1}
+        s.recover(dict(jobId=j['id']))
+        self.wait('done')
+        self.assertFalse(s.review(dict(reviewCommand='list'))['reviews'])
+        self.assertEqual(len(g.writes),1)
 
     def test_robot_rebind_or_edit(self):
         g, service = self.gateway, self.service

@@ -161,3 +161,42 @@ test('同店预览保留绑定和更新动作，旧组件回执无法提交',()=
  const snap=matchingSnapshot({...config,shopId:'gigabyte'},{erpDefaultExtras:[{goodsId:'50681',qty:1,name:'自选附加'}]});
  assert.deepEqual(snap.extras.map(r=>r.goodsId),['50681']);
 });
+
+import {matchingAdvice,rowAdvice,renderMatchRow} from '../../public/workbench/erp-matching-view.js';
+
+// 原因分类只产出固定提示，不能把异常里的敏感原文带入建议。
+test('匹配指引区分连接、权限、过期快照和未确认订单',()=>{
+ for(const [message,code,pattern] of [
+  ['','SESSION_EXPIRED',/原账号/],['','AUTH_FAILED',/连接 ERP/],['','PERMISSION_DENIED',/权限/],
+  ['','NETWORK_ERROR',/网络/],['','PACKAGE_UNAVAILABLE',/组件/],['','ERP_OPERATION_BUSY',/等待/],
+  ['连接超时或中断','',/网络/],['','PREVIEW_EXPIRED',/旧快照/],['组件版本过旧','',/配套组件/],
+  ['订单修复回执未确认','',/逐单/],['原批配置版本、身份或明细变化','',/保存/],
+  ['同店套餐存在其他已知绑定或绑定冲突','',/所有关联/],['','REVIEW_REQUIRED',/原任务/]
+ ]){
+  const tip=matchingAdvice(message+' secret-test',code);
+  assert.match(tip,pattern);assert.doesNotMatch(tip,/secret-test/);
+ }
+ assert.equal(matchingAdvice('总数、权限或分页状态无法核实。'),'');
+});
+
+test('核验结果取代首次故障建议，结束后不再提示重试',()=>{
+ const row={state:'needs_review',firstFailure:'连接超时或中断'};
+ assert.match(rowAdvice(row),/网络/);
+ for(const [reviewResult,expected] of [['远端已改绑到套餐 #2',/逐项/],['核验异常：登录失效',/连接 ERP/],['核验异常：未知',/勿重写/]]){
+  const tip=rowAdvice({...row,reviewResult});
+  assert.match(tip,expected);assert.doesNotMatch(tip,/网络/);
+ }
+ for(const state of ['verified','manual_closed'])assert.equal(rowAdvice({...row,state}),'');
+ assert.match(rowAdvice({state:'not_run',blockCode:'BINDING_CONFLICT',reason:'冲突'}),/所有关联/);
+ assert.doesNotMatch(rowAdvice({state:'failed',code:'TIMEOUT'}),/网络/);
+ assert.match(rowAdvice({state:'failed',reason:'未知'}),/保留回执/);
+ assert.match(rowAdvice({state:'needs_review'}),/原账号只读核验/);
+});
+
+test('同页未绑定跳过提示只展开一次，换页重新展示',()=>{
+ const seen=new Set(),row={state:'skipped',action:'unbound',configId:'a'};
+ const render=set=>renderMatchRow(row,()=>'',true,set);
+ assert.match(render(seen),/本次不新建/);
+ assert.match(render(seen),/查看同类处理建议/);
+ assert.doesNotMatch(render(new Set()),/查看同类处理建议/);
+});

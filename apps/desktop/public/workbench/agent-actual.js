@@ -206,7 +206,7 @@ export async function applyBound(api,job,details,catalog){
  if(task?.id!==jobId){
   // 提交前任务号已冻结。回执丢失、被替换或再次应用同计划时，绝不改号重发。
   if(job.params.nasRetry)fail('ERP_UNCONFIRMED','请核对 ERP 原任务 '+jobId);
-  if(task?.active||['preview','needs_review'].includes(task?.phase))fail('ERP_OPERATION_BUSY','请先核对当前 ERP 任务');
+  if(task?.active||task?.phase==='preview'||task?.phase==='needs_review'&&!task.supportsReviewQueue)fail('ERP_OPERATION_BUSY','请先核对当前 ERP 任务');
   await api.native('preflight',{id:job.id,shopId:shop});
   if(await directSession(api,shop)!==actor)stale();
   task=(await api.erp({action:'match_direct',payload:{matchingProtocol:2,mode:'rematch',jobId,updateOnly:true,items}})).job;

@@ -66,8 +66,11 @@ export function openInventoryCheck(api){
  }
  function matchLabel(row){
   const task=row.matching;
+  // 保留原任务入口，续跑必须在任务面板单独确认。
+  if(task?.unknown&&task.remaining)return '查看原任务 · 未处理 '+task.remaining+' 套';
   if(task?.unknown)return '查看任务 / 回读未确认结果';
   if(task&&!Array.isArray(task.ids))return '记录异常，请核验';
+  if(task?.excluded)return '续跑已结束 · '+task.excluded+' 套未核验';
   if(task&&!task.ids.length)return '已全部核验';
   const live=effective(row).filter(c=>!task||task.ids.includes(c.id));
   const skipped=(task?.ids??row.configs).length-live.length;

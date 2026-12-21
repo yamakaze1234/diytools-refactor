@@ -647,15 +647,18 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual([op for op,*_ in gateway.writes],['repair_orders'])
         self.assertEqual(result['items'][1]['state'],'skipped')
 
-    def test_unknown_write_stops_rest_and_recovery_is_read_only(self):
+    def test_unknown_write_is_scoped_and_recovery_is_read_only(self):
         service,gateway=self.fixture(('100','101'));gateway.package(parts={'1':2});gateway.platform[0]['goodsId']='90'
         job=self.preview(service,[snapshot(),snapshot('101')],mode='rematch');gateway.fail='save_bom'
+        # 第二项为独立套餐，模拟两次保存均超时，核验只读且不重复提交。
         result=self.execute(service,job,True)
-        self.assertEqual(result['phase'],'needs_review');self.assertEqual(len(gateway.writes),1)
+        self.assertEqual(result['phase'],'needs_review')
+        count=len(gateway.writes)
+        self.assertEqual([op for op,*_ in gateway.writes],['save_bom','get_code','create_package','save_bom'])
         self.assertEqual(result['items'][0]['pendingStep']['operation'],'save_bom')
-        service.recover({'jobId':job['id']});result=self.wait(service,'partial')
-        self.assertEqual(result['items'][0]['state'],'verified');self.assertEqual(result['items'][1]['state'],'not_run')
-        self.assertEqual(len(gateway.writes),1)
+        service.recover({'jobId':job['id']});result=self.wait(service,'needs_review')
+        self.assertEqual(result['items'][0]['state'],'verified');self.assertEqual(result['items'][1]['state'],'needs_review')
+        self.assertEqual(len(gateway.writes),count)
 
     def test_duplicate_identity_offsale_and_unsaved_block(self):
         for change in ['duplicate','offsale','shop','spu']:
@@ -732,7 +735,7 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual([p['sku'] for op,p,_ in gateway.writes if op=='link_sku'],['100'])
         self.assertEqual(gateway.platform[0]['goodsId'],'91')
 
-    def test_skipping_never_writes_all_conflict_or_continues_after_unknown_write(self):
+    def test_skipping_never_writes_all_conflict_or_replays_unknown_write(self):
         service, gateway = self.fixture(('100','101','102'))
         gateway.platform[0]['onSale']=False
         job = self.preview(service)
@@ -748,10 +751,10 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(result['items'][1]['pendingStep']['operation'],'save_bom')
         self.assertEqual(result['verifiedCount'],0)
         service.recover({'jobId':job['id']})
-        receipt = self.wait(service,'partial')
+        receipt = self.wait(service,'needs_review')
         self.assertEqual(receipt['unfinishedIds'],['c100','c102'])
         self.assertEqual(receipt['items'][0]['state'],'skipped')
-        self.assertEqual(len(gateway.writes),1)
+        self.assertEqual([op for op,*_ in gateway.writes],['save_bom','get_code','create_package','save_bom'])
 
     def test_shared_package_with_offsale_sku_cannot_be_updated_indirectly(self):
         # 下架 SKU 在身份校验时已阻断，仍要用平台原始行保护它与另一配置共用的套餐。

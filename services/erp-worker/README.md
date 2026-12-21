@@ -68,7 +68,11 @@ pwsh -File tools/build-erp-worker.ps1
 
 桌面端匹配套餐不附带订单修复。普通匹配与重新匹配均忽略旧客户端附带的 `repairOrders:true`。适配器声明 `supports_order_repair` 时，预览返回 `alreadyIds`。单独提交 `repairOnly:true` 仅处理已一致的 SKU，跳过其余配置。`orderRepairCount` 按 ERP 已受理的 SKU 统计。回执不明时停止写入，核验套餐不会确认订单。
 
-`match_direct/preview/status/detail/execute/recover/stop/clear/search` 为固定 JSONL 动作；预览完成后有效 30 分钟。状态按 50 项分页，完整 BOM 可按配置读取，避免大批量超过协议大小。队列冻结已保存配置和默认附加，`pendingStep` 先 fsync 到宿主指定的 `data/runtime/erp-matching` 再写 ERP；结果未知时停止本批写入，用户可只读核验、清空任务或重新预览。取消执行会等当前套写入与回读结束。完成或取消后保留磁盘回执，`match_clear` 只清空内存状态。Worker 启动时进入空态，查询不建目录或锁。宿主只回收修改时间严格超过七天且已确认安全的终态回执，未决任务保留。
+`match_direct/preview/status/detail/execute/recover/stop/clear/search` 为固定 JSONL 动作；预览完成后有效 30 分钟。状态按 50 项分页，完整 BOM 可按配置读取，避免大批量超过协议大小。队列冻结已保存配置和默认附加，`pendingStep` 先 fsync 到宿主指定的 `data/runtime/erp-matching` 再写 ERP；套餐写入结果未知时按店铺和 SKU、跨店套餐编号拦截冲突项，其他独立项可继续。限流、回执持久化失败和订单修复回执未知仍停止后续写入。取消执行会等当前套写入与回读结束。完成或取消后保留磁盘回执，`match_clear` 只清空内存状态。Worker 启动时进入空态，查询不建目录或锁。宿主只回收修改时间严格超过七天且已确认安全的终态回执，未决任务保留。
+
+通过 `match_status(probeReviews:true)` 确认 `supportsReviewQueue` 后，原账号可用 `match_recover` 的 `reviewCommand` 列出待核验记录（`list`）、按原任务号、记录号和回执版本查看（`open`）。无子命令时仅回读远端，逐行核验成功后解除对应限制。仅当回执提供全批 `reviewTargets` 时可逐项选择，跨页全选限当前筛选，切换筛选清空选择。人工核对后用 `close_selected` 传原回执版本、任务号、记录号、`filter`、非空唯一 `selectedIds`（配置编号）及 `confirmed:true`，拒绝旧 `close` 和范围不符的请求，未选项继续保护。所选行记录原账号摘要、时间与原状态，保留提交证据，标记 `manual_closed`，不计入核验成功。清空面板、退出程序或切换账号都不会解除磁盘回执保护。
+
+原直接匹配中断后，`recoveryProgress` 单列本轮只读核验结果，`remainingCount` 和 `filter:remaining` 只包含原批未触达行。原账号在“待核验 / 待继续记录”中打开任务，明确确认“继续剩余任务”后，桌面重新读取当前已保存配置并通过 `match_direct` 提交原编号、`resumeRevision` 及全部未处理快照。组件在锁内复核回执版本，沿用原店、原模式、原记录，反查绑定及共用套餐。没有保存版本的旧批不能直接续跑。只读核验不会提交续跑请求。
 
 同一 `operation.lock` 由操作系统持有，库存/成本读取与匹配互斥；纯 Excel 读取器也使用此锁。密码和 Cookie 不写入队列。退出只关闭本进程 HTTP 客户端，不调用远端 logout。测试使用内存网关：`uv run --locked --with httpx python -m unittest discover -p 'test*.py'`，不登录或写入真实 ERP。
 

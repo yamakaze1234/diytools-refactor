@@ -302,6 +302,8 @@ class Session:
             if action == 'match_status':
                 status=service.status(payload.get('offset',0), payload.get('limit',50), action_filter=payload.get('filter','all'))
                 # 兼容普通桌面状态合同，只有后台补件探针请求此能力。
+                if payload.get('probeReviews') is True:
+                    status['supportsReviewQueue']=True
                 if payload.get('probeActual') is True:
                     status['supportsActualAppend']=True
                 return status

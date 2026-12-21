@@ -179,9 +179,29 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
+def review_cause(error):
+    # 仅使用本地校验语句或固定分类，不拼接 SDK、HTTP 正文及异常原文。
+    if isinstance(error,MatchError):
+        return error.message
+    if isinstance(error,(TimeoutError,ConnectionError)) or 'Timeout' in type(error).__name__:
+        return '连接超时或中断'
+    if isinstance(error,OSError):
+        return '本机回执读写失败'
+    return 'ERP 回执异常或未明确确认'
+
+
 def unresolved(item):
     # 任何已发出的写步骤在验收前都保持保护；多次核验或读取失败均不能降级成可重试。
-    return item['state']!='verified' and bool(item.get('pendingStep') or item.get('steps') or item['state']=='needs_review')
+    return item['state'] not in ('verified','manual_closed') and bool(item.get('pendingStep') or item.get('steps') or item['state']=='needs_review')
+
+
+def remaining_rows(job):
+    # 旧回执中写前中断的行可能已带动作或步骤，不把它们当作从未处理。
+    if not job.get('direct') or job.get('actualAppend') or job.get('mode')!='rematch':
+        return []
+    return [i for i in job['items'] if i['state']=='pending' and not i.get('action')
+            and not unresolved(i) and not i.get('bindingHold') and not i.get('orderRepair')
+            and not i.get('blockCode') and i.get('snapshot')]
 
 
 def conflict(reason):
@@ -240,6 +260,8 @@ class MatchingService:
         self.record_blocks_failed = False
         self.throttled = threading.Event()
         self.preview_cache = {}
+        self.review_skus, self.review_goods = set(), set()
+        self.review_revision = None
         self.cache_lock = threading.Lock()
         # 只读查询和初始化只访问进程内状态。历史回执由宿主统一按期限回收。
 
@@ -329,9 +351,25 @@ class MatchingService:
                     job['finished'] = sum(row['state'] in ('verified','skipped','conflict') for row in items)
                 job['total'] = len(items)
                 job['active'] = job['phase'] in ACTIVE
+                if job.get('direct') and not job.get('actualAppend'):
+                    remaining=remaining_rows(self.job)
+                    job.update(remainingCount=len(remaining),reviewCount=sum(unresolved(i) for i in items),
+                               skippedCount=sum(i['state']=='skipped' for i in items))
+                    if remaining and not job['active']:
+                        job['resumeIds']=[i['configId'] for i in remaining]
+                        job['resumeShop']=remaining[0]['shopId']
+                        job['resumeRevision']=self.review_revision or digest(self.job)
+                        job['resumeReady']=all(i['snapshot'].get('savedVersion') for i in remaining)
                 # 始终给出全批编号，界面即使停在第二页或只看异常也能核对冻结范围。
                 job['conflictIds']=[row['configId'] for row in items if row.get('action')=='conflict']
                 # 旧组件会忽略陌生的执行参数，桌面端须先确认能按冻结动作排除新建和复用。
+                job['supportsReviewQueue']=True
+                if job['phase']=='needs_review':
+                    job['reviewRevision']=self.review_revision or digest(self.job)
+                    job['reviewCount']=sum(unresolved(row) for row in items)
+                    # 只返回选择所需的全批索引，跨页不依赖显示位置或 SKU 唯一性。
+                    job['reviewTargets']=[dict(configId=r['configId'],shopId=r['shopId'],sku=r['sku'],action=r.get('action'))
+                                          for r in items if unresolved(r)]
                 job['supportsUpdateOnly']=True
                 job['matchingProtocol']=2
                 job['supportsShopMatching']=True
@@ -343,12 +381,15 @@ class MatchingService:
                     job['alreadyIds']=[row['configId'] for row in items if row.get('action')=='already']
                     job['orderRepairCount']=sum(row.get('orderRepair')=='confirmed' for row in items)
                 job['hasConflicts']=bool(job['conflictIds'])
-                job['unfinishedIds']=[row['configId'] for row in items if row['state']!='verified']
+                # 人工结束既不算核验成功，也不再进入本批重试范围。
+                job['manualClosedCount']=sum(row['state']=='manual_closed' for row in items)
+                job['unfinishedIds']=[row['configId'] for row in items if row['state'] not in ('verified','manual_closed')]
                 job['offset']=offset;job['limit']=limit
                 # 筛选在全批回执上执行，维持原排序后再分页。
-                require(action_filter in ('all','unbound','already','create','reuse','update','updateBind','conflict'), '回执筛选无效。')
+                require(action_filter in ('all','remaining','unbound','already','create','reuse','update','updateBind','conflict'), '回执筛选无效。')
                 job['actionCounts'] = dict(Counter(row['action'] for row in items if row.get('action')))
-                filtered = items if action_filter == 'all' else [row for row in items if row.get('action') == action_filter]
+                filtered = (remaining_rows(self.job) if action_filter=='remaining' else items if action_filter=='all'
+                            else [row for row in items if row.get('action')==action_filter])
                 job['filteredTotal'] = len(filtered)
                 visible=[row for row in items if row['configId']==detail] if detail else filtered[offset:offset+limit]
                 job['items']=[]
@@ -477,7 +518,7 @@ class MatchingService:
         # 跨项发现共用时，即便该项刚才已经回读成功，也须保留疑点。
         applied = False
         for row in self.job['items']:
-            if row['state'] == 'skipped' or (self.job.get('direct') and row['state']=='conflict') or not self.bindings.conflicted(row):
+            if row['state'] in ('skipped','manual_closed') or (self.job.get('direct') and row['state']=='conflict') or not self.bindings.conflicted(row):
                 continue
             if row.get('steps') or row.get('pendingStep'):
                 row.update(state='needs_review', reason=BINDING_CONFLICT, bindingHold=True, blockCode='BINDING_CONFLICT')
@@ -584,7 +625,7 @@ class MatchingService:
         return {**decision,
                 'platformName':str(remote.get('name') or ''), 'nameChanged':str(remote.get('name') or '')!=item['name']}
 
-    def _launch(self, phase, function, new_job=None):
+    def _launch(self, phase, function, new_job=None, resume=None):
         require(not self.active(), '同一时间只能运行一批 ERP 任务。', 'ERP_OPERATION_BUSY')
         gate = OperationLock(self.root)
         try:
@@ -595,6 +636,23 @@ class MatchingService:
             # 记录端预分配编号用于丢回执恢复，持锁核对，禁止重放覆盖原回执。
             if new_job is not None and new_job.get('direct') and (self.root / ('job-' + new_job['id'] + '.json')).exists():
                 raise FileExistsError()
+            if phase=='recovering' and any(unresolved(i) for i in self.job['items']):
+                # 其他窗口可能已经核验或人工结束；旧页面不得复活已经处理的行。
+                current=next((r for r,_ in self._receipts() if r['id']==self.job['id']),None)
+                require(current and digest(current)==(self.review_revision or digest(self.job)) and
+                        current['owner']==self.owner and current.get('recordId')==self.job.get('recordId')
+                        and [i['configId'] for i in current['items'] if unresolved(i)]==
+                            [i['configId'] for i in self.job['items'] if unresolved(i)],'回执已变化，请刷新待核验记录。')
+            elif phase in ('running','previewing'):
+                self._load_reviews(resuming=resume is not None)
+                if resume is not None:
+                    # 拿到跨进程锁后再比磁盘版本。续跑不创建子任务，旧页面不能重复提交。
+                    current=next((r for r,_ in self._receipts(include_remaining=True)
+                                  if r['id']==self.job['id']),None)
+                    require(current and digest(current)==resume and current['owner']==self.owner,
+                            '原批次已变化，请重新打开原任务。')
+                    self.job['resumeAttempt']=uuid.uuid4().hex
+                    self.bindings=ShopBindingEvidence()
             if new_job is not None:
                 self.job = new_job
                 self.bindings = ShopBindingEvidence()
@@ -602,9 +660,16 @@ class MatchingService:
             self._load_record_blocks()
             self.stop.clear()
             self.throttled.clear()
+            self.review_revision=None
+            if phase=='recovering':
+                self.job['recoveryProgress']=dict(total=sum(self._review_target(i) for i in self.job['items']),
+                                                  finished=0,verified=0,unconfirmed=0,errors=0)
             self.job['phase'] = phase
             self.job['message'] = ''
             self._save()
+        except MatchError:
+            gate.__exit__(None,None,None)
+            raise
         except FileExistsError:
             gate.__exit__(None,None,None)
             if self.job is new_job:
@@ -623,10 +688,21 @@ class MatchingService:
                 with self.mutex:
                     binding_conflict = phase != 'previewing' and self._keep_binding_holds()
                     unknown = any(unresolved(row) for row in self.job['items'])
+                    cause = 'ERP 返回 405 或限流' if self.throttled.is_set() else review_cause(error)
+                    for row in self.job['items']:
+                        if unresolved(row):
+                            if phase=='recovering':
+                                if row.get('reviewResult')=='核验中':
+                                    row['reviewResult']='核验异常：'+cause
+                            else:
+                                row.setdefault('firstFailure',cause)
+                                row.setdefault('firstStep',(row.get('pendingStep') or {}).get('operation') or 'readback')
                     verified = any(row['state']=='verified' for row in self.job['items'])
                 final_phase = 'needs_review' if unknown else 'partial' if binding_conflict and verified else 'failed'
-                message = '写入结果未确认，已停止本批剩余写入，可只读核验。' if unknown else (error.message if isinstance(error, MatchError) else '本机匹配任务未完成，请重新预览。')
-                if any((row.get('pendingStep') or {}).get('operation')=='repair_orders' for row in self.job['items']):
+                message = error.message if isinstance(error, MatchError) else '本机匹配任务未完成，请重新预览。'
+                if unknown:
+                    message=('核验失败：' if phase=='recovering' else '写入结果未确认：')+cause+'。请核对绑定和套餐明细，勿重复写入。'
+                if any(unresolved(row) and (row.get('pendingStep') or {}).get('operation')=='repair_orders' for row in self.job['items']):
                     message='订单修复回执未确认，已停止剩余写入。请核对 ERP 订单，套餐核验不能代替订单确认。'
             if self.throttled.is_set():
                 message='ERP 返回 405 或限流，已停发，请稍后人工核验。'
@@ -639,11 +715,17 @@ class MatchingService:
                         # 取消与读取报错同时返回时，预览未写入 ERP，可以直接结束。
                         final_phase, message = 'stopped', ''
                     self.preview_cache.clear()
+                    if phase=='running' and any(unresolved(r) for r in self.job['items']):
+                        final_phase='needs_review'
+                        if not message:
+                            message='有未确认写入，请核对对应 SKU 和套餐，勿重复写入。'
                     self.job['phase'] = final_phase
                     if final_phase == 'needs_review':
                         for row in self.job['items']:
                             if row['state'] == 'running' and unresolved(row):
                                 row['state'] = 'needs_review'
+                    if final_phase=='needs_review' and phase=='recovering' and not message:
+                        message='仍有未确认项，请核对远端差异及绑定，勿重复写入。'
                     self.job['message'] = message
                     self._save()
                 except OSError:
@@ -658,7 +740,38 @@ class MatchingService:
     def preview(self, payload):
         return self._start(payload, direct=False)
 
+    def _resume(self,payload):
+        # 续跑只能使用原任务授权。前端重读服务端后，逐行核对完整版本、绑定身份和出货明细。
+        with self.mutex:
+            job=self.job
+            require(job and not self.active() and payload.get('jobId')==job['id']
+                    and payload.get('recordId')==job.get('recordId') and job['owner']==self.owner
+                    and payload.get('resumeRevision')==(self.review_revision or digest(job)),
+                    '原任务、账号或回执版本已变化，请重新查看。')
+            require(set(payload)<={'matchingProtocol','jobId','recordId','resumeRevision','confirmed',
+                                    'items','mode','updateOnly','allowCreate'}
+                    and payload.get('matchingProtocol')==2 and payload.get('confirmed') is True
+                    and payload.get('mode')==job['mode']=='rematch'
+                    and payload.get('updateOnly') is job.get('updateOnly')
+                    and payload.get('allowCreate',False) is job.get('allowCreate',False)
+                    and job.get('updateOnly') is (not job.get('allowCreate'))
+                    and (not job.get('recordId') or job['updateOnly']), '续跑模式与原任务不符。')
+            rows=remaining_rows(job)
+            fresh=payload.get('items')
+            require(rows and isinstance(fresh,list) and len(rows)==len(fresh)
+                    and len({i['shopId'] for i in job['items']})==1,
+                    '未处理范围已变化，请重新查看。')
+            for row,snap in zip(rows,fresh):
+                require(isinstance(snap,dict) and snap.get('savedVersion') and snap.get('saved') is True
+                        and digest(snap)==digest(row['snapshot'])
+                        and all(snap[k]==row[k] for k in ('configId','shopId','spu','sku'))
+                        and build_bom(snap.get('actualParts'),snap.get('extras',[]))==row['expected'],
+                        '原批配置版本、身份或明细变化，请重新核对，未续跑。')
+            return self._launch('running',self._direct_batch,resume=payload['resumeRevision'])
+
     def direct(self, payload):
+        if 'resumeRevision' in payload:
+            return self._resume(payload)
         # 仅勾选页新协议能新建，记录入口与旧客户端保持原范围。
         create = payload.get('allowCreate') is True
         require(('allowCreate' not in payload or create and 'recordId' not in payload and 'jobId' in payload)
@@ -680,7 +793,7 @@ class MatchingService:
                         identifier(guard['goodsId'])==guard['goodsId'] and quantity(guard['qty'])==guard['qty']
                         and not direct and 'recordId' not in payload and payload.get('mode')=='rematch', '实际补件范围无效。')
                 if self.job:
-                    require(self.job['phase'] not in {'needs_review','preview'} or
+                    require(self.job['phase'] != 'preview' or
                             (self.job['phase']=='preview' and self.job.get('actualAppend') and self.job['owner']==self.owner),
                             '请先核对当前 ERP 任务。','ERP_OPERATION_BUSY')
             record_id = payload.get('recordId')
@@ -726,15 +839,15 @@ class MatchingService:
             if record_id is not None:
                 new_job['recordId'] = record_id
             if direct:
-                require(not self.job or self.job['phase'] != 'needs_review', '请先核验未确认的写入。')
                 if 'retryJobId' in payload:
                     prior = self.job
-                    require(prior and prior.get('direct') and not prior.get('actualAppend') and prior['id'] == payload['retryJobId']
+                    require(prior and not prior.get('resumeAttempt') and prior.get('direct') and not prior.get('actualAppend') and prior['id'] == payload['retryJobId']
                             and prior.get('allowCreate', False) is payload.get('allowCreate', False)
                             and prior.get('recordId') == record_id and prior['owner'] == self.owner and prior['phase'] in ('partial','failed','stopped'),
                             '重试任务或账号已变化。')
                     remaining = {row['configId']:(row['shopId'],row['spu'],row['sku']) for row in prior['items']
-                                 if row['state'] != 'verified' and not unresolved(row)}
+                                 if row['state'] not in ('verified','manual_closed') and not unresolved(row)
+                                 and not (row.get('snapshot',{}).get('savedVersion') and row['state']=='pending')}
                     require(all(remaining.get(row['configId']) == (row['shopId'],row['spu'],row['sku'])
                                 for row in items), '重试范围或绑定身份已变化。')
                 new_job.update(direct=True, updateOnly=payload['updateOnly'], allowCreate=payload.get('allowCreate', False), id=payload.get('jobId', new_job['id']))
@@ -770,22 +883,122 @@ class MatchingService:
     def _preview_item(self, item, components, platform):
         expected, names = self._resolve_parts(item, components)
         decision = self._inspect({**item, 'expected':expected}, platform.result())
+        if decision['action']!='already':
+            self._guard_review(item,decision.get('goodsId'))
         return {**decision, 'expected':expected, 'componentNames':names}
 
-    def _pending_creations(self):
-        # 操作锁内只扫描一次，重启或清空面板后仍不能重复发送结果未知的创建。
-        pending = set()
+    def _receipts(self,include_remaining=False,include_settled=False):
+        # 仅信任本地固定目录的回执，不能从客户端传入路径或替代原冻结目标。
         for path in self.root.glob('job-*.json'):
             check_operation_path(path)
-            receipt = json.loads(path.read_text(encoding='utf-8'))
-            for row in receipt['items']:
-                if row.get('action') == 'create' and unresolved(row) and (
-                        (row.get('pendingStep') or {}).get('operation') == 'create_package' or row.get('goodsId')):
-                    pending.add((row['shopId'], row['sku']))
-        return pending
+            try:
+                receipt = json.loads(path.read_text(encoding='utf-8'))
+                require(path.name == 'job-' + receipt['id'] + '.json' and receipt['format']==1
+                        and isinstance(receipt['items'],list), '匹配回执损坏，请核对本机记录。','RECEIPT_INVALID')
+                pending = [row for row in receipt['items'] if unresolved(row)]
+            except (OSError, ValueError, KeyError, TypeError):
+                raise MatchError('RECEIPT_INVALID','匹配回执读取失败，请核对本机记录。') from None
+            if include_settled or pending or (include_remaining and remaining_rows(receipt)):
+                yield receipt, pending
+
+    def _load_reviews(self,resuming=False):
+        # 账号只控制回执查看与处置；共享套餐编号跨店保护，平台 SKU 按店铺区分。
+        self.review_skus, self.review_goods = set(), set()
+        self.superseded_skus,self.superseded_goods=set(),set()
+        for receipt, rows in self._receipts(include_settled=resuming):
+            # 新批次已有写入证据时，旧批不能用旧目标覆盖后来的处理结果。
+            if resuming and receipt['id']!=self.job['id'] and receipt['createdAt']>=self.job['createdAt']:
+                for other in receipt['items']:
+                    if other.get('steps') or other.get('pendingStep'):
+                        self.superseded_skus.add((other['shopId'],other['sku']))
+                        if other.get('goodsId'):
+                            self.superseded_goods.add(other['goodsId'])
+            for row in rows:
+                self.review_skus.add((row['shopId'],row['sku']))
+                goods = row.get('goodsId')
+                if goods:
+                    self.review_goods.add(str(goods))
+
+    def _hold_unknown(self,item,error):
+        # 新出现的未知回执也立即进入本批保护集，不等待下一次扫描。
+        if (self.throttled.is_set() or self.record_blocks_failed or
+                error.code=='BINDING_CONFLICT' or not unresolved(item)):
+            raise error
+        with self.mutex:
+            item.update(state='needs_review',firstFailure=review_cause(error),
+                        firstStep=(item.get('pendingStep') or {}).get('operation') or 'readback')
+            self.review_skus.add((item['shopId'],item['sku']))
+            if item.get('goodsId'):
+                self.review_goods.add(item['goodsId'])
+            self._save()
+
+    def _guard_review(self, item, goods):
+        require((item['shopId'],item['sku']) not in self.review_skus and
+                str(goods) not in self.review_goods,
+                '该店铺 SKU 或共用套餐有待核验写入，请由原账号打开待核验记录。','REVIEW_REQUIRED')
+
+    def review(self, payload):
+        # 沿用只读核验通道。只允许选择已有回执或人工结束，绝不调用网关写入。
+        with self.mutex:
+            require(not self.active(), '请等待当前匹配结束。','ERP_OPERATION_BUSY')
+            try:
+                with OperationLock(self.root):
+                    command = payload['reviewCommand']
+                    entries = [(r,rows) for r,rows in self._receipts(include_remaining=True) if r['owner']==self.owner]
+                    if command=='list':
+                        return dict(reviews=[dict(jobId=r['id'],recordId=r.get('recordId'),
+                            createdAt=r['createdAt'],count=len(rows),remaining=len(remaining_rows(r)),shopId=first['shopId'],
+                            sku=first['sku'],goodsId=first.get('goodsId'),revision=digest(r))
+                            for r,rows in sorted(entries,key=lambda pair:pair[0]['createdAt'],reverse=True)
+                            for first in [(rows or remaining_rows(r))[0]]])
+                    for receipt, rows in entries:
+                        if receipt['id']!=payload.get('jobId'):
+                            continue
+                        require(payload.get('recordId')==receipt.get('recordId') and
+                                payload.get('revision')==digest(receipt),'回执已变化，请刷新待核验记录。')
+                        # 使用独立子命令，旧组件不会把带选择范围的请求当作整批结束。
+                        if command=='close_selected':
+                            require(rows and payload.get('confirmed') is True and self.job and
+                                    self.job['id']==receipt['id'] and self.job['phase']=='needs_review' and
+                                    self.job['owner']==self.owner and
+                                    (self.review_revision or digest(self.job))==payload['revision'],
+                                    '请打开原任务并确认已人工核对。')
+                            ids=payload.get('selectedIds')
+                            scope=payload.get('filter')
+                            keys=[r.get('configId') for r in receipt['items']]
+                            require(isinstance(ids,list) and ids and all(isinstance(k,str) and k for k in ids+keys)
+                                    and len(set(keys))==len(keys) and len(set(ids))==len(ids)
+                                    and scope in ('all','unbound','already','create','reuse','update','updateBind','conflict'),
+                                    '请选择本任务有效的待核验项。')
+                            selected=set(ids)
+                            targets=[r for r in rows if r['configId'] in selected and
+                                     (scope=='all' or r.get('action')==scope)]
+                            require(len(targets)==len(ids),'选择超出待核验范围，请重新查看。')
+                            stamp=dict(at=self.clock(),owner=self.owner)
+                            for row in targets:
+                                row.update(priorState=row['state'],state='manual_closed',manualClose=stamp)
+                            left=len(rows)-len(targets)
+                            receipt.update(phase='needs_review' if left else 'manual_closed',
+                                           message=f'已人工结束 {len(targets)} 项，剩余待核验 {left} 项。未计为核验成功，未重新写入。')
+                            if not left:
+                                receipt['manualClose']=stamp
+                            self._write_json(self.root/('job-'+receipt['id']+'.json'),receipt)
+                        else:
+                            require(command=='open','核验操作无效。')
+                            receipt['phase']='needs_review' if rows else 'stopped'
+                            for row in rows:
+                                row['state']='needs_review'
+                        self.review_revision=payload['revision'] if command=='open' else None
+                        self.job=receipt
+                        self.bindings=ShopBindingEvidence()
+                        self._load_record_blocks()
+                        return self.status()
+                    raise MatchError('INVALID_REQUEST','记录已处理或账号不符，请刷新。')
+            except OperationBusy as error:
+                raise MatchError('ERP_OPERATION_BUSY',str(error)) from None
 
     def _direct_batch(self):
-        pending_creations = None
+        resume_ids={i['configId'] for i in remaining_rows(self.job)} if self.job.get('resumeAttempt') else set()
         # 只在单次任务内保留配件和 SPU 首读。依次处理每套，所有读线程退出当前阶段后才写。
         components, platforms = {}, {}
         ceiling = 3 if getattr(self.gateway, 'concurrent_reads', False) is True else 1
@@ -817,7 +1030,14 @@ class MatchingService:
                 require(isinstance(result, dict) and result.get('complete') is True, '平台商品刷新失败。')
                 if self.stop.is_set():
                     raise MatchError('STOPPED', '已停止发送请求。')
-                return self._platform_rows(shop, spu)
+                rows=self._platform_rows(shop, spu)
+                # 同一 SPU 的后续行虽尚未处理，也保留第一次读到的绑定供中断后核对。
+                by_sku={str(r['sku']):str(r['goodsId']) if r['goodsId'] not in (None,'',0,'0') else None for r in rows}
+                with self.mutex:
+                    for other in self.job['items']:
+                        if other['state']=='pending' and other['spu']==spu and other['sku'] in by_sku:
+                            other.setdefault('observedGoods',by_sku[other['sku']])
+                return rows
 
             def inspect(item, rows, *, committed=False):
                 # 精确 SKU 每次都回查，必须仍与原 SPU 中的店铺、上架状态、绑定一致。
@@ -837,6 +1057,8 @@ class MatchingService:
             for item in self.job['items']:
                 if self.stop.is_set() or self.throttled.is_set():
                     return 'stopped'
+                if self.job.get('resumeAttempt') and item['configId'] not in resume_ids:
+                    continue
                 if item['state'] != 'pending':
                     continue
                 try:
@@ -856,6 +1078,17 @@ class MatchingService:
                     if isinstance(rows, MatchError):
                         raise rows
                     product = inspect(item, rows)
+                    self._guard_review(item, product and product.get('goodsId'))
+                    if resume_ids:
+                        goods=product and product['goodsId']
+                        require((item['shopId'],item['sku']) not in self.superseded_skus
+                                and goods not in self.superseded_goods,
+                                '后续任务已处理该 SKU 或套餐，请重新核对。')
+                        require(item.get('observedGoods',goods)==goods,
+                                '原批次读取后已改绑，请重新核对。','BINDING_CONFLICT')
+                    if resume_ids and product:
+                        # 旧批已处理的其他 SKU 可能共用同一套餐，续跑必须反查全部状态。
+                        self._verify_shop_links(item,product,linked=True)
                     # 核对冻结的套餐和明细，禁止沿用换号或改绑后的新状态。
                     if self.job.get('actualAppend'):
                         require(product is not None and product['isPackage'] and expected == item['expected']
@@ -867,10 +1100,6 @@ class MatchingService:
                         item.update(expected=expected, componentNames=names)
                     if product is None and self.job.get('allowCreate'):
                         # 复用和改料再绑定仍需预览确认。查询失败、缺失与真未绑定分开处理。
-                        if pending_creations is None:
-                            pending_creations = self._pending_creations()
-                        require((item['shopId'], item['sku']) not in pending_creations,
-                                '该 SKU 有未确认的创建回执，请人工核验。')
                         decision = self._inspect(item)
                         require(decision['action']=='create' and not self.bindings.conflicted(item),
                                 decision.get('reason') or '绑定变化或存在同名套餐，请只读预览核对。')
@@ -902,23 +1131,26 @@ class MatchingService:
                 if self.stop.is_set() or self.throttled.is_set():
                     return 'stopped'
                 item['state'] = 'running'
-                if item['action']=='create':
-                    self._apply_package(item)
+                try:
+                    if item['action']=='create':
+                        self._apply_package(item)
+                        with self.mutex:
+                            item['state'] = 'verified'
+                            self._save()
+                        continue
+                    self._write(item, 'save_bom', goodsId=item['goodsId'],
+                                items=[{'goodsId':gid, 'qty':qty} for gid,qty in expected.items()])
+                    # 已提交后，普通取消也要等本套回读。任何不明确结果交给只读核验，不自动补写。
+                    saved = inspect(item, rows, committed=True)
+                    if self.job.get('actualAppend') or resume_ids:
+                        self._verify_shop_links(item, saved, linked=True)
+                    require(saved['bom'] == expected and all(saved.get(k) == product.get(k)
+                            for k in ('goodsId','isPackage','code','name')), '写后套餐身份或明细不符。', 'VERIFY_FAILED')
                     with self.mutex:
                         item['state'] = 'verified'
                         self._save()
-                    continue
-                self._write(item, 'save_bom', goodsId=item['goodsId'],
-                            items=[{'goodsId':gid, 'qty':qty} for gid,qty in expected.items()])
-                # 已提交后，普通取消也要等本套回读。任何不明确结果交给只读核验，不自动补写。
-                saved = inspect(item, rows, committed=True)
-                if self.job.get('actualAppend'):
-                    self._verify_shop_links(item, saved, linked=True)
-                require(saved['bom'] == expected and all(saved.get(k) == product.get(k)
-                        for k in ('goodsId','isPackage','code','name')), '写后套餐身份或明细不符。', 'VERIFY_FAILED')
-                with self.mutex:
-                    item['state'] = 'verified'
-                    self._save()
+                except MatchError as error:
+                    self._hold_unknown(item,error)
         return 'done' if all(row['state']=='verified' for row in self.job['items']) else 'partial'
 
     def _preview_batch(self):
@@ -1012,6 +1244,7 @@ class MatchingService:
                     and not self.throttled.is_set(), '直接匹配写入已阻断。')
         else:
             self._guard_batch_bindings()
+        self._guard_review(item,item.get('goodsId'))
         require(operation in WRITES,'不支持的 ERP 写操作。')
         with self.mutex:
             item['pendingStep']={'operation':operation,'payload':payload,'at':self.clock()}
@@ -1025,7 +1258,12 @@ class MatchingService:
                 response=self.gateway.write(operation,payload,timeout=20)
             except Exception as error:
                 self._check_limit(error)
-                raise
+                # 私有适配器只识别固定失败类型，任何其他文案一律丢弃。
+                known={'ERP 请求未确认成功':'ERP HTTP 状态异常',
+                       'ERP 业务回执无效':'ERP 返回结构异常',
+                       'ERP 操作未确认成功':'ERP 业务状态未确认成功'}
+                cause=known.get(str(error),review_cause(error)) if isinstance(error,ValueError) else review_cause(error)
+                raise MatchError('WRITE_UNKNOWN',cause) from None
         require(isinstance(response,dict) and response.get('confirmed') is True,'ERP 写入回执尚未确认。','WRITE_UNKNOWN')
         require(set(response)<={'confirmed','goodsId','code'},'ERP 写入回执包含不支持的字段。','WRITE_UNKNOWN')
         if operation=='create_package':identifier(response.get('goodsId'))
@@ -1041,12 +1279,21 @@ class MatchingService:
         remote = self._identity(item)
         goods = remote.get('goodsId')
         if goods in (None, '', 0, '0'):
+            item['reviewResult']='远端 SKU 尚未绑定套餐'
             return False
         product = self._product(identifier(goods))
         matches = (product['isPackage'] is True and product['bom'] == item['expected']
                    and (not item.get('goodsId') or identifier(goods) == item['goodsId'])
                    and (not item.get('productName') or product.get('name') == item['productName'])
                    and (not item.get('code') or product.get('code') == item['code']))
+        if self.job['phase']=='recovering':
+            if item.get('goodsId') and str(goods)!=item['goodsId']:
+                item['reviewResult']='远端已改绑到套餐 #'+identifier(goods)
+            elif not product['isPackage'] or (item.get('productName') and product.get('name')!=item['productName']) or (item.get('code') and product.get('code')!=item['code']):
+                item['reviewResult']='套餐类型、名称或编码已变化'
+            elif not matches:
+                item['reviewDiff']=difference(item['expected'],product['bom'])
+                item['reviewResult']='远端 BOM 与目标不同'
         if matches and (not self.job.get('direct') or item.get('action')=='create'):
             self._verify_shop_links(item, product, linked=True)
         return matches
@@ -1157,6 +1404,14 @@ class MatchingService:
                         return 'stopped'
                     if item['state']=='skipped':
                         continue
+                    # 预览与执行之间其他窗口可能产生新回执，只跳过相交的对象。
+                    try:
+                        if item['action']!='already' or only:
+                            self._guard_review(item,item.get('goodsId'))
+                    except MatchError as error:
+                        item.update(conflict(error.message))
+                        blocked.append(item)
+                        continue
                     # 写前再读：预览后平台关联、套餐身份或原 BOM 漂移时不发送写入。
                     # 重新解析配件和店铺附加的实时非出货标记，禁止沿用失效目标。
                     resolved=[]
@@ -1178,7 +1433,11 @@ class MatchingService:
                     self._guard_batch_bindings()
                     require(all(current.get(key)==item.get(key) for key in ['action','goodsId','originalBom','productName','code']), '预览后 ERP 状态已变化，已停止本批，请重新预览。','PREVIEW_STALE')
                     item['state']='running';self._save()
-                    self._apply_package(item)
+                    try:
+                        self._apply_package(item)
+                    except MatchError as error:
+                        self._hold_unknown(item,error)
+                        continue
                     if item.get('orderRepair')=='pending':
                         self._write(item,'repair_orders',shopId=item['shopId'],sku=item['sku'])
                         item['orderRepair']='confirmed'
@@ -1188,7 +1447,14 @@ class MatchingService:
                 return 'partial' if blocked else 'done'
             return self._launch('running',execute)
 
+    @staticmethod
+    def _review_target(item):
+        return bool(item.get('action') and item['action']!='conflict' and
+                    item['state'] not in ('skipped','verified','manual_closed'))
+
     def recover(self,payload):
+        if 'reviewCommand' in payload:
+            return self.review(payload)
         with self.mutex:
             require(self.job and self.job['phase'] in {'needs_review','failed','stopped','partial'} and payload.get('jobId')==self.job['id'], '没有可核验的回执。')
             require(self.job['owner']==self.owner and payload.get('recordId')==self.job.get('recordId'),
@@ -1197,34 +1463,60 @@ class MatchingService:
                 for item in self.job['items']:
                     if self.stop.is_set():
                         return 'needs_review' if any(unresolved(row) for row in self.job['items']) else 'stopped'
-                    # 只读核验不能把被跳过的异常配置误报为匹配成功。
-                    if (not item.get('action') or item['action']=='conflict' or item['state'] in ('skipped','verified')
-                            or item.get('bindingHold') or self.bindings.conflicted(item)):
+                    if not self._review_target(item):
                         continue
-                    # 未收到创建编号时，其他机器人绑定的相同 BOM 不能证明本次创建成功。
-                    if self.job.get('direct') and item['action']=='create' and not item.get('goodsId'):
-                        item['state']='needs_review'
-                        continue
-                    if self._verified(item):
-                        # 只读回查只能证明套餐正确。订单接口无明确回执时绝不自动重发。
-                        if item.get('orderRepair')=='pending':
-                            item['state']='not_run'
-                            item['reason']='套餐已核验，订单修复未确认。请先核对订单，再按需重新预览并单独修复。'
+                    # 分母只含需要检查的行；跳过、未执行和原批已完成不消耗本轮进度。
+                    progress=self.job['recoveryProgress']
+                    progress['sku']=item['sku']
+                    try:
+                        # 只读核验不能把被跳过的异常配置误报为匹配成功。
+                        if item.get('bindingHold') or self.bindings.conflicted(item):
+                            item['reviewResult']='绑定存在冲突，请人工核对同店所有关联 SKU'
+                            continue
+                        item['reviewResult']='核验中'
+                        item['reviewedAt']=self.clock()
+                        item.pop('reviewDiff',None)
+                        # 未收到创建编号时，其他机器人绑定的相同 BOM 不能证明本次创建成功。
+                        if item['action']=='create' and not item.get('goodsId') and unresolved(item):
+                            item['state']='needs_review'
+                            item['reviewResult']='缺少创建编号，请人工核对同名套餐和绑定'
+                            continue
+                        try:
+                            matched=self._verified(item)
+                        except MatchError as error:
+                            if self.throttled.is_set() or not unresolved(item):
+                                raise
+                            item.update(state='needs_review',reviewResult='核验异常：'+review_cause(error))
                             self._save()
                             continue
-                        item['pendingStep']=None;item['state']='verified'
-                    elif (item['action'] in ('updateBind','create') and item.get('goodsId')
-                          and (item.get('pendingStep') or {}).get('operation')!='link_sku'
-                          and not any(step['operation']=='link_sku' for step in item['steps'])
-                          and (check:=self._inspect(item)).get('action')=='reuse' and check['goodsId']==item['goodsId']):
-                        # 未绑定且同一套餐已是目标明细，重新预览只能走复用，不重发保存。
-                        item['state']='not_run'
-                        item['pendingStep']=None
-                        item['reason']='套餐已改料，尚未绑定。请只重试未完成项并确认复用。'
-                    elif unresolved(item):
-                        item['state']='needs_review'
-                    else:item['state']='not_run'
-                    self._save()
+                        if matched:
+                            item['reviewResult']='套餐与目标一致'
+                            # 只读回查只能证明套餐正确。订单接口无明确回执时绝不自动重发。
+                            if item.get('orderRepair')=='pending':
+                                item['state']='not_run'
+                                item['reason']='套餐已核验，订单修复未确认。请先核对订单，再按需重新预览并单独修复。'
+                                self._save()
+                                continue
+                            item['pendingStep']=None;item['state']='verified'
+                        elif (item['action'] in ('updateBind','create') and item.get('goodsId')
+                              and (item.get('pendingStep') or {}).get('operation')!='link_sku'
+                              and not any(step['operation']=='link_sku' for step in item['steps'])
+                              and (check:=self._inspect(item)).get('action')=='reuse' and check['goodsId']==item['goodsId']):
+                            # 未绑定且同一套餐已是目标明细，重新预览只能走复用，不重发保存。
+                            item['state']='not_run'
+                            item['pendingStep']=None
+                            item['reason']='套餐已改料，尚未绑定。请只重试未完成项并确认复用。'
+                        elif unresolved(item):
+                            item['state']='needs_review'
+                        else:item['state']='not_run'
+                        self._save()
+                    finally:
+                        with self.mutex:
+                            progress['finished']+=1
+                            outcome=('verified' if item['state']=='verified' else
+                                     'errors' if str(item.get('reviewResult','')).startswith(('核验异常','核验中')) else 'unconfirmed')
+                            progress[outcome]+=1
+                            progress.pop('sku',None)
                 with self.mutex:
                     if self._keep_binding_holds():
                         self._save()
