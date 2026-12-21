@@ -5,7 +5,7 @@ import {Badge} from '../components/reui/badge';
 
 export function CaseGalleryPanel({model:m}:{model:Row}) {return <div className="flex min-h-0 flex-1 flex-col gap-4" data-reui-gallery="">
  <div className="gallery-toolbar"><label className="gallery-search"><span>搜索图库</span><Input id="gallery-search" type="search" placeholder="品牌、型号、颜色、版本或图片名称" aria-label="搜索机箱图片"/></label><Button type="button" id="gallery-trash">回收站</Button><Button type="button" id="gallery-new" variant="default">＋ 新增图片</Button></div>
- <p className="text-sm text-muted-foreground">{m.nas?'英特尔 · NAS 图库':'三店共用'} · 按品牌 / 型号 / 颜色 / 版本分类{m.pick?(m.append?' · 选图后添加为独立图片，可拖动和缩放':' · 选图后保留当前配置的位置和大小'):''}</p>
+ <p className="text-sm text-muted-foreground">{m.nas?'英特尔 · 服务端图库':'三店共用'} · 按品牌 / 型号 / 颜色 / 版本分类{m.pick?(m.append?' · 选图后添加为独立图片，可拖动和缩放':' · 选图后保留当前配置的位置和大小'):''}</p>
  <div className="gallery-layout"><nav id="gallery-tree" aria-label="机箱图片分类"/><section className="gallery-results"><div id="gallery-count" role="status"/><div id="gallery-grid"/><div className="source-pagination"><Button type="button" id="gallery-prev">上一页</Button><span id="gallery-page"/><Button type="button" id="gallery-next">下一页</Button></div></section><aside id="gallery-detail"/></div>
  <p id="gallery-status" className="text-sm text-muted-foreground" role="status"/>
  </div>;}

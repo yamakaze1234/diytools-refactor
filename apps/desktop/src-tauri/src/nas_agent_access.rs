@@ -123,7 +123,7 @@ pub(super) fn source_gate(
             } else {
                 "FORBIDDEN"
             },
-            "当前 NAS 运营权限不覆盖请求涉及的目录或关联配置",
+            "当前服务端运营权限不覆盖请求涉及的目录或关联配置",
         ));
     }
     Ok(())
@@ -147,7 +147,7 @@ pub(super) fn local_gate(enabled: bool, flags: &Flags, method: &str, claimed: bo
             "sources.find" | "sources.get" => "输出源查询",
             "activity.list" | "inventory.check" => "库存与操作记录",
             "changes.preview" | "changes.apply" => "修改配置",
-            "draft.preview" | "draft.apply" => "新建 NAS 草稿",
+            "draft.preview" | "draft.apply" => "新建服务端草稿",
             "sources.preview" | "sources.apply" => "维护输出源",
             "export.start" | "data.export" => "图片与报表导出",
             "sync.run" => "刷新工作台",
@@ -182,7 +182,7 @@ pub(super) fn gate(
             } else {
                 "FORBIDDEN"
             },
-            "当前账号没有目标店铺的 NAS 操作权限",
+            "当前账号没有目标店铺的服务端操作权限",
         ));
     }
     Ok(())

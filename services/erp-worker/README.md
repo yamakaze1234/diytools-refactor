@@ -7,12 +7,11 @@
 ```json
 {
   "version": 1,
-  "cloud": {"envId": "example-env", "endpoint": "https://cloud.example.test"},
   "erp": {"domain": "https://erp.example.test/"}
 }
 ```
 
-缺少 `cloud` 时完全使用本地模式；缺少 `erp` 时 ERP 网页登录返回 `ERP_NOT_CONFIGURED`。两种地址都必须使用无账号、无查询参数的 HTTPS 根地址；页面不能自行替换地址。
+缺少 `erp` 时 ERP 网页登录返回 `ERP_NOT_CONFIGURED`。ERP 地址必须使用无账号、无查询参数的 HTTPS 根地址；页面不能自行替换地址。
 
 Windows 工作台兼容手工安装在 `data/runtime/erp-worker.exe` 的旧组件。使用「一键安装组件」或「一键更新组件」后，主程序从 Gitea 独立组件通道下载签名 ZIP，验证成员白名单、长度和摘要，然后在所有 ERP 任务空闲时将新版本目录与 ERP 域名一并原子切换。工作台下次请求即使用新 worker。开发模式在未安装外部 worker 时可使用本目录 `.venv` 的 Python，执行 `main.py`。
 

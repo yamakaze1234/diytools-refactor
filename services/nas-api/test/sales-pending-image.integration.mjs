@@ -240,6 +240,27 @@ test('三店 038 迁移与待同步、复核发布事务',async t=>{
   }
  });
 
+ await t.test('普通保存同事务挂起，冲突不留待办，重放与连续保存保留原销售稿',async()=>{
+  const shop='intel',link='ordinary-save',doc=document(shop,link,'88',{spu:'881888'});
+  await create(shop,doc);
+  const old=await read(shop,doc.id),original=await sale(shop,link);
+  const put=(body,status=200)=>call(shop,'configurations/'+doc.id,{method:'PUT',body,status});
+  const body={operation_id:randomUUID(),queue_shipment:true,expected_version:old.version,
+   document:{...old.document,price:7100},dependencies:old.dependencies};
+  assert.equal(await put({...body,expected_version:'99'},409),'VERSION_CONFLICT');
+  assert.equal(await locate(shop,link),undefined);
+  const receipt=await put(body);
+  assert.deepEqual(await put(body),receipt);
+  assert.equal(await put({...body,queue_shipment:undefined},409),'OPERATION_REUSED');
+  const latest=await read(shop,doc.id);
+  await put({...body,operation_id:randomUUID(),expected_version:latest.version,dependencies:latest.dependencies,
+   document:{...latest.document,price:7200}});
+  assert.equal((await read(shop,doc.id)).document.price,7200);
+  assert.deepEqual(await sale(shop,link),original);
+  const rows=(await catalog(shop)).pendingImageFreezes.filter(row=>row.productId===link);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].operationId,body.operation_id);
+ });
  await t.test('输入白名单、草稿冻结兼容、空链接跳过和未装迁移回退',async()=>{
   const shop='intel',draft=document(shop,'draft-only','81',{productDraft:true}),
    empty=document(shop,'empty-spu','82',{spu:'',skuId:''}),legacy=document(shop,'legacy-draft','83');

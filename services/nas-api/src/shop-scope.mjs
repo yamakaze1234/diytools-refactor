@@ -1,3 +1,4 @@
+import {timeNasDatabase} from './request-timing.mjs';
 // 请求只能选择已注册的店，不会将店铺参数拼到 SQL、磁盘路径或凭据变量里。
 const scopes={
  intel:Object.freeze({shopId:'intel',dataSchema:'intel_live',accessSchema:'intel_access',writeLock:76}),
@@ -16,12 +17,12 @@ export function scopedDatabase(pool,shopId,{groupAccess=true}={}){
  // 来自 HTTP 的条件、文档和商家主键始终通过 PG 参数传递。
  const query=(target,sql,args)=>{
   const statement=sql.replace(/\bintel_live\./g,scope.dataSchema+'.').replace(/\bnas_business\./g,access+'.');
-  return target.query(statement,args);
+  return timeNasDatabase('query',()=>target.query(statement,args));
  };
  return {
   query:(sql,args)=>query(pool,sql,args),
   async connect(){
-   const db=await pool.connect();
+   const db=await timeNasDatabase('acquire',()=>pool.connect());
    return {query:(sql,args)=>query(db,sql,args),release:()=>db.release()};
   }
  };

@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {addonPackInputs,addonPackRows,addonPackValidationIssue,addonPartsCopy,assessAddonPack,validAddonPack} from '../../public/workbench/link-addon-packs.js';
+
+test('缺失或非数组旧配件规则可展示，原文与保存校验保持原样',()=>{
+ const config={productId:'fixture',actualParts:[]},inputs=addonPackInputs([],[]);
+ const base={id:'legacy',productId:'fixture',name:'旧包',mode:'parts',priceCents:0,
+  copyMode:'custom',preset:'name',customCopy:'旧文案',presetEdits:{}};
+ for(const pack of [base,{...base,rules:null},{...base,rules:'旧字段'}]){
+  const original=structuredClone(pack);
+  assert.equal(assessAddonPack(config,pack,inputs).issue,'请添加配件规则');
+  assert.deepEqual(addonPackRows(config,[pack],inputs),[]);
+  assert.equal(validAddonPack(pack),false);
+  assert.deepEqual(pack,original);
+ }
+});
 import {createAddonPackDrafts,describeAddonDrafts,mergeAddonPackDrafts} from '../../public/workbench/link-addon-drafts.js';
 import {createCacheCleanupBridge} from '../../public/workbench/cache-cleanup.js';
 import {removePosterExtra} from '../../public/workbench/config-extras.js';

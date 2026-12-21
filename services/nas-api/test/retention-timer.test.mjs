@@ -4,7 +4,7 @@ import {setImmediate} from 'node:timers/promises';
 import {settings} from '../src/config.mjs';
 import {startRetention} from '../src/retention.mjs';
 
-const env={WORKSPACE_ID:'test',AUTH_ORIGIN:'https://fixture.test',PGDATABASE:'diy_workbench_trial',PGUSER:'diy_api_operations',
+const env={WORKSPACE_ID:'test',PGDATABASE:'diy_workbench_trial',PGUSER:'diy_api_operations',
  PGPASSWORD:'test-only',NAS_DATASET:'intel_live',NAS_ENABLE_WRITES:'true',NAS_ENABLE_CATALOG_WRITES:'true',NAS_ENABLE_WORKSPACE_WRITES:'true'};
 test('定时清理只对可写的独立运行区启用，默认一分钟后开始、每小时一次',()=>{
  assert.deepEqual(settings(env).retention,{workspaceId:'test',initialDelayMs:60000,intervalMs:3600000});

@@ -108,7 +108,7 @@ export function openCostEditor(api){let page=0,selected=new Set(),preview=null,b
    try{
     const detail=await api.reloadCosts();
     if(status.isConnected)status.textContent=detail;
-   }catch(error){if(status.isConnected)status.textContent='当前显示 NAS 已保存价。'+error.message;}
+   }catch(error){if(status.isConnected)status.textContent='当前显示服务端已保存价。'+error.message;}
    finally{
     busy=false;refresh.disabled=false;
     if(status.isConnected){

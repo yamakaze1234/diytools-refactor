@@ -31,12 +31,16 @@ impl Drop for SavedSession {
 pub(super) struct SessionVault { target: String }
 impl SessionVault {
     pub fn new(data_dir: &Path, environment: &str) -> Self {
+        Self::named(data_dir, environment, "CloudSession")
+    }
+    pub fn named(data_dir: &Path, environment: &str, purpose: &str) -> Self {
         let path = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         let scope = format!("{}\n{}", path.to_string_lossy().to_lowercase(), environment);
-        Self { target: format!("DIYTools.Refactor.CloudSession.{:x}", Sha256::digest(scope.as_bytes())) }
+        Self { target: format!("DIYTools.Refactor.{purpose}.{:x}", Sha256::digest(scope.as_bytes())) }
     }
+    pub fn load(&self) -> Result<Option<SavedSession>, String> { self.load_record() }
     #[cfg(windows)]
-    pub fn load(&self) -> Result<Option<SavedSession>, String> {
+    pub fn load_record<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>, String> {
         use windows_sys::Win32::{Foundation::{ERROR_NOT_FOUND, GetLastError}, Security::Credentials::*};
         let target: Vec<u16> = self.target.encode_utf16().chain(Some(0)).collect();
         let mut raw: *mut CREDENTIALW = std::ptr::null_mut();
@@ -64,7 +68,7 @@ impl SessionVault {
             .map(Some).map_err(|_| "已保留的登录信息无效，请重新登录".into())
     }
     #[cfg(windows)]
-    pub fn save(&self, value: &SavedSession) -> Result<(), String> {
+    pub fn save<T: Serialize>(&self, value: &T) -> Result<(), String> {
         use windows_sys::Win32::Security::Credentials::*;
         let mut bytes = serde_json::to_vec(value).map_err(|_| "无法保留登录信息")?;
         let mut target: Vec<u16> = self.target.encode_utf16().chain(Some(0)).collect();
@@ -84,9 +88,9 @@ impl SessionVault {
         Ok(())
     }
     #[cfg(not(windows))]
-    pub fn load(&self) -> Result<Option<SavedSession>, String> { let _ = &self.target; Ok(None) }
+    pub fn load_record<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>, String> { let _ = &self.target; Ok(None) }
     #[cfg(not(windows))]
-    pub fn save(&self, _: &SavedSession) -> Result<(), String> { Err("此平台暂不支持保留登录信息".into()) }
+    pub fn save<T: Serialize>(&self, _: &T) -> Result<(), String> { Err("此平台暂不支持保留登录信息".into()) }
     #[cfg(not(windows))]
     pub fn clear(&self) -> Result<(), String> { Ok(()) }
 }

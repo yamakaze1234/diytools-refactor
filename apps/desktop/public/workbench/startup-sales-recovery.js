@@ -8,7 +8,7 @@ const statusText={
  rejected:'服务端已拒绝原操作，可以核验并恢复原维护表。',
  canceled:'服务端已撤销原操作，可以核验并恢复原维护表。',
 };
-const unknown='暂未确认原操作状态，原操作号和维护表已保留。请使用原账号连接原 NAS 后重查。';
+const unknown='暂未确认原操作状态，原操作号和维护表已保留。请使用原账号连接原服务端后重查。';
 
 // 从原生会话确定范围，无需编辑器身份、配置目录或店铺切换。
 export async function createStartupSalesRecovery({nativeRequest,storage,locks,settleSheet}){
@@ -38,7 +38,7 @@ export async function createStartupSalesRecovery({nativeRequest,storage,locks,se
     try{return salesRecoveryOutcome(await client.salesRecovery(id,cancel),shop,id);}
     catch(error){
      if(error.status===401||error.code==='MEMBER_CHANGED')throw Error('登录状态已失效或账号已切换。请重新打开桌面工作台并用原账号登录，原记录已保留。');
-     if(error.code==='NAS_DEPLOYMENT_MISMATCH')throw Error('当前 NAS 部署与原操作不一致，原记录已保留。');
+     if(error.code==='NAS_DEPLOYMENT_MISMATCH')throw Error('当前服务端部署与原操作不一致，原记录已保留。');
      throw Error(unknown);
     }
    }
@@ -94,7 +94,7 @@ export function mountStartupSalesRecovery(anchor,recovery){
  }
  function reset(){
   ticket=null;apply.hidden=true;
-  notice.textContent=select.value?'':'当前账号和 NAS 连接没有本人待核对的原操作。';
+  notice.textContent=select.value?'':'当前账号和服务端连接没有本人待核对的原操作。';
  }
  async function showResult(run){
   if(busy)return;

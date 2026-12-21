@@ -392,6 +392,9 @@ fn report(local: &Local, remote: Result<Component, String>) -> Result<Report, St
 
 #[tauri::command]
 pub async fn erp_runtime_check(app: tauri::AppHandle) -> Result<Report, String> {
+    if cfg!(feature = "company-workbench-acceptance") {
+        return Err("完整测试版不连接正式更新通道".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let updater = app.state::<UpdaterState>();
         let _update = updater.0.lock().map_err(|_| "更新状态暂不可用")?;
@@ -408,6 +411,9 @@ pub async fn erp_runtime_check(app: tauri::AppHandle) -> Result<Report, String> 
 
 #[tauri::command]
 pub async fn erp_runtime_install(app: tauri::AppHandle) -> Result<Report, String> {
+    if cfg!(feature = "company-workbench-acceptance") {
+        return Err("完整测试版不连接正式更新通道".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let updater = app.state::<UpdaterState>();
         let inner = updater

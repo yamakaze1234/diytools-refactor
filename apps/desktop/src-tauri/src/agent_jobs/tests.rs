@@ -130,7 +130,7 @@ fn offline_mode_rejects_full_data_export_before_creating_a_job() {
     let (_, _, offline) = fixture();
     let error = offline.dispatch("data.export", &json!({})).unwrap_err();
     assert_eq!(error.code, "NAS_MODE_REQUIRED");
-    assert_eq!(error.message, "全量数据导出需要三店 NAS 工作台");
+    assert_eq!(error.message, "全量数据导出需要三店工作台");
     assert!(offline.claim_data_export().unwrap().is_none());
 }
 

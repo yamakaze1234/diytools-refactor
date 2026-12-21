@@ -14,6 +14,7 @@ declare global {
   installWorkbenchBridge?: typeof installWorkbenchBridge;
   createWorkbenchReactRenderer?: typeof createWorkbenchReactRenderer;
   workbenchBeforeQuit?: () => Promise<void>;
+  workbenchFlushPermissionDrafts?: () => Promise<void>;
   workbenchClosePending?: boolean;
   workbenchUpdatePending?: boolean;
  }
@@ -35,7 +36,7 @@ type PriceEditor = Window & {
  workbenchReceivePriceUpdate?: (update: PriceWindowUpdate) => void;
  workbenchPriceCloseCheck?: () => Promise<void>;
 };
-export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false,priceShop}: {onDirty: (dirty: boolean) => void;onHeaderTarget?: (target:HTMLElement|null)=>void;nasMain?:boolean;priceShop?:string}) {
+export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false,priceShop,testActor}: {onDirty: (dirty: boolean) => void;onHeaderTarget?: (target:HTMLElement|null)=>void;nasMain?:boolean;priceShop?:string;testActor?:string}) {
  const frame = useRef<HTMLIFrameElement>(null);
  const independent=priceShop!==undefined;
  useEffect(()=>()=>onHeaderTarget?.(null),[onHeaderTarget]);
@@ -101,6 +102,11 @@ export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false,pr
     if(blocked){thaw(nonce);setCloseError(blocked);}
    },{target:label}));
    subscriptions.push(listen<string>('price-profit:close-cancelled',event=>thaw(event.payload),{target:label}));
+   subscriptions.push(listen('price-profit:permission-lost',async()=>{
+    if(frame.current)frame.current.inert=true;
+    try{await editorWindow()?.workbenchFlushPermissionDrafts?.();}
+    finally{await getCurrentWindow().destroy().catch(()=>{});}
+   },{target:label}));
    void subscriptions[1].then(()=>invoke<string|null>('price_window_shop')).then(shop=>{
     if(!disposed&&shop&&!pendingShop){pendingShop=shop;deliver();}
    }).catch(()=>{});
@@ -131,7 +137,8 @@ export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false,pr
      if(nasMain)await invoke('close_price_profit_window');
     }
    },
-   closeWindow: () => nativeWindow.close(),
+   // 独立测试版保存成功后直接关闭窗口，避免隔离桌面重复投递关闭事件失败。
+   closeWindow: () => testActor ? invoke<void>('close_dingtalk_test_workbench') : nativeWindow.close(),
    onPending: pending => {
     if (disposed) return;
     window.workbenchClosePending = pending;
@@ -161,9 +168,10 @@ export default function LegacyWorkbench({onDirty,onHeaderTarget,nasMain=false,pr
    window.workbenchClosePending = false;
    if (frame.current) frame.current.inert = false;
   };
- }, [independent,nasMain]);
+ }, [independent,nasMain,testActor]);
+ const [initialShop]=useState(()=>testActor?localStorage.getItem('diy-dingtalk-shop:'+testActor):null);
  const source=independent?'/workbench/index.html?workspace=nas&window=price-profit&nas_shop='+encodeURIComponent(priceShop):
-  nasMain?'/workbench/index.html?workspace=nas':'/workbench/index.html';
+  nasMain?'/workbench/index.html?workspace=nas'+(initialShop?'&nas_shop='+encodeURIComponent(initialShop):''):'/workbench/index.html';
  return <section className="legacy-workbench-host" aria-label="完整配置工作台">
   {error && <p className="legacy-workbench-error" role="alert">工作台载入失败：{error}</p>}
   {closeError && <p className="legacy-workbench-error" role="alert">退出未完成：{closeError} 当前窗口与输入已保留，请处理后重新关闭。</p>}

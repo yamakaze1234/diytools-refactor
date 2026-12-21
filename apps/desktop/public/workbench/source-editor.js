@@ -306,7 +306,7 @@ export function openSourceEditor(liveApi){
   if(!api.applySync)root.querySelector('.source-change-entry')?.setAttribute('hidden','');
   if(!api.updateLinkCosts)root.querySelector('#source-cost-overrides')?.setAttribute('hidden','');
   const notes=root.querySelectorAll('.source-batch-bar p');
-  if(notes.length)notes[0].textContent=shared?.preview?'保存后可在本机继续验收。':'切换商品会保留未提交的修改；点击保存后才提交 NAS。';
+  if(notes.length)notes[0].textContent=shared?.preview?'保存后可在本机继续验收。':'切换商品会保留未提交的修改；点击保存后才提交服务端。';
   if(shared?.preview)$('#source-deleted').hidden=true;
   if(api.openStoreOnly){
    const button=document.createElement('button');button.type='button';button.textContent='本店正式维护';

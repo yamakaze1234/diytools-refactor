@@ -7,11 +7,8 @@ export class Fault extends Error {constructor(code,status=400,details){super(cod
 export const requireValue=(value,code='INVALID_REQUEST',status=400)=>{if(!value)throw new Fault(code,status);};
 export const defaultCustomPriceWho=Object.freeze(['何江','罗燚城','莫廷舟','莫言','高洋']);
 export function settings(env=process.env){
- const authMode=env.NAS_AUTH_MODE||'cloud';
- requireValue(['cloud','migration','local'].includes(authMode),'INVALID_AUTH_MODE');
- // 完成切换后，即使外部还留有旧配置，也无需读取腾讯云地址。
- const auth=authMode==='local'?null:new URL(env.AUTH_ORIGIN||'https://unconfigured.invalid');
- requireValue(!auth||auth.protocol==='https:'&&!auth.username&&!auth.password&&!auth.search&&!auth.hash&&auth.pathname==='/'&&!auth.hostname.endsWith('.invalid'),'INVALID_AUTH_ORIGIN');
+ // 旧认证模式不再可用，不能因残留地址而回退到外部密码核验。
+ requireValue(env.NAS_AUTH_MODE===undefined||env.NAS_AUTH_MODE==='local','INVALID_AUTH_MODE');
  const profile=env.NAS_PROFILE||'trial',production=profile==='intel-production';
  requireValue(['trial','intel-production'].includes(profile),'INVALID_NAS_PROFILE');
  const database=production?'diy_workbench':'diy_workbench_trial';
@@ -106,8 +103,17 @@ export function settings(env=process.env){
   'SHARED_GALLERY_REQUIRES_THREE_STORE_WRITES');
  const sharedSources=env.NAS_ENABLE_SHARED_SOURCES==='true';
  requireValue(!sharedSources||production&&additionalShops.length===2&&workspaceWritable,'SHARED_SOURCES_REQUIRE_THREE_STORE_WRITES');
- requireValue(authMode==='cloud'||production&&writable&&tls&&additionalShops.length===2,'LOCAL_AUTH_REQUIRES_THREE_STORE_TLS');
- return {authMode,authOrigin:auth?.origin??null,workspace:env.WORKSPACE_ID,sessionCacheMs:30000,port,dataset,writable,clientOrigins,profile,deploymentId,batch,additionalShops,lanCaseGallery,lanSalesSnapshot,hostTaxToken,customPriceSync,sharedGallery,sharedSources,
+ // 只有三店正式 TLS 部署可用本地密码。单店和试验模板没有登录入口。
+ const authMode=production&&writable&&tls&&additionalShops.length===2?'local':'disabled';
+ requireValue(!env.NAS_AUTH_MODE||authMode==='local','LOCAL_AUTH_REQUIRES_THREE_STORE_TLS');
+ const companyAccess=env.NAS_COMPANY_ACCESS_MAPPING_FILE;
+ const companyLegacyReadOnly=env.NAS_COMPANY_ACCESS_LEGACY_READ_ONLY==='true';
+ requireValue(companyAccess===undefined&&!companyLegacyReadOnly||production&&tls&&additionalShops.length===2&&
+  (companyAccess===undefined||companyLegacyReadOnly&&isAbsolute(companyAccess)),
+  'COMPANY_ACCESS_REQUIRES_THREE_STORE_TLS');
+ return {authMode,workspace:env.WORKSPACE_ID,port,dataset,writable,clientOrigins,profile,deploymentId,batch,additionalShops,lanCaseGallery,lanSalesSnapshot,hostTaxToken,customPriceSync,sharedGallery,sharedSources,
   imagesRoot:env.NAS_IMAGE_ROOT||null,imagesWriteRoot:catalogWritable?env.NAS_IMAGE_WRITE_ROOT||null:null,catalogWritable,workspaceWritable,retention,
+  companyAccess:companyAccess?readFileSync(companyAccess,'utf8'):null,
+  companyLegacyReadOnly,
   host:env.LISTEN_HOST||'0.0.0.0',tls,pg};
 }

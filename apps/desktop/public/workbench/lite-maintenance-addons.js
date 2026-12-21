@@ -15,9 +15,9 @@ const str=value=>typeof value==='string'?value.trim():'';
 const qty=value=>Number.isSafeInteger(value)&&value>0?value:null;
 
 const partRef=(row,take=row.qty)=>({line_id:row.line_id,goods_id:row.goods_id,qty:take});
-function publicParts(document,byId,shop){
+function publicParts(document,byId,shop,goodsCode){
  return (document.actualParts??document.parts??[]).flatMap((part,index)=>{
-  const name=str(part.name),gid=skuCode(part.goodsId);
+  const name=str(part.name),gid=goodsCode(part.goodsId);
   if(!name&&!gid)return [];
   const special=isSpecialComponent(part)||isSpecialComponent(byId.get(part.sourceId))||isSpecialPresetId(part.sourceId,shop);
   const kind=special?'special':gid?'erp':'unmatched';
@@ -26,10 +26,10 @@ function publicParts(document,byId,shop){
  });
 }
 
-function matchingPart(addon,part,actual){
+function matchingPart(addon,part,actual,goodsCode){
  // 先使用来源。来源下可能有同型号或同槽位多行，只在唯一时允许销售替换。
  const source=addon.sourceId||part.sourceId;
- const gid=skuCode(addon.originalGoodsId??part.goodsId);
+ const gid=goodsCode(addon.originalGoodsId??part.goodsId);
  let pool=source?actual.filter(row=>row.raw.sourceId===source):[];
  if(!pool.length&&gid)pool=actual.filter(row=>row.goods_id===gid);
  if(!pool.length&&!source&&!gid)pool=actual.filter(row=>row.slot===part.slot);
@@ -61,8 +61,8 @@ function fallbackCatalog(shop,sources){
  };
 }
 
-function publicAddons(config,actual,byGoods,parts=posterParts(config)){
- const seen=new Map(),usedAddons=new Set(),usedCopy=new Set(),addons=[];
+function publicAddons(config,actual,byGoods,parts,inspect,goodsCode){
+ const seen=new Map(),usedAddons=new Set(),usedCopy=new Set(),addons=[],owners=inspect?new Map():null,unresolved=inspect?[]:null;
  const displayParts=parts.filter(part=>str(part.name)).map(part=>{
   const slot=str(part.slot)||'配件',keys=[];
   const visible=config.showUpgrades!==false&&part.overviewAddonHidden!==true;
@@ -92,14 +92,23 @@ function publicAddons(config,actual,byGoods,parts=posterParts(config)){
     if(visibleCopy&&!usedCopy.has(a)&&!upgrade.includes(visibleCopy))extra.push(visibleCopy);
     usedCopy.add(a);
     for(const option of choices){
-     if(option.customText===true||!Number.isSafeInteger(option.priceCents)||option.priceCents<0)continue;
-     const items=addonItems(option).map(item=>({goods_id:skuCode(item.goodsId),
-      name:str(byGoods.get(item.goodsId)?.name)||str(item.name)||cleanAddonLabel(option.label)||skuCode(item.goodsId),qty:qty(item.qty)}));
-     if(!items.length||items.some(item=>!item.goods_id||!item.name||!item.qty))continue;
+     const title=str(option.label)||str(option.text)||description;
+     const unrepresentable=(reason)=>unresolved?.push({slot,title,reason,lineId:part.lineId,sourceId:part.sourceId,
+      rawText:str(option.text)||title,hasTarget:addonItems(option).length>0,
+      hasPrice:option.customText!==true&&Number.isSafeInteger(option.priceCents)&&option.priceCents>=0});
+     if(option.customText===true){unrepresentable('仅文案');continue;}
+     if(!Number.isSafeInteger(option.priceCents)||option.priceCents<0){unrepresentable('缺少有效报价');continue;}
+     const items=addonItems(option).map(item=>({goods_id:goodsCode(item.goodsId),
+      name:str(byGoods.get(item.goodsId)?.name)||str(item.name)||cleanAddonLabel(option.label)||goodsCode(item.goodsId),qty:qty(item.qty)}));
+     if(!items.length||items.some(item=>!item.goods_id||!item.name||!item.qty)){
+      unrepresentable('缺少有效目标货号或数量');continue;
+     }
      const mode=option.mode==='add'?'add':'replace';
-     const row=mode==='replace'?matchingPart(option,part,actual):null;
+     const row=mode==='replace'?matchingPart(option,part,actual,goodsCode):null;
      const take=row?(option.originalQty===undefined?row.qty:qty(option.originalQty)):null;
-     if(mode==='replace'&&(!row||!take||take>row.qty))continue;
+     if(mode==='replace'&&(!row||!take||take>row.qty)){
+      unrepresentable('原行不唯一或换出数量无效');continue;
+     }
      const hash=sha256(JSON.stringify([config.id,part.lineId||slot,a.id||a.variantId||a.sourceId||'',option.choiceId||'',
       mode,items.map(item=>item.goods_id)])).slice(0,32);
      const ordinal=(seen.get(hash)??0)+1;
@@ -108,22 +117,24 @@ function publicAddons(config,actual,byGoods,parts=posterParts(config)){
      // 只有可兑现的加购才占用展示行，外观占位行不阻挡后续实际配件。
      usedAddons.add(a);
      keys.push(key);
+     owners?.set(key,{slot,lineId:part.lineId,sourceId:part.sourceId,goodsId:part.goodsId,
+      title,items:addonItems(option)});
      addons.push({addon_key:key,display_slot:slot,description:str(option.text)||description,
       additional_price_cents:option.priceCents,mode,original_slot:row?.slot??null,original_goods_id:row?.goods_id??null,
       original_qty:take,original_targets:row?[partRef(row,take)]:[],items});
     }
    }
   }
-  return {slot,display_name:str(part.name),qty:qty(part.qty)??1,
+  return {slot,...(inspect?{lineId:part.lineId,sourceId:part.sourceId}:{}),display_name:str(part.name),qty:qty(part.qty)??1,
    upgrade_text:hiddenText?'':[upgrade,...new Set(extra)].filter(Boolean).join(''),addon_keys:keys};
  });
- return {display_parts:displayParts,addons};
+ return {display_parts:displayParts,addons,owners,unresolved};
 }
 
 // 先保留显式报价，再逐展示行试算。整行都能兑现才追加，避免销售端隐藏剩余参考文案。
-function salesAddons(config,actual,byGoods,byId,getFallback,saved){
+function salesAddons(config,actual,byGoods,byId,getFallback,saved,inspect,goodsCode){
  const parts=posterParts(config).filter(part=>str(part.name));
- const result=publicAddons(config,actual,byGoods,parts);
+ const result=publicAddons(config,actual,byGoods,parts,inspect,goodsCode);
  const occupiedSources=new Set([...saved,...config.addons].map(addon=>addon.sourceId).filter(Boolean));
  const occupiedSlots=new Set([...saved,...config.addons].filter(addon=>!addon.sourceId).map(addon=>str(addon.displaySlot??addon.slot)));
  const keys=new Set(result.addons.map(addon=>addon.addon_key));
@@ -135,11 +146,11 @@ function salesAddons(config,actual,byGoods,byId,getFallback,saved){
    typeof config.textStyles?.['part.'+display.slot+'.upgrade']?.text==='string'||
    (part.sourceFollow?.sourceId&&part.sourceFollow.sourceId!==part.sourceId))continue;
   const source=byId.get(part.sourceId);
-  if(!source||source.deletedAt||!skuCode(part.goodsId)||source.goodsId!==part.goodsId)continue;
+  if(!source||source.deletedAt||!goodsCode(part.goodsId)||source.goodsId!==part.goodsId)continue;
   const candidates=getFallback(source);
   if(!candidates.length||candidates.map(addon=>str(addon.text)).join('')!==str(part.upgrade))continue;
   // 复用既有兼容、价格、数量和标识算法，但只允许读取当前展示行。
-  const trial=publicAddons({...config,addons:candidates},actual,byGoods,[part]);
+  const trial=publicAddons({...config,addons:candidates},actual,byGoods,[part],inspect,goodsCode);
   const offers=trial.addons;
   if(!offers.length||offers.map(offer=>offer.description).join('')!==display.upgrade_text||
    offers.some(offer=>keys.has(offer.addon_key)))continue;
@@ -152,7 +163,10 @@ function salesAddons(config,actual,byGoods,byId,getFallback,saved){
   }
   occupiedSources.add(part.sourceId);
   display.addon_keys=offers.map(offer=>offer.addon_key);
-  for(const offer of offers){keys.add(offer.addon_key);result.addons.push(offer);}
+  for(const offer of offers){
+   keys.add(offer.addon_key);result.addons.push(offer);
+   if(inspect)result.owners.set(offer.addon_key,trial.owners.get(offer.addon_key));
+  }
  }
  return result;
 }
@@ -207,30 +221,33 @@ function syncPartHardware(parts,byId,byGoodsAll){
 }
 
 // 已保存工作簿只取销售投影中可兑现的加购。保持和销售快照逐项对账，服务端无需参与导出。
-export function createLiteMaintenanceAddonProjection(shop,sources=[],packs=[]){
+export function createLiteMaintenanceAddonProjection(shop,sources=[],packs=[],{goodsCode=skuCode}={}){
  // NAS 的目录响应保留共享来源原店铺，销售读取把同一份候选目录统一标记成目标店。
  sources=sources.map(source=>({...source,shopId:shop}));
  const byId=new Map(sources.map(source=>[source.sourceId,source]));
  const getFallback=fallbackCatalog(shop,sources);
  const byGoods=new Map(),byGoodsAll=new Map();
  for(const source of sources){
-  if(skuCode(source.goodsId)&&str(source.name)&&!byGoods.has(source.goodsId))byGoods.set(source.goodsId,source);
+  if(goodsCode(source.goodsId)&&str(source.name)&&!byGoods.has(source.goodsId))byGoods.set(source.goodsId,source);
   if(source.goodsId){
    const list=byGoodsAll.get(source.goodsId)??[];
    list.push(source);
    byGoodsAll.set(source.goodsId,list);
   }
  }
- return document=>{
+ return (document,inspect)=>{
   if(!str(document.spu)||document.isTemplate===true||document.productCategory==='主机模板'||
    document.emptyLinkDraft===true||document.productDraft===true)return {addons:[],addon_packs:[]};
   const saved=document.addons??[];
   const config={...document,shopId:shop,parts:syncPartHardware(document.parts,byId,byGoodsAll),
    ...(document.actualParts?{actualParts:syncPartHardware(document.actualParts,byId,byGoodsAll)}:{})};
-  config.addons=effectiveNasAddons(saved,byId,config.parts).filter(value=>value.available).map(value=>value.addon);
+  const effective=effectiveNasAddons(saved,byId,config.parts);
+  config.addons=effective.filter(value=>value.available).map(value=>value.addon);
   attachAddonHardware(config,sources);
-  const actual=publicParts(config,byId,shop);
-  const {addons}=salesAddons(config,actual,byGoods,byId,getFallback,saved);
+  const actual=publicParts(config,byId,shop,goodsCode);
+  const {addons,owners,display_parts,unresolved}=salesAddons(config,actual,byGoods,byId,getFallback,saved,inspect,goodsCode);
+  // 联调预览可用这些归属信息，维护表的结构明细和默认返回值维持原样。
+  inspect?.({owners,displayParts:display_parts,unresolved,unavailable:effective.filter(value=>!value.available).map(value=>value.addon)});
   return {addons,addon_packs:publicPacks(config,packs,sources,actual)};
  };
 }

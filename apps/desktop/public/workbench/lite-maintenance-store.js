@@ -3,6 +3,7 @@ import {parseArrival} from './price-profit-model.js';
 import {readOverviewFeeRate} from './overview-table-model.js';
 import {INSTALLMENT_TERMS} from './pricing.js';
 import {buildNasOperationPlan} from './nas-operation-plan.js';
+import {isLegacyTemplateConfig} from './template-library.js';
 
 const title='轻量维护表调价';
 const staleCodes=new Set(['VERSION_CONFLICT','DEPENDENCY_CONFLICT','NOT_FOUND','INVALID_CONFIGURATION_STATE']);
@@ -33,12 +34,12 @@ export async function saveLiteChanges(shop,patches,snapshot,{request,operator,na
  const conflict=(id,reason='已保存版本发生变化，请重新核对。')=>conflicts.push({id,reason});
  // 先校验整个计划；遇到不支持的字段不能留下已保存一半的操作。
  const checked=patches.map(row=>({...row,fields:checkedFields(row.fields)}));
- const active=[...snapshot.documents.values()].filter(c=>c.shopId===shop&&!c.deletedAt&&!c.archived);
+ const active=[...snapshot.documents.values()].filter(c=>c.shopId===shop&&!c.deletedAt&&!c.archived&&!isLegacyTemplateConfig(c));
  const byId=new Map(checked.map(p=>[p.id,p])),links=new Map(),issues=new Map();
  // 保存入口独立核对最终编号，不信任弹窗传入的计划。成员与同号占用均取本次快照。
  const ids=checked.filter(p=>Object.hasOwn(p.fields,'spu')||Object.hasOwn(p.fields,'skuId'));
  for(const patch of ids){
-  const raw=snapshot.documents.get(patch.id);if(!raw)continue;
+  const raw=snapshot.documents.get(patch.id);if(!raw||isLegacyTemplateConfig(raw))continue;
   const key=liteProductKey(raw);
   if(Object.hasOwn(patch.fields,'spu')&&!links.has(key)){
    const members=active.filter(c=>liteProductKey(c)===key);
@@ -58,14 +59,16 @@ export async function saveLiteChanges(shop,patches,snapshot,{request,operator,na
  for(let i=0;i<checked.length;i+=6){
   const group=await Promise.all(checked.slice(i,i+6).map(async ({id,fields,version})=>{
    const raw=snapshot.documents.get(id);
+   if(isLegacyTemplateConfig(raw))return {id,conflict:true,reason:'主机模板不参与轻量维护表同步'};
    if(issues.has(id)||!raw||raw.deletedAt||raw.archived||raw.shopId!==shop||liteConfigVersion(raw,snapshot.mode)!==version)return {id,conflict:true};
    if(!nas)return {id,base:raw,after:{...raw,...fields}};
    let detail;
    try{detail=await nas.maintenanceDetail(id);}catch(error){if(error.code==='NOT_FOUND')return {id,conflict:true};throw error;}
+   if(isLegacyTemplateConfig(detail.document))return {id,conflict:true,reason:'主机模板不参与轻量维护表同步'};
    if(detail.version!==version||detail.archived||detail.document?.id!==id||detail.document.shopId!==shop)return {id,conflict:true};
    return {id,action:'replace',expected_version:version,dependencies:detail.dependencies,document:{...detail.document,...fields}};
   }));
-  for(const row of group){if(row.conflict)issues.set(row.id,issues.get(row.id)||'已保存版本发生变化，请重新核对。');else rows.push(row);}
+  for(const row of group){if(row.conflict)issues.set(row.id,issues.get(row.id)||row.reason||'已保存版本发生变化，请重新核对。');else rows.push(row);}
  }
  async function submit(items,group=null){
   if(await hasDrafts())throw Error('工作台存在未保存编辑或待确认的提交，请先处理。');
@@ -100,7 +103,7 @@ export async function saveLiteChanges(shop,patches,snapshot,{request,operator,na
    if(!reason){
     if(nas){
      try{buildNasOperationPlan('configurations',items,{title,group});}
-     catch(error){if(!['PLAN_ITEM_TOO_LARGE','GROUP_PLAN_TOO_LARGE'].includes(error.code))throw error;reason='整链 SPU 超出单次 NAS 请求上限（100 套或 1 MiB），未拆分提交';}
+     catch(error){if(!['PLAN_ITEM_TOO_LARGE','GROUP_PLAN_TOO_LARGE'].includes(error.code))throw error;reason='整链 SPU 超出单次服务端请求上限（100 套或 1 MiB），未拆分提交';}
     }else if(items.length>1000)reason='整链 SPU 超出本机单次请求上限（1000 套），未拆分提交';
    }
    if(reason){for(const id of memberIds)if(byId.has(id))issues.set(id,reason);}

@@ -11,7 +11,7 @@ services:
     working_dir: /app
     command: [node, /app/server.mjs]
     environment:
-      AUTH_ORIGIN: "${AUTH_ORIGIN:?填写原认证HTTPS地址}"
+      # 隔离模板只用于服务预检，不签发员工会话。
       WORKSPACE_ID: workbench-main
       PGHOST: postgres
       PGPORT: "5432"

@@ -81,7 +81,7 @@ function fixture(count=2,{
   const controller=createPendingImageSync(api,{shop,deployment,scope,storage,viewStorage:storage,...next});
   controller.update(source.freezes,source.plan);return controller;
  };
- return {source,connect,storage,shop,deployment,scope};
+ return {source,connect,storage,shop,deployment,scope,api};
 }
 
 test('普通保存保留勾选、无需重做复核；未知回执按相同请求重放',async()=>{
@@ -425,4 +425,29 @@ test('预约后移入草稿先撤销原预约，仅核验正式链接',async()=>
  assert.deepEqual(source.calls.filter(c=>c.mode==='finish').map(c=>c.products.map(p=>p.product_id)),[['link-0']]);
  assert.equal(controller.state.complete,true);
  assert.match(controller.state.message,/已同步 1.*跳过草稿 1/);
+});
+
+test('三店公司回读后才收尾，失败保持冻结且不自动重发',async()=>{
+ for(const shop of ['intel','gigabyte','jonsbo']){
+  const {source,connect,api}=fixture(1,{shop});
+  const attempts=[];
+  api.publishCompany=async proof=>{
+   attempts.push(proof);
+   assert.equal(source.installed,true);
+   assert.equal(proof.product_id,'link-0');
+   if(attempts.length===1)throw Error('公司回读待查');
+  };
+  const view=connect();
+  view.select(['link-0'],true);
+  await view.sync();
+  assert.equal(attempts.length,1);
+  assert.equal(source.freezes.length,1);
+  assert.equal(source.calls.some(row=>row.mode==='finish'),false);
+  assert.equal(source.installed,false);
+  view.select(['link-0'],true);
+  await view.sync();
+  assert.equal(attempts.length,2);
+  assert.equal(source.freezes.length,0);
+  assert.match(view.state.message,/公司商品回读一致/);
+ }
 });

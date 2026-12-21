@@ -77,7 +77,7 @@ export function createStartupLoginController({ desktop, invoke, onState, nasMain
     const result = await requestStartupCloud(invoke, 'status');
     // 没有本机云服务配置时直接进入本地工作台；连接失败仍保留登录重试流程。
     if (result.configured === false || (result.session as { configured?: boolean } | undefined)?.configured === false) {
-      if(nasMain) throw Error('请先设置 NAS 连接。');
+      if(nasMain) throw Error('请先设置服务端连接。');
       emit({ session: emptySession(), localOnly: true, firstUse: false, phase: 'ready', message: '' });
       return;
     }
@@ -103,7 +103,7 @@ export function createStartupLoginController({ desktop, invoke, onState, nasMain
   function retry() { return state.session.authenticated ? perform(prepare) : initialize(); }
   /** 只有明确选择后才绑定空库或打开原生目录选择器；工作台在迁移提交前保持卸载。 */
   function chooseData(source: 'cloud' | 'legacy') { return perform(async () => {
-    if(nasMain)throw Error('NAS 工作区不导入本机或旧同步资料。');
+    if(nasMain)throw Error('服务端工作区不导入本机或旧同步资料。');
     if (!state.session.authenticated || !state.firstUse || state.phase !== 'choosing-data') throw Error('请先完成登录并选择数据来源。');
     emit({ migrationMissingImages: 0, message: source === 'legacy' ? '请选择已退出的旧程序的 data 目录，随后将自动迁移…' : '正在接入云端，进入工作台后下载全部配置与原图…' });
     let result = await requestStartupCloud(invoke, source === 'legacy' ? 'migrateLegacy' : 'connect');
@@ -129,7 +129,7 @@ export function createStartupLoginController({ desktop, invoke, onState, nasMain
   }); }
   const signedOut=(nasLogoutUnconfirmed=false) => emit({
     phase: 'signed-out', session: emptySession(), firstUse: false, migrationMissingImages: 0, busy: false, message: '',
-    error: nasLogoutUnconfirmed ? '本机已退出，NAS 会话撤销未获确认。' : '',
+    error: nasLogoutUnconfirmed ? '本机已退出，服务端会话撤销未获确认。' : '',
   });
   function logout() { return perform(async () => {
     const result=await requestStartupCloud(invoke, 'logout');

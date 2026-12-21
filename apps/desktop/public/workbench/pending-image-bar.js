@@ -1,5 +1,7 @@
+import {runShipmentBatch} from './cq360-saved-preview.js';
 import {isProductDraft} from './product-drafts.js';
 import {pendingCrossBatchProducts} from './nas-operation-plan.js';
+import {isLegacyTemplateConfig} from './template-library.js';
 import {readSalesRecoveryRecord,SALES_PROTOCOL,salesReceiptKey,salesRecoveryOutcome,salesRecoveryStorageKey,salesViewKey} from './sales-recovery-record.js';
 export {salesRecoveryStorageKey};
 
@@ -7,7 +9,7 @@ export const salesSheetPending='销售端接口已更新，轻量维护表待同
 export const salesSyncComplete='批量任务已完成，数据已更新至销售端';
 const DAY=24*60*60*1000;
 const MAX_SALES_ATTEMPTS=4;
-const salesProtocolRequired='当前 NAS 服务端尚不支持核验维护表和断线恢复。待办已保留，请配套更新服务端与桌面工作台后再同步。';
+const salesProtocolRequired='当前服务端尚不支持核验维护表和断线恢复。待办已保留，请配套更新服务端与桌面工作台后再同步。';
 const checkOriginal='原销售操作状态尚未确认，已保留操作号和本机文件。请使用原账号连接原店铺后，再点击「核对并恢复原同步」。';
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const version=value=>typeof value==='string'&&/^[1-9]\d*$/.test(value);
@@ -18,7 +20,7 @@ export function batchSalesHold(changes,{source,batchLabel,summary=batchLabel,bat
  const products=new Map();
  for(const row of changes){
   const document=row.after??row.document??row,productId=document.productId;
-  if(!productId||isProductDraft(document))continue;
+  if(!productId||isProductDraft(document)||isLegacyTemplateConfig(document)||isLegacyTemplateConfig(row.before))continue;
   if(!products.has(productId))products.set(productId,{productId,configIds:[],configShortNames:[]});
   const product=products.get(productId);
   product.configIds.push(row.id??document.id);
@@ -118,7 +120,11 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
    const row=state.pending.get(id);
    if(!selectable(row??{})){state.checked.delete(id);continue;}
   }
-  if(hasPending(state)&&state.complete)state.complete=false;
+  if(hasPending(state)&&state.complete){
+   // 新待办不能沿用上一次成功提示。
+   state.complete=false;
+   if(state.tone==='success')message('');
+  }
   saveView();
  }
  function rows(){
@@ -158,7 +164,7 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
    const ids=[...new Set([...state.locks.values()].flatMap(row=>row.pendingOperationIds))];
    for(const id of await api.verify(ids))state.confirmed.add(id);
    await refresh();
-   message(state.locks.size?'仍有跨批次保存未确认，请查看 NAS 批量操作。':'原操作号回执已确认，跨批次链接已解锁。',state.locks.size?'notice':'success');
+   message(state.locks.size?'仍有跨批次保存未确认，请查看服务端批量操作。':'原操作号回执已确认，跨批次链接已解锁。',state.locks.size?'notice':'success');
   }catch(error){message(api.errorText?.(error)||error.message,'error');}
   finally{state.busy=false;}
  }
@@ -331,6 +337,18 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
     const mismatches=toWrite.filter(proof=>!verified.has(proof.product_id)).map(proof=>proof.product_id);
     if(mismatches.length)throw Object.assign(Error('轻量维护表回读版本与销售候选不一致，请核对绑定表格后重试。'),
      {code:'LITE_SALES_VERIFY',products:mismatches});
+    // 维护表已核对、销售冻结尚未解除。公司未确认时保留待办，重试先查已落地内容。
+    if(api.publishCompany){
+     // 本轮销售预约完成或退出即释放，跨批次重新核对。
+     const cache=new Map();
+     let done=0;
+     await runShipmentBatch(toWrite,cache,async proof=>{
+      progress('本机表格已更新，正在同步公司数据库，最多 3 路，已核对 '+done+' / '+toWrite.length+' 个商品');
+      try{await api.publishCompany(proof,cache,result.shipmentToken);done++;}
+      catch(error){throw Error('公司同步未完成（'+(entries.get(proof.product_id)?.productName||proof.product_id)+'）。'+
+        (error?.message||String(error))+' 已通过的公司商品保留，再次同步会先查重。');}
+     });
+    }
    }catch(error){
     const outcome=await resolveLatest();
     if(outcome==='complete')throw Error('原操作已提交销售端，请刷新并核对原维护表记录。');
@@ -378,10 +396,11 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
   state.complete=!hasPending(state)&&!failed&&confirmed.size>0;
   const missing=[...entries].filter(([id])=>!state.pending.has(id)&&!confirmed.has(id));
   const details=missing.map(([id,row])=>`${row.productName||id}：${state.issues.get(id)?.text??'请刷新后核对。'}`);
-  message(`已同步 ${confirmed.size} 条链接和本机轻量维护表${skipped.length?`，跳过草稿 ${skipped.length} 条`:''}${failed?`，${failed} 条未完成，请查看行内原因`:''}。${details.join(' ')}`,failed?'error':'success');
+  message(`已同步 ${confirmed.size} 条链接和本机轻量维护表${api.publishCompany&&confirmed.size?(globalThis.document?.getElementById?.('nas-pilot-badge')?'，试点本机回读一致，未向公司上传':'，公司商品回读一致'):''}${skipped.length?`，跳过草稿 ${skipped.length} 条`:''}${failed?`，${failed} 条未完成，请查看行内原因`:''}。${details.join(' ')}`,failed?'error':'success');
  }
  async function sync(){
   if(state.busy)return;
+  if(api.mainWindowRequired){message('请切回工作台主窗口同步至销售端。','error');return;}
   state.busy=true;state.needsBinding=false;state.complete=false;
   const lock=api.lock??(run=>run());
   try{await lock(async()=>{
@@ -546,7 +565,8 @@ export function mountPendingImageBar(root,controller,api,options){
     <div><select id="pending-image-batch" aria-label="来源批次"><option value="">全部来源批次</option>${[...batches].map(([id,label])=>
      `<option value="${esc(id)}" ${batch===id?'selected':''}>${esc(label)}</option>`).join('')}</select>
     <input id="pending-image-search" type="search" placeholder="搜 SPU / 链接 / 配置 / 摘要" aria-label="筛选任务" value="${esc(query)}">
-    ${button('sync',main,`class="primary" ${disabled||upgrade||!checked&&!receipt&&!state.attempt&&!state.latest?'disabled':''}`)}</div></div>
+    ${button('sync',main,`class="primary" ${disabled||upgrade||!checked&&!receipt&&!state.attempt&&!state.latest?'disabled':''}`)}
+    ${api.previewCompany?button('company-preview','SKU 明细 · 只读预览',disabled||!checked||checked>20?'disabled':''):''}</div></div>
    <div class="pib-meta"><label><input id="pending-image-all" type="checkbox" ${selected&&selected===eligible.length?'checked':''} ${disabled||!eligible.length?'disabled':''}>
    勾选当前筛选 (${selected}/${eligible.length})</label><span>支持 Shift 连选</span><span class="pib-end">显示 ${visible.length} 条</span></div>
    <div class="pib-scroll"><table><colgroup><col class="pib-select"><col class="pib-order"><col class="pib-spu-col"><col class="pib-name-col"><col class="pib-config-col"><col><col class="pib-time-col"><col class="pib-action-col"></colgroup>
@@ -598,6 +618,10 @@ export function mountPendingImageBar(root,controller,api,options){
   if(data.pendingAction==='toggle'){expanded=!expanded;render();return;}
   if(data.pendingAction==='dismiss'){dismiss();return;}
   if(data.pendingAction==='bind'){await api.bind();return;}
+  if(data.pendingAction==='company-preview'){
+   if(!api.blocked?.()&&state.checked.size<=20)await api.previewCompany?.([...state.checked.keys()]);
+   return;
+  }
   if(data.pendingAction==='sync'||data.pendingAction==='unlock'){
    if(api.blocked?.())return;
    const work=data.pendingAction==='sync'?controller.sync():controller.unlock();

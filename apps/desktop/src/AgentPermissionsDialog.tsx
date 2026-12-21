@@ -16,8 +16,8 @@ type Response=View|{available:false};
 const rows:Record<Key,[string,string,string]>={
  readConfigs:['配置清单与搜索','按链接、配置、SKU 或配件查找已保存的配置。','配置'],
  readSources:['输出源维护资料','查询输出源、核算价、共用资料及单店差异。','输出源'],
- readInventoryActivity:['库存巡检与操作记录','根据实际配件检查 NAS 库存快照，查询店铺操作记录。','库存 / 记录'],
- writeDraftConfigs:['新建 NAS 草稿链接与配置','仅允许新建链接并保存到 NAS 草稿区（同工作区运营可见，禁止写入在售正式链接）。','NAS 草稿区'],
+ readInventoryActivity:['库存巡检与操作记录','根据实际配件检查服务端库存快照，查询店铺操作记录。','库存 / 记录'],
+ writeDraftConfigs:['新建服务端草稿链接与配置','仅允许新建链接并保存到服务端草稿区（同工作区运营可见，禁止写入在售正式链接）。','服务端草稿区'],
  writeConfigs:['修改已有配置','预览并应用已有配置的换件、数量、售价或展示文案修改。','配置'],
  updateBoundErp:['仅更新已绑定 ERP 原套餐','按已保存实际配件直接更新原套餐，跳过未绑定或异常项，不新建、不改绑、不修复订单。','ERP'],
  rematchErp:['仅为已绑定 ERP 原套餐补件','只允许补齐预览指定的实际配件，跳过共用、未绑定或其他差异，不修复订单。','ERP'],
@@ -165,7 +165,7 @@ function AgentPermissionsDialog({view,initialLoading,saving,badge,count,note,err
      <div className="ap-presets" role="group" aria-label="快捷预设">
       {presetButton(false)}{presetButton(true)}</div>
     </section>
-    <section><h3>只读查询权限 <small>默认开启 · 读取 NAS 已保存快照</small></h3><div className="ap-list">{keys.filter(k=>k.startsWith('read')).map(row)}</div></section>
+    <section><h3>只读查询权限 <small>默认开启 · 读取服务端已保存快照</small></h3><div className="ap-list">{keys.filter(k=>k.startsWith('read')).map(row)}</div></section>
     <section><h3>写入与任务权限 <small>默认关闭 · 入队、领取与提交前复核</small></h3><div className="ap-list">{keys.filter(k=>!k.startsWith('read')).map(row)}</div></section>
     <details className="ap-fold"><summary>MCP 接入配置与当前生效能力</summary><div>
      {snippet&&<><pre>{snippet}</pre><button onClick={async()=>{try{await navigator.clipboard.writeText(snippet);setCopyNote('已复制');}catch{setCopyNote('请选中上方配置并复制');}}}>复制 MCP 配置</button> <small role="status">{copyNote}</small></>}

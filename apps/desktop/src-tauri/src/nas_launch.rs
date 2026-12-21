@@ -18,7 +18,7 @@ fn parse(bytes: &[u8]) -> Result<LaunchConfig, String> {
 }
 
 fn load(directory:&Path)->Result<LaunchConfig,String>{
-    let marker=std::fs::read(directory.join("diytools-portable.json")).map_err(|_|"请在完整的三店 NAS 程序目录中启动 EXE")?;
+    let marker=std::fs::read(directory.join("diytools-portable.json")).map_err(|_|"请在完整的三店工作台程序目录中启动 EXE")?;
     let marker:serde_json::Value=serde_json::from_slice(&marker).map_err(|_|"便携目录标记无效")?;
     if marker["mode"]!="portable" {return Err("便携目录标记无效".into());}
     if !directory.join("data/nas-ca.pem").is_file(){return Err("缺少 data/nas-ca.pem 服务端证书，请恢复原程序目录文件".into());}

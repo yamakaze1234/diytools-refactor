@@ -143,7 +143,7 @@ impl NasReads<'_> {
         if Instant::now() >= self.deadline {
             Err(AgentError::new(
                 "QUERY_TIMEOUT",
-                "NAS 查询超时，请缩小范围或页大小",
+                "服务端查询超时，请缩小范围或页大小",
             ))
         } else {
             Ok(())

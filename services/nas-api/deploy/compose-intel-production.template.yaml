@@ -10,7 +10,8 @@ services:
     restart: unless-stopped
     command: [node, /app/server.mjs]
     environment:
-      AUTH_ORIGIN: ${DIY_AUTH_ORIGIN:?configure original account gateway}
+      # 三店均须独立配置，避免切换后无法登录。
+      NAS_AUTH_MODE: local
       WORKSPACE_ID: workbench-main
       PGHOST: ${DIY_INTEL_PRODUCTION_PG_HOST:?configure the database host}
       PGPORT: "25432"
@@ -33,7 +34,19 @@ services:
       NAS_TLS_LAN_CIDR: ${DIY_INTEL_PRODUCTION_TLS_CIDR:?configure the allowed subnet}
       NAS_TLS_CERT_FILE: /run/secrets/nas-cert.pem
       NAS_TLS_KEY_FILE: /run/secrets/nas-key.pem
+      NAS_GIGABYTE_BOOTSTRAP_BATCH_ID: ${DIY_GIGABYTE_PRODUCTION_BATCH:?configure independent batch}
+      NAS_GIGABYTE_PASSWORD_FILE: /run/secrets/gigabyte-database-password
+      NAS_GIGABYTE_IMAGE_ROOT: /gigabyte-assets
+      NAS_GIGABYTE_IMAGE_WRITE_ROOT: /gigabyte-uploads
+      NAS_JONSBO_BOOTSTRAP_BATCH_ID: ${DIY_JONSBO_PRODUCTION_BATCH:?configure independent batch}
+      NAS_JONSBO_PASSWORD_FILE: /run/secrets/jonsbo-database-password
+      NAS_JONSBO_IMAGE_ROOT: /jonsbo-assets
+      NAS_JONSBO_IMAGE_WRITE_ROOT: /jonsbo-uploads
     volumes:
+      - ${DIY_JONSBO_PRODUCTION_ASSETS:?configure independent images}:/jonsbo-assets:ro
+      - ${DIY_JONSBO_PRODUCTION_UPLOADS:?configure independent uploads}:/jonsbo-uploads:rw
+      - ${DIY_GIGABYTE_PRODUCTION_ASSETS:?configure independent images}:/gigabyte-assets:ro
+      - ${DIY_GIGABYTE_PRODUCTION_UPLOADS:?configure independent uploads}:/gigabyte-uploads:rw
       - ${DIY_INTEL_PRODUCTION_APP:?configure independent application directory}:/app:ro
       - ${DIY_INTEL_PRODUCTION_ASSETS:?configure verified original image directory}:/assets:ro
       - ${DIY_INTEL_PRODUCTION_UPLOADS:?configure independent upload directory}:/uploads:rw

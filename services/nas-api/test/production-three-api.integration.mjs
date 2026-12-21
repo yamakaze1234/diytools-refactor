@@ -10,7 +10,7 @@ import {request} from 'node:https';
 import {PGlite} from '@electric-sql/pglite';
 import {PNG} from 'pngjs';
 import {Fault} from '../src/config.mjs';
-import {createLocalAuth} from '../src/local-auth.mjs';
+import {createLocalAuth,hashPassword} from '../src/local-auth.mjs';
 import {createHandler,serve} from '../src/http.mjs';
 import {LiveStore} from '../src/live-store.mjs';
 import {scopedDatabase} from '../src/shop-scope.mjs';
@@ -364,12 +364,12 @@ test('正式三店 HTTP：固定身份、同名配置与回执、目录、报价
     catch(error){await db.exec('ROLLBACK');throw error;}
    });
   }};
-  const config={workspace:'workbench-main',authMode:'migration'};
+  const config={workspace:'workbench-main',authMode:'local'};
   const credential={username:'fixture-operator',password:'only-synthetic-fixture-password'};
-  const migration=createLocalAuth(authDb,config,{legacy:async()=>({uid:user,memberId:user,name:'合成运营'})});
-  assert.equal((await migration.login(credential,'127.0.0.1')).sub,user);
-  const localAuth=createLocalAuth(authDb,{...config,authMode:'local'},
-   {legacy:()=>assert.fail('本地认证不得调用原身份服务')});
+  // 集成库预置已登记的本地身份。
+  const accountHash=await hashPassword(credential.password);
+  await authDb.query("INSERT INTO nas_auth.accounts(workspace_id,uid,username_key,member_id,display_name,password_salt,password_hash) VALUES($1,$2,$3,$2,'合成运营',$4,$5)",[config.workspace,user,credential.username,accountHash.salt,accountHash.hash]);
+  const localAuth=createLocalAuth(authDb,config);
   authServer=serve({...deps,authMode:'local',localAuth,authenticate:localAuth.authenticate});
   await new Promise(resolve=>authServer.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+authServer.address().port+'/api/v1';

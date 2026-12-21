@@ -20,7 +20,7 @@ export function confirmRecycleAction({title,description,items,actionLabel='确�
 export function mountConfigRecycle(host,{shopName,nas,rows,load,apply,onCount}){
  const chosen=new Set();let busy=false;
  host.innerHTML=`<article class="rb-config"><header><h2>已删除配置（回收站）</h2><span class="rb-tag">${escape(shopName)}</span><span class="rb-tag" data-total></span><button type="button" data-close aria-label="关闭">×</button></header>
- <main><div class="rb-rule"><b>自动清理规则</b>　${nas?'配置保留 7 天，到期由 NAS 服务端定时彻底清理，不可恢复。':'本机配置可在删除后 7 天内恢复，到期后可手动清理。'}恢复不会自动重新发布给销售，历史操作记录与原图始终保留。</div>
+ <main><div class="rb-rule"><b>自动清理规则</b>　${nas?'配置保留 7 天，到期由服务端定时彻底清理，不可恢复。':'本机配置可在删除后 7 天内恢复，到期后可手动清理。'}恢复不会自动重新发布给销售，历史操作记录与原图始终保留。</div>
  <div class="rb-tools"><label><input type="checkbox" data-all> 全选</label><input type="search" data-search aria-label="搜索已删除配置" placeholder="搜索链接名称、配置名称或版本…"><small data-count></small>
  <button data-action="restore">恢复所选</button><button data-action="purge" class="rb-danger">彻底删除所选</button><button data-action="clear" class="rb-danger">清空回收站</button></div>
  <div class="rb-list"></div><footer role="status">彻底删除仅移除所选归档配置及其明细，操作日志保留可追溯。</footer></main></article>`;

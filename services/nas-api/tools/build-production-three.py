@@ -416,10 +416,12 @@ def read_roster(path):
          isinstance(roster['members'], list) and 0 < len(roster['members']) <= 1000, '须提供完整且非空的核准运营组名单')
     ids = set()
     for member in roster['members']:
-        need(set(member) == {'uid', 'existing_database_member', 'verified_existing_cloudbase'} and
+        # 兼容已有离线审批文件，新旧字段均要求唯一且明确为真。
+        verified = 'verified_existing_identity' if 'verified_existing_identity' in member else 'verified_existing_cloudbase'
+        need(set(member) == {'uid', 'existing_database_member', verified} and
              isinstance(member['uid'], str) and re.fullmatch(UID, member['uid']) and
              member['uid'] not in ids and member['existing_database_member'] in {'enabled', 'absent'} and
-             member['verified_existing_cloudbase'] is True, '成员身份未验证、被停用、待确认或重复')
+             member[verified] is True, '成员身份未验证、被停用、待确认或重复')
         ids.add(member['uid'])
     return roster['members']
 

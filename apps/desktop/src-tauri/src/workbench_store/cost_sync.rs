@@ -13,14 +13,17 @@ pub fn settings(store: &WorkbenchStore) -> Result<Value> {
         .map_err(|e| e.to_string())?;
     let s = json!({"costSync":raw.map(|s|serde_json::from_str::<Value>(&s)).transpose().map_err(|e|e.to_string())?});
     Ok(if s["costSync"].is_object() {
-        s["costSync"].clone()
+        // 旧设置只在读取时转换，保留表格路径和列号，用户确认前不改库。
+        let mut config = s["costSync"].clone();
+        config["mode"] = "nas".into();
+        config
     } else {
-        json!({"mode":"cloud","path":"","sheet":"库存数据","goodsColumn":54,"taxColumn":67})
+        json!({"mode":"nas","path":"","sheet":"库存数据","goodsColumn":54,"taxColumn":67})
     })
 }
 fn validate(v: &Value) -> Result<()> {
-    if !matches!(v["mode"].as_str(), Some("nas" | "cloud")) {
-        return Err("请选择本地 NAS 或云端成本".into());
+    if !matches!(v["mode"].as_str(), Some("nas")) {
+        return Err("请选择本地成本表".into());
     }
     if v["path"].as_str().is_none_or(|p| p.len() > 4096) {
         return Err("表格路径无效".into());
@@ -292,6 +295,7 @@ pub fn apply(store: &WorkbenchStore, id: &str) -> Result<Value> {
     }
     let before = state(&tx)?;
     if before["revision"] != revision
+        || before["costSync"]["mode"] != "nas"
         || before["costSync"].to_string() != settings
         || expires < chrono::Utc::now().timestamp_millis()
     {
@@ -468,6 +472,9 @@ mod tests {
         let p = preview(&store, prices(), &config).unwrap();
         let mut changed = config.clone();
         changed["mode"] = "cloud".into();
+        assert!(save_settings(&store, &changed).is_err());
+        changed = config.clone();
+        changed["sheet"] = "其他成本表".into();
         save_settings(&store, &changed).unwrap();
         assert!(apply(&store, p["id"].as_str().unwrap()).is_err());
         assert!(preview(&store, prices(), &config).is_err());

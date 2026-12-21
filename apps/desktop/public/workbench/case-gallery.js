@@ -79,9 +79,9 @@ export function openCaseGallery(api,{pick=false,append=false}={}){
   if(api.nas){
    for(const id of ['#gallery-edit','#gallery-delete','#gallery-restore'])if($(id))$(id).hidden=!canEdit;
    let summary=pane.querySelector('.gallery-usage summary');
-   if(summary){summary.textContent='正在核对 NAS 引用…';api.references(row.id).then(result=>{
-    if(summary.isConnected&&getSelected()?.id===row.id)summary.textContent=`NAS 引用：${result.configurations} 套配置、${result.templates} 个模板`;
-   }).catch(()=>{if(summary.isConnected&&getSelected()?.id===row.id)summary.textContent='暂时无法核对 NAS 引用';});}
+   if(summary){summary.textContent='正在核对服务端引用…';api.references(row.id).then(result=>{
+    if(summary.isConnected&&getSelected()?.id===row.id)summary.textContent=`服务端引用：${result.configurations} 套配置、${result.templates} 个模板`;
+   }).catch(()=>{if(summary.isConnected&&getSelected()?.id===row.id)summary.textContent='暂时无法核对服务端引用';});}
    if(canCopy&&!$('#gallery-copy')){const copy=document.createElement('button');copy.textContent='复制到英特尔图库';copy.id='gallery-copy';pane.querySelector('.gallery-detail-actions').append(copy);}
    if($('#gallery-copy'))$('#gallery-copy').onclick=()=>run(async()=>{const created=await api.copy(row);if(live()){selected=created.id;render();report('已复制，原共享记录未改动。');}});
   }

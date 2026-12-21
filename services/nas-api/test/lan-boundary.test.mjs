@@ -12,7 +12,7 @@ test('实际 TCP 来源仅允许指定局域网，兼容 IPv4 映射地址',()=>
 });
 
 test('宿主网络拒绝让明文离开回环或将 TLS 绑定到其它网段',()=>{
- const base={AUTH_ORIGIN:'https://accounts.example',WORKSPACE_ID:'example',PGDATABASE:'diy_workbench_trial',
+ const base={WORKSPACE_ID:'example',PGDATABASE:'diy_workbench_trial',
   PGUSER:'diy_api_operations',PGPASSWORD:'test-only',PORT:'18080',NAS_TLS_PORT:'18443',NAS_TLS_LAN_CIDR:'192.168.201.0/24',
   NAS_TLS_CERT_FILE:'deliberately-not-opened-cert.pem',NAS_TLS_KEY_FILE:'deliberately-not-opened-key.pem'};
  assert.throws(()=>settings({...base,LISTEN_HOST:'0.0.0.0',NAS_TLS_LISTEN_HOST:'192.168.201.10'}),/INVALID_LAN_TLS_BIND/);

@@ -27,6 +27,48 @@ fn ensure_controlled_sheets(
     Ok((worksheets, names))
 }
 // 按相同预设的连续行批量操作。行高单独判断，预设一个格不妨碍同一行其余新格。
+// 将相同操作的离散区域打包给 Excel。地址按 240 字符分批，避开 Range 的长度限制。
+// 这里只合并格式操作，绝不向多区域 Range 赋二维数据。
+#[derive(Default)]
+struct StyleBatch(String);
+impl StyleBatch {
+    fn add(
+        &mut self,
+        sheet: &Object,
+        address: String,
+        apply: fn(&Object) -> Result<()>,
+    ) -> Result<()> {
+        if self.0.len() + address.len() + 1 > 240 {
+            self.flush(sheet, apply)?;
+        }
+        if !self.0.is_empty() {
+            self.0.push(',');
+        }
+        self.0.push_str(&address);
+        Ok(())
+    }
+    fn flush(&mut self, sheet: &Object, apply: fn(&Object) -> Result<()>) -> Result<()> {
+        if !self.0.is_empty() {
+            let format = |address: &str| {
+                let range = sheet.object("Range", DISPATCH_PROPERTYGET, &mut [address.into()])?;
+                apply(&range)
+            };
+            // 部分 Excel 版本不接受离散区域。只对同一批空格重放相同格式，单段错误仍上报。
+            if !self.0.contains(',') {
+                format(&self.0)?;
+            } else if format(&self.0).is_err() {
+                for address in self.0.split(',') {
+                    format(address)?;
+                }
+            }
+            self.0.clear();
+        }
+        Ok(())
+    }
+}
+fn as_text(area: &Object) -> Result<()> {
+    area.set("NumberFormat", "@".into())
+}
 fn seed_aux_rows(
     sheet: &Object,
     model: &AuxTableSheetPlan,
@@ -43,6 +85,10 @@ fn seed_aux_rows(
             .unwrap_or((preset.columns, false))
     };
     // 旧尾行之前也可能有空洞。跳过有内容或已有预设的格子。
+    let mut styles = StyleBatch::default();
+    let mut texts = StyleBatch::default();
+    let mut prices = StyleBatch::default();
+    let price = |area: &Object| area.set("NumberFormat", "#,##0.00".into());
     let mut top = 1;
     while top <= last {
         let (mask, keep_height) = flags(top);
@@ -64,27 +110,41 @@ fn seed_aux_rows(
             while c < n && blank(c + 1) {
                 c += 1
             }
-            basic_style(&sheet.area(top, first, bottom, c)?)?;
+            styles.add(
+                sheet,
+                format!("{}{top}:{}{bottom}", col(first), col(c)),
+                basic_style,
+            )?;
             c += 1;
         }
+        // 先应用基础样式再设置数字格式，避免 Normal 覆盖文本编号。
+        top = bottom + 1;
+    }
+    styles.flush(sheet, basic_style)?;
+    let mut top = 1;
+    while top <= last {
+        let (mask, _) = flags(top);
+        let mut bottom = top;
+        while bottom < last && flags(bottom + 1).0 == mask {
+            bottom += 1;
+        }
+        let blank = |c: usize| mask & (1u32 << (c - 1)) == 0;
         for &c in text {
             if blank(c) {
-                sheet
-                    .area(top, c, bottom, c)?
-                    .set("NumberFormat", "@".into())?;
+                let letter = col(c);
+                texts.add(sheet, format!("{letter}{top}:{letter}{bottom}"), as_text)?;
             }
         }
         if model.name == "店铺参数" && top <= 19 && bottom >= 19 && blank(2) {
-            sheet.area(19, 2, 19, 2)?.set("NumberFormat", "@".into())?;
+            texts.add(sheet, "B19".to_string(), as_text)?;
         }
         if model.name == "加购明细" && bottom > 1 && blank(9) {
-            sheet
-                .area(top.max(2), 9, bottom, 9)?
-                .set("NumberFormat", "#,##0.00".into())?;
+            prices.add(sheet, format!("I{}:I{bottom}", top.max(2)), price)?;
         }
         top = bottom + 1;
     }
-    Ok(())
+    texts.flush(sheet, as_text)?;
+    prices.flush(sheet, price)
 }
 fn refresh_aux(
     sheet: &Object,

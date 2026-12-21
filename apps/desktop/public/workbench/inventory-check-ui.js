@@ -1,3 +1,4 @@
+import {workbenchPreferences} from './workbench-preferences.js';
 import {isProductDraft} from './product-drafts.js';
 // 库存全屏页按同一报告筛选和分组，替换业务继续使用统一预览与保存校验。
 import {replacementDiff} from './global-batch.js';
@@ -153,7 +154,8 @@ export function openInventoryCheck(api){
   if(report.issues.length)expanded.add(report.issues[0].key);
   // 用库存源实际更新时间；扫描本地报告的时间不能冒充 ERP 同步时间。
   const latest=getCosts().reduce((ts,c)=>Math.max(ts,Date.parse(c.stockUpdatedAt)||0),0);
-  $('#stock-summary').textContent=`● 本机 ERP 库存时间：${stockTime(latest)||'未记录'} · 忽略 ${report.skippedSpecial} 处特殊配件 · 检查 ${report.linkCount} 个链接、${report.configCount} 套配置`;
+  const source=api.companyLive?'公司库存视图（真实）同步时间':api.companyStock?'公司库存视图（模拟）同步时间':'本机 ERP 库存时间';
+  $('#stock-summary').textContent=`● ${source}：${stockTime(latest)||'未记录'} · 忽略 ${report.skippedSpecial} 处特殊配件 · 检查 ${report.linkCount} 个链接、${report.configCount} 套配置`;
   $('[data-scope-btn="shop"]').textContent=`全店链接 (${api.getShopLinkCount()})`;
   tasks.reset(threshold);drawReport();
  }
@@ -163,8 +165,9 @@ export function openInventoryCheck(api){
   try{
    threshold=inventoryThreshold($('#stock-threshold').value);
    lock(true);await api.load(single?product?.id:null);
-   showSnapshot();clearRetry();try{localStorage.setItem('diy-stock-threshold',String(threshold));}catch{}
-   message(!report.linkCount?emptyReason():readOnly?'库存检查完成。':'检查完成。点击中间配件的「展示和实际一起替换」即可开始。');
+   showSnapshot();clearRetry();try{workbenchPreferences.setItem('diy-stock-threshold',String(threshold));}catch{}
+   const failure=api.stockFailure?.();
+   message(failure?failure+'，可点击「重新检查」。':!report.linkCount?emptyReason():readOnly?'库存检查完成。':'检查完成。点击中间配件的「展示和实际一起替换」即可开始。');
   }catch(error){message(errorText(error));}finally{lock(false);}
  }
  function resetReport(){

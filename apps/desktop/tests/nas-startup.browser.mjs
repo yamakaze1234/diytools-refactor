@@ -119,7 +119,7 @@ for(const statuses of [[504,504,400,504],[504,504,400,200],[400,504,504,200],[40
    assert.equal(await page.locator('.legacy-workbench-error').count(),0);
   }else{
    await page.locator('.legacy-workbench-error').waitFor();
-   assert.match(await page.locator('.legacy-workbench-error').innerText(),/读取 NAS 数据超时/);
+   assert.match(await page.locator('.legacy-workbench-error').innerText(),/读取服务端数据超时/);
   }
   const fallback=statuses.indexOf(400);
   assert.deepEqual(requests,statuses.map((_,i)=>['GET',i<=fallback?pagePath:indexPath]));

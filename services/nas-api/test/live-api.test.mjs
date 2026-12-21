@@ -146,6 +146,15 @@ test('主编辑器的目录只开放必要读取权限，摘要不会混入完�
  try{
   const index=await request('workspace-index');
   assert.equal(index.status,200,JSON.stringify(index.body));
+  // 摘要不能改变版本或成员顺序，旧客户端仍能读取全部展示配件。
+  const revision=await request('workspace-index?workspace_view=revision');
+  assert.deepEqual(revision.body.data,{revision:index.body.data.revision});
+  const compact=await request('workspace-index?index_format=page-v1&workspace_view=shipment');
+  assert.equal(compact.body.data.revision,index.body.data.revision);
+  assert.deepEqual(compact.body.data.summaries.map(r=>r.id),index.body.data.summaries.map(r=>r.id));
+  assert(compact.body.data.summaries.every(r=>!Object.hasOwn(r,'parts')));
+  assert.equal((await request('workspace-index?workspace_view=revision',{member:'sales'})).status,403);
+  assert.equal((await request('workspace-catalog?workspace_view=invalid')).status,400);
   const summary=index.body.data.summaries.find(c=>c.id===document.id);
   assert.equal(summary.productCardColor,'#123456');assert.equal(summary.parts[0].goodsId,'00012');
   assert(!Object.hasOwn(summary.parts[0],'erp'));assert(!Object.hasOwn(summary,'actualParts'));

@@ -1,3 +1,4 @@
+import {runShipmentBatch} from './cq360-saved-preview.js';
 import {isProductDraft} from './product-drafts.js';
 import {parseArrival, priceProfitRow} from './price-profit-model.js';
 import {readOverviewFeeRate} from './overview-table-model.js';
@@ -5,6 +6,7 @@ import {readInstallment} from './pricing.js';
 import {shops as workbenchShops} from './shops.js';
 import {buildLiteWorkbook, buildLiteWorkbookPlan, decodeLiteBaseline, liteConfigVersion, liteProductKey, liteSavedFields} from './lite-maintenance-workbook.js';
 import {litePublishedSnapshot,pendingSalesProductIds} from './lite-maintenance-published.js';
+import {isLegacyTemplateConfig} from './template-library.js';
 
 const labels = Object.freeze({price:'到手价', overviewFeeRate:'运营费率', installment:'分期',spu:'SPU',skuId:'SKU'});
 const fields = Object.keys(labels);
@@ -63,9 +65,10 @@ function displayRaw(field, raw, percent) {
 }
 
 /** 仅解析当前基线声明的字段。旧版表的展示编号从未建立写回版本锁。 */
-export function liteSheetEdits(sheet, shop) {
+export function liteSheetEdits(sheet, shop, templateIds) {
  const edits = [], seen = new Set();
  for (const row of sheet.rows) {
+  if(templateIds?.has(row.key))continue;
   const baseline = decodeLiteBaseline(row.baseline,sheet.schema);
   if (baseline.shopId !== shop || baseline.key !== row.key || baseline.link !== row.link ||
       String(baseline.version) !== String(row.version) || seen.has(row.key)) throw Error('表内基线、店铺或行身份不符，请核对绑定的维护表。');
@@ -95,11 +98,13 @@ function checkDeployment(sheet, snapshot) {
 /** 本地锁比较整份已保存配置；NAS 锁采用服务器读回的配置版本。每份有变化的配置只核算一次锁。 */
 async function reviewInput(sheet, snapshot, edits) {
  checkDeployment(sheet,snapshot);
- const configs = new Map(snapshot.configs.filter(c => !c.deletedAt && !c.archived).map(c => [c.id, c]));
+ const configs = new Map(snapshot.configs.filter(c => !c.deletedAt && !c.archived&&!isLegacyTemplateConfig(c)).map(c => [c.id, c]));
+ edits=edits.filter(edit=>!snapshot.templateIds?.has(edit.id));
  const versions = new Map();
  const changedLinks=new Set(edits.filter(edit=>edit.field==='spu').map(edit=>edit.baseline.link));
  const identities=new Map(),sheetLinks=new Map();
  for(const row of sheet.rows){
+  if(snapshot.templateIds?.has(row.key))continue;
   identities.set(row.key,row);
   if(changedLinks.has(row.link)){
    if(!sheetLinks.has(row.link))sheetLinks.set(row.link,new Set());
@@ -302,8 +307,8 @@ export function createLiteSession(api, shop) {
  };
  const preview = () => liteDiff(state.input, state.selected, state.rejected);
  async function load(sheet) {
-  const edits = liteSheetEdits(sheet, shop);
   const snapshot = await api.loadSnapshot(shop);
+  const edits = liteSheetEdits(sheet, shop, snapshot.templateIds);
   state.input = await reviewInput(sheet, snapshot, edits);
   state.rejected.clear();
  }
@@ -318,6 +323,37 @@ export function createLiteSession(api, shop) {
   if(!savedOnly)await requireSaved();
   else await api.verifyActor?.();
   state.status = await invoke('publish', {expectedPath:path, expectedFingerprint:sheet?.fingerprint??null,lockWaitMs:sheet?.lockWaitMs, ...data, direction, summary,salesCheck});
+ }
+ // 只在用户主动同步成功后处理。拉取覆盖本次表内链接，写回仅覆盖成功改动的整条链接。
+ async function syncCompany(snapshot,saved=null){
+  if(!api.publishSheetProduct||snapshot.mode!=='nas')return;
+  const frozen=pendingSalesProductIds(snapshot.pendingImageFreezes),groups=new Map(),cache=new Map();
+  for(const row of snapshot.configs){
+   if(!row.productId||frozen.has(row.productId)||isProductDraft(row)||isLegacyTemplateConfig(row))continue;
+   if(!groups.has(row.productId))groups.set(row.productId,[]);
+   groups.get(row.productId).push(row);
+  }
+  const links=[...groups].filter(([,rows])=>rows.some(c=>c.spu?.trim()&&c.skuId?.trim())&&
+   (!saved||rows.some(c=>saved.has(c.id))));
+  // 公司阶段从本机表格完成后单独计时，包含 NAS 核验、公司提交与回读。
+  const started=performance.now();
+  let done=0,pilot=false;
+  try{await runShipmentBatch(links,cache,async ([product_id,rows])=>{
+   const spu=rows.find(c=>c.spu?.trim())?.spu;
+   try{
+    api.companyProgress?.(done,links.length,((performance.now()-started)/1000).toFixed(1));
+    const members=rows.map(c=>({id:c.id,version:c.nasVersion}));
+    const receipt=await api.publishSheetProduct(snapshot,{product_id,members},cache);
+    if(receipt?.verified!==spu)throw Error('商品回读未确认');
+    pilot=receipt.pilot===true;
+    done++;
+   }catch(error){
+    throw Error('SPU '+spu+' '+(error?.message||String(error)));
+   }
+  });}catch(error){
+   throw Error('本机维护表已更新。商品回读确认 '+done+'/'+links.length+'，'+error.message+' 未自动重发。');
+  }
+  if(done)state.message+=' · '+(pilot?'试点本机模拟回读':'公司商品回读')+'一致 '+done+' 条链接，公司同步耗时 '+((performance.now()-started)/1000).toFixed(1)+' 秒。';
  }
  function clear() {
   state.rebuild=null; state.input = null; state.guard = null; state.message = ''; state.rejected.clear();
@@ -359,7 +395,7 @@ export function createLiteSession(api, shop) {
    if(receipt.deployment!==snapshot.deployment)throw Error('当前部署已变化，请回到原工作区补写轻量维护表。');
    if(sheet){
     checkDeployment(sheet,snapshot);
-    const edits=liteSheetEdits(sheet,shop).filter(edit=>!preserved.has(edit.id));
+    const edits=liteSheetEdits(sheet,shop,snapshot.templateIds).filter(edit=>!preserved.has(edit.id));
     if(edits.length)throw Object.assign(Error(`表内有 ${edits.length} 项改价或编号尚未写回。请先在轻量维护表同步中处理，再补写。`),
      {code:'LITE_UNSAVED_EDITS'});
    }
@@ -381,6 +417,7 @@ export function createLiteSession(api, shop) {
     }
     const unselected=new Map();
     for(const row of sheet?.rows??[]){
+     if(snapshot.templateIds?.has(row.key))continue;
      const member=approved.get(row.link)?.members.find(item=>item.id===row.key);
      if(member&&/^\d+$/.test(String(row.version))&&BigInt(row.version)>BigInt(member.version))
       advanced.add(row.link);
@@ -427,7 +464,7 @@ export function createLiteSession(api, shop) {
     const byLink=Map.groupBy(verified.rows,row=>row.link);
     const products=receipt.products.filter(proof=>versions(
      (byLink.get(proof.product_id)??[]).map(row=>({id:row.key,version:String(row.version)})),proof.members));
-    return {...state.status,products:products.map(row=>row.product_id)};
+    return {...state.status,products:products.map(row=>row.product_id),shipmentToken:snapshot.shipmentToken};
    }
    const draftLinks=new Set([...drafts.values()].map(liteProductKey));
    const count=receipt.productIds.filter(id=>!draftLinks.has(id)).length;
@@ -454,13 +491,14 @@ export function createLiteSession(api, shop) {
    clear();state.message='已备份原表并重建干净表。';
   },
   async pull(force=false) {
+   if(api.mainWindowRequired)throw Error('请切回工作台主窗口同步轻量维护表。');
    await requireSaved();
    const {path, exists} = await status();
    if (!path) throw Error('请先选择或新建本店维护表路径。');
    const sheet = exists ? await read(path) : null;
    const snapshot = await api.loadSnapshot(shop);
    if (sheet) checkDeployment(sheet,snapshot);
-   const edits = sheet ? liteSheetEdits(sheet, shop) : [];
+   const edits = sheet ? liteSheetEdits(sheet, shop, snapshot.templateIds) : [];
    const confirmed = force && state.guard?.fingerprint === sheet?.fingerprint && state.guard?.path === path;
    if (force && !confirmed) { clear(); throw Error('防覆盖提醒后路径或表格已变化，请重新核对。'); }
    if (edits.length && !confirmed) {
@@ -469,11 +507,14 @@ export function createLiteSession(api, shop) {
     return;
    }
    const summary = '同步 ' + snapshot.configs.length + ' 套配置、实际配件与成本库';
+   const start=performance.now();
    await publish(snapshot, sheet, directions.pull, summary, path);
    clear();
-   state.message = summary;
+   state.message = summary+' · 写表及核验耗时 '+((performance.now()-start)/1000).toFixed(1)+' 秒';
+   await syncCompany(snapshot);
   },
   async push() {
+   if(api.mainWindowRequired)throw Error('请切回工作台主窗口同步轻量维护表。');
    await requireSaved();
    const prior = state.input, approved = preview();
    if (!prior || !approved.counts.ready) throw Error('请先读取并核对可写回的调价。');
@@ -504,9 +545,10 @@ export function createLiteSession(api, shop) {
    if (!result.applied.length) { state.message = '没有成功写回的配置，请核对冲突。'; return; }
    const patchMap = new Map(plan.patches.map(p => [p.id, p]));
    const saved=new Set(result.applied.map(r=>r.id));
+   let latest;
    const count=fresh.edits.filter(e=>saved.has(e.id)&&Object.hasOwn(patchMap.get(e.id).fields,e.field)).length;
    try {
-    const latest = await api.loadSnapshot(shop);
+    latest = await api.loadSnapshot(shop);
     checkDeployment(sheet,latest);
     const pending = retainedEdits(fresh, patchMap, result, latest);
     const frozenProducts=pendingSalesProductIds(latest.pendingImageFreezes);
@@ -522,13 +564,14 @@ export function createLiteSession(api, shop) {
      const refreshed = state.status.verifiedSheet;
      if(!refreshed?.fingerprint||refreshed.path!==path||refreshed.fingerprint!==state.status.fingerprint)
       throw Error('缺少已安装维护表的完整核验结果。');
-     state.input = await reviewInput(refreshed, latest, [...liteSheetEdits(refreshed, shop),...frozenEdits]);
+     state.input = await reviewInput(refreshed, latest, [...liteSheetEdits(refreshed, shop, latest.templateIds),...frozenEdits]);
     }
     state.message = summary + '，已刷新本机表格。'+(frozenEdits.length?'待同步链接的表内改动已跳过，原输入保留在备份中。':'');
    } catch (error) {
     state.input = null;
     throw Error('工作台已写回 ' + count + ' 项，刷新本机维护表时遇到问题。' + (api.errorText?.(error) || error?.message || String(error)));
    }
+   await syncCompany(latest,saved);
   }
  };
 }
@@ -665,7 +708,10 @@ export function createLiteMaintenanceSync(api) {
   finally { busy = ''; render(); }
  }
  function changeShop(shop) {
-  session = createLiteSession(api, shop); tab = 'preview'; error = '';
+  session = createLiteSession({...api,companyProgress:(done,total,elapsed)=>{
+   busy='本机表格已更新，正在同步公司数据库，最多 3 路，已核对 '+done+'/'+total+' 个，已用 '+elapsed+' 秒…';
+   find('.lms-foot-hint').textContent=busy;
+  }}, shop); tab = 'preview'; error = '';
   return run('正在读取本机绑定…', () => session.status());
  }
  function selectTab(value) {

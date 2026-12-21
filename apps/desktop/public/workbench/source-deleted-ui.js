@@ -7,7 +7,7 @@ const date=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'
 
 // 独立于在用表格的选择与搜索。跨筛选清理前始终列出真实候选，后端再次校验引用与版本。
 export function mountDeletedSources(host,api){
- host.innerHTML=`<div class="ss-deleted-policy"><span><b>已删除输出源保留 30 天。</b> ${api.nas?'NAS 定时清理到期、本店非共享且无引用的输出源。':'本机可手动清理无引用项。'}在用配置、归档配置和主机模板的引用均受保护。</span><strong data-deleted-counts></strong></div>
+ host.innerHTML=`<div class="ss-deleted-policy"><span><b>已删除输出源保留 30 天。</b> ${api.nas?'服务端定时清理到期、本店非共享且无引用的输出源。':'本机可手动清理无引用项。'}在用配置、归档配置和主机模板的引用均受保护。</span><strong data-deleted-counts></strong></div>
  <div class="ss-deleted-tools"><label><input type="checkbox" data-deleted-all>全选可操作项</label>
  <input type="search" data-deleted-search aria-label="搜索已删除输出源" placeholder="搜索 ERP ID、名称或分类…">
  <div class="ss-deleted-segments" role="group" aria-label="已删除子筛选"><button data-sub="all">全部已删除</button><button data-sub="free">可彻底删除 (0引用)</button><button data-sub="protected">被引用保护中</button></div>

@@ -9,7 +9,7 @@ function harness(){
  const openDialog=(_title,html)=>{
   for(const node of nodes.values())node.isConnected=false;nodes=new Map();dialog.open=true;const own=nodes;
   for(const key of [...html.matchAll(/id="([^"]+)"/g)].map(match=>'#'+match[1]).concat(['.dialog-title .close','.sql-diff-table tbody','.sql-diff-scroll'])){
-   const node=new EventTarget();Object.assign(node,{id:key.slice(1),value:'test',checked:true,isConnected:true,textContent:'',disabled:false,querySelector:selector=>own.get(selector),querySelectorAll:()=>[...own.values()]});own.set(key,node);
+   const node=new EventTarget();Object.assign(node,{id:key.slice(1),value:'test',checked:true,isConnected:true,textContent:'',disabled:false,querySelector:selector=>own.get(selector==='tbody'?'.sql-diff-table tbody':selector),querySelectorAll:()=>[...own.values()]});own.set(key,node);
   }
  };
  return {document,dialog,openDialog,get:selector=>nodes.get(selector)};

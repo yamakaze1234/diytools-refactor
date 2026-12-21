@@ -1,0 +1,14 @@
+{
+  "productName": "DIY 配置工作台公司库存只读联调版",
+  "identifier": "io.diytools.cq360-inventory-readonly-test",
+  "app": {"windows": [{
+    "label": "main",
+    "create": false,
+    "title": "DIY 配置工作台 · 公司库存只读联调版",
+    "width": 1440,
+    "height": 900,
+    "minWidth": 980,
+    "minHeight": 680,
+    "dragDropEnabled": false
+  }]}
+}

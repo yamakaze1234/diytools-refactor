@@ -71,20 +71,115 @@ pub fn run_update_helper() -> Option<i32> {
     updater::helper_entry()
 }
 
+#[cfg(all(windows, any(feature="dingtalk-project-test",feature="company-nas-client")))]
+mod dingtalk_preview;
+#[cfg(any(feature="dingtalk-project-test",feature="company-nas-client"))]
+mod company_login_diagnostics;
+#[cfg(feature="company-employee-auth")]
+mod company_runtime;
+
+#[cfg(feature="company-inventory-test")]
+pub fn capture_company_products(remembered_data: &std::path::Path, output: &std::path::Path) -> i32 {
+    cloud_transport::capture_products(remembered_data, output)
+}
+
+#[tauri::command]
+async fn company_employee_auth(
+    app:tauri::AppHandle,webview:tauri::Webview,action:String,bounds:Option<[f64;4]>,scan_id:Option<uuid::Uuid>,dark:Option<bool>,
+)->Result<serde_json::Value,String>{
+    #[cfg(all(windows,feature="company-employee-auth"))]
+    {
+        use tauri::Manager;
+        // 挂上子页后主宿主变为多 WebView 窗口。用调用者的 WebView 和宿主双重校验，
+        // 避免 WebviewWindow 参数在此时拒绝主页面发出的关闭命令。
+        if webview.label()!="main"||webview.window().label()!="main"{
+            return Err("公司员工认证只能从本机主窗口进入".into());
+        }
+        let runtime=std::sync::Arc::clone(app.state::<std::sync::Arc<cloud_native::CloudRuntime>>().inner());
+        let id=||scan_id.ok_or("缺少本机扫码操作编号");
+        match action.as_str(){
+            "begin"=>{
+                runtime.company_begin(id()?)?;
+                Ok(serde_json::json!({"status":"waiting"}))
+            }
+            "open"=>{
+                let id=id()?;
+                let bounds=dingtalk_preview::bounds(bounds)?;
+                let transport=runtime.clone();
+                let start=tauri::async_runtime::spawn_blocking(move||transport.company_start(id)).await
+                    .map_err(|_|"公司授权启动失败")??;
+                dingtalk_preview::open(app,runtime,id,start,bounds,dark.unwrap_or(false)).await?;
+                Ok(serde_json::json!({"status":"waiting"}))
+            }
+            "resize"|"theme"=>{
+                dingtalk_preview::update(&app,id()?,bounds,dark)?;
+                Ok(serde_json::json!({"status":"waiting"}))
+            }
+            "close"=>{
+                let id=id()?;
+                // 先撤销该代请求和回调准入，再等待 WebView2 控制器实际关闭。
+                runtime.company_cancel(Some(id))?;
+                dingtalk_preview::close(&app,id).await?;
+                Ok(serde_json::json!({"status":"idle"}))
+            }
+            _=>tauri::async_runtime::spawn_blocking(move||runtime.company_login_status(&action)).await
+                .map_err(|_|"公司身份核验异常")?,
+        }
+    }
+    #[cfg(not(all(windows,feature="company-employee-auth")))]
+    {
+        let _=(app,webview,action,bounds,scan_id,dark);
+        Err("当前程序未装配公司员工验证".into())
+    }
+}
+
+#[tauri::command]
+async fn close_dingtalk_test_workbench(app: tauri::AppHandle) -> Result<(),String> {
+    #[cfg(feature="dingtalk-project-test")]
+    {
+        return nas_acceptance::close_dingtalk_test_workbench(app).await;
+    }
+    #[cfg(not(feature="dingtalk-project-test"))]
+    {
+        let _ = app;
+        Err("仅独立钉钉测试版可使用".into())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 // 按便携标记或应用目录初始化独立本机库，再装配 IPC 和资源协议。
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(price_window::PriceWindowState::default())
         .manage(updater::UpdaterState::default())
         .manage(erp_session::ErpSessionState::default())
         .setup(|app| {
             let executable_dir = std::env::current_exe()?.parent().map(std::path::Path::to_path_buf)
                 .ok_or_else(|| std::io::Error::other("程序目录不可用"))?;
+            #[cfg(feature="ff07-company-trial")]
+            {
+                // 专用窗口只有实时公司认证和固定商品试验，不装配工作台库、CLI 或更新器。
+                if std::env::var_os("DIYTOOLS_FF07_COMPANY_TRIAL").as_deref()!=Some(std::ffi::OsStr::new("1")) {
+                    return Err(std::io::Error::other("请使用 FF07 独立启动器").into());
+                }
+                let folder = executable_dir.join("ff07-private");
+                std::fs::create_dir_all(&folder)?;
+                let cloud=cloud_native::CloudRuntime::new(&folder).map_err(std::io::Error::other)?;
+                app.manage(std::sync::Arc::new(cloud));
+                // 扫码页和本地主窗各用独立的 WebView2 目录，退出时同时结束扫码。
+                #[cfg(windows)]
+                dingtalk_preview::open_main(app)?;
+                return Ok(());
+            }
+            #[cfg(not(feature="ff07-company-trial"))]
+            {
             let portable = executable_dir.join("diytools-portable.json");
             // 便携数据跟随当前程序目录；开发模式使用 sandbox，避免误用正式安装目录。
             let folder = if cfg!(feature="nas-acceptance") {
-                executable_dir.join("acceptance-data")
+                #[cfg(feature="nas-acceptance")]
+                { executable_dir.join(nas_acceptance::DATA_DIR) }
+                #[cfg(not(feature="nas-acceptance"))]
+                unreachable!()
             } else if portable.is_file() {
                 let marker: serde_json::Value = serde_json::from_slice(&std::fs::read(portable)?)?;
                 if marker["mode"] != "portable" { return Err(std::io::Error::other("便携版标记格式无效").into()); }
@@ -104,7 +199,8 @@ pub fn run() {
                 .map_err(std::io::Error::other)?;
             if nas_main {
                 #[cfg(all(windows, feature = "agent-tools"))]
-                if agent_bootstrap::enabled(std::env::var_os("DIYTOOLS_AGENT_ENABLED").as_deref()) {
+                if !cloud.saved_sku_audit_read_only() &&
+                    agent_bootstrap::enabled(std::env::var_os("DIYTOOLS_AGENT_ENABLED").as_deref()) {
                     let result = (|| -> std::io::Result<_> {
                         let agent = std::sync::Arc::new(nas_agent::NasAgent::new(cloud, &folder)?);
                         let cli = agent_bootstrap::prepare(&executable_dir)?;
@@ -122,6 +218,8 @@ pub fn run() {
                         Err(error) => agent_bootstrap::report_failure(&executable_dir, &error),
                     }
                 }
+                #[cfg(all(windows, any(feature="dingtalk-project-test",feature="company-nas-client")))]
+                dingtalk_preview::open_main(app)?;
                 // 服务端模式没有本机业务库，完成身份/运行时装配后仍须确认更新启动成功。
                 if !cfg!(feature="nas-acceptance") {
                     updater::acknowledge_startup().map_err(std::io::Error::other)?;
@@ -173,6 +271,7 @@ pub fn run() {
             // 初始化和数据库迁移成功才确认更新，助手不能将进程存活误判为就绪。
             updater::acknowledge_startup().map_err(std::io::Error::other)?;
             Ok(())
+            }
         })
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol("workbench-asset", |context, request| {
@@ -183,10 +282,15 @@ pub fn run() {
             }
         })
         .register_asynchronous_uri_scheme_protocol("nas-workbench-asset", |context, request, responder| {
+            #[cfg(all(windows,any(feature="dingtalk-project-test",feature="company-nas-client")))]
+            if dingtalk_preview::is_employee_view(context.webview_label()){
+                responder.respond(tauri::http::Response::builder().status(403).body(Vec::new()).unwrap());
+                return;
+            }
             let runtime=context.app_handle().state::<std::sync::Arc<cloud_native::CloudRuntime>>().inner().clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let result=if request.method()=="GET" && request.uri().query().is_none() {
-                    runtime.nas_image(request.uri().path())
+                let result=if request.method()=="GET" {
+                    runtime.nas_image(request.uri().path(),request.uri().query())
                 }else{ Err(405) };
                 let (status,mime,bytes)=match result {
                     Ok((mime,body))=>(200,mime,body),
@@ -236,32 +340,52 @@ pub fn run() {
             cloud_native::nas_cancel_startup,
             cloud_native::nas_upload_request,
             cloud_native::nas_identity_request,
+            cloud_native::cq360_inventory_page,
+            cloud_native::cq360_accounting_cost,
+            close_dingtalk_test_workbench,
+            company_employee_auth,
+            cloud_native::company_saved_product,
             cloud_native::nas_erp_read,
             workbench_store::workbench_request,
             workbench_store::workbench_read_asset,
             workbench_store::workbench_export_folder,
             workbench_store::workbench_save_file
         ]))
-        .build(embedded_assets::context())
-        .expect("error while building tauri application")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                #[cfg(feature = "agent-tools")]
-                if let Some(entry) = app.try_state::<agent_entry::AgentEntry>() {
-                    entry.stop();
+        .build({
+            let context = embedded_assets::context();
+            // 公司登录由 setup 显式创建独立主窗，避免框架提前创建同名窗口。
+            #[cfg(all(windows,feature="company-nas-client"))]
+            let context = {
+                let mut ctx = context;
+                if let Some(main) = ctx.config_mut().app.windows.iter_mut().find(|w| w.label=="main") {
+                    main.create = false;
                 }
-                tauri::async_runtime::block_on(async {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(6),
-                        app.state::<erp_session::ErpSessionState>().shutdown()).await;
-                });
+                ctx
+            };
+            context
+        })
+        .expect("error while building tauri application");
+    let on_event = |app: &tauri::AppHandle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            #[cfg(feature = "dingtalk-project-test")]
+            nas_acceptance::stop_test_process();
+            #[cfg(feature = "agent-tools")]
+            if let Some(entry) = app.try_state::<agent_entry::AgentEntry>() {
+                entry.stop();
             }
-        });
+            tauri::async_runtime::block_on(async {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(6),
+                    app.state::<erp_session::ErpSessionState>().shutdown()).await;
+            });
+        }
+    };
+    // Tauri 的 run 直接结束进程。测试版让 main 返回并先关闭随包服务，释放数据目录锁。
+    #[cfg(feature = "dingtalk-project-test")]
+    let _ = builder.run_return(on_event);
+    #[cfg(not(feature = "dingtalk-project-test"))]
+    builder.run(on_event);
 }
 
-#[cfg(feature = "review-host")]
-mod cloud_review_host;
-#[cfg(feature = "review-host")]
-pub use cloud_review_host::run as run_cloud_review_host;
 #[cfg(feature = "review-host")]
 mod workbench_review_host;
 #[cfg(feature = "review-host")]

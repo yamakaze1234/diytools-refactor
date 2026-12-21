@@ -1,3 +1,4 @@
+import {workbenchPreferences} from './workbench-preferences.js';
 /** 11-19：界面字体选项——工具自带字体（默认）或系统字体（Windows 微软雅黑 / Mac 苹方）。选择记在本机。 */
 const KEY='diy-ui-font';
 const SYSTEM='"Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Hiragino Sans GB",-apple-system,"Segoe UI",sans-serif';
@@ -10,12 +11,12 @@ export function applyUiFont(choice){
  root.classList.toggle('ui-font-system',system);
 }
 export function mountFontChoice(){
- const saved=localStorage.getItem(KEY)==='system'?'system':'tool';applyUiFont(saved);
+ const saved=workbenchPreferences.getItem(KEY)==='system'?'system':'tool';applyUiFont(saved);
  const host=document.querySelector('.topbar .top-right');if(!host||document.getElementById('ui-font-choice'))return;
  const label=document.createElement('label');label.className='ui-font-choice';label.title='切换界面字体，只影响本机显示';
  label.innerHTML='字体 <select id="ui-font-choice" aria-label="界面字体"><option value="tool">工具自带字体</option><option value="system">系统字体（微软雅黑 / 苹方）</option></select>';
  host.prepend(label);
  const select=label.querySelector('select');select.value=saved;
- select.onchange=()=>{localStorage.setItem(KEY,select.value);applyUiFont(select.value);};
+ select.onchange=()=>{workbenchPreferences.setItem(KEY,select.value);applyUiFont(select.value);};
 }
 mountFontChoice();

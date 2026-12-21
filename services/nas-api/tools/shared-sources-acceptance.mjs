@@ -3,28 +3,31 @@ import {readFile, mkdir} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {timingSafeEqual} from 'node:crypto';
+import {randomUUID} from 'node:crypto';
 import {PGlite} from '@electric-sql/pglite';
 import {Fault} from '../src/config.mjs';
-import {serve} from '../src/http.mjs';
+import {serve,scopedHandler} from '../src/http.mjs';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {LiveStore} from '../src/live-store.mjs';
 import {combineImageHandlers,createImageHandler,createImageWriter} from '../src/images.mjs';
 import {scopedDatabase} from '../src/shop-scope.mjs';
 import {createLanCaseGallery} from '../src/lan-case-gallery.mjs';
 import {installSharedSources} from './install-shared-sources.mjs';
 import {seedRealSamples} from './real-samples-acceptance.mjs';
+import {holdPendingImageProduct} from '../src/lan-sales-snapshot.mjs';
 
 const shops = ['intel','gigabyte','jonsbo'];
 export const fixtureActor = 'fixture_existing01';
 export const fixtureWorkspace = 'workbench-main';
 export const fixtureDeployment = 'intel-production-acceptance';
 
-async function seed(db,fixture,sharedSources) {
+async function seed(db,fixture,sharedSources,approvedSample) {
  for (const file of ['intel-fixture.sql','gigabyte/02-gigabyte-import.sql','jonsbo/02-jonsbo-import.sql',
   'access/04-install-three-operations-private.sql']) await db.exec(await readFile(join(fixture,file),'utf8'));
- let realSamples=null;
- try{realSamples=JSON.parse(await readFile(join(fixture,'real-samples.json'),'utf8'));}catch(error){if(error.code!=='ENOENT')throw error;}
+ let realSamples=approvedSample;
+ if(!realSamples)try{realSamples=JSON.parse(await readFile(join(fixture,'real-samples.json'),'utf8'));}catch(error){if(error.code!=='ENOENT')throw error;}
  // 正常验收使用合成数据；显式附带真实抽样文件时只导入样本，不连正式服务。
- if(realSamples)await seedRealSamples(db,realSamples);
+ if(realSamples)await seedRealSamples(db,realSamples,{filtered:!!approvedSample});
  else for (const [index,shop] of shops.entries()) {
   await db.query(`INSERT INTO ${shop}_live.sources (source_id,owner_shop,shared,goodsid,name,attrs)
    VALUES ('fixture-cost-history',$1,false,'9900011','测试显卡（含店铺原值）',$2),
@@ -44,13 +47,14 @@ async function seed(db,fixture,sharedSources) {
  }
  await db.exec(await readFile(new URL('../sql/016-shared-case-gallery.sql',import.meta.url),'utf8'));
  if(sharedSources)await installSharedSources(db,{});
- if(realSamples){
+ if(sharedSources){
+  // 隔离合成库也要安装后续共享字段和加购投影依赖的结构。
   await db.exec(await readFile(new URL('../sql/020-workbench-global-tax.sql',import.meta.url),'utf8'));
   await db.exec(await readFile(new URL('../sql/021-workbench-alias-addons.sql',import.meta.url),'utf8'));
  }
 }
 
-async function openFixture(fixture,folder,sharedSources) {
+async function openFixture(fixture,folder,sharedSources,approvedSample) {
  const options = folder ? {dataDir:folder} : {};
  const bootstrap = new PGlite(options);
  if (!(await bootstrap.query("SELECT 1 FROM pg_database WHERE datname='diy_workbench'")).rows.length)
@@ -58,13 +62,16 @@ async function openFixture(fixture,folder,sharedSources) {
  const loadDataDir = folder ? undefined : await bootstrap.dumpDataDir();
  await bootstrap.close();
  const db = new PGlite({...options,database:'diy_workbench',loadDataDir});
- if (!(await db.query("SELECT to_regclass('intel_live.sources') AS installed")).rows[0].installed)
-  await seed(db,fixture,sharedSources);
- return db;
+ const fresh=!(await db.query("SELECT to_regclass('intel_live.sources') AS installed")).rows[0].installed;
+ if(fresh)await seed(db,fixture,sharedSources,approvedSample);
+ return {db,fresh};
 }
 
-export async function startSourceAcceptance({fixture,folder,root,authenticate,tls,verifyError=()=>{},onStartupRequest=null,sharedSources=true,erpAdoption=true}) {
- const db = await openFixture(fixture,folder,sharedSources);
+export async function startSourceAcceptance({fixture,folder,root,authenticate,tls,verifyError=()=>{},onStartupRequest=null,sharedSources=true,erpAdoption=true,
+ deploymentId=fixtureDeployment,localAuth=null,accessPolicy=null,prepareAccess=null,approvedSample=null,mountOnly=false,beforeCommit=null}) {
+ // 核权模式只导入传进来的店铺投影，并保留请求到提交前复核的上下文。
+ const {db,fresh} = await openFixture(fixture,folder,sharedSources,approvedSample);
+ const localRequest=beforeCommit?new AsyncLocalStorage():null;
  // 已试用的本机库只修正保存函数，保留用户配置、来源和草稿，不重新导入样本。
  if(sharedSources)await db.exec(await readFile(new URL('../sql/022-shared-source-field-preservation.sql',import.meta.url),'utf8'));
  await db.exec(await readFile(new URL('../sql/023-shop-manual-tax.sql',import.meta.url),'utf8'));
@@ -85,11 +92,30 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
  await db.exec(await readFile(new URL('../sql/036-sales-link-freeze.sql',import.meta.url),'utf8'));
  await db.exec(await readFile(new URL('../sql/038-sales-pending-image.sql',import.meta.url),'utf8'));
  await db.exec(await readFile(new URL('../sql/039-sales-batch-recovery.sql',import.meta.url),'utf8'));
+ // 新的第二阶段本机包附带待同步演示条目，沿用原清单和预览入口。
+ // 初次启动只写回环库的队列元数据，不修改配件、SKU、价格或公司样本。
+ if(fresh&&accessPolicy&&process.env.DIYTOOLS_COMPANY_LOCAL_EDITS==='1'){
+  const demo=await readFile(join(fixture,'sku-preview-samples.json'),'utf8').then(JSON.parse,error=>{
+   if(error.code!=='ENOENT')throw error;
+   return {};
+  });
+  await db.transaction(async tx=>{
+   for(const shop of shops){
+    const store=scopedDatabase(tx,shop);
+    for(const product of demo[shop]??[]){
+     const id=randomUUID();
+     await holdPendingImageProduct(store,shop,product,id,{batch_id:id,source:'sku_preview',
+      batch_label:'第二阶段本机校验样本',summary:'SKU 明细与公司只读预览',plan_id:id});
+    }
+   }
+  });
+ }
  let pending = Promise.resolve();
  // PGlite 验收库只使用一个连接，真实 PostgreSQL 使用各店池及各自运行角色。
  const underRole = task => {
   const next = pending.then(task); pending = next.catch(()=>{}); return next;
  };
+ if(prepareAccess)await prepareAccess(db,underRole);
  const pool = shop => ({
   async query(sql,args) {
    return underRole(async()=>{
@@ -99,11 +125,15 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
   },
   connect() {
    return new Promise((resolve,reject)=>{
+    const incoming=localRequest?.getStore();
+    let writing=false;
     underRole(()=>new Promise(release=>resolve({async query(sql,args){
      if (sql.startsWith('BEGIN')) {
+      writing=!sql.includes('READ ONLY');
       await db.exec(sql);
       return db.exec('SET LOCAL ROLE diy_api_'+shop+'_production');
      }
+     if(beforeCommit&&writing&&sql==='COMMIT')await beforeCommit(incoming,shop);
      try { return await db.query(sql,args); }
      catch(error) { verifyError(error); throw error; }
     },release}))).catch(reject);
@@ -117,12 +147,15 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
   const original = join(fixture,shop+'-source','assets');
   const writer = createImageWriter(upload,original);
   stores.set(shop,new LiveStore(scoped,{shopId:shop,writable:true,catalogWritable:true,workspaceWritable:true,
-   sharedGallery:true,sharedSources,writeImage:writer}));
+   sharedGallery:true,sharedSources,writeImage:writer,projectAccess:accessPolicy}));
   databases.set(shop,scoped);
   handlers.push(createImageHandler(scoped,original,upload));
  }
- const server = serve({authenticate,shopStores:stores,deploymentId:fixtureDeployment,
-  serveImage:combineImageHandlers(handlers),lanGallery:createLanCaseGallery(databases)},tls);
+ const deps={authenticate,shopStores:stores,deploymentId,localAuth,accessPolicy,authMode:localAuth?'local':'cloud',
+  serveImage:combineImageHandlers(handlers),lanGallery:accessPolicy?null:createLanCaseGallery(databases),
+  ...(localRequest?{requestScope:(req,run)=>localRequest.run(req,run)}:{})};
+ if(mountOnly)return {handle:scopedHandler(deps,tls),async close(){await pending;await db.close();}};
+ const server = serve(deps,tls);
  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
  if (onStartupRequest) {
   const reported=new Set();

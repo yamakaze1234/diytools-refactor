@@ -24,7 +24,8 @@ export function nasWorkbenchCapability(me,shop){
  const entry=shopCapability(me,shop);
  // 只读权限只采用服务端声明的读取范围，拒绝继承运营写能力。
  return entry?{data_source:entry.data_source,viewer:true,configuration_writes:false,workspace_writes:false,
-  catalog_writes:false,image_upload:false,shared_sources:false}:null;
+  catalog_writes:false,image_upload:false,shared_sources:false,
+  cost_view:entry.cost_view,export_allowed:entry.export_allowed,sync_allowed:entry.sync_allowed}:null;
 }
 
 // 只接受两种明确的回执缺失响应。404 不意味着未提交：原请求仍可能在途，必须由服务用同编号去重。
@@ -102,9 +103,9 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
  };
  // 首屏与保存后的后台 GET 按页独立退避，避免重读前面已成功的分页。
  const readOnce=task=>task();
- async function workspaceIndex({signal,startupRead=readOnce}={}){
+ async function workspaceIndex({signal,startupRead=readOnce,shipment=false}={}){
   const expectedOwner=identityHeader;
-  const path='operations/workspace-index',parameters={shop_id:shopId,index_format:'page-v1'};
+  const path='operations/workspace-index',parameters={shop_id:shopId,index_format:'page-v1',...(shipment?{workspace_view:'shipment'}:{})};
   const read=async params=>{
    if(identityHeader!==expectedOwner)throw new NasApiError('MEMBER_CHANGED',403);
    const {data}=await request(path,params,'GET',undefined,{signal,nasStartupRead:startupRead!==readOnce});
@@ -146,7 +147,7 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    if(bytes>maxBytes)throw invalid();
    for(const row of summaries){
     if(row?.shopId!==shopId||typeof row.id!=='string'||!row.id||seen.has(row.id)||
-     !Array.isArray(row.actualGoodsIds)||!row.actualGoodsIds.every(id=>typeof id==='string'&&/^\d{1,20}$/.test(id)&&/[1-9]/.test(id)))throw invalid();
+     !(shipment&&row.actualGoodsIds===undefined)&&(!Array.isArray(row.actualGoodsIds)||!row.actualGoodsIds.every(id=>typeof id==='string'&&/^\d{1,20}$/.test(id)&&/[1-9]/.test(id))))throw invalid();
     seen.add(row.id);rows.push(row);
    }
    // 只在完整校验后发布索引，任何旧页、取消或身份错误都不会替换 UI 中的现有目录。
@@ -169,8 +170,17 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   },
   me:({signal,startupRead=readOnce}={})=>startupRead(()=>request('me',{},'GET',undefined,{signal,nasStartupRead:startupRead!==readOnce})),
   workspaceIndex,
-  async workspaceCatalog({signal,startupRead=readOnce}={}){
-   return (await startupRead(()=>request('operations/workspace-catalog',{shop_id:shopId},'GET',undefined,{signal,nasStartupRead:startupRead!==readOnce}))).data;
+  // 版本核对仍实时请求服务端，禁止复用上一次加载的版本或跨身份读取。
+  async workspaceRevision(){
+   const owner=identityHeader;
+   const {data}=await request('operations/workspace-index',{shop_id:shopId,workspace_view:'revision'},'GET');
+   if(identityHeader!==owner)throw new NasApiError('MEMBER_CHANGED',403);
+   if(typeof data?.revision!=='string'||!/^[a-f0-9]{64}$/.test(data.revision))
+    throw new NasApiError('INVALID_API_RESPONSE',0,{field:'workspaceIndex'});
+   return data;
+  },
+  async workspaceCatalog({signal,startupRead=readOnce,view}={}){
+   return (await startupRead(()=>request('operations/workspace-catalog',{shop_id:shopId,workspace_view:view},'GET',undefined,{signal,nasStartupRead:startupRead!==readOnce}))).data;
   },
   async costSyncSnapshot(){return (await request('operations/workspace/costs/sync-preview',{shop_id:shopId})).data;},
   async workspaceWrite(kind,body){
@@ -181,6 +191,11 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   async salesRecovery(op,cancel=false){
    return (await request('operations/workspace/sales-recovery/'+segment(op),{shop_id:shopId},
     cancel?'POST':'GET',cancel?{}:undefined)).data;
+  },
+  // 公司副本预览使用独立 GET，沿用当前店和原生会话校验。
+  async companyPreview(ids){return (await request('operations/workspace/company-preview',{shop_id:shopId,products:JSON.stringify(ids)})).data;},
+  async simulateCompanySync(ids,revision){
+   return (await request('operations/workspace/company-sync-simulation',{shop_id:shopId},'POST',{productIds:ids,revision})).data;
   },
   async workspaceReceipt(op){return (await request('operations/workspace/receipts/'+segment(op),{shop_id:shopId})).data;},
   async quotation(id){return (await request('operations/workspace/quotations/'+segment(id),{shop_id:shopId})).data;},

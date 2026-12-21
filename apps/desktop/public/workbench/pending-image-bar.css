@@ -71,3 +71,22 @@ html[data-workbench-design][data-workbench-theme="dark"] .startup-sales-recovery
  .pib-spu { flex-wrap:wrap; }
  #pending-image-bar .pib-scroll button { padding-inline:3px; }
 }
+.cq360-preview { display:grid; gap:12px; }
+.cq360-preview-note, .cq360-preview section { border:1px solid var(--line, #80808070); border-radius:8px; padding:10px 12px; }
+.cq360-preview-note p, .cq360-preview section h3 { margin:6px 0; }
+.cq360-preview section details { border-top:1px solid var(--line, #80808070); padding:6px 0; }
+.cq360-preview section summary { cursor:pointer; }
+.cq360-preview table { width:100%; border-collapse:collapse; table-layout:fixed; margin:6px 0; }
+.cq360-preview table :is(th,td) { text-align:left; vertical-align:top; padding:5px; overflow-wrap:anywhere; border-bottom:1px solid var(--line, #80808070); }
+.cq360-preview table th:first-child { width:19%; }
+.cq360-preview table :is(th,td):last-child { width:17%; }
+.cq360-preview table ul, .cq360-warning { padding-inline-start:18px; margin:0; }
+.cq360-preview .cq360-bom { border:0; }
+.cq360-bom :is(ol,ul) { padding-inline-start:18px; margin-block:4px; }
+.cq360-bom small { display:block; color:var(--muted); }
+@media (max-width:780px) {
+ .cq360-preview table :is(th,td) { padding:4px; }
+ .cq360-preview section { padding-inline:8px; }
+ .cq360-bom :is(ol,ul) { padding-inline-start:12px; }
+}
+.cq360-empty { opacity:.7; }

@@ -235,7 +235,7 @@ try{
  await page.reload();
  const startup=page.locator('#editor');
  await startup.locator('[role="alert"]').waitFor();
- assert.match(await startup.innerText(),/当前店铺的 NAS 工作台.*当前工作台未完成载入.*重新载入/s);
+ assert.match(await startup.innerText(),/当前店铺的服务端工作台.*当前工作台未完成载入.*重新载入/s);
  assert.doesNotMatch(await startup.innerText(),/INVALID_API_RESPONSE/);
  malformedCatalog=false;
  await page.goto(base+'/workbench/dependency-fixture?workspace=nas&window=price-profit');

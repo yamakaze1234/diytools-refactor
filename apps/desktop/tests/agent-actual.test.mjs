@@ -148,7 +148,7 @@ test('仅上报同编号的变化，进度桥异常不重发，超时与换号�
    if(mode==='done')assert.equal((await f.apply(plan)).erpResult.complete,true);
    else await assert.rejects(f.apply(plan),mode==='timeout'?{code:'ERP_UNCONFIRMED'}:mode==='changed'?{code:'REVISION_CONFLICT'}:/模拟轮询异常/);
   }finally{Date.now=clock;}
-  assert.deepEqual(views.splice(0,2),['核对 NAS 配置','更新原套餐']);
+  assert.deepEqual(views.splice(0,2),['核对服务端配置','更新原套餐']);
   assert.deepEqual(views,mode==='done'?[0,1,'close']:[0,'close']);
   assert.deepEqual(events.map(p=>p.completed),views.slice(0,-1));
   assert.equal(calls.filter(a=>a==='match_direct').length,1);

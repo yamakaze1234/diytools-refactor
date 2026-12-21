@@ -148,27 +148,48 @@ test('新配置继承链接最常用运营费率并兼容未设置费率的旧�
  assert.equal(blankConfig(null,{...product,configs:rows}).overviewFeeRate,0);
 });
 
-import {templateService,usesTemplateService,DEFAULT_SERVICE_TEXT,LEGACY_SERVICE_TEXT,INTEL_SERVICE_TEXT} from '../../public/workbench/service-promises.js';
-test('历史和新主机模板使用所属店铺的实时承诺，商品和自定义内容不变',()=>{
+import {templateService,templateServiceText,usesTemplateService,DEFAULT_SERVICE_TEXT,LEGACY_SERVICE_TEXT,INTEL_SERVICE_TEXT} from '../../public/workbench/service-promises.js';
+import {createTemplateServiceLoads} from '../../public/workbench/template-service-loads.js';
+
+test('模板正文与长图、专用 SKU 的旧文字覆盖均不作为承诺来源',()=>{
  const state={shopSettings:{intel:{serviceText:INTEL_SERVICE_TEXT},gigabyte:{serviceText:'技嘉承诺'},jonsbo:{serviceText:''},future:{serviceText:'新店承诺'}}};
  for(const shopId of ['intel','gigabyte','jonsbo','future','missing'])for(const flag of [{productCategory:'主机模板'},{isTemplate:true}]){
   const c={shopId,...flag,textStyles:{'service.text':{text:LEGACY_SERVICE_TEXT,size:22}},
-   modules:[{id:'service',type:'service',visible:false,text:DEFAULT_SERVICE_TEXT}]};
+   skuTextStyles:{'service.text':{text:'旧 SKU 文案',size:18}},
+   modules:[{id:'service',type:'service',visible:true,text:'旧模板单独文案'}]};
   const before=structuredClone(c);
   assert.ok(usesTemplateService(c));
-  const image=templateService(c,c.modules,state);
-  assert.deepEqual(image.modules,[{...c.modules[0],text:state.shopSettings[shopId]?.serviceText??DEFAULT_SERVICE_TEXT}]);
+  const text=templateServiceText(state.shopSettings[shopId]);
+  const image=templateService(c,c.modules,text);
+  assert.deepEqual(image.modules,[{...c.modules[0],text:state.shopSettings[shopId]?.serviceText??''}]);
   assert.deepEqual(image.textStyles,{'service.text':{size:22}});
-  const changed=templateService(c,c.modules,{shopSettings:{[shopId]:{serviceText:'变更'}}});
-  assert.equal(changed.modules[0].text,'变更');
+  assert.deepEqual(image.skuTextStyles,{'service.text':{size:18}});
   assert.deepEqual(c,before);
-  for(const text of ['单独承诺','']){
-   c.modules[0].text=text;
-   assert.equal(templateService(c,c.modules,state).modules[0].text,text);
-  }
-  c.textStyles['service.text'].text='手工排版';
-  assert.deepEqual(templateService(c,c.modules,state),c);
  }
  const product={shopId:'intel',modules:[{type:'service',text:DEFAULT_SERVICE_TEXT}]};
- assert.equal(templateService(product,product.modules,state),product);
+ assert.equal(templateService(product,product.modules,''),product);
+ for(const value of [undefined,{}, {serviceText:''},{serviceText:' '},{serviceText:1},{serviceText:'a'.repeat(1001)}])
+  assert.equal(templateServiceText(value),'');
+});
+
+test('不同店的设置独立等待，刷新失败清除可用值，重试不应用迟到结果',async()=>{
+ const loads=createTemplateServiceLoads(),intel=loads.begin('intel'),jonsbo=loads.begin('jonsbo'),prior=loads.begin('intel');
+ intel.succeed({serviceText:'迟到旧英特尔'});
+ assert.equal(loads.get('intel').status,'loading');
+ jonsbo.succeed({serviceText:''});
+ assert.equal(await jonsbo.promise,'');
+ assert.equal(loads.get('gigabyte').status,'unread');
+ prior.succeed({serviceText:'最新英特尔'});
+ assert.equal(await intel.promise,'最新英特尔');
+ const refresh=loads.begin('intel');
+ assert.equal(loads.get('intel').status,'loading');
+ refresh.fail(Error('503'));
+ await assert.rejects(refresh.promise,/503/);
+ assert.equal(loads.get('intel').status,'failed');
+ assert.equal(loads.get('intel').text,undefined);
+ const retry=loads.begin('intel');
+ prior.fail(Error('迟到失败'));
+ retry.succeed({});
+ assert.equal(await retry.promise,'');
+ assert.deepEqual(loads.get('intel'),{status:'ready',text:''});
 });

@@ -62,7 +62,7 @@ test('三次耗尽后手动重新载入，后续日常刷新不重试',async t=>
  let fail=true;
  const f=fixture(t,e=>fail&&e.key==='workspace-catalog'?unavailable():null);
  const result=assert.rejects(f.start(),error=>{
-  assert.match(nasErrorText(error,[],{loading:true}),/服务暂时不可用.*重新载入/);
+  assert.match(nasErrorText(error,[],{loading:true}),/服务端暂时不可用.*重新载入/);
   assert.match(nasErrorText(error),/查询原回执/);
   return true;
  });
@@ -124,7 +124,7 @@ for(const [status,code] of [
  });
  await assert.rejects(f.start(),error=>{
   assert.equal(error.code,status?code:'NETWORK_OR_RESPONSE_ERROR');
-  assert.doesNotMatch(nasErrorText(error,[],{loading:true}),/NAS 未返回可读原因/);
+  assert.doesNotMatch(nasErrorText(error,[],{loading:true}),/服务端未返回可读原因/);
   return true;
  });
  assert.deepEqual(f.times('me'),[0]);

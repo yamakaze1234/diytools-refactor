@@ -330,6 +330,7 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
    if(action==='replace'&&same(record.base,record.document))throw new NasApiError('NO_CHANGES');
    const body={operation_id:uuid(),...(record.version?{expected_version:record.version}:{})};
    const original=['create','replace'].includes(action)?ensureNasPartLineIds(clone(record.document),record.base):null;
+   // 普通保存只提交配置。已有待查操作保留原请求，批量任务另走原有销售挂起流程。
    async function prepareDocument(dependencies){
     // 只补新请求的正文。已经提交或待查回执的原请求保持原字节。
     body.document=clone(original);

@@ -24,3 +24,9 @@
 升级只替换当前 EXE，保留连接设置和本机 data，不备份或恢复旧 SQLite。原生退出保护阻止在保存、导出或回执处理中切换。发布不自动授权替换现用安装。
 
 [发行说明与 Gitea / GitHub 仓库配置模板](RELEASE-TEMPLATE.md)
+
+## 三店公司登录与商品同步候选
+
+配套切换时执行 `pwsh -NoProfile -File packages/agent-cli/build-local.ps1 -CompanyShipmentSync`。此模式启用 `company-shipment-sync,agent-tools`，包含正式 NAS、员工扫码和公司商品实写能力。禁止用于模拟上传。默认命令继续使用旧登录，试点构建继续使用 `company-nas-pilot`。签名前核对实际构建参数和程序摘要。
+
+正式切换前检查 037 查看组和备份，在对应版本安装 `services/nas-api/sql/041-company-project-members.sql` 一次。启用 `NAS_COMPANY_ACCESS_LEGACY_READ_ONLY=true`，将 `NAS_COMPANY_ACCESS_MAPPING_FILE` 指向对应部署的只读映射。回退保留新版服务与只读开关，仅撤映射。旧版二进制会恢复原有写权。

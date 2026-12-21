@@ -1,9 +1,10 @@
 [CmdletBinding()]
-param([switch]$Acceptance, [switch]$Legacy)
+param([switch]$Acceptance, [switch]$Legacy, [switch]$CompanyShipmentSync)
 
 $ErrorActionPreference = 'Stop'
 $taskRepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 if ($Acceptance -and $Legacy) { throw '请选择一个桌面模式。' }
+if ($CompanyShipmentSync -and ($Acceptance -or $Legacy)) { throw '公司商品同步仅适用于正式 NAS 模式。' }
 $taskPreviousCli = $env:DIYTOOLS_AGENT_CLI_PATH
 Push-Location -LiteralPath $taskRepoRoot
 try {
@@ -23,7 +24,9 @@ try {
     } elseif ($Acceptance) {
         $taskDesktopArgs += @('nas-acceptance,agent-tools', '--config', 'src-tauri/tauri.nas-acceptance.conf.json')
     } else {
-        $taskDesktopArgs += @('formal-nas-client,agent-tools', '--config', 'src-tauri/tauri.nas-intel-production.conf.json')
+        # 公司同步包含正式 NAS 和扫码登录；仅显式选用，避免普通补丁提前切换认证。
+        $features = if ($CompanyShipmentSync) { 'company-shipment-sync,agent-tools' } else { 'formal-nas-client,agent-tools' }
+        $taskDesktopArgs += @($features, '--config', 'src-tauri/tauri.nas-intel-production.conf.json')
     }
     & pnpm --filter '@diytools/desktop' tauri build @taskDesktopArgs
     if ($LASTEXITCODE -ne 0) { throw 'Agent-enabled desktop build failed.' }

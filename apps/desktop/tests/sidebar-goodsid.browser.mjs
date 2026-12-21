@@ -83,7 +83,7 @@ try{
  assert.ok(await config(id).locator('input').isChecked());
  assert.ok(await page.locator('#select-all').isChecked());
  await page.locator('.list-actions-menu summary').click();await page.locator('#delete-selected').click();
- assert.match(dialogs.at(-1),/将 1 套配置移入 NAS 回收站/);
+ assert.match(dialogs.at(-1),/将 1 套配置移入服务端回收站/);
  await page.locator('#select-all').uncheck();
  assert.match(await page.locator('#selected-count').innerText(),/批量已选 0 套.*隐藏已选 1 套/);
  assert.equal(reads.filter(key=>key===id).length,0);

@@ -11,6 +11,7 @@ import {shopErpExtras} from './erp-default-extras.js';
 import {configurationStock} from './inventory-check-data.js';
 import {makeZip} from './zip.js';
 import {createLiteMaintenanceAddonProjection} from './lite-maintenance-addons.js';
+import {isLegacyTemplateConfig} from './template-library.js';
 
 const left = ['序','机箱','平台','SPU','SKU','简称','售价','到手价','核算利润','ERP利润','利率','可销'];
 const right = ['含税成本','ERP成本','费率成本','运营费率','分期','息点','息费','ERP利率','满减','保本99价','状态'];
@@ -47,7 +48,7 @@ export function liteSavedFields(config) {
 /** 本地配置内容按键排序，保证同一文档经过 JSON 存取后仍有相同版本。 */
 export function liteConfigVersion(config, mode) {
  if (mode === 'nas') {
-  if (!/^\d+$/.test(String(config.nasVersion ?? ''))) throw Error('已保存配置缺少 NAS 版本，请重新读取。');
+  if (!/^\d+$/.test(String(config.nasVersion ?? ''))) throw Error('已保存配置缺少服务端版本，请重新读取。');
   return String(config.nasVersion);
  }
  // 本地编辑投影会派生字段；保存通道提供的原始文档摘要优先。
@@ -402,8 +403,8 @@ function mainExtras(count,term,status,total){
 /** 根据单店已保存的成本投影生成独立 XLSX；传入的 pending 只覆盖尚待处理的 Excel 原始单元格。 */
 export function buildLiteWorkbookModel({preserved=new Map(),plan=false,minSlots=14,shopId,configs,settings={},costs=[],sources=[],addonSources=sources,documents,publishedAddons,mode='local',deployment,pending=new Map(),direction='工作台 → 表格',summary='同步已保存配置'}){
  if(!['intel','gigabyte','jonsbo'].includes(shopId))throw Error('请选择单个店铺。');
- if(mode==='nas'&&!deployment)throw Error('缺少 NAS 部署标识，请重新读取工作台。');
- const live=restoreConfigOrder(configs.filter(c=>(c.shopId||'intel')===shopId&&!c.archived&&!c.deletedAt));
+ if(mode==='nas'&&!deployment)throw Error('缺少服务端部署标识，请重新读取工作台。');
+ const live=restoreConfigOrder(configs.filter(c=>(c.shopId||'intel')===shopId&&!c.archived&&!c.deletedAt&&!isLegacyTemplateConfig(c)));
  const groups=productGroups(live),catalog=buildCatalog(live,sources,costs);
  const keyCounts=new Map();
  for(const {id} of groups){const key=id.toUpperCase();keyCounts.set(key,(keyCounts.get(key)??0)+1);}

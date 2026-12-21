@@ -143,8 +143,8 @@ def main():
         three.output_text(passwords[shop], ('G','J')[ix]*48)
     roster = out/'fixture-roster.json'
     three.output_json(roster, dict(workspace_id='workbench-main',group_code='dou-intel-operations',members=[
-        dict(uid=EXISTING,existing_database_member='enabled',verified_existing_cloudbase=True),
-        dict(uid=APPROVED,existing_database_member='absent',verified_existing_cloudbase=True),
+        dict(uid=EXISTING,existing_database_member='enabled',verified_existing_identity=True),
+        dict(uid=APPROVED,existing_database_member='absent',verified_existing_identity=True),
     ]))
     three.make_access(manifests,roster,passwords,out/'access')
 

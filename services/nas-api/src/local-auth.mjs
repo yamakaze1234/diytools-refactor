@@ -2,7 +2,6 @@
 import {createHash,randomBytes,scrypt as derive,timingSafeEqual} from 'node:crypto';
 import {promisify} from 'node:util';
 import {Fault,requireValue} from './config.mjs';
-import {authenticateLegacyPassword} from './auth.mjs';
 
 const scrypt=promisify(derive);
 const scryptOptions={N:32768,r:8,p:3,maxmem:64*1024*1024};
@@ -47,30 +46,13 @@ function loginLimiter(now){
  };
 }
 
-export function createLocalAuth(db,config,{legacy=authenticateLegacyPassword,now=Date.now}={}){
+export function createLocalAuth(db,config,{now=Date.now}={}){
  const limit=loginLimiter(now);
  let activeLogins=0;
  const accountFor=async username=>(await db.query(`
    SELECT a.uid,a.password_salt,a.password_hash,m.enabled
    FROM nas_auth.accounts a JOIN nas_auth.members m USING(workspace_id,uid)
    WHERE a.workspace_id=$1 AND a.username_key=$2`,[config.workspace,username])).rows[0];
-
- async function enroll(username,key,password){
-  // 过渡期只迁还没有本地凭据的 UID。原服务核验过的身份仍须存在于本地成员表。
-  const member=await legacy(config,username,password);
-  const {salt,hash}=await hashPassword(password);
-  const {rows:[account]}=await db.query(`
-   INSERT INTO nas_auth.accounts(workspace_id,uid,username_key,member_id,display_name,password_salt,password_hash)
-   SELECT workspace_id,uid,$3,$4,$5,$6,$7 FROM nas_auth.members
-   WHERE workspace_id=$1 AND uid=$2 AND enabled
-   ON CONFLICT DO NOTHING RETURNING uid,password_hash`,
-  [config.workspace,member.uid,key,member.memberId,member.name,salt,hash]);
-  if(account)return account;
-  // 两台设备同时登记同一原账号时，后到者可使用已登记的原密码登录。
-  const existing=await accountFor(key);
-  if(existing?.uid!==member.uid||!await matchesPassword(existing,password))throw denied();
-  return existing;
- }
 
  async function issue(account){
   const access=token('nasa_'),refresh=token('nasr_');
@@ -94,9 +76,9 @@ export function createLocalAuth(db,config,{legacy=authenticateLegacyPassword,now
   requireValue(activeLogins<2,'AUTH_RATE_LIMITED',429);
   ++activeLogins;
   try{
-   let account=await accountFor(key);
-   if(!account&&config.authMode==='migration')account=await enroll(body.username.trim(),key,password);
-   else if(!await matchesPassword(account,password))throw denied();
+   // 密码登录只核对已登记的本地账号，不再按外部返回创建用户。
+   const account=await accountFor(key);
+   if(!await matchesPassword(account,password))throw denied();
    return await issue(account);
   }finally{--activeLogins;}
  }

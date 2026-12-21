@@ -966,3 +966,57 @@ fn real_excel_rule_ownership_and_sparse_aux() {
         let _ = root.keep();
     }
 }
+
+// 用同一份合成表反复模拟少量改价，分开观察打开、写入、重算和保存耗时。
+#[test]
+#[ignore = "需要 Microsoft Excel 和 Node，仅使用临时生成的工作簿"]
+fn benchmark_lite_sheet_update() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let output = Command::new("node").current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .args(["--input-type=module", "-e", r#"
+        import {fixture} from './tests/fixtures/lite-workbook-sample.mjs';
+        import {buildLiteWorkbook,buildLiteWorkbookPlan} from './public/workbench/lite-maintenance-workbook.js';
+        import {writeFileSync} from 'node:fs';
+        const data=fixture('intel'), base=data.configs[0];
+        data.pending.clear();
+        data.configs=Array.from({length:1600},(_,i)=>({...base,id:'k'+i,workspaceOrder:i,
+          productId:'link-'+Math.floor(i/16),product:'组'+Math.floor(i/16),skuId:String(1000000000000000000n+BigInt(i)),price:2000+i,addons:[]}));
+        const options={...data,direction:'pull',summary:'性能核验'};
+        writeFileSync(process.argv[1]+'/base.xlsx',await buildLiteWorkbook(options));
+        data.configs[800].price=8888;
+        writeFileSync(process.argv[1]+'/next.gz',await buildLiteWorkbookPlan(options));
+        "#]).arg(dir).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let base = dir.join("base.xlsb");
+    excel_writer::publish(&dir.join("base.xlsx"), &base, "intel").unwrap();
+    let plan =
+        plan::decode_plan_gzip_base64(&STANDARD.encode(fs::read(dir.join("next.gz")).unwrap()))
+            .unwrap();
+    for i in 0..2 {
+        let dest = dir.join(format!("test{i}.xlsb"));
+        let result = excel_writer::publish_inplace(&base, &dest, &plan).unwrap();
+        println!("timing {result}");
+        let rt = Runtime::new(dir.join("data"));
+        rt.bind("intel", &dest).unwrap();
+        let read = rt
+            .read("intel", &rt.load().unwrap().shops["intel"], None)
+            .unwrap();
+        let rows = read["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1600);
+        // 校验所有业务键与长编号，连同没有修改的价格一起回读。
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let key = row["key"].as_str().unwrap();
+            let index = key.strip_prefix('k').unwrap().parse::<usize>().unwrap();
+            assert!(index < 1600 && seen.insert(index));
+            assert_eq!(row["sku"], (1_000_000_000_000_000_000u64 + index as u64).to_string());
+            let price = if index == 800 { 8888 } else { 2000 + index };
+            assert_eq!(row["price"].as_f64(), Some(price as f64));
+        }
+    }
+}

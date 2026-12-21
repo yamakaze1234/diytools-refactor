@@ -183,6 +183,34 @@ body:has(.topbar #workbench-theme-toggle):not(:has(.workspace:is(.price-profit-a
  body:has(.topbar #workbench-theme-toggle) .workspace { flex:1;height:auto; }
 }
 #desktop-host-actions .app-more-menu button { display: flex; width: 100%; justify-content: flex-start; margin-bottom: 4px; }
+#desktop-host-actions .app-header:has(.dingtalk-permissions) { align-items:center; flex-wrap:nowrap; }
+/* 权限面板进入浏览器顶层，避免被链接菜单与工作区裁切。 */
+#desktop-host-actions :is(.dingtalk-permissions>button,.dingtalk-mode-label) { white-space:nowrap; }
+/* 只省略姓名，登录前缀和相邻顶栏操作保持可见。 */
+#desktop-host-actions .dingtalk-permissions { min-inline-size:0; max-inline-size:clamp(7rem,14vw,13rem); }
+#desktop-host-actions .dingtalk-permissions>button { min-inline-size:0; max-inline-size:100%; }
+.dingtalk-account-name { min-inline-size:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+@media (min-width: 1101px) {
+  #desktop-host-actions .dingtalk-permissions { min-inline-size:8rem; }
+  #desktop-host-actions .dingtalk-permissions>button { min-inline-size:100%; }
+}
+.dingtalk-account-panel {
+  position:fixed; inset:auto; margin:0; box-sizing:border-box; overflow:auto; overscroll-behavior:contain;
+  border:1px solid var(--ef-rule); border-top:2px solid var(--ef-signal); border-radius:8px;
+  background:var(--ef-panel); color:var(--ef-ink); box-shadow:0 12px 30px #0004;
+  padding:14px; font:13px/1.45 var(--ef-font-text); text-align:left;
+}
+.dingtalk-account-panel:popover-open { display:grid; gap:10px; }
+.dingtalk-account-panel :is(p,dl,dd,ul) { margin:0; }
+.dingtalk-account-panel :is(dd,p,strong) { overflow-wrap:anywhere; }
+.dingtalk-account-details { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:6px 12px; }
+.dingtalk-account-details dt,.dingtalk-account-panel small,.dingtalk-account-scopes p { color:var(--ef-ink-2); }
+.dingtalk-account-panel small { display:block; }
+.dingtalk-account-scopes { display:grid; gap:8px; padding:10px 0; border-block:1px solid var(--ef-rule); }
+.dingtalk-account-panel details { display:grid; padding:6px 0; }
+.dingtalk-account-panel details[open] :is(label,button) { display:flex; align-items:center; gap:6px; margin-top:6px; }
+.dingtalk-account-panel button { justify-content:flex-start; white-space:normal; }
+.dingtalk-account-panel select { min-width:0; max-width:100%; }
 #preview-close { display: none; }
 body.preview-collapsed .workspace { grid-template-columns: var(--sidebar-w) minmax(0,1fr); }
 body.preview-collapsed .preview-side:not(.preview-expanded) { display: none; }

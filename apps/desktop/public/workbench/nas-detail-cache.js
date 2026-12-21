@@ -30,7 +30,7 @@ export function createNasDetailCache({indexedDB=globalThis.indexedDB,keyRange=gl
    const tx=conn.transaction([store,fences,versions],mode);
    let result;
    tx.oncomplete=()=>resolve(result?.());
-   tx.onabort=()=>reject(tx.error??new Error('NAS 详情缓存事务中断'));
+   tx.onabort=()=>reject(tx.error??new Error('服务端详情缓存事务中断'));
    apply(tx.objectStore(store),read=>{result=read;},tx.objectStore(fences),tx.objectStore(versions));
   });
  }

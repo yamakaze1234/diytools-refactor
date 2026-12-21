@@ -13,7 +13,7 @@ const own=(v,k)=>Object.hasOwn(v,k);
 const catalogStep=(shopId,catalogKind,resourceId,action,body)=>({kind:'catalog',shopId,catalogKind,resourceId,action,body});
 const byteSize=v=>new TextEncoder().encode(JSON.stringify(v)).length;
 const stale=()=>fail('REVISION_CONFLICT','来源、价格或依赖版本已变化，请重新预览');
-const denied=()=>fail('FORBIDDEN','当前账号没有目标店铺所需的 NAS 运营写权限');
+const denied=()=>fail('FORBIDDEN','当前账号没有目标店铺所需的服务端运营写权限');
 function checkRow(wrapper,shop,id){
  const doc=wrapper?.document;
  if(!doc||wrapper.id!==id||doc.sourceId!==id||!version(wrapper.version))fail('INVALID_API_RESPONSE','来源身份或版本无效');
@@ -107,7 +107,7 @@ async function lifecycleStep(client,r,wrapper){
  const prior=wrapper.document.shopId===shop?[]:[catalogStep(shop,'sources',r.sourceId,'replace',{
   expected_version:wrapper.version,document:checkRow(wrapper,shop,r.sourceId)})];
  // 旧目录的归档/恢复端点原样校验文档，不能给已归档行直接补 shopId。
- if(prior.length&&r.action==='restore')fail('LEGACY_SOURCE_SHOP_MISSING','该已停用旧来源缺少店铺字段，当前 NAS 恢复端点无法确认，请核对目录记录');
+ if(prior.length&&r.action==='restore')fail('LEGACY_SOURCE_SHOP_MISSING','该已停用旧来源缺少店铺字段，当前服务端恢复端点无法确认，请核对目录记录');
  return [...prior,catalogStep(shop,'sources',r.sourceId,r.action,{expected_version:prior.length?nextVersion(wrapper.version):wrapper.version})];
 }
 // 已确认的收费模式只在当前店价格记录变化时递增。配置引用使用这次来源事务之后的版本。
@@ -197,7 +197,7 @@ async function editedSource(api,r,ctx,cap,wrapper){
 
 /** 所有回执先核对店铺、业务种类、操作编号和每一项预期版本，仅向任务日志交付必要字段。 */
 function verifyReceipt(step,op,value){
- const invalid=()=>fail('SAVE_UNCONFIRMED','NAS 回执与冻结步骤不一致，请按原编号核对');
+ const invalid=()=>fail('SAVE_UNCONFIRMED','服务端回执与冻结步骤不一致，请按原编号核对');
  const kind=step.catalogKind??step.kind;
  if(value?.operation_id!==op||value.shop_id!==step.shopId||value.kind!==kind)invalid();
  const out={operation_id:op,shop_id:step.shopId,kind};
@@ -244,7 +244,7 @@ export function createAgentSources(api){
   }
   for(const s of steps){
    checkCapability(me,r,s.shopId,s.kind);
-   if(byteSize(s.body)+100>1024*1024)fail('PLAN_TOO_LARGE','单步来源维护正文超过 NAS 限制');
+   if(byteSize(s.body)+100>1024*1024)fail('PLAN_TOO_LARGE','单步来源维护正文超过服务端限制');
   }
   return {plan:{shop:r.shopId,request:structuredClone(r),steps},summary:{shopId:r.shopId,scope:r.scope,action:r.action,
    workbenchSourceHasPending:!!api.sourceHasPending(),steps:steps.map(s=>sourceStepSummary(s,r)),follow}};

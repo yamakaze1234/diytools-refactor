@@ -128,6 +128,21 @@ pub(super) fn write_block(
     let data = build()?.0;
     let mut restore = Vec::new();
     if formula {
+        // 主表的公式块仅含公式和空格。先整块写，按实际公式数验证 Excel 是否
+        // 把公式误存为文本。若不符或无法核实，仍走原来的逐段格式保护路径。
+        if start == 3 && rows.len() > 1 {
+            let expected = rows
+                .iter()
+                .flat_map(|row| row.iter().take(last).skip(first - 1))
+                .filter(|v| matches!(v, PlanCellValue::Formula(_)))
+                .count();
+            if expected > 0 && range.set("Formula2", data.clone()).is_ok() {
+                let count = range.object("SpecialCells", DISPATCH_METHOD, &mut [(-4123).into()]);
+                if count.and_then(|cells| cells.number("Count")).ok() == Some(expected) {
+                    return Ok(());
+                }
+            }
+        }
         unlock_formula_cells(
             sheet,
             start,

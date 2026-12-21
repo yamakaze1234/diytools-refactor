@@ -8,6 +8,8 @@ const yuan=value=>'¥'+(value/100).toLocaleString('zh-CN',{maximumFractionDigits
 export const addonOriginalLimit=20;
 export const addonOriginalIds=rule=>rule.originalGoodsIds??(rule.originalGoodsId?[rule.originalGoodsId]:[]);
 export const isAddonRemoval=rule=>rule.kind==='replace'&&rule.sourceId===''&&rule.targetGoodsId==='';
+// 旧方案可展示无配件规则，写入校验仍检查原始字段。
+export const addonPackDisplayRules=pack=>Array.isArray(pack.rules)?pack.rules:[];
 
 // 单原型号旧数据继续按首项读取。新数组首项和兼容字段保持一致。
 function validOriginalIds(rule,ids){
@@ -77,9 +79,10 @@ export function assessAddonPack(config,pack,{sources,costs}){
  if(!config||config.deletedAt||config.productId!==pack.productId)return {issue:'不属于当前链接',lines:[]};
  if(pack.mode==='text')return {issue:'',lines:[]};
  if(!Array.isArray(config.actualParts))return {issue:'实际配件尚未载入',lines:[]};
- if(!pack.rules.length)return {issue:'请添加配件规则',lines:[]};
+ const rules=addonPackDisplayRules(pack);
+ if(!rules.length)return {issue:'请添加配件规则',lines:[]};
  const lines=[],used=new Set();
- for(const rule of pack.rules){
+ for(const rule of rules){
   const removal=isAddonRemoval(rule),target=removal?null:sources.get(rule.sourceId);
   if(!removal&&(!target||target.goodsId!==rule.targetGoodsId))return {issue:'请选择有效的输出源配件',lines:[]};
   let originals=[];

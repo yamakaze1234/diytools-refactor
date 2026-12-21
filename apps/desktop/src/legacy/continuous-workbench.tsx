@@ -249,7 +249,8 @@ function HeadLine({c,model,draft,onDraft,actual,addons,view,mobile=false}:{c:Row
  const current=overviewTableTotals(c,raw,c.pricing,{price:draft?.field==='price'?draft.value:undefined,rate:draft?.field==='rate'&&draft.value<=30?draft.value:undefined});
  const rate=draft?.field==='rate'&&draft.value<=30?draft.value:c.totals.rate;
  const terms=c.pricing.term>0, allSame=model.configs.every((config:Row)=>config.loading||config.id===c.id||config.totals.rate===c.totals.rate);
- const summaries=[['ERP总价',current.erp,'cost'],['含税总价',current.tax,'cost'],[rate+'%+100',current.fee,'fee'],['核算利润',current.taxProfit,'profit'],['ERP利润',current.erpProfit,'profit']];
+ const showCosts=model.showCosts!==false;
+ const summaries=showCosts?[['ERP总价',current.erp,'cost'],['含税总价',current.tax,'cost'],[rate+'%+100',current.fee,'fee'],['核算利润',current.taxProfit,'profit'],['ERP利润',current.erpProfit,'profit']]:[];
  const styles=(_:unknown,value:unknown,type:unknown)=>'ov-sum ov-'+type+(type==='profit'&&Number(value)<0?' ov-loss':'');
  // 11-29：显示开关（实际配件、显示加购）和整链设置（分期、取 99）放进每套配置的黑色区，和运营费率在一起；
  // 显示开关对全部配置生效，整链设置对整条链接生效，任意一套里点都一样。
@@ -259,10 +260,10 @@ function HeadLine({c,model,draft,onDraft,actual,addons,view,mobile=false}:{c:Row
   <label title={model.term===null?'当前链接分期设置不一致':'整链开启按 24 期、到手价 10% 计算'}><input type="checkbox" disabled={model.loading} checked={model.term>0} onChange={e=>model.installment(e.currentTarget.checked)}/>整链分期（10%）</label>
   <label className="ov-price99"><input type="checkbox" disabled={model.loading} checked={model.price99On} onChange={e=>model.price99(e.currentTarget.checked)}/>整链取 99</label>
  </div>;
- const controls=<div className="ov-controls"><div><label>运营费率 <CommitInput value={c.totals.rate} label={c.name+'运营费率'} className="ov-rate" onCommit={value=>model.fee(c.id,value)} onDraft={value=>onDraft(value==null?null:{field:'rate',value})}/>%</label>
+ const controls=<div className="ov-controls">{showCosts&&<div><label>运营费率 <CommitInput value={c.totals.rate} label={c.name+'运营费率'} className="ov-rate" onCommit={value=>model.fee(c.id,value)} onDraft={value=>onDraft(value==null?null:{field:'rate',value})}/>%</label>
   <button disabled={allSame||model.loading} onClick={()=>model.fee(c.id,c.totals.rate,true)}>应用全部</button>
   {/* 分期手续费跟在「应用全部」右边，开分期时表头不再多出一行。 */}
-  {terms&&<small className="ov-interest">分期手续费 −{amount(current.interest)}</small>}</div>
+  {terms&&<small className="ov-interest">分期手续费 −{amount(current.interest)}</small>}</div>}
   {toggles}</div>;
  const titleBar=<div className="ov-title-bar">{!actual&&!mobile&&controls}
     <div className="ov-config-badge"><label><input type="checkbox" aria-label={'选择'+c.name} checked={c.selected} onChange={e=>model.select(c.id,e.currentTarget.checked)}/>{c.name}</label>
@@ -279,12 +280,12 @@ function HeadLine({c,model,draft,onDraft,actual,addons,view,mobile=false}:{c:Row
  </dl></div>;
  return <thead>
   <tr className="ov-sum-labels">{summaries.map(([label,value,type])=><th key={String(label)} className={styles(label,value,type)}>{label}</th>)}
-  <th className="ov-sum ov-price">{priceLabel}</th>
+  <th className="ov-sum ov-price" colSpan={showCosts?1:4}>{priceLabel}</th>
   {actual&&<th rowSpan={2} className="ov-dark">{controls}</th>}
   <th rowSpan={2} className="ov-dark ov-title">{titleBar}</th></tr>
   <tr className="ov-sum-values">{summaries.map(([label,value,type])=><td key={String(label)} className={styles(label,value,type)}>{profit(label,value)}</td>)}
-   <td className="ov-sum ov-price">{price}</td></tr>
-  <tr className="ov-columns"><th>ERP 单价</th><th>含税单价</th><th>GoodID</th><th>库存</th><th>数量</th><th>配件</th>
+   <td className="ov-sum ov-price" colSpan={showCosts?1:4}>{price}</td></tr>
+  <tr className="ov-columns">{showCosts&&<><th>ERP 单价</th><th>含税单价</th></>}<th>GoodID</th><th>库存</th><th>数量</th><th>配件</th>
    {actual&&<th className="ov-name-column">实际配件</th>}<th className="ov-name-column ov-display-head">展示明细</th></tr>
  </thead>;
 }
@@ -431,7 +432,7 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections,vi
  return <section className="ov-config" data-continuous-config={c.id} data-active={model.active===c.id||undefined}
   onFocusCapture={()=>model.activate(c.id)} onCopy={copy} onPaste={paste}>
   {/* 单套提醒和价格页使用相同明细，恢复也回到原业务检查点。 */}
-  {c.taxOverrides?.length>0&&<div className="ov-tax-reminder"><strong>本套单独核算价：{c.taxOverrides.length} 项</strong>
+  {model.showCosts!==false&&c.taxOverrides?.length>0&&<div className="ov-tax-reminder"><strong>本套单独核算价：{c.taxOverrides.length} 项</strong>
    <span>{c.taxOverrides.map((line:any)=>`${line.slot} ${line.value} / 共用 ${line.base??'待补基准'}`).join('；')}</span>
    <button type="button" onClick={()=>model.restoreTaxes(c.id)}>恢复本套共用价</button></div>}
   <AddonAuditBar c={c} model={model}/>
@@ -456,7 +457,7 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections,vi
    }} onPointerUp={()=>{dragging.current=false;}} onPointerCancel={()=>{dragging.current=false;}}
    onDoubleClick={e=>{const pos=position(e.target as HTMLElement);if(pos)startEditing(pos);}}
    onKeyDown={onGridKey}>
-   <colgroup><col className="ov-unit" span={2}/><col className="ov-good"/><col className="ov-stock"/><col className="ov-qty"/><col className="ov-slot"/>
+   <colgroup>{model.showCosts!==false&&<col className="ov-unit" span={2}/>}<col className="ov-good"/><col className="ov-stock"/><col className="ov-qty"/><col className="ov-slot"/>
     {actual&&<col className="ov-actual-col"/>}<col/></colgroup>
    <HeadLine c={c} model={model} draft={draft} onDraft={setDraft} actual={actual} addons={addons} view={view}/>
    <tbody>{c.rows.map((row:Row,index:number)=>{
@@ -472,13 +473,13 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections,vi
     const taxUnit=part?.goodsId&&stock?.status!=='special'?<CommitInput className="ov-tax-input" value={part.tax} label={label+'含税单价'} numeric
        onCommit={value=>model.tax(c.id,row.slot,value)} onAdvance={direction=>advance(index,'.ov-tax-input',direction)} onDraft={value=>setDraft(value==null?null:{field:'tax',index,value})}/>:amount(part?.specialComponent?0:part?.tax);
     return <tr key={row.slot} className={[row.slot==='风扇'?'ov-divider':'',subtotal?'ov-multiple-qty':''].filter(Boolean).join(' ')}>
-     <td className="ov-number" data-metric="ERP 单价">{subtotal?<><span className="ov-line-total">{amount(typeof part?.erp==='number'?part.erp*qty:null)}</span><span className="ov-line-calc"><span>{amount(part?.erp)}</span>{multiplier}</span></>:amount(part?.erp)}</td>
+     {model.showCosts!==false&&<><td className="ov-number" data-metric="ERP 单价">{subtotal?<><span className="ov-line-total">{amount(typeof part?.erp==='number'?part.erp*qty:null)}</span><span className="ov-line-calc"><span>{amount(part?.erp)}</span>{multiplier}</span></>:amount(part?.erp)}</td>
      <td className={'ov-number ov-tax'+(taxDifferent||global||manualTax?' ov-tax-changed':'')+(global?' ov-tax-global-changed':'')} data-metric="含税单价" title={manualTax?'店铺手动核算价，同步成本表时保留':global?'全局改价：原价 '+amount(global.base)+' → '+amount(global.value)+' · '+new Date(global.at).toLocaleString('zh-CN'):taxDifferent?'原含税单价 '+(baseline==null?'—':precise.format(baseline)):undefined}>
       {subtotal&&<span className="ov-line-total">{amount(typeof shownTax==='number'?shownTax*qty:null)}</span>}
       {subtotal?<span className="ov-line-calc"><span>{taxUnit}</span>{multiplier}</span>:<span>{taxUnit}</span>}
       {manualTax&&<span className="ov-manual-tax-tag">手动价 · 同步保留</span>}
       {(taxDifferent||global)&&<div className="ov-tax-actions">{taxDifferent&&<><button className="ov-tax-global" onClick={()=>model.taxGlobal(c.id,row.slot)}>全局</button><button className="ov-tax-global ov-tax-reset" onClick={()=>model.taxReset(c.id,row.slot)}>恢复</button></>}{global&&<><span className="ov-tax-global-tag">全局</span><button className="ov-tax-global ov-tax-reset" onClick={()=>model.taxGlobalRestore(c.id,row.slot)}>全局恢复</button></>}</div>}
-     </td>
+     </td></>}
      <td className="ov-number" data-metric="GoodID">{part?.goodsId||'—'}</td>
      <td className={'ov-number'+(stock?.status==='out'&&!stock.incomingLabel?' ov-stock-out':'')} data-metric="库存" title={stock?.detail}>{stock?.status==='special'?'—':stock?.value==null?(stock?'未知':'—'):amount(stock.value)}{stock?.incomingLabel&&<small className="ov-stock-incoming">{stock.incomingLabel}</small>}</td>
      <td className="ov-number ov-quantity" data-metric="数量" {...gridProps(index,1)}>
@@ -543,7 +544,7 @@ function ConfigNotices({c}:{c:Row}){
 }
 
 /** 浏览版与运营版使用相同的配件、价格和利润投影，浏览版不挂载编辑器。 */
-function ViewerConfiguration({config}:{config:Row}){
+function ViewerConfiguration({config,showCosts=true}:{config:Row;showCosts?:boolean}){
  const name=config.shortName||config.name;
  const parts=[['展示配件',config.parts,true],['实际配件',config.actualParts,false]] as const;
  // 复用总表计算的独立、未绑定及亏损标记，浏览版只渲染状态文本。
@@ -552,7 +553,7 @@ function ViewerConfiguration({config}:{config:Row}){
   <h2>{name}</h2>
   {/* 待查配置不挂载可编辑单元格，保留可滚动的内容与同链其他编辑器。 */}
   {config.receiptPending&&<p role="status">本套保存回执待核对，暂时只读。点击「保存到服务端」可继续原提交。</p>}
-  <p>到手价 {amount(config.price)} · ERP 成本 {amount(config.totals.erp)} · 含税成本 {amount(config.totals.tax)} · 核算利润 {amount(config.totals.taxProfit)}</p>
+  <p>到手价 {amount(config.price)}{showCosts&&<> · ERP 成本 {amount(config.totals.erp)} · 含税成本 {amount(config.totals.tax)} · 核算利润 {amount(config.totals.taxProfit)}</>}</p>
   <p>SPU {config.spu||'—'} · SKU {config.skuId||'—'}</p>
   {parts.map(([label,items,display])=><table key={label} className="ov-table">
    <caption>{label}</caption>
@@ -580,7 +581,7 @@ function ViewerConfiguration({config}:{config:Row}){
 export function ConfigurationCard({model}:{model:Row}){
  const selections=useRef(new Map<string,RowSelection>());
  const c=model.configs.find((c:Row)=>c.id===model.cardId);
- return <div className="reui-continuous">{c&&!c.loading&&(model.viewer||c.receiptPending?<ViewerConfiguration config={c}/>:<ConfigTable c={c} model={model} actual addons selections={selections.current}/>)}</div>;
+ return <div className="reui-continuous">{c&&!c.loading&&(model.viewer||c.receiptPending?<ViewerConfiguration config={c} showCosts={model.showCosts}/>:<ConfigTable c={c} model={model} actual addons selections={selections.current}/>)}</div>;
 }
 
 export function ContinuousWorkbench({model}:{model:Row}){
@@ -627,7 +628,7 @@ export function ContinuousWorkbench({model}:{model:Row}){
   return()=>cancelAnimationFrame(frame);
  },[locateId,list,virtual,virtualizer]);
  const renderConfig=(c:Row):ReactNode=>c.loading?<p role="status">正在加载 {c.name}</p>:
-  model.viewer||c.receiptPending?<ViewerConfiguration config={c}/>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current} view={view}/>;
+  model.viewer||c.receiptPending?<ViewerConfiguration config={c} showCosts={model.showCosts}/>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current} view={view}/>;
  const toolbarContent=<>
   <div className="ov-toolbar">
    <div className="ov-search"><input type="search" aria-label="筛选当前链接配置" placeholder="搜索当前链接配置 / 配件名称" value={query} onChange={e=>setQuery(e.currentTarget.value)}/></div>

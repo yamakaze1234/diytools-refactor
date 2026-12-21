@@ -79,7 +79,7 @@ function fixture(configs, mode='nas') {
    return {applied,conflicts};
   }
  };
- return {model,session:createLiteSession(api,'intel')};
+ return {model,api,session:createLiteSession(api,'intel')};
 }
 
 test('销售发布、普通拉表和调价写回后刷新共用绑定，余下 22 条按旧 BOM 和旧价输出',async()=>{
@@ -381,4 +381,32 @@ test('销售补写沿用批外草稿原版、配件及手工价格，正式行�
  assert.equal(plan.costDetailsSheet.rows.at(-1)[8].v,'other');
  model.configs[1].productDraft=false;
  await assert.rejects(session.publishSales(receipt),{code:'LITE_UNSAVED_EDITS'});
+});
+
+test('手动写表按完整链接同步，跳过挂起项，销售补表及预览不重复上传',async()=>{
+ const rows=['a','b','c','d'].map((id,i)=>config(id,{productId:i<2?'p':id,spu:i<2?'123':'12'+i,skuId:'20'+i}));
+ const {model,api,session}=fixture(rows);
+ model.pendingImageFreezes=[{productId:'d',frozenConfigs:[rows[3]]}];
+ const calls=[];
+ api.publishSheetProduct=async(_,proof)=>{
+  calls.push(proof);
+  return {verified:proof.product_id==='p'?'123':'122'};
+ };
+ await session.publishSales({deployment:model.deployment,productIds:['p']});
+ await session.diff();
+ assert.equal(calls.length,0);
+ await session.pull();
+ assert.deepEqual(calls.map(p=>p.product_id),['p','c']);
+ assert.deepEqual(calls[0].members.map(m=>m.id),['a','b']);
+ model.sheet.rows[0].price=1200;
+ await session.diff();await session.push();
+ assert.deepEqual(calls.map(p=>p.product_id),['p','c','p']);
+ assert.deepEqual(calls[2].members.map(m=>m.version),[2,1]);
+});
+test('写表失败不发公司，商品回读异常不重发也不误报表格失败',async()=>{
+ const {model,api,session}=fixture([config('a',{spu:'123',skuId:'456'})]);
+ let n=0;api.publishSheetProduct=async()=>{n++;return {verified:'000'};};
+ model.publishError='写表失败';await assert.rejects(session.pull(),/写表失败/);assert.equal(n,0);
+ model.publishError=null;await assert.rejects(session.pull(),/本机维护表已更新.*123.*未自动重发/);
+ assert.equal(n,1);
 });

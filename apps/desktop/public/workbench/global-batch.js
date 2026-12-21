@@ -550,7 +550,13 @@ export function openGlobalBatch(api){
   if(rows!==costRows){costRows=rows;costById=Map.groupBy(rows,row=>row.goodsId);}
   return costById;
  };
- const stock=row=>costs().get(row?.goodsId)?.[0]?.stockAvailable??row?.stockAvailable??'待补';
+ const stock=row=>{
+  if(api.getStock&&row?.goodsId){
+   const report=api.getStock(row.goodsId);
+   return report.available??report.reason??'库存未知';
+  }
+  return costs().get(row?.goodsId)?.[0]?.stockAvailable??row?.stockAvailable??'待补';
+ };
  // 未选择时仅提示操作。选中后区分缺失与真实零价、零库存，不参与差价计算。
  const priceText=value=>value===null?'待补':'¥'+money(value);
  const partInfo=(part,isNew)=>{

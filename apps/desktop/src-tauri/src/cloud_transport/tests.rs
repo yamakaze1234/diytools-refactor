@@ -135,7 +135,7 @@ fn token(access: &str) -> Value {
 
 #[test]
 fn formal_nas_never_sends_account_headers_to_an_unrecognized_endpoint() {
-    let account=Server::new(|wire| if wire.path=="/auth/v1/signin"{Reply::json(token("synthetic-access"))}else{Reply::json(member())});
+    let account=Server::new(|wire| if wire.path=="/api/v1/auth/login"{Reply::json(token("synthetic-access"))}else{Reply::json(member())});
     let mut transport=account.transport();
     transport.login("synthetic","synthetic-password").unwrap();
     // 本地 HTTP 夹具单独注入测试客户端；正式装配只有专用 CA 的 HTTPS。
@@ -168,6 +168,90 @@ fn formal_nas_never_sends_account_headers_to_an_unrecognized_endpoint() {
     assert_eq!(startup(&legacy).unwrap_err().code, "NAS_DEPLOYMENT_MISMATCH");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert_eq!(startup(&good).unwrap().0, 200);
+}
+
+#[test]
+fn saved_sku_audit_blocks_business_writes_before_network_and_keeps_nas_auth() {
+    const DEPLOYMENT: &str = "intel-production-audit-fixture";
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let fixture = Server::new(move |wire| {
+        let method = wire.headers.split_whitespace().next().unwrap().to_owned();
+        recorded.lock().unwrap().push((method.clone(), wire.path.clone()));
+        let headers = wire.headers.to_ascii_lowercase();
+        let value = match wire.path.as_str() {
+            "/healthz" => json!({"ok":true,"deployment_id":DEPLOYMENT,"auth_mode":"local"}),
+            "/api/v1/auth/login" => {
+                assert_eq!(method, "POST");
+                token("fixture-first-access")
+            }
+            "/api/v1/auth/refresh" => {
+                assert_eq!(method, "POST");
+                token("fixture-renewed-access")
+            }
+            "/api/v1/auth/session" => member(),
+            "/api/v1/auth/logout" => json!({"ok":true}),
+            _ => {
+                assert_eq!(method, "GET");
+                assert!(headers.contains("authorization: bearer fixture-renewed-access"));
+                json!({"ok":true,"data":{"path":wire.path}})
+            }
+        };
+        let mut reply = Reply::json(value);
+        reply.extra_headers = format!("x-workbench-deployment: {DEPLOYMENT}\r
+");
+        reply
+    });
+    let base = reqwest::Url::parse(&fixture.url).unwrap();
+    let mut transport = CloudTransport::unconfigured().unwrap();
+    transport.nas_client = Some(Client::builder().no_proxy().build().unwrap());
+    transport.startup_client = Some(reqwest::Client::builder().no_proxy().build().unwrap());
+    let transport = transport.with_nas_deployment(DEPLOYMENT.into()).unwrap()
+        .with_local_nas_auth(&base).unwrap().with_saved_sku_audit_read_only(true);
+
+    assert_eq!(transport.login("fixture-member", "fixture-only").unwrap()["member"]["uid"], "member-1");
+    let actor = transport.nas_actor();
+    transport.state().unwrap().session.as_mut().unwrap().tokens.expires = Instant::now();
+
+    let before = requests.lock().unwrap().len();
+    for (verb, path) in [
+        ("POST", "/api/v1/operations/configurations?shop_id=intel"),
+        ("PUT", "/api/v1/operations/configurations/fixture?shop_id=intel"),
+        ("PUT", "/api/v1/operations/configurations/fixture/design?shop_id=intel"),
+        ("POST", "/api/v1/operations/workspace/configurations?shop_id=jonsbo"),
+        ("POST", "/api/v1/operations/workspace/costs?shop_id=intel"),
+        ("POST", "/api/v1/operations/workspace/settings?shop_id=intel"),
+        ("POST", "/api/v1/operations/workspace/sales-publish?shop_id=intel"),
+        ("PUT", "/api/v1/operations/catalog/sources/fixture?shop_id=gigabyte"),
+        ("POST", "/api/v1/operations/catalog/assets?shop_id=gigabyte"),
+        ("GET", "/api/v1/operations/workspace-index?shop_id=intel"),
+        ("POST", "/api/v1/auth/refresh"),
+    ] {
+        // 上传复用同一传输函数；给 GET 加正文也不进入 GET 例外。
+        let url = base.join(path).unwrap();
+        let method = reqwest::Method::from_bytes(verb.as_bytes()).unwrap();
+        let err = transport.nas_request(url, method,
+            Some(("application/json".into(), b"{}".to_vec())), actor.clone()).unwrap_err();
+        assert_eq!(err.into_response(), (403, json!({"ok":false,"error":"SAVED_SKU_AUDIT_READ_ONLY"})));
+    }
+    assert_eq!(requests.lock().unwrap().len(), before, "禁止路径连健康检查和续期都未触发");
+
+    let (_hold, cancel) = tokio::sync::oneshot::channel();
+    assert_eq!(transport.nas_startup_get(base.join("/api/v1/me").unwrap(), actor.clone(), cancel).unwrap().0, 200);
+    for shop in ["intel", "gigabyte", "jonsbo"] {
+        for route in ["workspace-index", "workspace-catalog", "configurations/fixture"] {
+            let path = format!("/api/v1/operations/{route}?shop_id={shop}");
+            let (method, url) = crate::cloud_native::nas_route(&base, "GET", &path).unwrap();
+            let (status, body) = transport.nas_request(url, method, None, actor.clone()).unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(body["data"]["path"], path);
+        }
+    }
+    assert_eq!(transport.logout().unwrap()["nas_session_revoked"], true);
+    let wire = requests.lock().unwrap();
+    assert_eq!(wire.iter().filter(|(method, path)| method == "POST" && path == "/api/v1/auth/refresh").count(), 1);
+    assert_eq!(wire.iter().filter(|(method, path)| method == "GET" && path.starts_with("/api/v1/operations/")).count(), 9);
+    assert!(!wire.iter().any(|(method, path)| method != "GET" && path.starts_with("/api/v1/operations/")));
 }
 
 #[test]
@@ -238,7 +322,7 @@ fn nas_chunked_response_stops_at_sixty_four_mib_without_waiting_for_end() {
         stream.write_all(b"1\r\n \r\n").unwrap();
         hold_open.recv_timeout(Duration::from_secs(8)).is_ok()
     });
-    let account = Server::new(|wire| if wire.path == "/auth/v1/signin" {
+    let account = Server::new(|wire| if wire.path == "/api/v1/auth/login" {
         Reply::json(token("fixture-access"))
     } else {
         Reply::json(member())
@@ -258,16 +342,16 @@ fn nas_chunked_response_stops_at_sixty_four_mib_without_waiting_for_end() {
 fn reports_the_stalled_auth_stage_without_replaying_requests_or_exposing_credentials() {
     // 分别延迟认证链的三段，确认只暴露固定阶段提示，且不重复发送账号或续期请求。
     for (blocked, stage) in [
-        ("/auth/v1/signin", "云端账号认证"),
-        ("/auth/v1/token", "云端登录续期"),
-        ("/v1/functions/workbenchApi", "云端成员权限核验"),
+        ("/api/v1/auth/login", "云端账号认证"),
+        ("/api/v1/auth/refresh", "云端登录续期"),
+        ("/fixture/business", "云端成员权限核验"),
     ] {
         let requests=Arc::new(Mutex::new(Vec::new()));
         let observed=Arc::clone(&requests);
         let server=Server::new(move |wire|{
             observed.lock().unwrap().push(wire.path.clone());
             let stalled=wire.path==blocked;
-            let mut reply=if wire.path.starts_with("/auth/") {
+            let mut reply=if matches!(wire.path.as_str(), "/api/v1/auth/login"|"/api/v1/auth/refresh") {
                 Reply::json(token("test-access-secret"))
             } else { Reply::json(member()) };
             if stalled { reply.delay=Duration::from_millis(450); }
@@ -276,7 +360,7 @@ fn reports_the_stalled_auth_stage_without_replaying_requests_or_exposing_credent
         let mut transport=CloudTransport::build(server.url.clone(),Duration::from_millis(300),MAX_RESPONSE).unwrap();
         // 测试专用回环服务器独立于所在电脑的代理配置。
         transport.client=Client::builder().no_proxy().timeout(Duration::from_millis(300)).build().unwrap();
-        let error=if blocked=="/auth/v1/token" {
+        let error=if blocked=="/api/v1/auth/refresh" {
             transport.login("test-account","test-password-secret").unwrap();
             transport.state().unwrap().session.as_mut().unwrap().tokens.expires=Instant::now();
             transport.call(pull()).unwrap_err()
@@ -288,13 +372,18 @@ fn reports_the_stalled_auth_stage_without_replaying_requests_or_exposing_credent
     }
     // 服务已明确拒绝账号时仍显示原认证错误，且不会继续核验成员。
     let server=Server::new(|wire|{
-        assert_eq!(wire.path,"/auth/v1/signin");
+        assert_eq!(wire.path,"/api/v1/auth/login");
         Reply::status(401,json!({"error":"invalid_grant"}))
     });
     let mut transport=server.transport();
     transport.client=Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
     assert_eq!(transport.login("test-account","test-password-secret").unwrap_err(),"用户名或密码错误，或登录方式不可用");
 }
+
+// 三个用例都操作当前 Windows 用户的系统凭据库。隔离用例间读写，
+// 仍保留每个用例自身的并发续期、退出和撤权验证。
+#[cfg(windows)]
+static VAULT_TEST: Mutex<()> = Mutex::new(());
 
 #[cfg(windows)]
 struct VaultCleanup(session_vault::SessionVault);
@@ -304,14 +393,15 @@ impl Drop for VaultCleanup { fn drop(&mut self) { let _ = self.0.clear(); } }
 #[cfg(windows)]
 #[test]
 fn remembered_session_rotates_across_restarts_and_logout_clears_system_credential() {
+    let _guard = VAULT_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let rotations = Arc::new(AtomicUsize::new(0));
     let count = rotations.clone();
     let devices = Arc::new(Mutex::new(Vec::new()));
     let captured = devices.clone();
     let server = Server::new(move |wire| {
         captured.lock().unwrap().push(wire.headers.clone());
-        if wire.path == "/auth/v1/signin" { return Reply::json(token("access-one")); }
-        if wire.path == "/auth/v1/token" {
+        if wire.path == "/api/v1/auth/login" { return Reply::json(token("access-one")); }
+        if wire.path == "/api/v1/auth/refresh" {
             let i = count.fetch_add(1, Ordering::SeqCst);
             assert_eq!(wire.body["refresh_token"], if i == 0 { "test-refresh-secret".to_owned() } else { format!("rotated-{i}") });
             let mut result = token("access-next"); result["refresh_token"] = format!("rotated-{}", i+1).into();
@@ -355,11 +445,12 @@ fn remembered_session_rotates_across_restarts_and_logout_clears_system_credentia
 #[cfg(windows)]
 #[test]
 fn remembered_session_keeps_offline_retry_but_clears_revoked_or_changed_identity() {
+    let _guard = VAULT_TEST.lock().unwrap_or_else(|e| e.into_inner());
     for failure in ["offline", "revoked", "member-offline", "workspace"] {
         let mode = failure.to_owned();
         let server = Server::new(move |wire| {
-            if wire.path == "/auth/v1/signin" { return Reply::json(token("synthetic-access")); }
-            if wire.path == "/auth/v1/token" {
+            if wire.path == "/api/v1/auth/login" { return Reply::json(token("synthetic-access")); }
+            if wire.path == "/api/v1/auth/refresh" {
                 if mode == "offline" { return Reply::status(503,json!({})); }
                 if mode == "revoked" { return Reply::status(401,json!({})); }
                 let mut next = token("restored-access"); next["refresh_token"] = "rotated-synthetic".into();return Reply::json(next);
@@ -373,7 +464,7 @@ fn remembered_session_keeps_offline_retry_but_clears_revoked_or_changed_identity
         let scope = std::path::PathBuf::from(format!("synthetic-session-{}",uuid::Uuid::new_v4()));
         let _cleanup=VaultCleanup(SessionVault::new(&scope,&server.url));
         server.transport().with_persistence(&scope).unwrap().login_with_remember("synthetic","synthetic-password",true).unwrap();
-        let restored=server.transport().with_persistence(&scope).unwrap();assert!(restored.resume().is_err());
+        let restored=server.transport().with_persistence(&scope).unwrap();assert!(restored.resume().is_err(), "场景 {failure} 未拒绝恢复");
         assert_eq!(restored.status().unwrap()["authenticated"],false);
         let saved=restored.vault.as_ref().unwrap().load().unwrap();
         assert_eq!(saved.is_some(),failure=="offline"||failure=="member-offline");
@@ -384,11 +475,12 @@ fn remembered_session_keeps_offline_retry_but_clears_revoked_or_changed_identity
 #[cfg(windows)]
 #[test]
 fn logout_during_remembered_restore_never_recreates_credential() {
+    let _guard = VAULT_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let (entered,started)=mpsc::channel();
     let (release,wait)=mpsc::channel();let wait=Mutex::new(wait);
     let server=Server::new(move |wire| {
-        if wire.path=="/auth/v1/token" { entered.send(()).unwrap();wait.lock().unwrap().recv().unwrap();return Reply::json(token("late-access")); }
-        Reply::json(if wire.path=="/auth/v1/signin" { token("initial-access") } else { member() })
+        if wire.path=="/api/v1/auth/refresh" { entered.send(()).unwrap();wait.lock().unwrap().recv().unwrap();return Reply::json(token("late-access")); }
+        Reply::json(if wire.path=="/api/v1/auth/login" { token("initial-access") } else { member() })
     });
     let scope=std::path::PathBuf::from(format!("synthetic-session-{}",uuid::Uuid::new_v4()));
     let _cleanup=VaultCleanup(SessionVault::new(&scope,&server.url));
@@ -412,7 +504,7 @@ fn login_native_only_and_history_rpc_contract() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
     let server = Server::new(move |wire| {
-        let response = if wire.path == "/auth/v1/signin" {
+        let response = if wire.path == "/api/v1/auth/login" {
             assert_eq!(wire.body["username"], "test-user");
             token("test-access-secret")
         } else if wire.body["action"] == "session.get" {
@@ -442,7 +534,7 @@ fn login_native_only_and_history_rpc_contract() {
     assert!(!result.to_string().contains("secret"));
     let captured = requests.lock().unwrap();
     let history = captured.last().unwrap();
-    assert_eq!(history.path, "/v1/rdb/rest/rpc/wa_commit_history");
+    assert_eq!(history.path, "/fixture/history");
     assert_eq!(history.body["request"]["requestId"], "history-id");
     assert!(history.body.get("accessToken").is_none());
     assert!(
@@ -459,7 +551,7 @@ fn login_native_only_and_history_rpc_contract() {
 #[test]
 fn member_failure_does_not_establish_session() {
     let server = Server::new(|wire| {
-        Reply::json(if wire.path == "/auth/v1/signin" {
+        Reply::json(if wire.path == "/api/v1/auth/login" {
             token("test-access-secret")
         } else {
             json!({"ok":false,"code":"NOT_MEMBER","message":"test-password-secret"})
@@ -491,16 +583,9 @@ fn reject_anonymous_scope_claims_and_wrong_member_subject() {
 }
 
 #[test]
-fn reject_invalid_env_action_protocol_and_renderer_url() {
-    for env in ["", "bad.example", "../evil", "example-env/evil"] {
-        assert!(
-            CloudTransport::new(CloudTransportConfig {
-                env_id: env.into(),
-                endpoint: "https://cloud.example.test".into()
-            })
-            .is_err()
-        );
-    }
+fn reject_invalid_action_protocol_and_renderer_url() {
+    // 旧成本读取协议不再允许从页面发起。
+    assert!(validate_request(json!({"action":"costs.page"})).is_err());
     assert!(validate_request(json!({"action":"assets.prepare"})).is_err());
     assert!(validate_request(json!({"action":"admin.delete"})).is_err());
     for protocol in [json!(1), json!("2"), json!(null)] {
@@ -516,7 +601,7 @@ fn reject_invalid_env_action_protocol_and_renderer_url() {
 #[test]
 fn fresh_access_and_obsolete_epochs_do_not_wait_for_refresh_gate() {
     let server = Server::new(|wire| match wire.path.as_str() {
-        "/auth/v1/signin" => Reply::json(token("fresh-access")),
+        "/api/v1/auth/login" => Reply::json(token("fresh-access")),
         _ => Reply::json(member()),
     });
     let transport = Arc::new(server.transport());
@@ -546,9 +631,9 @@ fn near_expiry_refresh_is_single_flight() {
     let refreshes = Arc::new(AtomicUsize::new(0));
     let count = refreshes.clone();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("initial-access-secret"))
-        } else if wire.path == "/auth/v1/token" {
+        } else if wire.path == "/api/v1/auth/refresh" {
             assert_eq!(wire.body["grant_type"], "refresh_token");
             assert_eq!(wire.body["refresh_token"], "test-refresh-secret");
             count.fetch_add(1, Ordering::SeqCst);
@@ -591,9 +676,9 @@ fn unauthorized_refresh_preserves_entire_mutation_envelope() {
     let submissions = Arc::new(Mutex::new(Vec::new()));
     let captured = submissions.clone();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("initial-access-secret"))
-        } else if wire.path == "/auth/v1/token" {
+        } else if wire.path == "/api/v1/auth/refresh" {
             Reply::json(token("renewed-access-secret"))
         } else if wire.body["action"] == "session.get" {
             Reply::json(member())
@@ -624,9 +709,9 @@ fn unsafe_mutation_is_not_automatically_replayed() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let count = attempts.clone();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("initial-access-secret"))
-        } else if wire.path == "/auth/v1/token" {
+        } else if wire.path == "/api/v1/auth/refresh" {
             Reply::json(token("renewed-access-secret"))
         } else if wire.body["action"] == "session.get" {
             Reply::json(member())
@@ -650,7 +735,7 @@ fn unsafe_mutation_is_not_automatically_replayed() {
 fn logout_cancels_late_login_without_waiting_for_network() {
     let (sender, receiver) = mpsc::channel();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             sender.send(()).unwrap();
             Reply {
                 delay: Duration::from_millis(120),
@@ -675,7 +760,7 @@ fn logout_cancels_late_login_without_waiting_for_network() {
 fn logout_cancels_late_business_response() {
     let (sender, receiver) = mpsc::channel();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("test-access-secret"))
         } else if wire.body["action"] == "session.get" {
             Reply::json(member())
@@ -699,9 +784,9 @@ fn logout_cancels_late_business_response() {
 #[test]
 fn failed_refresh_invalidates_native_session() {
     let server = Server::new(|wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("test-access-secret"))
-        } else if wire.path == "/auth/v1/token" {
+        } else if wire.path == "/api/v1/auth/refresh" {
             Reply::status(
                 400,
                 json!({"error":"invalid_grant","error_description":"test-refresh-secret"}),
@@ -763,14 +848,14 @@ fn private_asset_targets_hash_mime_and_not_found() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let requests = captured.clone();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("test-access-secret"))
         } else if wire.body["action"] == "session.get" {
             Reply::json(member())
         } else {
             assert!(
                 wire.path
-                    .starts_with("/v1/storages/object/workbench-assets/workspace-1/")
+                    .starts_with("/fixture/assets/workspace-1/")
             );
             let post = wire.headers.starts_with("POST ");
             if post {
@@ -819,7 +904,7 @@ fn private_asset_targets_hash_mime_and_not_found() {
     assert_eq!(captured.lock().unwrap().len(), 2);
 
     let missing = Server::new(|wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("test-access-secret"))
         } else if wire.body["action"] == "session.get" {
             Reply::json(member())
@@ -845,7 +930,7 @@ fn conflicted_immutable_upload_is_confirmed_by_readback() {
     let posts = Arc::new(AtomicUsize::new(0));
     let count = posts.clone();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("test-access-secret"))
         } else if wire.body["action"] == "session.get" {
             Reply::json(member())
@@ -874,9 +959,9 @@ fn conflicted_immutable_upload_is_confirmed_by_readback() {
 fn logout_cancels_refresh_and_preserves_logged_out_state() {
     let (sender, receiver) = mpsc::channel();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("initial-access-secret"))
-        } else if wire.path == "/auth/v1/token" {
+        } else if wire.path == "/api/v1/auth/refresh" {
             sender.send(()).unwrap();
             Reply {
                 delay: Duration::from_millis(120),
@@ -909,7 +994,7 @@ fn revoked_membership_resume_clears_session() {
     let sessions = Arc::new(AtomicUsize::new(0));
     let count = sessions.clone();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("test-access-secret"))
         } else if count.fetch_add(1, Ordering::SeqCst) == 0 {
             Reply::json(member())
@@ -928,7 +1013,7 @@ fn uncertain_business_timeout_has_no_automatic_retry() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let count = attempts.clone();
     let server = Server::new(move |wire| {
-        if wire.path == "/auth/v1/signin" {
+        if wire.path == "/api/v1/auth/login" {
             Reply::json(token("test-access-secret"))
         } else if wire.body["action"] == "session.get" {
             Reply::json(member())
@@ -963,9 +1048,9 @@ fn private_asset_unauthorized_refreshes_only_once() {
         let refreshes = Arc::new(AtomicUsize::new(0));
         let count = refreshes.clone();
         let server = Server::new(move |wire| {
-            if wire.path == "/auth/v1/signin" {
+            if wire.path == "/api/v1/auth/login" {
                 Reply::json(token("initial-access-secret"))
-            } else if wire.path == "/auth/v1/token" {
+            } else if wire.path == "/api/v1/auth/refresh" {
                 count.fetch_add(1, Ordering::SeqCst);
                 Reply::json(token("renewed-access-secret"))
             } else if wire.body["action"] == "session.get" {
@@ -1001,31 +1086,6 @@ fn missing_configuration_is_local_only() {
 }
 
 // 配置地址仍保持 HTTPS 与单一来源边界，不能将凭据发送至重定向地址。
-#[test]
-fn configured_cloud_requires_https_origin() {
-    for endpoint in [
-        "http://cloud.example.test",
-        "https://user@cloud.example.test",
-        "https://cloud.example.test/path",
-        "https://cloud.example.test?q=1",
-        "https://cloud.example.test#x",
-    ] {
-        assert!(
-            CloudTransport::new(CloudTransportConfig {
-                env_id: "example-env".into(),
-                endpoint: endpoint.into()
-            })
-            .is_err()
-        );
-    }
-    let transport = CloudTransport::new(CloudTransportConfig {
-        env_id: "example-env".into(),
-        endpoint: "https://cloud.example.test".into(),
-    })
-    .unwrap();
-    assert_eq!(transport.status().unwrap()["configured"], true);
-}
-
 #[test]
 fn local_nas_routes_password_refresh_save_and_logout_to_the_trusted_nas_only() {
     let local_enabled=Arc::new(AtomicBool::new(false));

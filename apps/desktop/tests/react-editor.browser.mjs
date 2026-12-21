@@ -104,5 +104,35 @@ try{
  assert.equal(state.configs.find(c=>c.id==='template-second').skuId,secondTemplate.skuId);
  assert.equal(await page.locator('[data-zone-toggle="draft"]').getAttribute('aria-expanded'),'true');
  assert.equal(await page.locator('[data-list-product="'+copied[0].productId+'"]').isVisible(),true);
- assert.deepEqual(errors,[]);assert.ok(receipts.length>=5);console.log(JSON.stringify({status:'passed',scenarios:['模块样式顺序','延迟保存与中文组合光标','撤销重做','模板选择导入','主机模板表选择及生成草稿'],saveReceipts:receipts.length,configs:state.configs.length,errors},null,2));
+ const updateSource=(label,goodsId,qty,priceCents)=>{
+  state.sourceCatalog.find(row=>row.sourceId==='source-cpu').addonChoices=[
+   {id:'cpu-upgrade-fixture',enabled:true,label,goodsId,qty,priceCents,originalQty:1},
+  ];
+ };
+ const reopenAndSave=async name=>{
+  await page.reload();await page.waitForFunction(()=>window.workbenchReady===true);
+  if(await sidebarTemplates.locator('[data-template-product-toggle="template-group"]').count()===0)
+   await sidebarTemplates.locator('#template-section-toggle .zone-arrow').click();
+  await card.locator('strong').click();
+  await sheet.locator('tbody tr').first().waitFor();
+  await card.locator('strong').dblclick();
+  await page.locator('.host-template-rename').fill(name);
+  await page.locator('.host-template-rename').press('Enter');
+  page.once('dialog',dialog=>dialog.accept());
+  await sheet.locator('#host-template-save').click();
+  await page.waitForFunction(()=>!window.workbenchHasPendingChanges());
+  return state.configs.find(c=>c.id==='template-second');
+ };
+ // 本地合成后端只在内存保存；模拟已维护来源，重开界面后通过模板的原按钮保存。
+ updateSource('第一版加购','3151',1,19900);
+ const firstSaved=await reopenAndSave('主机模板保存一');
+ assert.match(firstSaved.parts.find(p=>p.slot==='CPU').upgrade,/第一版加购/);
+ assert.equal(firstSaved.addons.find(a=>a.sourceId==='source-cpu').choices[0].goodsId,'3151');
+ updateSource('第二版双件','3152',2,29999);
+ const secondSaved=await reopenAndSave('主机模板保存二');
+ assert.match(secondSaved.parts.find(p=>p.slot==='CPU').upgrade,/第二版双件/);
+ assert.deepEqual(secondSaved.addons.find(a=>a.sourceId==='source-cpu').choices[0],
+  {id:'cpu-upgrade-fixture',enabled:true,label:'第二版双件',goodsId:'3152',qty:2,priceCents:29999,originalQty:1});
+ assert.equal(state.configs.find(c=>c.id==='config-test').addons.some(a=>a.sourceId==='source-cpu'),false);
+ assert.deepEqual(errors,[]);assert.ok(receipts.length>=7);console.log(JSON.stringify({status:'passed',scenarios:['模块样式顺序','延迟保存与中文组合光标','撤销重做','模板选择导入','主机模板表选择及生成草稿','来源更新后模板重开与二次保存'],saveReceipts:receipts.length,configs:state.configs.length,errors},null,2));
 }finally{await browser.close();}

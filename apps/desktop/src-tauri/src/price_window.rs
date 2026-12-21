@@ -32,6 +32,7 @@ fn valid_id(id: &str) -> bool {
 
 // WebView 的 capability 限制插件调用；业务命令还须单独按窗口收窄。
 pub fn child_command_allowed(command: &str) -> bool {
+    if cfg!(feature="dingtalk-project-test") && command=="cq360_inventory_page" { return true; }
     matches!(
         command,
         "price_window_shop" | "focus_main_and_locate" | "price_window_close_reply"
@@ -43,10 +44,43 @@ pub fn child_command_allowed(command: &str) -> bool {
     )
 }
 
+// 核对实例只保留原生 NAS 读取、认证、取消与关窗。其上传入口返回传输层的明确只读错误。
+fn saved_sku_audit_command_allowed(command: &str) -> bool {
+    matches!(command, "nas_native_request" | "nas_cancel_startup" | "nas_identity_request"
+        | "nas_upload_request" | "nas_connection_settings" | "close_price_profit_window")
+}
+
 pub fn guard_commands(
     handler: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     move |invoke| {
+        #[cfg(all(windows, any(feature="dingtalk-project-test",feature="company-nas-client")))]
+        if crate::dingtalk_preview::is_employee_view(invoke.message.webview().label()) {
+            invoke.resolver.reject("公司入口预览无本机业务权限");
+            return true;
+        }
+        // FF07 专用宿主只开放员工认证和单次试验；启动设置由原生入口单独校验。
+        #[cfg(feature="ff07-company-trial")]
+        if !matches!(invoke.message.command(), "company_employee_auth"|"nas_native_request") {
+            invoke.resolver.reject("FF07_NO_WORKBENCH_ACCESS");
+            return true;
+        }
+        #[cfg(feature="dingtalk-project-test")]
+        if matches!(invoke.message.command(),
+            "updater_check"|"updater_download"|"updater_install"|"updater_recovery_status"|
+            "updater_access_status"|"updater_access_save"|"updater_access_clear"|
+            "erp_runtime_check"|"erp_runtime_install"|"erp_session_request"|
+            "lite_maintenance_pick_file"|"lite_maintenance_open"|"lite_maintenance_read"|
+            "lite_maintenance_verify"|"lite_maintenance_publish"){
+            invoke.resolver.reject("钉钉测试版只使用独立样本，外部连接和正式表格入口已停用");
+            return true;
+        }
+        if crate::cloud_native::saved_sku_audit_requested()
+            && !saved_sku_audit_command_allowed(invoke.message.command())
+        {
+            invoke.resolver.reject("SAVED_SKU_AUDIT_READ_ONLY");
+            return true;
+        }
         if invoke.message.webview().label() == LABEL
             && !child_command_allowed(invoke.message.command())
         {
@@ -65,6 +99,11 @@ pub async fn open_price_profit_window(
 ) -> Result<(), String> {
     if !valid_shop(&shop) {
         return Err("店铺无效".into());
+    }
+    #[cfg(feature="dingtalk-project-test")]
+    {
+        let runtime=app.state::<std::sync::Arc<crate::cloud_native::CloudRuntime>>().inner().clone();
+        crate::cloud_native::require_test_permission(runtime,shop.clone(),"cost").await?;
     }
     let generation = state.generation.load(Ordering::SeqCst);
     let _opening = state.opening.try_lock().map_err(|_| "工作台正在处理窗口或账号切换，请稍后再打开价格窗。")?;
@@ -85,8 +124,10 @@ pub async fn open_price_profit_window(
             .map_err(|e| e.to_string());
     }
     let url = WebviewUrl::App(format!("index.html?view=price-profit&shop={shop}").into());
-    let child = WebviewWindowBuilder::new(&app, LABEL, url)
-        .title("价格与利润 · 独立窗口")
+    let builder = WebviewWindowBuilder::new(&app, LABEL, url);
+    #[cfg(all(windows, feature="dingtalk-project-test"))]
+    let builder = crate::dingtalk_preview::local_view(builder).map_err(|error|error.to_string())?;
+    let child = builder.title("价格与利润 · 独立窗口")
         .inner_size(1360., 860.)
         .min_inner_size(960., 640.)
         .disable_drag_drop_handler()
@@ -275,6 +316,19 @@ mod tests {
             assert!(!child_command_allowed(command));
         }
     }
+    #[test]
+    fn saved_sku_audit_ipc_only_exposes_nas_identity_read_and_close() {
+        for command in ["nas_native_request", "nas_identity_request", "nas_cancel_startup", "close_price_profit_window",
+            "nas_upload_request"] {
+            assert!(saved_sku_audit_command_allowed(command));
+        }
+        for command in ["nas_erp_read", "erp_session_request", "sql_sync_request", "cloud_native_json_request",
+            "workbench_request", "lite_maintenance_publish", "lite_maintenance_sales_settle", "agent_permissions_set",
+            "nas_connection_save", "updater_install", "workbench_save_file"] {
+            assert!(!saved_sku_audit_command_allowed(command));
+        }
+    }
+
     #[test]
     fn locate_payload_requires_scoped_identifiers() {
         let mut locate = Locate {

@@ -30,7 +30,7 @@ test('独立令牌严格校验，未打开三店 TLS 时拒绝启用',()=>{
  assert.equal(api.authorized('Bearer '+token),true);
  for(const header of ['',undefined,'Bearer bad','Basic '+token,'Bearer '+token+' ','Bearer '+token+'.'])
   assert.equal(api.authorized(header),false);
- const trial={AUTH_ORIGIN:'https://fixture.example',WORKSPACE_ID:'example',PGDATABASE:'diy_workbench_trial',PGUSER:'fixture',PGPASSWORD:'fixture'};
+ const trial={WORKSPACE_ID:'example',PGDATABASE:'diy_workbench_trial',PGUSER:'fixture',PGPASSWORD:'fixture'};
  for(const flag of ['NAS_ENABLE_LAN_SALES_SNAPSHOT','NAS_ENABLE_INTERNAL_HOST_TAX'])
   assert.throws(()=>settings({...trial,[flag]:'true'}),/SALES_ENDPOINTS_REQUIRE_THREE_STORE_TLS/);
  assert.throws(()=>settings({...trial,NAS_ENABLE_CUSTOM_PRICE_SYNC:'true'}),/CUSTOM_PRICE_SYNC_REQUIRES_THREE_STORE_TLS/);

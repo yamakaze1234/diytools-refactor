@@ -70,9 +70,9 @@ test('已拒绝的 409 和 404 保留原计划，删除失败区分已确认配�
    assert.equal(error.code,'NAS_PLAN_CLEANUP_FAILED');
    assert.equal(error.nasPlanId,original.id);
    assert.equal(error.nasPlanProgress.confirmed,rejection?0:1);
-   for(const pendingDrafts of [1,31])assert.match(nasErrorText(error,[],{pendingDrafts}),new RegExp(`本次 ${pendingDrafts} 项草稿待保存.*NAS 批量操作`));
+   for(const pendingDrafts of [1,31])assert.match(nasErrorText(error,[],{pendingDrafts}),new RegExp(`本次 ${pendingDrafts} 项草稿待保存.*服务端批量操作`));
    if(rejection)assert.match(nasErrorText(Object.assign(rejection,{nasPlanId:original.id,nasPlanProgress:error.nasPlanProgress})),/0 \/ 1.*核对原回执并点击「结束计划」.*重新预览和提交/);
-   else assert.match(nasErrorText(error),/1 \/ 1.*0 项待保存.*NAS 批量操作/);
+   else assert.match(nasErrorText(error),/1 \/ 1.*0 项待保存.*服务端批量操作/);
    return true;
   });
   assert.equal((await queue.read()).batches[0].body.operation_id,original.batches[0].body.operation_id);

@@ -109,3 +109,24 @@ test('自动保存自动刷新成本依赖成功，下轮仍可继续保存同�
  assert.equal(document.name,'第二轮文案');assert.equal(writes,3);assert.equal(storage.getItem('diy-nas-autosave:["formal",["shop","operator"]]:conflicts'),null);
  scheduler.dispose();
 });
+
+test('普通保存不加入销售清单，已绑定配置、模板和草稿均不发入队标记',async()=>{
+ const {createNasDraftController}=await import('../../public/workbench/nas-draft-controller.js');
+ for(const [patch,enabled] of [[{},true,true],[{},false,false],[{skuId:''},true,false],
+  [{spu:''},true,false],[{productDraft:true},true,false],[{emptyLinkDraft:true},true,false],
+  [{isTemplate:true},true,false],[{productCategory:'主机模板'},true,false]]){
+  const document={id:'c',shopId:'intel',productId:'p',spu:'100',skuId:'200',name:'原配置',parts:[],actualParts:[],addons:[],...patch};
+  let submitted;
+  const client={me:async()=>({uid:'A',workspace_id:'w',data_source:'intel_live',configuration_writes:true,shops:[{shop_id:'intel',role:'operations'}]}),
+   detail:async()=>({version:'1',document,dependencies:{sources:{},costs:{}}}),
+   async save(action,id,body){
+    submitted=body;
+    return {operation_id:body.operation_id,configuration_id:id,shop_id:'intel',version:'2',archived:false};
+   }};
+  const controller=createNasDraftController({client,storage:memoryStorage(),endpointId:'queue',queueShipment:()=>enabled});
+  await controller.open('c');
+  controller.edit({...document,name:'更新配置'});
+  await controller.save();
+  assert.equal(submitted.queue_shipment,undefined);
+ }
+});

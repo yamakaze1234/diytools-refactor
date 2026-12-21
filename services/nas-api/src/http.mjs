@@ -1,3 +1,4 @@
+import {traceNasRequest,markNasResponse} from './request-timing.mjs';
 // HTTP 层统一验证身份、店铺范围及请求体；运行区与旧样本不会混读。
 import {createServer} from 'node:http';
 import {createServer as createTlsServer} from 'node:https';
@@ -15,6 +16,8 @@ const identifier=raw=>{
  requireValue(value.length>0&&value.length<=256&&value!=='.'&&value!=='..'&&!/[\x00-\x1f\x7f]/.test(value));
  return value;
 };
+const companyProductIds=ids=>Array.isArray(ids)&&ids.length>0&&ids.length<=20&&new Set(ids).size===ids.length&&
+     ids.every(id=>typeof id==='string'&&id.length>0&&id.length<=256&&id!=='.'&&id!=='..'&&!/[\x00-\x1f\x7f]/.test(id));
 const activityKinds=new Set(['configurations','sources','shared-sources','costs','addons','gallery','templates','settings','quotations','assets']);
 function activityFilters({from=null,to=null,actor=null,kind=null}){
  const validDate=value=>{
@@ -46,20 +49,24 @@ function capabilities(store,operations,dataSource){
 }
 // 只读账号只访问明确审核过的查询。新路由和批量数据导出默认仍需运营权限。
 const viewerReadRoutes=/^\/api\/v1\/operations\/(?:workspace-(?:index|catalog)|workspace\/quotations\/[^/]+|configurations(?:\/[^/]+(?:\/addons)?)?|(?:sources|costs|templates|gallery)\/[^/]+|catalog\/(?:sources|addons|gallery|templates)(?:\/[^/]+)?)$/;
-export function createHandler({authenticate,store:defaultStore,shopStores=null,serveImage,clientOrigins=[],deploymentId=null,lanGallery=null,lanSalesSnapshot=null,internalHostTax=null,localAuth=null,authMode='cloud'}){
+export function createHandler({authenticate,store:defaultStore,shopStores=null,serveImage,clientOrigins=[],deploymentId=null,lanGallery=null,lanSalesSnapshot=null,internalHostTax=null,localAuth=null,authMode='disabled',accessPolicy=null,formalAccess=null,scopedImage=null,companyLogin=false}){
  const live=!!shopStores||typeof defaultStore?.lookupReceipt==='function';
+ const rolePolicy=formalAccess??accessPolicy;
  return async(req,res)=>{
   const requestId=randomUUID(),cors={};
-  const send=(status,value)=>{
+  let filter=null;
+  const send=(status,value,headers={})=>{
    if(res.headersSent){res.destroy();return;}
    res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','x-request-id':requestId,
-    ...(deploymentId?{'x-workbench-deployment':deploymentId}:{}),...cors});
-   res.end(JSON.stringify({...value,request_id:requestId}));
+    ...(deploymentId?{'x-workbench-deployment':deploymentId}:{}),...cors,...headers});
+   const body=JSON.stringify(Array.isArray(value)?value:{...((filter&&status<300)?filter(value):value),request_id:requestId});
+   markNasResponse(requestId,body);
+   res.end(body);
   };
   try{
    const url=new URL(req.url,'http://localhost'),method=req.method;
    if(url.pathname==='/healthz'&&method==='GET')return send(200,{ok:true,checks:{process:true},...(deploymentId?{deployment_id:deploymentId}:{}),
-    ...(localAuth?{auth_mode:authMode}:{})});
+    ...(localAuth?{auth_mode:authMode}:{}),...(companyLogin?{company_login:'short-ticket-v1'}:{})});
    if(url.pathname.startsWith('/sales-snapshot/v1/')){
     requireValue(lanSalesSnapshot&&req.socket.encrypted,'NOT_FOUND',404);
     const manifest=url.pathname==='/sales-snapshot/v1/manifest';
@@ -94,7 +101,16 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
     return await serveImage(sha,extension,req,res,{download:true});
    }
    const image=/^\/images\/([0-9a-f]{64})\.(png|jpg|jpeg)$/.exec(url.pathname);
-   if(image&&serveImage&&['GET','HEAD'].includes(method))return await serveImage(image[1],image[2],req,res);
+   if(image&&serveImage&&['GET','HEAD'].includes(method)){
+    if(scopedImage){
+     requireValue(req.headers['x-workbench-deployment']===deploymentId,'NAS_DEPLOYMENT_MISMATCH',409);
+     const shop=url.searchParams.get('shop_id');
+     requireValue(url.searchParams.size===1&&shopStores?.has(shop),'FORBIDDEN',403);
+     return await scopedImage(await authenticate(req.headers.authorization,{headers:req.headersDistinct,fresh:true}),shop,image[1],image[2],req,res);
+    }
+    if(accessPolicy)await accessPolicy.image(await authenticate(req.headers.authorization),image[1],image[2]);
+    return await serveImage(image[1],image[2],req,res);
+   }
    if(req.headers.origin&&clientOrigins.includes(req.headers.origin)){
     cors['access-control-allow-origin']=req.headers.origin;
     cors.vary='Origin';
@@ -105,6 +121,32 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    }
    // 正式服务在认证和任何读写前拒绝旧试验程序或错误环境；匿名原图仍按摘要访问。
    if(deploymentId)requireValue(req.headers['x-workbench-deployment']===deploymentId,'NAS_DEPLOYMENT_MISMATCH',409);
+   if(accessPolicy&&url.pathname.startsWith('/api/v1/dingtalk-test/')){
+    requireValue(method==='POST'&&!req.headers.origin&&!url.search,'FORBIDDEN',403);
+    return send(200,await accessPolicy.command(url.pathname.split('/').at(-1),await jsonBody(req,16*1024),req.headers.authorization,req.headers.apikey));
+   }
+   if(accessPolicy?.inventory&&url.pathname==='/rest/v1/'+encodeURIComponent('库存视图')){
+    requireValue(method==='GET'&&!req.headers.origin,'FORBIDDEN',403);
+    const {page,range,revision}=accessPolicy.inventory(url.searchParams,req.headers);
+    return send(200,page,{'content-range':range,'x-workbench-inventory-snapshot':revision});
+   }
+   // 员工 SDK 契约只在隔离验收服务开放，调用方仍须带本包部署标识。
+   if(accessPolicy&&['/functions/v1/get-key/exchange','/rest/v1/rpc/me'].includes(url.pathname)){
+    requireValue(!req.headers.origin&&!url.search,'FORBIDDEN',403);
+    requireValue(method==='POST','METHOD_NOT_ALLOWED',405);
+    // 只影响验收服务的换票与核权，用断开连接验证原生网络故障分支。
+    if(accessPolicy.employeeConnectionDown?.())return res.destroy();
+    if(url.pathname.endsWith('/exchange')){
+     requireValue(!req.headers['transfer-encoding']&&Number(req.headers['content-length']??0)===0);
+     const keys=[req.headers['x-access-key'],req.headers['x-personal-key']].filter(key=>key!==undefined);
+     requireValue(keys.length===1,'INVALID_PERSONAL_KEY_HEADER',400);
+     return send(200,accessPolicy.exchange(keys[0]));
+    }
+    requireValue(req.headers['content-profile']==='api');
+    const body=await jsonBody(req,1024);
+    requireValue(body&&typeof body==='object'&&!Array.isArray(body)&&Object.keys(body).length===0);
+    return send(200,accessPolicy.companyMe(req.headers.authorization,req.headers.apikey));
+   }
    if(url.pathname.startsWith('/api/v1/auth/')){
     // 登录凭据只允许原生 HTTPS 客户端提交，WebView 不直接持有令牌。
     requireValue(localAuth,'NOT_FOUND',404);
@@ -120,19 +162,25 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
     }
    }
    const write=method==='POST'||method==='PUT';
-   const member=await authenticate(req.headers.authorization,{fresh:live&&write});
+   accessPolicy?.requireProjectKey?.(req.headers);
+   const member=await authenticate(req.headers.authorization,{fresh:live&&write,headers:req.headersDistinct});
    // 写请求额外在数据库事务内重新核对运营权限，读请求也不缓存本地授权。
    if(url.pathname==='/api/v1/me'){
     requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
+    // 原密码登录与普通业务请求不会触发公司成员建档。
+    await formalAccess?.prepareMember?.(member);
     const shopCapabilities={};
     const roles=shopStores?(await Promise.all([...shopStores].map(async([shopId,store])=>{
      const local=(await store.roles(member)).filter(role=>role.shop_id===shopId);
-     if(local.length)shopCapabilities[shopId]=capabilities(store,local.some(row=>row.role==='operations'),store.dataSource);
-     return local;
+     const granted=rolePolicy?rolePolicy.roles(member,shopId,local):local;
+     if(granted.length)shopCapabilities[shopId]={...capabilities(store,granted.some(row=>row.role==='operations'),store.dataSource),
+      ...accessPolicy?.capabilities(member,shopId)};
+     return granted;
     }))).flat():await defaultStore.roles(member);
     requireValue(roles.length,'FORBIDDEN',403);
-    return send(200,{ok:true,uid:member.uid,workspace_id:member.workspaceId,shops:roles,...(deploymentId?{deployment_id:deploymentId}:{}),...(live?{
-     ...capabilities(shopStores?shopStores.get('intel'):defaultStore,roles.some(r=>r.shop_id==='intel'&&r.role==='operations'),'intel_live'),
+    return send(200,{ok:true,uid:member.uid,workspace_id:member.workspaceId,shops:roles,...(deploymentId?{deployment_id:deploymentId}:{}),
+     ...(accessPolicy&&member.sampleScope?{sample_scope:member.sampleScope}:{}),...(live?{
+     workspace_views:1,...capabilities(shopStores?shopStores.get('intel'):defaultStore,roles.some(r=>r.shop_id==='intel'&&r.role==='operations'),'intel_live'),
      ...(shopStores?{shop_capabilities:shopCapabilities}:{})
     }:{})});
    }
@@ -147,6 +195,8 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    requireValue(store&&(!live||shopStores||shop==='intel'),'FORBIDDEN',403);
    const recovery=live&&!sales&&/^\/api\/v1\/operations\/workspace\/sales-recovery\/([^/]+)$/.exec(url.pathname);
    if(recovery){
+    if(accessPolicy)accessPolicy.authorize(member,shop,method,url.pathname);
+    if(formalAccess)authorize(formalAccess.roles(member,shop,await store.roles(member)),shop,false,method==='GET');
     // 当前会话可核对或撤销本人此前在本店登记的操作，失去运营权限也不能改写销售正文。
     requireValue(operationId(recovery[1])&&[...url.searchParams.keys()].every(key=>key==='shop_id'));
     requireValue(method==='GET'||method==='POST','METHOD_NOT_ALLOWED',405);
@@ -156,21 +206,47 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
     }
     return send(200,{ok:true,data:await store.salesRecovery(member,shop,recovery[1].toLowerCase(),{cancel:method==='POST'})});
    }
-   const roles=await store.roles(member);
-   authorize(roles,shop,sales,live&&method==='GET'&&viewerReadRoutes.test(url.pathname));
+   const storedRoles=await store.roles(member);
+   const roles=rolePolicy?rolePolicy.roles(member,shop,storedRoles):storedRoles;
+   const viewerExport=accessPolicy&&url.pathname==='/api/v1/operations/workspace-export-snapshot';
+   const viewerCompanyPreview=accessPolicy&&url.pathname==='/api/v1/operations/workspace/company-preview';
+   // 只读角色可按原成员和店铺查已存回执，无法借此重放写请求。
+   const viewerReceipt=formalAccess&&/^\/api\/v1\/operations\/(?:save-receipts|(?:workspace|catalog)\/receipts)\/[^/]+$/.test(url.pathname);
+   authorize(roles,shop,sales,live&&method==='GET'&&(viewerReadRoutes.test(url.pathname)||viewerExport||viewerCompanyPreview||viewerReceipt));
+   if(accessPolicy)filter=accessPolicy.authorize(member,shop,method,url.pathname);
+   if(formalAccess)filter=formalAccess.filter(roles,url.pathname);
+   if(accessPolicy&&!sales&&url.pathname==='/api/v1/operations/workspace/company-preview'){
+    requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
+    requireValue([...url.searchParams.keys()].every(key=>key==='shop_id'||key==='products')&&url.searchParams.getAll('products').length===1);
+    let ids;
+    try{ids=JSON.parse(url.searchParams.get('products'));}catch{throw new Fault('INVALID_REQUEST',400);}
+    requireValue(companyProductIds(ids));
+    return send(200,{ok:true,data:await accessPolicy.companyPreview(member,shop,ids,store)});
+   }
+   if(accessPolicy?.companySync&&!sales&&url.pathname==='/api/v1/operations/workspace/company-sync-simulation'){
+    requireValue(method==='POST','METHOD_NOT_ALLOWED',405);
+    requireValue([...url.searchParams.keys()].every(key=>key==='shop_id'));
+    const body=await jsonBody(req,8192);
+    requireValue(body&&typeof body==='object'&&Object.keys(body).every(key=>key==='productIds'||key==='revision')&&
+     typeof body.revision==='string'&&/^[a-f0-9]{64}$/.test(body.revision));
+    const ids=body.productIds;
+    requireValue(companyProductIds(ids));
+    return send(200,{ok:true,data:await accessPolicy.companySync(member,shop,body,store)});
+   }
    const catalogRoute=live&&!sales&&/^\/api\/v1\/operations\/catalog\/(sources|addons|gallery|templates|assets|receipts|shared-sources)(?:\/([^/]+)(?:\/(archive|restore|copy|apply|purge))?)?$/.exec(url.pathname);
    const isUpload=catalogRoute?.[1]==='assets'&&!catalogRoute[2]&&method==='POST';
    const activityPage=live&&!sales&&url.pathname==='/api/v1/operations/workspace/activity';
    const exportSnapshot=live&&!sales&&url.pathname==='/api/v1/operations/workspace-export-snapshot';
    const indexRead=live&&!sales&&url.pathname==='/api/v1/operations/workspace-index';
    const allowed=exportSnapshot?['shop_id','include','include_deleted']:activityPage?['shop_id','page','page_size','from','to','actor','kind']:catalogRoute?['shop_id',...(isUpload?['operation_id']:[])]:live&&!sales?
-    ['shop_id','limit','offset','search','archived',...(indexRead?['index_format','index_offset','index_snapshot']:[])]:['shop_id','limit','offset','search'];
+    ['shop_id','limit','offset','search','archived',...(indexRead||url.pathname==='/api/v1/operations/workspace-catalog'?['workspace_view']:[]),...(indexRead?['index_format','index_offset','index_snapshot']:[])]:['shop_id','limit','offset','search'];
    for(const key of url.searchParams.keys())requireValue(allowed.includes(key)&&url.searchParams.getAll(key).length===1);
    if(exportSnapshot){
     requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
     const include=(url.searchParams.get('include')??'sources,configs').split(','),deleted=url.searchParams.get('include_deleted')??'false';
     requireValue(include.length===new Set(include).size&&include.every(kind=>['sources','configs'].includes(kind))&&['true','false'].includes(deleted));
-    return send(200,{ok:true,data:await store.workspaceExportSnapshot(member,shop,{include,includeDeleted:deleted==='true'})});
+    return send(200,{ok:true,data:await store.workspaceExportSnapshot(member,shop,{include,includeDeleted:deleted==='true',
+     readShared:!viewerExport||roles.some(row=>row.role==='operations')})});
    }
    if(live&&!sales&&url.pathname==='/api/v1/operations/workspace-source-refs'){
     requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
@@ -224,7 +300,11 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
     if(kind==='sales-publish')return send(200,{ok:true,data:await store.salesPublish(member,shop,await jsonBody(req),requestId)});
     if(kind==='source-usage')return send(200,{ok:true,data:await store.workspaceSourceUsage(shop,await jsonBody(req))});
     if(kind==='import-preview')return send(200,{ok:true,data:await store.workspaceImportPreview(await jsonBody(req))});
-    if(kind!=='configurations')return send(200,{ok:true,data:await store.workspaceMaintain(member,shop,kind,await jsonBody(req),requestId)});
+    if(kind!=='configurations'){
+     const body=await jsonBody(req);
+     accessPolicy?.workspaceWrite(member,shop,kind,body);
+     return send(200,{ok:true,data:await store.workspaceMaintain(member,shop,kind,body,requestId)});
+    }
     return send(200,{ok:true,data:await store.workspaceBatch(member,shop,await jsonBody(req),requestId)});
    }
    if(catalogRoute){
@@ -249,19 +329,27 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
     const action=method==='POST'&&id&&extra?extra:method==='POST'&&!id?'create':method==='PUT'&&id&&!extra?'replace':null;
     requireValue(action,'METHOD_NOT_ALLOWED',405);
     const body=await jsonBody(req);
+    accessPolicy?.catalogWrite(member,shop,kind,body);
     const entity=id||(kind==='sources'?body?.document?.sourceId:body?.document?.id);
     return send(action==='create'||action==='copy'?201:200,{ok:true,data:await store.catalog.save(member,shop,kind,entity,action,body,requestId)});
    }
    if(live&&!sales&&['/api/v1/operations/workspace-index','/api/v1/operations/workspace-catalog'].includes(url.pathname)){
     requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
-    if(!indexRead)return send(200,{ok:true,data:await store.workspaceCatalog(shop)});
+    // 老客户端不传视图时保持原协议；视图只缩减响应，不改变前置核权。
+    const view=url.searchParams.get('workspace_view')??'full';
+    if(indexRead&&view==='revision'){
+     requireValue([...url.searchParams.keys()].every(key=>key==='shop_id'||key==='workspace_view'));
+     return send(200,{ok:true,data:await store.workspaceRevision(shop)});
+    }
+    requireValue(view==='full'||view==='shipment'||(!indexRead&&view==='summary'));
+    if(!indexRead)return send(200,{ok:true,data:await store.workspaceCatalog(shop,{view})});
     const format=url.searchParams.get('index_format'),snapshot=url.searchParams.get('index_snapshot'),cursor=url.searchParams.get('index_offset');
     if(format===null){
      requireValue(snapshot===null&&cursor===null);
      return send(200,{ok:true,data:await store.workspaceIndex(shop)});
     }
     requireValue(format==='page-v1'&&(snapshot===null&&cursor===null||/^[a-f0-9]{64}$/.test(snapshot??'')&&/^[1-9]\d{0,7}$/.test(cursor??'')));
-    const index=await store.workspaceIndex(shop,{includeActualGoodsIds:true});
+    const index=await store.workspaceIndex(shop,{includeActualGoodsIds:true,shipment:view==='shipment'});
     return send(200,{ok:true,data:workspaceIndexPage(index,{shop,member,offset:Number(cursor??0),snapshot,requestId})});
    }
    const operationResource=live&&!sales&&/^\/api\/v1\/operations\/(save-receipts|sources|costs|templates|gallery)\/([^/]+)$/.exec(url.pathname);
@@ -306,9 +394,14 @@ export function lanAllowed(network,prefix){
   return isIPv4(ip)&&allowed.check(ip,'ipv4');
  };
 }
-export function serve(deps,tls=null,{healthOnly=false}={}){
+export function scopedHandler(deps,tls){
  const handler=createHandler({...deps,lanGallery:tls?deps.lanGallery:null,
   lanSalesSnapshot:tls?deps.lanSalesSnapshot:null,internalHostTax:tls?deps.internalHostTax:null});
+ const dispatch=deps.requestScope?(req,res)=>deps.requestScope(req,()=>handler(req,res)):handler;
+ return (req,res)=>traceNasRequest(req,res,()=>dispatch(req,res));
+}
+export function serve(deps,tls=null,{healthOnly=false}={}){
+ const handler=scopedHandler(deps,tls);
  const server=tls?(()=>{const inside=lanAllowed(tls.network,tls.prefix);
   return createTlsServer({cert:tls.cert,key:tls.key,minVersion:'TLSv1.2'},(req,res)=>{
    if(!inside(req.socket.remoteAddress)){

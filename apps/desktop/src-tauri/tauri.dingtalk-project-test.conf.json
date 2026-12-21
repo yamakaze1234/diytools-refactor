@@ -1,0 +1,14 @@
+{
+  "productName": "DIY 配置工作台钉钉测试版",
+  "identifier": "io.diytools.dingtalk-company-preview-test",
+  "app": {"windows": [{
+    "label": "main",
+    "create": false,
+    "title": "DIY 配置工作台 · 钉钉授权测试版",
+    "width": 1440,
+    "height": 900,
+    "minWidth": 980,
+    "minHeight": 680,
+    "dragDropEnabled": false
+  }]}
+}

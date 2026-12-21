@@ -4,10 +4,9 @@ import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import {PGlite} from '@electric-sql/pglite';
 import {serve} from '../src/http.mjs';
-import {createLocalAuth} from '../src/local-auth.mjs';
-import {authenticateLegacyPassword} from '../src/auth.mjs';
+import {createLocalAuth,hashPassword} from '../src/local-auth.mjs';
 
-test('沿用原账号激活后，三店保存、刷新与退出均可脱离原认证服务',async t=>{
+test('已登记 NAS 账号支持三店保存、刷新与退出，未知账号拒绝登录',async t=>{
  const initial=new PGlite();
  t.after(()=>initial.close());
  await initial.exec('CREATE DATABASE diy_workbench');
@@ -25,13 +24,11 @@ test('沿用原账号激活后，三店保存、刷新与退出均可脱离原�
  const {rows:[rights]}=await db.query("SELECT has_schema_privilege('diy_api_gigabyte_production','nas_auth','USAGE') AS other_shop");
  assert.equal(rights.other_shop,false);
  await db.exec('SET ROLE diy_api_intel_production');
- let cloudCalls=0;
- const config={workspace:'fixture',authMode:'migration'};
- const auth=createLocalAuth(db,config,{legacy:async(_config,username,password)=>{
-  ++cloudCalls;
-  assert.equal(password,'fixture-only-password');
-  return {uid:username==='Member'?'original-id':'disabled-id',name:'成员样本',memberId:'original-member-id'};
- }});
+ // 直接预置合成账号，登录本身不能触发登记。
+ const config={workspace:'fixture',authMode:'local'};
+ const {salt,hash}=await hashPassword('fixture-only-password');
+ await db.query("INSERT INTO nas_auth.accounts(workspace_id,uid,username_key,member_id,display_name,password_salt,password_hash) VALUES('fixture','original-id','member','original-member-id','成员样本',$1,$2)",[salt,hash]);
+ const auth=createLocalAuth(db,config);
  const originalLogin=()=>auth.login({username:'Member',password:'fixture-only-password'},'127.0.0.1');
  const [member,secondDevice]=await Promise.all([originalLogin(),originalLogin()]);
  assert.equal(member.sub,'original-id');
@@ -39,8 +36,7 @@ test('沿用原账号激活后，三店保存、刷新与退出均可脱离原�
  assert.notEqual(secondDevice.refresh_token,member.refresh_token);
  await assert.rejects(auth.login({username:'Disabled',password:'fixture-only-password'},'127.0.0.1'),{code:'UNAUTHENTICATED'});
  await assert.rejects(auth.login({username:'Member',password:'wrong'},'127.0.0.1'),{code:'UNAUTHENTICATED'});
- assert.equal(cloudCalls,3);
- const local=createLocalAuth(db,{...config,authMode:'local'},{legacy:()=>assert.fail('本地模式不能调用原认证服务')});
+ const local=createLocalAuth(db,config);
  const shops=['intel','gigabyte','jonsbo'],writes=[];
  const stores=new Map(shops.map(shop=>[shop,{writable:true,
   roles:async({uid})=>uid==='original-id'?[{shop_id:shop,role:'operations'}]:[],
@@ -86,27 +82,4 @@ test('沿用原账号激活后，三店保存、刷新与退出均可脱离原�
  assert.equal((await request('/api/v1/auth/session',{access:renewed.access_token})).status,401);
  await db.exec("RESET ROLE; UPDATE nas_business.members SET enabled=false WHERE uid='original-id'; SET ROLE diy_api_intel_production");
  assert.equal((await request('/api/v1/auth/session',{access:member.access_token})).status,401);
- assert.equal(cloudCalls,3);
-});
-
-// 核对一次性迁移使用的是现有登录契约，并要求原令牌的主体和工作台成员一致。
-test('原密码登记先用 signin，再以受核验的原 UID 绑定账号',async()=>{
- const uid='synthetic-existing-id',password='fixture-only-password';
- const calls=[];
- const config={authOrigin:'https://auth.fixture.invalid',workspace:'fixture'};
- const fetchImpl=async(url,options)=>{
-  calls.push(new URL(url).pathname);
-  const input=JSON.parse(options.body);
-  if(url.endsWith('/signin')){
-   assert.deepEqual(input,{username:'Member',password});
-   return Response.json({token_type:'Bearer',access_token:'synthetic-token',sub:uid});
-  }
-  assert.equal(options.headers.authorization,'Bearer synthetic-token');
-  assert.equal(input.action,'session.get');
-  return Response.json({ok:true,uid,workspaceId:'fixture',memberId:'same-member'});
- };
- assert.deepEqual(await authenticateLegacyPassword(config,'Member',password,{fetchImpl}),
-  {uid,workspaceId:'fixture',memberId:'same-member',name:''});
- assert.deepEqual(calls,['/auth/v1/signin','/v1/functions/workbenchApi']);
- await assert.rejects(authenticateLegacyPassword({...config,workspace:'other'},'Member',password,{fetchImpl}),{code:'FORBIDDEN'});
 });

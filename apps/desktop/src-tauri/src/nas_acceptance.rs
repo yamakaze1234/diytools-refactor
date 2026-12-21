@@ -7,8 +7,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEPLOYMENT: &str = "intel-production-acceptance";
+const DEPLOYMENT: &str = if cfg!(feature="dingtalk-project-test") {
+    "intel-production-dingtalk-test"
+} else { "intel-production-acceptance" };
+pub(crate) const DATA_DIR: &str = if cfg!(feature="company-workbench-acceptance") {
+    "cq360-workbench-data"
+} else if cfg!(feature="company-inventory-test") {
+    "cq360-readonly-data"
+} else if cfg!(feature="dingtalk-project-test") {
+    "dingtalk-test-data"
+} else { "acceptance-data" };
+pub(crate) fn data_dir()->&'static str { DATA_DIR }
 static SESSION: OnceLock<(String,String)> = OnceLock::new();
+
+#[cfg(feature="dingtalk-project-test")]
+pub(crate) fn launch_secret()->Result<&'static str,String>{
+    SESSION.get().map(|(_,secret)|secret.as_str()).ok_or("测试服务未就绪".into())
+}
 
 // 合成货号只出现在 ERP 候选中，首次选择时由本机验收服务创建当前店输出源。
 pub(crate) fn erp_catalog() -> [serde_json::Value; 2] {
@@ -36,17 +51,45 @@ impl Drop for LocalAcceptance {
     }
 }
 
+#[cfg(feature="dingtalk-project-test")]
+static TEST_PROCESS: std::sync::Mutex<Option<LocalAcceptance>> = std::sync::Mutex::new(None);
+
+#[cfg(feature="dingtalk-project-test")]
+pub fn retain_test_process(process: LocalAcceptance) {
+    *TEST_PROCESS.lock().expect("测试服务生命周期状态异常") = Some(process);
+}
+
+#[cfg(feature="dingtalk-project-test")]
+pub(crate) fn stop_test_process() {
+    // 内部锁只转移生命周期所有权，等待子进程结束时不持锁。
+    let process = TEST_PROCESS.lock().expect("测试服务生命周期状态异常").take();
+    drop(process);
+}
+
+#[cfg(feature="dingtalk-project-test")]
+pub(crate) async fn close_dingtalk_test_workbench(app: tauri::AppHandle) -> Result<(),String> {
+    // 前端已完成草稿保全。先停验收子进程，再交给应用退出，避免依赖第二次窗口投递。
+    tauri::async_runtime::spawn_blocking(stop_test_process).await.map_err(|_|"测试服务未能退出")?;
+    app.exit(0);
+    Ok(())
+}
+
 pub(crate) fn transport() -> Result<crate::cloud_transport::CloudTransport,String> {
-    let (url,token)=SESSION.get().ok_or("完整测试服务尚未启动")?;
-    crate::cloud_transport::CloudTransport::acceptance(url,token)
+    let (url,_token)=SESSION.get().ok_or("完整测试服务尚未启动")?;
+    #[cfg(feature="dingtalk-project-test")]
+    return crate::cloud_transport::CloudTransport::dingtalk_test(url);
+    #[cfg(not(feature="dingtalk-project-test"))]
+    crate::cloud_transport::CloudTransport::acceptance(url,_token)
 }
 
 // 必须在 Tauri 初始化前调用。启动参数只由本包的回环服务产生。
 pub fn start() -> Result<LocalAcceptance,String> {
+    #[cfg(feature="company-inventory-test")]
+    crate::company_runtime::load()?;
     let exe = std::env::current_exe().map_err(|_|"无法定位完整测试版")?;
     let dir = exe.parent().ok_or("无法定位完整测试版")?;
     let engine = dir.join("验收服务");
-    let data = dir.join("acceptance-data");
+    let data = dir.join(DATA_DIR);
     std::fs::create_dir_all(&data).map_err(|_|"请将完整测试包解压到可写目录")?;
     let guard=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(data.join("run.lock"))
         .map_err(|_|"无法打开独立验收目录")?;
@@ -55,9 +98,16 @@ pub fn start() -> Result<LocalAcceptance,String> {
     let log = File::create(data.join("startup.log")).map_err(|_|"无法写入测试启动日志")?;
     let token=uuid::Uuid::new_v4().to_string();
     let mut command=Command::new(engine.join("node.exe"));
-    command.arg(engine.join("services/nas-api/tools/shared-sources-acceptance.mjs")).arg(engine.join("fixture")).arg(&data)
+    let runner = if cfg!(feature="dingtalk-project-test") { "dingtalk-project-acceptance.mjs" } else { "shared-sources-acceptance.mjs" };
+    command.arg(engine.join("services/nas-api/tools").join(runner)).arg(engine.join("fixture")).arg(&data)
         .current_dir(&engine).env_remove("NODE_OPTIONS").env_remove("NODE_PATH").env("DIYTOOLS_ACCEPTANCE_TOKEN",&token)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
+    if cfg!(feature="company-workbench-acceptance"){
+        // 公开构建不加载本机业务样本。
+        command.env_remove("DIYTOOLS_APPROVED_SAMPLE");
+    }
+    command.env("DIYTOOLS_COMPANY_SAMPLE_READONLY", if cfg!(feature="company-inventory-test") {"1"} else {"0"});
+    command.env("DIYTOOLS_COMPANY_LOCAL_EDITS", if cfg!(feature="company-workbench-acceptance") {"1"} else {"0"});
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -90,7 +140,15 @@ pub fn start() -> Result<LocalAcceptance,String> {
         std::env::set_var("DIYTOOLS_NAS_CA_PEM",ca);
         std::env::set_var("DIYTOOLS_NAS_SYSTEM_CA","0");
         std::env::remove_var("DIYTOOLS_CONNECTION_ERROR");
+        #[cfg(not(feature="dingtalk-project-test"))]
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER",data.join("webview2"));
+        #[cfg(feature="dingtalk-project-test")]
+        {
+            // 两类 WebView 分别传入专有目录和网络参数，禁止进程级覆盖误用外部浏览器个人资料。
+            std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER");
+            std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+            std::env::remove_var("WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER");
+        }
     }
     Ok(process)
 }

@@ -1,3 +1,5 @@
+import {exactStockId} from './cq360-inventory.js';
+import {workbenchPreferences} from './workbench-preferences.js';
 import {isProductDraft} from './product-drafts.js';
 /** 库存检查及缺货替换规则：从配置实际用量构造报告，再校验替换计划是否仍可应用。 */
 import {categoryFromErp,categoryFromName,observedErpCategory} from './component-category.js';
@@ -15,7 +17,7 @@ export function inventoryThreshold(value){
  const text=String(value).trim();if(!/^\d+$/.test(text)||Number(text)>100000000)throw Error('低库存阈值须为 0 至 100000000 的整数');return Number(text);
 }
 export function savedInventoryThreshold(){
- try{return inventoryThreshold(localStorage.getItem('diy-stock-threshold')??5);}catch{return 5;}
+ try{return inventoryThreshold(workbenchPreferences.getItem('diy-stock-threshold')??5);}catch{return 5;}
 }
 export const inventoryCategories=['CPU','主板','显卡','内存','硬盘','散热','风扇','机箱','电源','其他配件'];
 // 成本表和绑定输出源的 ERP 大类优先，旧数据再从部位与型号识别。
@@ -38,13 +40,13 @@ export function inventoryCounts(issues){
 /** 结合成本源和阈值计算商品库存状态，区分未知与不足。 */
 export function componentStock(goodsId,costs,threshold=5){
  const hits=costs instanceof Map?(costs.get(goodsId)||[]):costs.filter(r=>r.goodsId===goodsId),row=hits.length===1?hits[0]:null;
- const validId=typeof goodsId==='string'&&/^[1-9]\d*$/.test(goodsId);
- const known=validId&&row&&!row.erpMissing&&typeof row.stockAvailable==='number'&&Number.isFinite(row.stockAvailable);
+ const validId=exactStockId(goodsId);
+ const known=validId&&row&&(row.companyStock||!row.erpMissing)&&typeof row.stockAvailable==='number'&&Number.isFinite(row.stockAvailable);
  const value=known?row.stockAvailable:null;
  // 两个库存字段分别确认；旧快照没有待入数据时保持未知。
- const incoming=validId&&row&&!row.erpMissing&&Number.isFinite(row.stockIncomingAvailable)?row.stockIncomingAvailable:null;
- return {goodsId,value,incoming,status:value===null?'unknown':value<=0?'out':value<=threshold?'low':'ok',updatedAt:row?.stockUpdatedAt||null,
-  reason:!validId?'未绑定有效 goodsId':hits.length>1?'库存源 ID 重复':!row?'本机库存源未找到':row.erpMissing?'最近一次 ERP 未匹配':value===null?'库存尚未确认':''};
+ const incoming=validId&&row&&(row.companyStock||!row.erpMissing)&&Number.isFinite(row.stockIncomingAvailable)?row.stockIncomingAvailable:null;
+ return {goodsId,value,incoming,...(row?.companyStock?{company:true}:{}),status:value===null?'unknown':value<=0?'out':value<=threshold?'low':'ok',updatedAt:row?.stockUpdatedAt||null,
+  reason:!validId?'未绑定有效 goodsId':hits.length>1?'库存源 ID 重复':!row?'库存源未找到':row.companyStock?row.stockReason:row.erpMissing?'最近一次 ERP 未匹配':value===null?'库存尚未确认':''};
 }
 /** 同一货号先合并每套用量，再分别按最终可销和待入可销计算能组成的整套数。 */
 export function configurationStock(config,costs){
@@ -57,10 +59,11 @@ export function configurationStock(config,costs){
  const components=[...quantities].map(([id,qty])=>({stock:componentStock(id,costs),qty}));
  const capacity=field=>{
   let result=null,unknown=false;
+  const company=components.some(({stock})=>stock.company);
   for(const {stock,qty} of components){
    if(stock[field]===null||!Number.isSafeInteger(qty)){unknown=true;continue;}
    const sets=Math.max(0,Math.floor(stock[field]/qty));
-   if(sets===0)return 0;
+   if(sets===0&&!company)return 0;
    result=result===null?sets:Math.min(result,sets);
   }
   return unknown?null:result;
@@ -104,7 +107,7 @@ export function checkInventory(configs,costs,shopId,threshold=5,catalog=[]){
  for(const group of groups)for(const config of group.configs)for(const [index,part] of actualParts(config).entries()){
   if(isSpecialComponent(part)){skippedSpecial++;continue;}if(!part.name&&!part.goodsId)continue;
   const stock=componentStock(part.goodsId,stocks,threshold);if(stock.status==='ok')continue;
-  const key=typeof part.goodsId==='string'&&/^[1-9]\d*$/.test(part.goodsId)?part.goodsId:JSON.stringify([config.id,index]);
+  const key=exactStockId(part.goodsId)?part.goodsId:JSON.stringify([config.id,index]);
   if(!map.has(key)){
    const hits=stocks.get(part.goodsId);
    const source=sources.get(part.sourceId);

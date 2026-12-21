@@ -72,7 +72,7 @@ fn handle(
     {
         Err(AgentError::new(
             "NAS_MODE_REQUIRED",
-            "这项查询需要登录三店 NAS 工作台",
+            "这项查询需要登录三店工作台",
         ))
     } else if matches!(
         request.method.as_str(),
@@ -132,6 +132,6 @@ mod tests {
         assert!(!response.ok);
         let error = response.error.unwrap();
         assert_eq!(error.code, "NAS_MODE_REQUIRED");
-        assert_eq!(error.message, "全量数据导出需要三店 NAS 工作台");
+        assert_eq!(error.message, "全量数据导出需要三店工作台");
     }
 }

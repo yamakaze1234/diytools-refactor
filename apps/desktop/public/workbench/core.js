@@ -200,6 +200,8 @@ export function importTemplateConfigs(configs,product){
   const c=clone(source);
   Object.assign(c,{id:crypto.randomUUID(),name:`配置${offset+index+1}`,shopId:product.shopId||c.shopId||'intel',productId:product.id,product:product.name,productCategory:product.category||'',productCardColor:product.cardColor||'',productUrl:product.url||'',spu:product.spu||'',installment:term,pricingRule:clone(product.pricingRule??null),skuId:'',updatedAt:null,shortNameAuto:true,workspaceOrder:nextOrder+index});
   if(existing.length)c.overviewFeeRate=commonOverviewFeeRate(existing).rate;
+  // 模板身份属于源记录，添加到目标链接后由目标的分类决定。
+  delete c.isTemplate;delete c.templateId;
   delete c.productTheme;const linkTheme=existing.find(row=>['light','dark'].includes(row.productTheme))?.productTheme;if(linkTheme)c.productTheme=linkTheme;delete c.sampleNote;delete c.emptyLinkDraft;delete c.deletedAt;delete c.deletionSessionId;return fillCorePartPlaceholders(c);
  });
 }

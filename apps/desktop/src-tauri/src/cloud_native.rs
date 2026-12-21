@@ -1,7 +1,8 @@
 // 云同步原生入口：隔离登录凭据，协调本机绑定、原图缓存、取消状态与持久队列授权。
 //! Native IPC boundary for cloud access. No credentials are returned to the renderer.
+
 use crate::{
-    cloud_transport::{CLOUD_NOT_CONFIGURED, CloudTransport, CloudTransportConfig},
+    cloud_transport::{CLOUD_NOT_CONFIGURED, CloudTransport},
     workbench_store::{self, ApiResponse, WorkbenchStore},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,13 +13,22 @@ use std::{
     fs,
     io::{Read, Write},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 mod startup_reads;
+
+// 启动器决定进程边界；即使 IPC 在运行时装配完成前收到请求，也应用同一限制。
+pub(crate) fn saved_sku_audit_requested() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        cfg!(all(feature="formal-nas-client",not(any(feature="nas-acceptance",feature="company-nas-client"))))
+            && std::env::var_os("DIYTOOLS_SAVED_SKU_AUDIT_READ_ONLY").is_some_and(|value| value == "1")
+    })
+}
 
 pub struct CloudRuntime {
     startup_reads: startup_reads::StartupReads,
@@ -34,6 +44,10 @@ pub struct CloudRuntime {
     epoch: AtomicU64,
     asset_cancel_epoch: AtomicU64,
     cancelled_assets: Mutex<BTreeSet<String>>,
+    #[cfg(any(feature="company-shipment-sync",feature="ff07-company-trial"))]
+    ff07: crate::cloud_transport::ff07::Trial,
+    #[cfg(all(feature="dingtalk-project-test",not(feature="company-inventory-test")))]
+    dingtalk_attempt: Mutex<Option<String>>,
 }
 
 pub(crate) type NasSalesScope = (String, (String, String));
@@ -43,62 +57,52 @@ struct CachedPlan {
     document: Value,
     epoch: u64,
 }
+// 本人明确要求联验时才运行。沿用试验程序自身会话，只回报项目编号与授权布尔值。
+#[cfg(all(test,feature="ff07-company-trial",windows))]
+#[test]
+#[ignore = "仅本人已登录的独立试验目录，需联网验证本人权限"]
+fn check_company_project_membership() {
+    let exe=std::env::current_exe().unwrap();
+    let folder=exe.parent().unwrap().parent().unwrap().join("ff07-private");
+    assert!(folder.is_dir(),"请先在原试验入口登录");
+    let runtime=CloudRuntime::new(&folder).expect("试验工作区不可用");
+    let result=runtime.transport.check_project_scope().expect("公司项目组核验未完成");
+    println!("scope={result}");
+}
+
 impl CloudRuntime {
     // 创建共享传输会话及身份、原图、首次绑定的独立互斥门，避免任务相互覆盖。
     pub fn new(data_dir: &std::path::Path) -> Result<Self, String> {
         #[cfg(feature="nas-acceptance")]
         let transport = crate::nas_acceptance::transport()?;
         #[cfg(not(feature="nas-acceptance"))]
-        let path = data_dir.join("integrations.json");
-        // 外部文件优先；只有文件完全不存在才使用构建注入的默认认证，错误配置不静默回退。
-        #[cfg(not(feature="nas-acceptance"))]
-        let transport = if cfg!(feature="formal-nas-client") {
-            // 正式版只连接配置的 NAS。旧云配置即使保留在本机也不参与登录。
-            CloudTransport::unconfigured()?
-        } else { match fs::File::open(&path) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                file.take(64 * 1024 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| "CLOUD_CONFIG_INVALID: 无法读取本机接入配置")?;
-                if bytes.len() > 64 * 1024 {
-                    return Err("CLOUD_CONFIG_INVALID: 本机接入配置过大".into());
-                }
-                let document: Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| "CLOUD_CONFIG_INVALID: 本机接入配置格式无效")?;
-                if document["version"] != 1 {
-                    return Err("CLOUD_CONFIG_INVALID: 本机接入配置版本无效".into());
-                }
-                match document.get("cloud").filter(|value| !value.is_null()) {
-                    Some(value) => CloudTransport::new(
-                        serde_json::from_value::<CloudTransportConfig>(value.clone())
-                            .map_err(|_| "CLOUD_CONFIG_INVALID: 本机云服务配置格式无效")?,
-                    )?,
-                    None => CloudTransport::unconfigured()?,
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                CloudTransport::unconfigured()?
-            }
-            Err(_) => return Err("CLOUD_CONFIG_INVALID: 无法读取本机接入配置".into()),
-        }};
-        let nas=std::env::var("DIYTOOLS_NAS_API_URL").ok().and_then(|s| nas_base(&s));
-        let nas_main=std::env::var_os("DIYTOOLS_NAS_MAIN").is_some_and(|value| value == "1");
-        let nas_deployment=std::env::var_os("DIYTOOLS_NAS_DEPLOYMENT_ID").map(|value|{
-            value.into_string().ok().filter(|id|valid_nas_deployment(id)).ok_or("正式 NAS 部署标识无效")
+        // 旧配置文件仍供 ERP 使用，工作台身份只取配对的 NAS 或公司扫码。
+        let transport = CloudTransport::unconfigured()?;
+        let ff07=cfg!(feature="ff07-company-trial");
+        let nas=(!ff07).then(||std::env::var("DIYTOOLS_NAS_API_URL").ok().and_then(|s| nas_base(&s))).flatten();
+        let nas_main=!ff07&&std::env::var_os("DIYTOOLS_NAS_MAIN").is_some_and(|value| value == "1");
+        let nas_deployment=(!ff07).then(||std::env::var_os("DIYTOOLS_NAS_DEPLOYMENT_ID")).flatten().map(|value|{
+            value.into_string().ok().filter(|id|valid_nas_deployment(id)).ok_or("正式服务端部署标识无效")
         }).transpose()?;
+        // 试点客户端不得切到正式部署，正式客户端也不使用本次试点标识。
+        if cfg!(feature="company-nas-pilot") && nas_deployment.as_deref()!=Some("intel-production-pilot346"){
+            return Err("请使用三店内网试点连接配置".into());
+        }
         if cfg!(feature="formal-nas-client")&&nas.is_some()&&nas_deployment.is_none(){
-            return Err("正式 NAS 连接配置缺失，请检查程序旁的 nas-launch.json".into());
+            return Err("正式服务端连接配置缺失，请检查程序旁的 nas-launch.json".into());
         }
         let valid_endpoint=nas.as_ref().is_some_and(|url|{
             if cfg!(feature="nas-acceptance") {url.host_str()==Some("127.0.0.1")} else {production_nas_endpoint(url)}
         });
         if nas_deployment.is_some()&&(!nas_main||!valid_endpoint){
-            return Err("正式 NAS 需要独立的局域网 HTTPS 地址，不能使用试验端口".into());
+            return Err("正式服务端需要独立的局域网 HTTPS 地址，不能使用试验端口".into());
         }
         // 虚拟路径仅作凭据管理器的命名范围，不创建目录，也不轮换原本机工作区的登录记录。
-        let nas_scope=nas.as_ref().map(|u|nas_endpoint_id(u,nas_deployment.as_deref()));
-        let scope=if nas_main {data_dir.join(".nas-sessions").join(nas_scope.as_deref().unwrap_or("unconfigured"))} else {data_dir.to_path_buf()};
+        #[cfg(not(feature="nas-acceptance"))]
+        let scope=if nas_main {
+            let nas_scope=nas.as_ref().map(|u|nas_endpoint_id(u,nas_deployment.as_deref()));
+            data_dir.join(".nas-sessions").join(nas_scope.as_deref().unwrap_or("unconfigured"))
+        } else {data_dir.to_path_buf()};
         let mut transport=transport;
         if nas_main&&nas.is_some(){
             if let Ok(pem)=std::env::var("DIYTOOLS_NAS_CA_PEM") {
@@ -108,11 +112,11 @@ impl CloudRuntime {
             } else { match fs::File::open(data_dir.join("nas-ca.pem")){
                 Ok(file)=>{
                     let mut pem=Vec::new();
-                    file.take(16*1024+1).read_to_end(&mut pem).map_err(|_|"无法读取 NAS 局域网根证书")?;
+                    file.take(16*1024+1).read_to_end(&mut pem).map_err(|_|"无法读取服务端局域网根证书")?;
                     transport=transport.with_nas_ca(&pem)?;
                 }
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-                Err(_)=>return Err("无法打开 NAS 局域网根证书".into()),
+                Err(_)=>return Err("无法打开服务端局域网根证书".into()),
             }}
         }
         if let Some(id)=&nas_deployment {transport=transport.with_nas_deployment(id.clone())?;}
@@ -121,9 +125,21 @@ impl CloudRuntime {
                 transport=transport.with_local_nas_auth(base)?;
             }
         }
-        let transport=if cfg!(feature="nas-acceptance") {transport} else {transport.with_persistence(&scope)?};
+        #[cfg(feature="dingtalk-project-test")]
+        let transport=transport.with_local_nas_auth(nas.as_ref().ok_or("模拟服务未就绪")?)?
+            .stable_test_auth().with_personal_persistence(data_dir)?;
+        #[cfg(feature="company-inventory-test")]
+        let transport=transport.with_company_auth()?;
+        #[cfg(all(not(feature="nas-acceptance"),not(feature="company-nas-client")))]
+        let transport=transport.with_persistence(&scope)?;
+        #[cfg(feature="company-nas-client")]
+        let transport=if ff07 {
+            transport.with_company_auth()?.with_personal_persistence(&scope)?
+        } else if let Some(base)=nas.as_ref(){
+            transport.with_formal_company(base)?.with_personal_persistence(&scope)?
+        }else{transport};
         Ok(Self {
-            transport: Arc::new(transport),
+            transport: Arc::new(transport.with_saved_sku_audit_read_only(saved_sku_audit_requested())),
             startup_reads: Default::default(),
             nas,
             nas_deployment,
@@ -136,10 +152,18 @@ impl CloudRuntime {
             epoch: AtomicU64::new(0),
             asset_cancel_epoch: AtomicU64::new(0),
             cancelled_assets: Mutex::new(BTreeSet::new()),
+            #[cfg(any(feature="company-shipment-sync",feature="ff07-company-trial"))]
+            ff07: crate::cloud_transport::ff07::Trial::new(data_dir)?,
+            #[cfg(all(feature="dingtalk-project-test",not(feature="company-inventory-test")))]
+            dingtalk_attempt: Mutex::new(None),
         })
     }
 
     pub(crate) fn nas_main(&self) -> bool { self.nas_main }
+
+    pub(crate) fn saved_sku_audit_read_only(&self) -> bool {
+        self.transport.saved_sku_audit_read_only()
+    }
 
     #[cfg(feature = "agent-tools")]
     pub(crate) fn nas_agent_scope(&self) -> Option<(String, (String, String))> {
@@ -156,7 +180,7 @@ impl CloudRuntime {
     ) -> Result<T, String> {
         let _gate = self.identity_gate.read().map_err(|_| "登录状态异常")?;
         if self.nas_sales_scope().as_ref() != Some(scope) {
-            return Err("请使用原账号连接原 NAS 服务，核对同店铺的销售操作".into());
+            return Err("请使用原账号连接原服务端，核对同店铺的销售操作".into());
         }
         run()
     }
@@ -165,9 +189,9 @@ impl CloudRuntime {
         &self, scope: &NasSalesScope, shop: &str, operation: &str, action: &str, legacy: bool,
     ) -> Result<(), String> {
         let route = if legacy { "receipts" } else { "sales-recovery" };
-        let mut url = self.nas.as_ref().ok_or("NAS 地址未配置")?
+        let mut url = self.nas.as_ref().ok_or("服务端地址未配置")?
             .join(&format!("/api/v1/operations/workspace/{route}/{operation}"))
-            .map_err(|_| "NAS 销售恢复地址无效")?;
+            .map_err(|_| "服务端销售恢复地址无效")?;
         url.query_pairs_mut().append_pair("shop_id", shop);
         // 用锁定后的原账号直接查服务端，终态由服务端事务裁决。
         let unknown = "服务端尚未确认原销售操作状态，已保留维护表，请稍后核对";
@@ -216,31 +240,31 @@ impl CloudRuntime {
         source_usage: Option<&Value>,
     ) -> Result<Value, diytools_agent_core::AgentError> {
         use diytools_agent_core::AgentError;
-        let base = self.nas.as_ref().ok_or_else(|| AgentError::new("NAS_NOT_CONFIGURED", "NAS 地址未配置"))?;
+        let base = self.nas.as_ref().ok_or_else(|| AgentError::new("NAS_NOT_CONFIGURED", "服务端地址未配置"))?;
         let (method, url) = nas_route(base, if source_usage.is_some() { "POST" } else { "GET" }, route)
-            .ok_or_else(|| AgentError::new("INVALID_PARAMS", "NAS 查询路径无效"))?;
+            .ok_or_else(|| AgentError::new("INVALID_PARAMS", "服务端查询路径无效"))?;
         let (status, body) = self.transport.nas_request(url, method,
             source_usage.map(|value| ("application/json".into(), value.to_string().into_bytes())), Some(actor.clone()))
-            .map_err(|error| AgentError::new(error.code, "NAS 查询失败"))?;
+            .map_err(|error| AgentError::new(error.code, "服务端查询失败"))?;
         if status == 200 && body["ok"] == true {
             return Ok(body);
         }
         let code = body["error"].as_str().filter(|s| !s.is_empty() && s.len() <= 64
             && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')).unwrap_or("INVALID_API_RESPONSE");
-        Err(AgentError::new(code, "NAS 查询失败，请检查账号、店铺权限或服务连接"))
+        Err(AgentError::new(code, "服务端查询失败，请检查账号、店铺权限或服务端连接"))
     }
 
     fn check_nas_profile(&self) -> Result<(),String>{
         if self.nas_deployment.is_none(){return Ok(());}
-        let base=self.nas.as_ref().ok_or("正式 NAS 地址未配置")?;
+        let base=self.nas.as_ref().ok_or("正式服务端地址未配置")?;
         self.transport.check_nas_deployment(base).map_err(|(_,code)|match code{
-            "NAS_DEPLOYMENT_MISMATCH"=>"正式 NAS 部署标识不匹配，请核对独立测试程序的连接配置".into(),
-            _=>"暂时无法建立到正式 NAS 的可信 HTTPS 连接".into(),
+            "NAS_DEPLOYMENT_MISMATCH"=>"正式服务端部署标识不匹配，请核对独立测试程序的连接配置".into(),
+            _=>"暂时无法建立到正式服务端的可信 HTTPS 连接".into(),
         })
     }
 
-    // 原图只来自已配置的服务摘要入口，使用无账号、无重定向的独立二进制请求。
-    pub(crate) fn nas_image(&self, path: &str) -> Result<(&'static str, Vec<u8>), u16> {
+    // 原图只能走已配置服务的摘要入口。店铺仅供服务器核权。
+    pub(crate) fn nas_image(&self, path: &str, query:Option<&str>) -> Result<(&'static str, Vec<u8>), u16> {
         let base = self.nas.as_ref().filter(|_| self.nas_main).ok_or(404u16)?;
         let name = path.strip_prefix("/images/").ok_or(404u16)?;
         let (hash, extension) = name.split_once('.').ok_or(404u16)?;
@@ -248,7 +272,13 @@ impl CloudRuntime {
             return Err(404);
         }
         let mime = match extension {"png"=>"image/png","jpg"|"jpeg"=>"image/jpeg",_=>return Err(404)};
-        let url = base.join(path).map_err(|_|404u16)?;
+        let mut url = base.join(path).map_err(|_|404u16)?;
+        if let Some(query)=query{
+            let (shop,nonce)=query.split_once("&image_request=").map_or((query,None),|(shop,nonce)|(shop,Some(nonce)));
+            if !matches!(shop,"shop_id=intel"|"shop_id=gigabyte"|"shop_id=jonsbo")||
+                nonce.is_some_and(|nonce|nonce.len()!=36||uuid::Uuid::parse_str(nonce).is_err()){return Err(403);}
+            url.set_query(Some(shop));
+        }else if cfg!(feature="company-nas-client"){return Err(403);}
         self.transport.check_nas_deployment(base).map_err(|(status,_)|status)?;
         let bytes = self.transport.nas_image(url, mime)?;
         let signature = if mime=="image/png" { &b"\x89PNG\r\n\x1a\n"[..] } else { &b"\xff\xd8\xff"[..] };
@@ -291,8 +321,8 @@ pub fn run_nas_tls_probe()->Option<i32>{
         if args.next().is_some(){return Err("探针参数无效");}
         let exe=std::env::current_exe().map_err(|_|"无法定位独立程序")?;
         let dir=exe.parent().ok_or("无法定位测试目录")?;
-        let pem=fs::read(dir.join("data/nas-ca.pem")).map_err(|_|"缺少独立 NAS 根证书")?;
-        let url=std::env::var("DIYTOOLS_NAS_API_URL").ok().and_then(|value|nas_base(&value)).ok_or("NAS HTTPS 地址无效")?;
+        let pem=fs::read(dir.join("data/nas-ca.pem")).map_err(|_|"缺少独立服务端根证书")?;
+        let url=std::env::var("DIYTOOLS_NAS_API_URL").ok().and_then(|value|nas_base(&value)).ok_or("服务端 HTTPS 地址无效")?;
         let probe=crate::cloud_transport::nas_tls_client(&pem).map_err(|_|"CA 无效")?;
         let response=probe.get(url.join("/healthz").map_err(|_|"健康地址无效")?).send();
         let (status,passed)=match response{
@@ -348,7 +378,11 @@ pub(crate) fn nas_route(base: &reqwest::Url, method: &str, route: &str) -> Optio
         ("PUT", ["operations", "configurations", _]) |
         ("PUT", ["operations", "configurations", _, "design"]))
         || matches!((method, parts.as_slice()), ("GET" | "POST", ["operations", "workspace", "sales-recovery", id])
-            if uuid::Uuid::parse_str(id).is_ok());
+            if uuid::Uuid::parse_str(id).is_ok())
+        || (cfg!(feature="dingtalk-project-test") && matches!((method, parts.as_slice()),
+            ("GET", ["operations", "workspace", "company-preview"])))
+        || (cfg!(feature="dingtalk-project-test") && base.host_str()==Some("127.0.0.1") &&
+            matches!((method, parts.as_slice()), ("POST", ["operations", "workspace", "company-sync-simulation"])));
     (valid && url.origin() == base.origin() && parts.iter().all(|p| !p.is_empty()))
         .then(|| (reqwest::Method::from_bytes(method.as_bytes()).ok(), url))
         .and_then(|(method,url)| Some((method?,url)))
@@ -385,6 +419,12 @@ fn nas_native_routes_only_allow_configured_https_business_methods() {
     assert!(nas_route(&base, "GET", "/api/v1//outside.example").is_none());
     assert!(nas_route(&base, "POST", "/api/v1/operations/catalog/sources/id/purge?shop_id=intel").is_some());
     assert!(nas_route(&base, "POST", "/api/v1/operations/catalog/gallery/id/purge").is_none());
+    // 模拟商品同步只能使用本机验收服务，正式或远程地址不能运行该入口。
+    let sync = "/api/v1/operations/workspace/company-sync-simulation?shop_id=intel";
+    let local = nas_base("https://127.0.0.1:18443/").unwrap();
+    assert!(nas_route(&base, "POST", sync).is_none());
+    assert_eq!(nas_route(&local, "POST", sync).is_some(), cfg!(feature="dingtalk-project-test"));
+    assert!(nas_route(&local, "GET", sync).is_none());
 }
 
 #[cfg(test)]
@@ -439,9 +479,49 @@ pub async fn nas_native_request(
     runtime: tauri::State<'_, Arc<CloudRuntime>>,
 ) -> Result<ApiResponse, String> {
     let runtime = Arc::clone(runtime.inner());
+    if cfg!(feature="ff07-company-trial") {
+        return Ok(if startup_id.is_none() && method=="GET" && route=="/settings" && body.is_none() {
+            response(200,json!({"ff07_trial":true}))
+        } else { response(403,json!({"error":"FF07_NO_NAS_ACCESS"})) });
+    }
     if startup_id.is_none() && method == "GET" && route == "/settings" {
-        let endpoint_id = runtime.nas.as_ref().map(|url|nas_endpoint_id(url,runtime.nas_deployment.as_deref()));
-        return Ok(response(200, json!({"configured":runtime.nas.is_some(),"endpoint_id":endpoint_id,"main_editor":runtime.nas_main,"deployment_id":runtime.nas_deployment,"acceptance":cfg!(feature="nas-acceptance")})));
+        let endpoint_id = runtime.nas.as_ref().map(|url|if cfg!(feature="company-inventory-test") {
+            "cq360-inventory-readonly-local".into()
+        } else if cfg!(feature="dingtalk-project-test") {
+            "dingtalk-project-test-local".into()
+        } else {nas_endpoint_id(url,runtime.nas_deployment.as_deref())});
+        let settings=json!({"configured":runtime.nas.is_some(),"endpoint_id":endpoint_id,"main_editor":runtime.nas_main,"deployment_id":runtime.nas_deployment,"acceptance":cfg!(any(feature="nas-acceptance",feature="company-nas-pilot")),"dingtalk_test":cfg!(feature="dingtalk-project-test"),"company_erp":cfg!(all(feature="company-shipment-sync",not(any(feature="company-nas-pilot",feature="ff07-company-trial",feature="dingtalk-project-test")))),"company_inventory":cfg!(feature="company-inventory-test"),"company_local_edits":cfg!(feature="company-workbench-acceptance"),"shipment_sync":cfg!(all(feature="company-shipment-sync",not(feature="ff07-company-trial")))&&!runtime.saved_sku_audit_read_only(),"company_nas":cfg!(feature="company-nas-client")});
+        #[cfg(feature="company-inventory-test")]
+        let settings={
+            let mut isolated=settings;
+            isolated["shop_short_names"]=crate::company_runtime::labels();
+            isolated
+        };
+        let settings=if runtime.saved_sku_audit_read_only() {
+            let mut read_only=settings;
+            read_only["saved_sku_audit_read_only"]=true.into();
+            read_only
+        } else { settings };
+        return Ok(response(200,settings));
+    }
+    #[cfg(feature="company-inventory-test")]
+    if startup_id.is_none() && method=="GET" && route=="/test-company-groups" && body.is_none() {
+        return tauri::async_runtime::spawn_blocking(move||match runtime.transport.company_visible_groups(){
+            Ok(value)=>response(200,value),
+            Err(error)=>{let (status,value)=error.into_response();response(status,value)}
+        }).await.map_err(|_|"未能读取授权项目组".into());
+    }
+    #[cfg(feature="dingtalk-project-test")]
+    if let Some(value)=route.strip_prefix("/test-permission/") {
+        let Some((shop,right))=value.split_once('/') else {return Ok(response(400,json!({"error":"INVALID_REQUEST"})));};
+        let right=match right {"cost"=>"cost","export"=>"export","sync"=>"sync",_=>""};
+        if method!="GET"||right.is_empty()||!matches!(shop,"intel"|"gigabyte"|"jonsbo"){
+            return Ok(response(400,json!({"error":"INVALID_REQUEST"})));
+        }
+        return Ok(match require_test_permission(runtime,shop.into(),right).await{
+            Ok(())=>response(200,json!({"ok":true})),
+            Err(_)=>response(403,json!({"error":"FORBIDDEN"})),
+        });
     }
     let rejected = |status, code| Ok(response(status, json!({"ok":false,"error":code})));
     if startup_id.is_none() && method == "GET" && route == "/sales-recovery-context" && body.is_none() {
@@ -453,6 +533,10 @@ pub async fn nas_native_request(
     }
     let Some(base) = &runtime.nas else { return rejected(400, "NAS_NOT_CONFIGURED"); };
     let Some((method, url)) = nas_route(base, &method, &route) else { return rejected(400, "INVALID_REQUEST"); };
+    if let Err(error) = runtime.transport.check_saved_sku_audit_request(&method, body.is_some()) {
+        let (status, value) = error.into_response();
+        return Ok(response(status, value));
+    }
     if (method == reqwest::Method::GET) != body.is_none() ||
         body.as_ref().is_some_and(|s| s.len() > 1024 * 1024) ||
         ((method != reqwest::Method::GET || url.path().starts_with("/api/v1/operations/workspace/sales-recovery/"))
@@ -485,7 +569,7 @@ pub async fn nas_native_request(
                 response(status, value)
             }
         }
-    }).await.map_err(|_| "NAS 原生请求异常".into())
+    }).await.map_err(|_| "服务端原生请求异常".into())
 }
 
 #[tauri::command]
@@ -496,11 +580,16 @@ pub async fn nas_upload_request(
     operation_id: String,
     base64: String,
     expected_actor: (String,String),
+    sample_scope: Option<String>,
     runtime: tauri::State<'_, Arc<CloudRuntime>>,
 ) -> Result<ApiResponse, String> {
     use base64::Engine;
     const LIMIT: usize=24*1024*1024;
     let runtime=Arc::clone(runtime.inner());
+    if let Err(error) = runtime.transport.check_saved_sku_audit_request(&reqwest::Method::POST, true) {
+        let (status, value) = error.into_response();
+        return Ok(response(status, value));
+    }
     let Some(base)=runtime.nas.as_ref().filter(|_|runtime.nas_main) else {
         return Ok(response(403,json!({"ok":false,"error":"NAS_NOT_CONFIGURED"})));
     };
@@ -510,8 +599,16 @@ pub async fn nas_upload_request(
         uuid::Uuid::parse_str(&operation_id).is_err() || base64.len()>LIMIT.div_ceil(3)*4 {
         return Ok(response(400,json!({"ok":false,"error":"INVALID_IMAGE"})));
     }
-    let mut url=base.join("/api/v1/operations/catalog/assets").map_err(|_|"NAS 图片地址无效")?;
+    let mut url=base.join("/api/v1/operations/catalog/assets").map_err(|_|"服务端图片地址无效")?;
     url.query_pairs_mut().append_pair("shop_id",shop).append_pair("operation_id",&operation_id);
+    if let Some(scope)=sample_scope {
+        // 只有完整试用版的回环上传可携带副本范围，正式服务不能收到这个参数。
+        if !cfg!(feature="company-workbench-acceptance")||url.host_str()!=Some("127.0.0.1")||scope.len()!=64||
+            !scope.bytes().all(|c| c.is_ascii_digit()||(b'a'..=b'f').contains(&c)) {
+            return Ok(response(400,json!({"ok":false,"error":"INVALID_REQUEST"})));
+        }
+        url.query_pairs_mut().append_pair("sample_scope",&scope);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let Ok(_identity)=runtime.identity_gate.read() else {
             return response(503,json!({"ok":false,"error":"NETWORK_OR_RESPONSE_ERROR"}));
@@ -527,7 +624,7 @@ pub async fn nas_upload_request(
                 response(status,value)
             },
         }
-    }).await.map_err(|_|"NAS 图片请求异常".into())
+    }).await.map_err(|_|"服务端图片请求异常".into())
 }
 
 #[tauri::command]
@@ -538,15 +635,26 @@ pub async fn nas_identity_request(
     payload_json: String,
     runtime: tauri::State<'_, Arc<CloudRuntime>>,
 ) -> Result<ApiResponse, String> {
-    let _price_window = if matches!(action.as_str(),"login"|"resume"|"logout") {
+    let _price_window = if matches!(action.as_str(),"login"|"resume"|"logout"|"dingtalk.logout") {
         Some(crate::price_window::prepare_close(&app).await?)
     } else { None };
     let runtime = Arc::clone(runtime.inner());
     tauri::async_runtime::spawn_blocking(move || {
         let authenticate = || -> Result<Value,String> {
-            if !runtime.nas_main { return Err("当前不是 NAS 主工作区".into()); }
+            if !runtime.nas_main { return Err("当前不是服务端主工作区".into()); }
             if payload_json.len()>16*1024 { return Err("登录请求过大".into()); }
             let payload = parse_payload(&payload_json)?;
+            #[cfg(feature="dingtalk-project-test")]
+            if action.starts_with("dingtalk.") {
+                return runtime.dingtalk(&app,&action,&payload);
+            }
+            if cfg!(feature="company-inventory-test") {
+                return Err("本联调版仅接受本次公司员工授权".into());
+            }
+            #[cfg(feature="company-nas-client")]
+            if !matches!(action.as_str(),"status"|"logout"){
+                return Err("当前内网程序使用公司员工扫码".into());
+            }
             match action.as_str() {
                 "status"=>Ok(json!({"session":runtime.transport.status()?})),
                 "login"=>{
@@ -563,18 +671,269 @@ pub async fn nas_identity_request(
                 "logout"=>{
                     // 等原账号的维护表终态核验完成后再切换会话。
                     let _gate = runtime.identity_gate.write().map_err(|_|"登录状态异常")?;
+                    #[cfg(feature="company-nas-client")]
+                    runtime.transport.company_cancel(None)?;
                     runtime.transport.logout()
                 },
-                _=>Err("NAS 模式不允许旧同步操作".into()),
+                _=>Err("服务端模式不允许旧同步操作".into()),
             }
         };
         match authenticate(){Ok(value)=>response(200,value),Err(message)=>response(400,json!({"error":message}))}
-    }).await.map_err(|_| "NAS 登录请求异常".into())
+    }).await.map_err(|_| "服务端登录请求异常".into())
 }
+// 仅独立测试程序可读取随包公司库存视图。前端不接触令牌、证书或主机地址。
+#[tauri::command]
+pub async fn cq360_inventory_page(
+    runtime: tauri::State<'_, Arc<CloudRuntime>>, shop: String, after: Option<String>, goods_id: Option<String>, group: Option<String>, full: Option<bool>,
+    erp_preview: Option<bool>,
+) -> Result<ApiResponse, String> {
+    #[cfg(feature = "dingtalk-project-test")]
+    {
+        let runtime = Arc::clone(runtime.inner());
+        tauri::async_runtime::spawn_blocking(move || {
+            let full=full.unwrap_or(false);
+            if full && (after.is_some()||goods_id.is_some()) || after.is_some()&&goods_id.is_some(){
+                return response(400,json!({"error":"INVALID_INVENTORY_REQUEST"}));
+            }
+            let filter = goods_id.as_deref().map(|id|("eq",id)).or_else(||after.as_deref().map(|id|("gt",id)));
+            let reply = runtime.transport.test_inventory_page(&shop, filter, group.as_deref(), full, erp_preview.unwrap_or(false));
+            let (status, body) = reply.unwrap_or_else(|error| error.into_response());
+            response(status, body)
+        }).await.map_err(|_| "库存请求未完成".into())
+    }
+    // 正式工作台仅允许固定的 ERP 库存预览，测试模式、点查与任意项目组不共用入口。
+    #[cfg(all(feature="company-shipment-sync",not(any(feature="company-nas-pilot",feature="ff07-company-trial",feature="dingtalk-project-test"))))]
+    {
+        if erp_preview != Some(true) || group.is_some() || goods_id.is_some()
+            || !matches!(shop.as_str(),"intel"|"gigabyte"|"jonsbo")
+            || after.as_deref().is_some_and(|id|full==Some(true)||id.is_empty()||id.len()>20||!id.bytes().all(|b|b.is_ascii_digit())) {
+            return Ok(response(400,json!({"error":"INVALID_INVENTORY_REQUEST"})));
+        }
+        let runtime=Arc::clone(runtime.inner());
+        if runtime.saved_sku_audit_read_only() || !runtime.nas_main {
+            return Ok(response(403,json!({"error":"FORBIDDEN"})));
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            let filter=after.as_deref().map(|id|("gt",id));
+            let reply=runtime.transport.company_inventory_page(&shop,filter,None,full.unwrap_or(false),true);
+            let (status,body)=reply.unwrap_or_else(|error|error.into_response());
+            response(status,body)
+        }).await.map_err(|_|"公司库存读取失败".into())
+    }
+    #[cfg(not(any(feature="dingtalk-project-test",all(feature="company-shipment-sync",not(any(feature="company-nas-pilot",feature="ff07-company-trial",feature="dingtalk-project-test"))))))]
+    {
+        let _ = (runtime, shop, after, goods_id, group, full, erp_preview);
+        Ok(response(404, json!({"error":"NOT_FOUND"})))
+    }
+}
+
+// 独立预留的点查入口。默认构建在检查会话前结束，不会触发换票或公司请求。
+#[tauri::command]
+pub async fn cq360_accounting_cost(
+    runtime: tauri::State<'_, Arc<CloudRuntime>>, shop: String, goods_id: String, group: Option<String>,
+) -> Result<ApiResponse, String> {
+    #[cfg(feature = "company-accounting-interface")]
+    {
+        let runtime = Arc::clone(runtime.inner());
+        tauri::async_runtime::spawn_blocking(move || {
+            let reply = runtime.transport.company_accounting_cost(&shop, &goods_id, group.as_deref());
+            let (status, body) = reply.unwrap_or_else(|error| error.into_response());
+            response(status, body)
+        }).await.map_err(|_| "公司核算成本请求未完成".into())
+    }
+    #[cfg(not(feature = "company-accounting-interface"))]
+    {
+        let _ = (runtime, shop, goods_id, group);
+        Ok(response(404, json!({"error":"NOT_FOUND"})))
+    }
+}
+
 fn response(status: u16, value: Value) -> ApiResponse {
     ApiResponse {
         status,
         body: value.to_string(),
+    }
+}
+
+#[cfg(feature="dingtalk-project-test")]
+pub(crate) async fn require_test_permission(runtime: Arc<CloudRuntime>,shop:String,right:&'static str)->Result<(),String>{
+    if cfg!(all(feature="company-inventory-test", not(feature="company-workbench-acceptance"))) {
+        return Err("公司联调仅提供库存只读查询".into());
+    }
+    tauri::async_runtime::spawn_blocking(move||{
+        let _read=runtime.identity_gate.read().map_err(|_|"权限核验状态异常")?;
+        #[cfg(feature="company-workbench-acceptance")]
+        {
+            let (_, token, _) = runtime.transport.company_sample_access(None)
+                .map_err(|_| "员工权限暂无法核验")?;
+            return runtime.transport.test_request("capability",&json!({"shop":shop,"right":right}),Some(&token)).map(|_|());
+        }
+        #[cfg(not(feature="company-workbench-acceptance"))]
+        runtime.transport.test_request("capability",&json!({"shop":shop,"right":right}),None).map(|_|())
+    }).await.map_err(|_|"权限核验异常")?
+}
+
+#[cfg(feature="company-employee-auth")]
+impl CloudRuntime {
+    pub(crate) fn company_begin(&self,id:uuid::Uuid)->Result<(),String>{
+        self.transport.company_begin(id)
+    }
+    pub(crate) fn company_start(&self,id:uuid::Uuid)->Result<reqwest::Url,String>{
+        #[cfg(feature="company-nas-client")]
+        self.check_nas_profile()?;
+        self.transport.company_start(id)
+    }
+    pub(crate) fn company_cancel(&self,id:Option<uuid::Uuid>)->Result<(),String>{
+        self.transport.company_cancel(id)
+    }
+    pub(crate) fn company_view_active(&self,id:uuid::Uuid)->bool{
+        self.transport.company_view_active(id)
+    }
+    pub(crate) fn company_current(&self,id:uuid::Uuid)->bool{
+        self.transport.company_current(id)
+    }
+    pub(crate) fn company_callback(&self,id:uuid::Uuid,url:reqwest::Url)->Result<Option<Value>,String>{
+        self.transport.company_complete(id,url)
+    }
+    pub(crate) fn company_login_status(&self,action:&str)->Result<Value,String>{
+        // 只读补查本轮异常的十个货号。跨店同货号逐店核权，不返回库存、成本或凭据。
+        #[cfg(feature="ff07-company-trial")]
+        if action=="shipment-names" {
+            let mut results=Vec::new();
+            for (shop,id) in [
+                ("intel","399658"),("intel","143909"),("intel","143910"),
+                ("intel","437454"),("intel","194328"),("intel","194329"),("intel","436142"),
+                ("gigabyte","423466"),("jonsbo","143909"),("jonsbo","170423"),("jonsbo","438234")
+            ] {
+                let reply=self.transport.company_inventory_page(shop,Some(("eq",id)),None,false,false);
+                let (status,body)=reply.unwrap_or_else(|e|e.into_response());
+                let rows=body["rows"].as_array();
+                let name=match rows.map(Vec::as_slice) {
+                    Some([row]) if status==200 && row["goods_id"]==id && body["range"]=="0-0/1" =>
+                        row["商品名称"].as_str().unwrap_or_default(),
+                    _=>""
+                };
+                results.push(json!([shop,id,status,body["range"],name,body["rows"][0]["同步时间"],body["error"]]));
+            }
+            if let Some(dir)=std::env::var_os("DIYTOOLS_SHIPMENT_DIR"){
+                std::fs::write(std::path::PathBuf::from(dir).join("erp.json"),json!(results).to_string()).map_err(|_|"原名结果未保存")?;
+            }
+            return Ok(json!({"names":results}));
+        }
+        #[cfg(feature="ff07-company-trial")]
+        if matches!(action,"shipment-check"|"shipment-submit"|"check-spus"|"ff07-preflight"|"ff07-submit"|"ff07-readback") {
+            return self.ff07.run(&self.transport,action);
+        }
+        match action{
+            "verify"=>self.transport.personal_verify(),
+            "logout"=>{
+                self.transport.company_cancel(None)?;
+                self.transport.logout()?;
+                #[cfg(feature="company-inventory-test")]
+                self.transport.clear_company_sample();
+                Ok(json!({"status":"idle"}))
+            }
+            _=>Err("无效的公司员工操作".into()),
+        }
+    }
+
+}
+
+#[cfg(feature="dingtalk-project-test")]
+impl CloudRuntime {
+    fn dingtalk(&self,app:&tauri::AppHandle,action:&str,payload:&Value)->Result<Value,String>{
+        #[cfg(not(feature="company-inventory-test"))]
+        use tauri::Manager;
+        #[cfg(feature="company-inventory-test")]
+        {
+            let _ = (app,payload);
+            return match action {
+                "dingtalk.verify"=>self.transport.personal_verify(),
+                "dingtalk.cancel"=>{ self.transport.company_cancel(None)?; Ok(json!({"status":"idle"})) },
+                "dingtalk.logout"=>{
+                    self.transport.company_cancel(None)?;
+                    self.transport.logout()?;
+                    self.transport.clear_company_sample();
+                    Ok(json!({"status":"idle"}))
+                }
+                _=>Err("公司联调版没有模拟授权操作".into()),
+            };
+        }
+        #[cfg(not(feature="company-inventory-test"))]
+        {
+        // 定时核权不占独占写锁。业务请求可并发进入，由换票门合并续期。
+        let _gate=if matches!(action,"dingtalk.verify"|"dingtalk.metrics"|"dingtalk.certificate") {None}
+            else {Some(self.identity_gate.write().map_err(|_|"登录状态异常")?)};
+        let secret=crate::nas_acceptance::launch_secret()?;
+        let status=|value:&str|json!({"status":value});
+        let cancel=|id:&str|self.transport.test_request("cancel",&json!({"id":id}),Some(secret));
+        let permissions=||self.transport.personal_verify();
+        match action {
+            "dingtalk.start"=>{
+                let mut attempt=self.dingtalk_attempt.lock().map_err(|_|"授权状态异常")?;
+                if self.transport.status()?["remembered"]==true { return Err("请先退出当前会话".into()); }
+                if let Some(id)=attempt.as_ref(){cancel(id)?;}
+                *attempt=None;
+                let channel=payload["channel"].as_str().unwrap_or("scan");
+                let mut reply=self.transport.test_request("start",&json!({"channel":channel}),Some(secret))?;
+                let id=reply.as_object_mut().and_then(|object|object.remove("id"))
+                    .and_then(|value|value.as_str().map(str::to_owned)).ok_or("模拟授权请求无效")?;
+                *attempt=Some(id);
+                Ok(reply)
+            }
+            "dingtalk.scan"|"dingtalk.confirm"|"dingtalk.cancel"|"dingtalk.fail"=>{
+                // 页面只能操作原生当前尝试。凭据和尝试 ID 均不返回页面。
+                let mut attempt=self.dingtalk_attempt.lock().map_err(|_|"授权状态异常")?;
+                let Some(id)=attempt.as_ref() else{return Ok(status("idle"));};
+                let command=action.trim_start_matches("dingtalk.");
+                let value=self.transport.test_request(command,&json!({"id":id,"employee":payload["employee"]}),Some(secret))?;
+                let phase=value["status"].as_str().ok_or("授权状态无效")?;
+                if !matches!(phase,"waiting"|"scanned"|"desktop-confirm"){*attempt=None;}
+                if phase=="verified" {
+                    return self.transport.personal_accept(&value);
+                }
+                Ok(value)
+            }
+            "dingtalk.verify"=>{
+                let result=permissions();
+                if let Some(window)=app.get_webview_window("price-profit") {
+                    let shop=crate::price_window::price_window_shop(app.state()).ok().flatten();
+                    let allowed=shop.is_some_and(|id|result.as_ref().ok().and_then(|access|
+                        access["shops"][id].as_array()).is_some_and(|rights|rights.iter().any(|right|right=="cost")));
+                    if !allowed {
+                        use tauri::Emitter;
+                        // 先遮住失权窗口，给已排队的本机草稿写入留出时间。
+                        let _=window.hide();
+                        let _=window.emit_to("price-profit","price-profit:permission-lost",());
+                        tauri::async_runtime::spawn(async move{
+                            tokio::time::sleep(Duration::from_millis(1200)).await;
+                            let _=window.destroy();
+                        });
+                    }
+                }
+                result
+            }
+            "dingtalk.trace"=>self.transport.test_request("trace",&json!({}),None),
+            "dingtalk.metrics"=>self.transport.test_request("metrics",&json!({}),Some(secret)),
+            "dingtalk.certificate"=>self.transport.test_request("certificate",&json!({}),Some(secret)),
+            "dingtalk.employee-status"=>self.transport.test_request("employee-status",payload,None),
+            "dingtalk.scenario"=>{
+                if matches!(payload["kind"].as_str(),Some("revoke"|"expire"|"group"|"disable"))&&
+                    permissions()?["employeeId"]!=payload["employee"] {
+                    return Err("只能演练本人会话和店铺权限".into());
+                }
+                self.transport.test_request("scenario",payload,Some(secret))
+            }
+            "dingtalk.logout"=>{
+                let id=self.dingtalk_attempt.lock().map_err(|_|"授权状态异常")?.take();
+                self.transport.logout()?;
+                if let Some(id)=id{let _=cancel(&id);}
+                if let Some(window)=app.get_webview_window("price-profit") {let _=window.destroy();}
+                Ok(status("idle"))
+            }
+            _=>Err("无法识别的模拟授权操作".into()),
+        }
+        }
     }
 }
 fn nas_workbench_operator(me: &Value, shop: Option<&str>, configuration_writes: bool) -> bool {
@@ -598,16 +957,16 @@ async fn verify_nas_operator(runtime: Arc<CloudRuntime>, actor: Option<(String,S
     tauri::async_runtime::spawn_blocking(move ||{
         let _gate=runtime.identity_gate.read().map_err(|_|"登录状态异常")?;
         let actor=actor.or_else(||runtime.transport.nas_actor()).ok_or("请先登录工作台运营账号")?;
-        let target=runtime.nas.as_ref().filter(|_|runtime.nas_main).ok_or("当前不是 NAS 工作区")?.join("/api/v1/me")
-            .map_err(|_|"NAS 地址无效")?;
+        let target=runtime.nas.as_ref().filter(|_|runtime.nas_main).ok_or("当前不是服务端工作区")?.join("/api/v1/me")
+            .map_err(|_|"服务端地址无效")?;
         let (status,me)=runtime.transport.nas_request(target,reqwest::Method::GET,None,Some(actor.clone()))
-            .map_err(|_|"请核对当前 NAS 运营身份")?;
+            .map_err(|_|"请核对当前服务端运营身份")?;
         if status!=200||me["uid"].as_str()!=Some(actor.1.as_str())||me["workspace_id"].as_str()!=Some(actor.0.as_str())||
             !nas_workbench_operator(&me,shop.as_deref(),configuration_writes) {
             return Err("原账号已变化或没有工作台运营权限".into());
         }
         Ok(())
-    }).await.map_err(|_|"NAS 身份核验异常")?
+    }).await.map_err(|_|"服务端身份核验异常")?
 }
 
 async fn verify_nas_reader(runtime: Arc<CloudRuntime>, actor: (String,String), shop: String) -> Result<(),String>{
@@ -622,6 +981,9 @@ pub(crate) async fn require_erp_matching_operator(runtime: Arc<CloudRuntime>) ->
 }
 
 pub(crate) async fn require_lite_maintenance_operator(runtime: Arc<CloudRuntime>, shop: &str) -> Result<(),String>{
+    if cfg!(feature = "company-workbench-acceptance") {
+        return Err("完整测试版不绑定或写入正式维护表".into());
+    }
     if runtime.nas_main {
         verify_nas_operator(runtime,None,Some(shop.to_owned()),true).await?;
     }
@@ -631,7 +993,10 @@ pub(crate) async fn require_lite_maintenance_operator(runtime: Arc<CloudRuntime>
 pub(crate) async fn require_lite_sales_operator(
     runtime: Arc<CloudRuntime>, shop: &str,
 ) -> Result<NasSalesScope, String> {
-    let scope = runtime.nas_sales_scope().ok_or("请先登录 NAS 工作台运营账号")?;
+    if cfg!(feature = "company-workbench-acceptance") {
+        return Err("完整测试版不连接销售端".into());
+    }
+    let scope = runtime.nas_sales_scope().ok_or("请先登录服务端工作台运营账号")?;
     verify_nas_operator(runtime, Some(scope.1.clone()), Some(shop.to_owned()), true).await?;
     Ok(scope)
 }
@@ -659,6 +1024,29 @@ pub async fn nas_erp_read(
         return Err("ERP 查询范围无效".into());
     }
     let runtime=Arc::clone(runtime.inner());
+    #[cfg(feature="company-workbench-acceptance")]
+    {
+        // 验收版真实 ERP 走独立库存桥接。原生成本表入口仅启动只读文件读取器。
+        if !matches!(kind.as_str(),"tax-status"|"tax-choose"|"tax-current"|"tax-read"|"quote-file") {
+            return Err("测试版 ERP 库存通过公司视图读取".into());
+        }
+        require_test_permission(Arc::clone(&runtime),shop.clone(),"cost").await?;
+    }
+    #[cfg(all(feature="dingtalk-project-test", not(feature="company-workbench-acceptance")))]
+    if kind!="erp-catalog" {
+        // 测试版所有 ERP 快照来自合成数据，禁止选择正式凭据或启动外部工作进程。
+        let transport=runtime.transport.clone();
+        let actor=expected_actor.clone();
+        let read_shop=shop.clone();
+        return tauri::async_runtime::spawn_blocking(move||{
+            if transport.nas_actor().as_ref()!=Some(&actor){return Err("测试登录已切换".into());}
+            transport.test_request("capability",&json!({"shop":read_shop,"right":"sync"}),None)?;
+            let rows=crate::nas_acceptance::erp_catalog().into_iter()
+                .filter(|row|goods_ids.is_empty()||row["goodsId"].as_str().is_some_and(|id|goods_ids.iter().any(|x|x==id)))
+                .collect::<Vec<_>>();
+            Ok(response(200,json!({"ok":true,"complete":true,"total":rows.len(),"rows":rows,"saved":true})))
+        }).await.map_err(|_|"模拟 ERP 查询失败")?;
+    }
     verify_nas_reader(Arc::clone(&runtime),expected_actor.clone(),shop.clone()).await?;
     #[cfg(feature="nas-acceptance")]
     if kind=="erp-catalog" {
@@ -678,8 +1066,21 @@ pub async fn nas_erp_read(
         return Ok(response(200,json!({"ok":true,"saved":value["saved"]==true,"settings":value["settings"]})));
     }
     let tax_preference=||worker.nas_scope_dir(&scope).map(|directory|directory.join("cost-workbook.json"));
+    let local_book = || -> Result<NasCostWorkbook,String> {
+        let preference=tax_preference()?;
+        let mut book=nas_cost_preference(&preference)?;
+        if cfg!(feature="company-workbench-acceptance") && book.path.is_none() {
+            // 装包时从正式成本表只读拷贝；默认从包内读取，使用现有 M/Z 列。
+            let root=std::env::current_exe().map_err(|_|"找不到测试程序")?;
+            let file=root.parent().ok_or("找不到测试目录")?
+                .join("验收服务/fixture/主机成本表V2新_修复版.xlsb");
+            // 仅使用验收目录中配套的成本样本。
+            if file.is_file(){book.path=Some(file);}
+        }
+        Ok(book)
+    };
     if kind=="tax-status" {
-        let settings=nas_cost_preference(&tax_preference()?)?;
+        let settings=local_book()?;
         verify_nas_reader(runtime,expected_actor,shop.clone()).await?;
         return Ok(response(200,json!({"ok":true,"settings":settings})));
     }
@@ -699,8 +1100,8 @@ pub async fn nas_erp_read(
     }else{
         let quote=kind=="quote-file";
         let mut workbook=match kind.as_str(){
-            "tax-current"=>nas_current_cost_workbook(&tax_preference()?)?,
-            "tax-read"=>nas_cost_preference(&tax_preference()?)?,
+            "tax-current" if !cfg!(feature="company-workbench-acceptance")=>nas_current_cost_workbook(&tax_preference()?)?,
+            "tax-current"|"tax-read"=>local_book()?,
             _=>NasCostWorkbook::default(),
         };
         let read_existing=matches!(kind.as_str(),"tax-read"|"tax-current");
@@ -724,6 +1125,8 @@ pub async fn nas_erp_read(
             json!({"action":"sql_cost_file","settings":{"mode":"nas","path":path.to_string_lossy(),"sheet":workbook.sheet,"goodsColumn":workbook.goods_column,"taxColumn":workbook.tax_column}})
         };
         let rows=worker.sql_request(input).await?;
+        #[cfg(feature="company-workbench-acceptance")]
+        require_test_permission(Arc::clone(&runtime),shop.clone(),"cost").await?;
         if kind=="tax-current"{
             let modified=fs::metadata(&path).and_then(|file|file.modified()).ok()
                 .and_then(|time|time.duration_since(std::time::UNIX_EPOCH).ok()).map(|elapsed|elapsed.as_millis() as u64);
@@ -1322,31 +1725,6 @@ fn dispatch_bound(
             let owner = member(runtime)?;
             workbench_store::cloud_checkpoint_authorize(store, &owner, Some(&payload))?;
             runtime.transport.call(payload)?
-        }
-        "costsPreview" => {
-            let owner=member(runtime)?;
-            workbench_store::cloud_checkpoint_authorize(store,&owner,None)?;
-            let settings=workbench_store::cost_sync::settings(store)?;
-            if settings["mode"]!="cloud"{return Err("当前使用本地 NAS 成本，不接收云端成本".into());}
-            let started=std::time::Instant::now();let mut cursor=String::new();let mut checkpoint=Value::Null;let mut rows=Vec::new();let mut complete=false;let mut pages=0;
-            for _ in 0..100 {
-                if runtime.epoch.load(Ordering::SeqCst)!=epoch||started.elapsed().as_secs()>90{return Err("成本读取已取消或超时，未应用任何价格".into());}
-                let page=runtime.transport.call(json!({"protocolVersion":2,"action":"costs.page","payload":{"cursor":cursor,"checkpoint":checkpoint,"limit":1000}}))?;
-                if page["ok"]!=true{return Err(page["message"].as_str().unwrap_or("云端成本读取失败，请重新读取").into());}
-                if page["workspaceId"]!=owner["workspaceId"]{return Err("成本来源工作区不匹配".into());}
-                if page["checkpoint"].as_str().is_none_or(|s|s.len()!=32||!s.chars().all(|c|c.is_ascii_hexdigit())){return Err("成本版本标识无效".into());}
-                if checkpoint.is_null(){checkpoint=page["checkpoint"].clone();}else if checkpoint!=page["checkpoint"]{return Err("云端成本已变化，请重新读取".into());}
-                let next=page["nextCursor"].as_str().ok_or("成本分页游标无效")?;
-                let batch=page["rows"].as_array().filter(|r|r.len()<=1000).ok_or("成本分页格式无效")?;
-                if !batch.is_empty()&&next<=cursor.as_str(){return Err("成本分页未推进".into());}
-                rows.extend(batch.iter().cloned());pages+=1;
-                if page["hasMore"]==false{complete=true;break;}
-                if page["hasMore"]!=true||batch.is_empty(){return Err("成本分页不完整".into());}cursor=next.to_owned();
-            }
-            if !complete{return Err("成本目录超过分页上限，未应用任何价格".into());}
-            if runtime.epoch.load(Ordering::SeqCst)!=epoch{return Err("登录已变化，成本读取已取消".into());}
-            let mut result=workbench_store::cost_sync::preview(store,Value::Array(rows),&settings)?;
-            result["pages"]=pages.into();result["elapsedMs"]=(started.elapsed().as_millis() as u64).into();result
         }
         "assetsEnsure" => ensure_assets(runtime, store, &payload, true)?,
         "assetsDownload" => ensure_assets(runtime, store, &payload, false)?,
@@ -1956,4 +2334,66 @@ fn nas_local_auth_ignores_legacy_cloud_configuration(){
     }
     std::fs::write(&file,b"invalid-json").unwrap();
     assert_eq!(CloudRuntime::new(&dir).is_ok(),cfg!(feature="formal-nas-client"));
+}
+
+// 只允许正式工作台主窗口调用；只读核对模式始终拒绝。
+#[tauri::command]
+pub async fn company_saved_product(runtime:tauri::State<'_,Arc<CloudRuntime>>,webview:tauri::Webview,shop:String,actor:[String;2],input:Value)->Result<Value,String>{
+    #[cfg(all(feature="company-shipment-sync",not(feature="ff07-company-trial")))]
+    {
+        if webview.label()!="main"||webview.window().label()!="main"||runtime.saved_sku_audit_read_only()||!runtime.nas_main{return Err("当前窗口不允许商品同步".into())}
+        let runtime=Arc::clone(runtime.inner());
+        tauri::async_runtime::spawn_blocking(move||runtime.ff07.publish_saved(&runtime.transport,&shop,&actor,input)).await.map_err(|_|"请核对商品同步结果".to_string())?
+    }
+    #[cfg(not(all(feature="company-shipment-sync",not(feature="ff07-company-trial"))))]
+    {let _=(runtime,webview,shop,actor,input);Err("当前版本未开启公司同步".into())}
+}
+
+// 仅手工指定正式工作台目录时使用正常登录走完整只读链路，不输出身份、价格或商品内容。
+#[cfg(all(test,feature="company-shipment-sync",not(feature="company-nas-pilot")))]
+#[test]
+#[ignore = "需本机工作台已登录，读取正式库存，仅报告行数"]
+fn formal_erp_readonly_roundtrip() {
+    let folder=std::path::PathBuf::from(std::env::var_os("DIYTOOLS_ERP_PREVIEW_DATA").expect("需指定工作台数据目录"));
+    let runtime=CloudRuntime::new(&folder).expect("工作台连接初始化失败");
+    assert!(runtime.nas_main && !runtime.saved_sku_audit_read_only());
+    let transport=&runtime.transport;
+    transport.personal_verify().expect("登录未完成");
+    assert!(transport.nas_actor().is_some(),"需要扫码");
+    for shop in ["intel","gigabyte","jonsbo"] {
+        // 与界面一致：整批读取若超时则从头分页，续读时核对余量、标记与货号顺序。
+        let started=std::time::Instant::now();
+        let mut last=None::<String>;
+        let mut total=None;
+        let mut stamp=None::<String>;
+        let (mut count,mut usable)=(0usize,0usize);
+        loop {
+            let response=if last.is_none(){
+                transport.company_inventory_page(shop,None,None,true,true).or_else(|e|{
+                    if e.code!="REQUEST_TIMEOUT" {return Err(e);}
+                    println!("{shop} full timeout, retry by cursor");
+                    transport.company_inventory_page(shop,None,None,false,true)
+                })
+            }else{
+                transport.company_inventory_page(shop,last.as_deref().map(|id|("gt",id)),None,false,true)
+            };
+            let (status,body)=response.unwrap_or_else(|err|panic!("{shop}: {}",err.code));
+            assert_eq!(status,200);
+            let rows=body["rows"].as_array().expect("缺少库存");
+            assert!(!rows.is_empty());
+            let remaining=body["range"].as_str().unwrap().split_once('/').unwrap().1.parse::<usize>().unwrap();
+            assert_eq!(*total.get_or_insert(remaining),count+remaining);
+            for row in rows {
+                let id=row["i"].as_str().expect("货号缺失");
+                assert!(last.as_ref().is_none_or(|old|old.parse::<u128>().unwrap()<id.parse::<u128>().unwrap()));
+                last=Some(id.into());
+                assert!(row["t"].as_str()==Some(stamp.get_or_insert_with(||row["t"].as_str().unwrap().to_owned()).as_str()));
+                if row["c"].is_number()&&row["a"].is_number()&&row["q"].is_number(){usable+=1;}
+            }
+            count+=rows.len();
+            if count==total.unwrap(){break;}
+        }
+        println!("{shop} rows={count} usable={usable} elapsed={:?}",started.elapsed());
+        assert!(usable>0);
+    }
 }

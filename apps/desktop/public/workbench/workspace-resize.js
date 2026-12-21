@@ -1,3 +1,4 @@
+import {workbenchPreferences} from './workbench-preferences.js';
 /** 工作台面板尺寸交互：拖拽调整各区域大小，并维护布局约束。 */
 // Only local window layout is persisted; these widths are not business data.
 /** 绑定工作台分隔条与尺寸恢复，返回界面需要的布局控制。 */
@@ -5,7 +6,7 @@ export function mountWorkspaceResize(workspace){
  const sidebar=workspace.querySelector('.sidebar'),preview=workspace.querySelector('.preview-side');
  const storageKey='diy-workspace-widths-reui-v2',minimum={left:180,main:520,right:250};
  let saved=null,drag=null,frame=null,pendingX=null;
- try{const value=JSON.parse(localStorage.getItem(storageKey));if(value&&Number.isFinite(value.left)&&Number.isFinite(value.right))saved=value;}catch{}
+ try{const value=JSON.parse(workbenchPreferences.getItem(storageKey));if(value&&Number.isFinite(value.left)&&Number.isFinite(value.right))saved=value;}catch{}
  const handles=['left','right'].map(side=>{const el=document.createElement('div');el.className='workspace-resizer';el.dataset.resizeColumn=side;el.tabIndex=0;el.setAttribute('role','separator');el.setAttribute('aria-orientation','vertical');el.setAttribute('aria-label',side==='left'?'调整商品列表与编辑区宽度':'调整编辑区与图片预览宽度');el.title='左右拖动调整宽度；双击恢复默认';workspace.append(el);return el;});
  const previewToggle=document.querySelector('#preview-toggle'),narrow=matchMedia('(max-width:1360px)');
  let previewPreference=null;
@@ -36,7 +37,7 @@ export function mountWorkspaceResize(workspace){
   for(const el of handles){const left=el.dataset.resizeColumn==='left',rect=(left?sidebar:preview).getBoundingClientRect();el.style.left=`${(left?rect.right:rect.left)-bounds.left}px`;el.setAttribute('aria-valuemin',String(left?minimum.left:minimum.right));el.setAttribute('aria-valuemax',String(workspace.clientWidth-minimum.main-(left?preview:sidebar).getBoundingClientRect().width));el.setAttribute('aria-valuenow',String(Math.round(rect.width)));}
  }
  const schedule=()=>{if(frame===null)frame=requestAnimationFrame(layout);};
- function persist(value){saved=value;try{saved?localStorage.setItem(storageKey,JSON.stringify(saved)):localStorage.removeItem(storageKey);}catch{}}
+ function persist(value){saved=value;try{saved?workbenchPreferences.setItem(storageKey,JSON.stringify(saved)):workbenchPreferences.removeItem(storageKey);}catch{}}
  function finish(cancel=false){if(!drag)return;if(frame!==null){cancelAnimationFrame(frame);frame=null;}if(!cancel)flushMove();pendingX=null;const previous=drag;drag=null;workspace.classList.remove('resizing-columns');if(cancel){saved=previous.saved;layout();}else{persist(measure());layout();}if(previous.el.hasPointerCapture(previous.pointer))previous.el.releasePointerCapture(previous.pointer);}
  function reset(){finish(true);persist(null);layout();}
  for(const el of handles){

@@ -2,12 +2,11 @@
 
 本服务逐请求核验身份，再读取 NAS 的成员启用状态与店铺角色。正式三店可启用 NAS 签发的本地会话。它不提供旧同步协议。默认 `NAS_DATASET=samples` 兼容旧样本只读接口；只有明确配置 `NAS_DATASET=intel_live` 才读取独立运行区，两种模式不会混读。
 
-## 正式三店账号认证迁移
+## 正式三店账号认证
 
-1. 由正式库管理员执行 [认证表安装](sql/019-nas-local-auth.sql)。安装新增认证对象。用 [只读预检](sql/019-nas-local-auth-preflight.sql) 记录启用成员和三店生效授权数量。
-2. 将 NAS API 切为 `NAS_AUTH_MODE=migration`，保留原 `AUTH_ORIGIN` 和正式部署标识。在此期间新旧客户端均可使用。已安装新客户端的成员用原账号密码登录一次，旧认证成功且 NAS 有同 UID 的启用成员时即登记。登记后的新客户端登录、续期和保存均直接使用 NAS。
-3. 用预检确认启用成员大于零、缺失登记为零、三店生效授权与切换前一致，再换成 `NAS_AUTH_MODE=local` 并移除 `AUTH_ORIGIN`。此前登记的 NAS 会话延续可用，旧客户端需升级。健康接口报告 `auth_mode: local`。用已登记账号校验重启后免登、三店权限与保存回执。
-4. 若需回退，优先恢复迁移模式及原 `AUTH_ORIGIN`，让已有 NAS 会话及旧客户端继续使用。需回退二进制时恢复上一部署及对应客户端。保留认证表，后续可继续登记。
+1. 核对 [认证表](sql/019-nas-local-auth.sql) 和 [已登记成员](sql/019-nas-local-auth-preflight.sql)。三店正式模板使用独立批次、密码文件、图片目录和 HTTPS，显式设置 `NAS_AUTH_MODE=local`。不再接受 cloud 或 migration 模式。
+2. 既有本地会话可续期，未登记的账号不能通过密码登录自动建档。公司扫码按 [发布说明](../../docs/PUBLIC-RELEASE.md) 配套启用。启用权限映射时旧账号只读。
+3. 回退时保留新版服务和只读开关，仅撤映射。不要直接切回能恢复旧写权的二进制。单店及旧试验模板不签发员工会话。
 
 NAS 保存随机盐和 scrypt 密码校验值，以及访问令牌和续期令牌的摘要。续期令牌会轮换，退出撤销设备会话。正式管理员可核对成员身份后运行 `node tools/set-local-password.mjs <workspace> <uid> <username> <display-name>` 设置或重置本地密码。连接使用既有管理员 PostgreSQL 配置，密码通过标准输入提供。该操作保留权限并撤销该账号的原设备会话。
 
@@ -117,7 +116,7 @@ py -3 tools/prepare-operations-role.py --output <当前用户私有目录内的�
 - 对应 `/api/v1/sales/...`：仅返回已发布配置的销售字段，拒绝访问运营接口；过滤成本、利润、内部备注、原始快照和服务器路径。纯文案加购暂不向销售开放。
 - `/healthz` 只检查进程；`/api/v1/me` 成功才同时覆盖真实身份验证和数据库授权读取。
 
-所有业务入口均需 `Authorization: Bearer <访问令牌>`。没有用户组或店铺授权即拒绝，本地停用每个请求生效。旧样本为只读。旧认证模式读请求最多缓存身份 30 秒，写入仍请求原身份服务。
+所有业务入口均需 `Authorization: Bearer <访问令牌>`。没有用户组或店铺授权即拒绝，本地停用每个请求生效。旧样本为只读。
 
 金额字段 `final_price_cents`、`additional_price_cents` 是十进制整数字符串，单位分；使用字符串避免 PostgreSQL bigint 被 JavaScript Number 截断。缺失返回 null，不补零。版本也是十进制字符串。
 
@@ -144,7 +143,7 @@ npm test
 node tools/build.mjs <仓库外打包目录>
 ```
 
-部署采用官方 `node:24-bookworm-slim` 预构建镜像，挂载打包后的 server.mjs，无需 NAS 构建或安装依赖。`deploy/compose.yaml` 是模板；先完成试验库 SQL、只读运行身份及密码文件，再填写原认证地址。部署文件不包含数据库密码。
+部署采用官方 `node:24-bookworm-slim` 预构建镜像，挂载打包后的 server.mjs，无需 NAS 构建或安装依赖。`deploy/compose.yaml` 是模板；先完成试验库 SQL、只读运行身份及密码文件。部署文件不包含数据库密码。
 
 部署时设置 `NAS_UID` 和 `NAS_GID`，使用实际挂载目录及密码文件的属主、属组；模板不再假定 `1000:1000`。此模板修改不会自动更新已运行的容器。
 
@@ -152,7 +151,7 @@ node tools/build.mjs <仓库外打包目录>
 
 若 Docker 发布端口会把连接源改写为桥接网关，应保留来源检查，并以同一服务的宿主网络绕开改写。此时必须设置 `LISTEN_HOST=127.0.0.1` 及独立 `NAS_TLS_LISTEN_HOST=<网段内的NAS地址>`，不写 `ports` 映射；数据库用已存在的可达试验库地址及原有限角色。
 
-独立 Tauri 测试包可合并 `apps/desktop/src-tauri/tauri.nas-lan-test.conf.json` 构建，使用独立应用标识、便携数据目录及 WebView2 配置目录。在其 `data/nas-ca.pem` 放该期公共 CA 证书，原生 NAS 客户端只向此根信任，仍核对证书 IP 和有效期；原账号认证继续使用原信任通道。无窗口 `--verify-nas-lan-tls <新报告文件>` 仅验证公开健康检查，不启动窗口或读取登录凭据。
+独立 Tauri 测试包可合并 `apps/desktop/src-tauri/tauri.nas-lan-test.conf.json` 构建，使用独立应用标识、便携数据目录及 WebView2 配置目录。在其 `data/nas-ca.pem` 放该期公共 CA 证书，原生 NAS 客户端只向此根信任，仍核对证书 IP 和有效期。无窗口 `--verify-nas-lan-tls <新报告文件>` 仅验证公开健康检查，不启动窗口或读取登录凭据。
 
 只读角色只授予接口需要的表 SELECT，不授予写入或建表权限。密码通过单独文件只读挂载，不放在源码、镜像、日志或公开附件中。回环端口 18080 供宿主机 HTTPS 反向代理；同 Docker 网络的代理也可访问 `diy-workbench-api:8080`。不配置公网转发。
 

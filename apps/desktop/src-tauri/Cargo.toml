@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "0.2.86"
+version = "0.2.87"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -12,18 +12,28 @@ review-host = []
 agent-tools = ["dep:diytools-agent-core", "dep:icu_normalizer"]
 # 独立正式包从程序旁配置直接启动，禁止无配置时退回本机工作区。
 formal-nas-client = []
+# 使用正式内网配置和原生公司验票，独立于回环试用包。
+company-nas-client = ["formal-nas-client", "company-employee-auth"]
+# 日常商品同步独立开关，旧正式包和单件试验均默认关闭。
+company-shipment-sync = ["company-nas-client"]
+# 员工内网试点仅在程序自身的独立目录写入和回读模拟商品。
+company-nas-pilot = ["company-shipment-sync"]
+ff07-company-trial = ["company-nas-client"]
+company-employee-auth = ["tauri/unstable"]
 # 使用独立目录、合成账号和真实 API 的本机验收包。
 nas-acceptance = ["formal-nas-client"]
+# 钉钉测试版用本机模拟服务，另设受限的公司员工入口预览。
+dingtalk-project-test = ["nas-acceptance", "tauri/unstable"]
+company-inventory-test = ["dingtalk-project-test", "company-employee-auth"]
+# 公司权限仅用于本机副本的写入授权。
+company-workbench-acceptance = ["company-inventory-test"]
+# 核算价只读接口单独启用，默认库存联调构建不包含取价逻辑。
+company-accounting-interface = ["company-inventory-test"]
 
 [[bin]]
 name = "agent-review-host"
 path = "src/bin/agent-review-host.rs"
 required-features = ["review-host", "agent-tools"]
-
-[[bin]]
-name = "cloud-review-host"
-path = "src/bin/cloud-review-host.rs"
-required-features = ["review-host"]
 
 [[bin]]
 name = "workbench-review-host"

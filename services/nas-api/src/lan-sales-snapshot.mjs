@@ -532,8 +532,10 @@ export async function holdPendingImageProduct(db,shop,productId,operationId,meta
  return {skipped:false};
 }
 
-export async function readPendingImageFreezes(db,shop,review){
- const {rows:freezes}=await db.query(`SELECT product_id,frozen_at,operation_id,frozen_meta,frozen_configs,content_text
+export async function readPendingImageFreezes(db,shop,review,{summary=false}={}){
+ // 清单只需两个兜底标签，不将历史配件、图片和加购全文传到应用层。
+ const payload=summary?'':',frozen_configs,content_text';
+ const {rows:freezes}=await db.query(`SELECT product_id,frozen_at,operation_id,frozen_meta${payload}
   FROM intel_live.sales_link_freezes WHERE shop_id=$1 AND freeze_kind='pending_image' ORDER BY frozen_at,product_id`,[shop]);
  if(!freezes.length)return [];
  const {rows}=await db.query(`SELECT c.product_id,c.configuration_id AS id,c.name,c.spu,c.fields->>'product' AS product,
@@ -546,14 +548,26 @@ export async function readPendingImageFreezes(db,shop,review){
   if(!byProduct.has(row.product_id))byProduct.set(row.product_id,[]);
   byProduct.get(row.product_id).push(row);
  }
+ if(summary){
+  // 活跃链接已有标签时完全不解压冻结正文。回收站或缺标签时保持旧版逐行回退顺序。
+  const missing=freezes.filter(row=>['spu','product'].some(key=>!byProduct.get(row.product_id)?.some(c=>str(c[key]))));
+  if(missing.length){
+   const {rows:labels}=await db.query(`SELECT product_id,
+    (SELECT jsonb_agg(jsonb_build_object('spu',e->'spu','product',e->'product') ORDER BY n)
+     FROM jsonb_array_elements(frozen_configs) WITH ORDINALITY AS x(e,n)) AS labels
+    FROM intel_live.sales_link_freezes WHERE shop_id=$1 AND freeze_kind='pending_image' AND product_id=ANY($2::text[])`,[shop,missing.map(row=>row.product_id)]);
+   const fallback=new Map(labels.map(row=>[row.product_id,row.labels]));
+   for(const row of missing)row.frozen_configs=fallback.get(row.product_id)??[];
+  }
+ }
  return freezes.map(({product_id:productId,frozen_at,operation_id:operationId,frozen_meta:frozenMeta,frozen_configs:frozenConfigs,content_text})=>{
   const current=byProduct.get(productId)??[];
   const taskId=salesTaskId(frozenMeta,operationId);
   const label=key=>current.find(row=>str(row[key]))?.[key]??frozenConfigs.find(row=>str(row[key]))?.[key]??'';
   return {productId,spu:label('spu'),productName:label('product'),inDraft:current.some(row=>row.draft===true),
-   frozenAt:new Date(frozen_at).toISOString(),operationId,taskId,frozenMeta,frozenConfigs,...review,
+   frozenAt:new Date(frozen_at).toISOString(),operationId,taskId,frozenMeta,...review,...(summary?{}:{frozenConfigs,
    // 已发布快照的加购保持当时生效的文案、商品和组合包，不能按当前输出源重新展开。
-   frozenAddons:JSON.parse(content_text).map(({configuration_id,addons,addon_packs})=>({id:configuration_id,addons,addon_packs})),
+   frozenAddons:JSON.parse(content_text).map(({configuration_id,addons,addon_packs})=>({id:configuration_id,addons,addon_packs}))}),
    members:current.map(({id,name,shortName,spu,skuId,price,version,workspaceOrder})=>({
     id,name,shortName:shortName??'',spu,skuId,price:price===null?null:Number(price),version,workspaceOrder:Number(workspaceOrder),
    }))};

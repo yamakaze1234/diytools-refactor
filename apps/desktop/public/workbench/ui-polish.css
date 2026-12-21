@@ -142,5 +142,118 @@ button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visi
 .erp-sync-stack .cost-mode-grid .cloud-shop-card{padding:14px 14px 32px}
 .erp-sync-stack #sql-cancel,.erp-sync-stack #sql-preview-cancel,.erp-sync-stack #cost-close{display:none}
 .erp-sync-stack .sql-diff-scroll{max-height:220px}
+/* 库存差异筛选沿用工作台控件，放在滚动表格外。 */
+.company-diff-filters {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:end;
+  gap:8px 10px;
+  margin:10px 0 6px;
+}
+.company-diff-filters label {
+  display:grid;
+  flex:1 1 132px;
+  min-width:0;
+  gap:3px;
+  color:var(--ef-ink-2);
+  font-size:12px;
+}
+.company-diff-filters label:first-child { flex:2 1 210px; }
+.company-diff-filters :is(input,select) { width:100%;min-width:0; }
+.company-diff-filters button { flex:0 0 auto; }
+.company-diff-delta {
+  display:inline-block;
+  margin:4px 4px 0;
+  color:var(--ef-ink-2);
+  font-variant-numeric:tabular-nums;
+}
+.company-diff-delta:is([data-direction="up"],[data-direction="down"]) {
+  color:var(--ef-ink);
+  font-weight:700;
+}
+.company-diff-empty td { text-align:center;padding:20px 8px;color:var(--ef-ink-2); }
+/* 库存预览按容器宽度切换排列，缩放和窄窗都使用实际可用宽度。 */
+.company-diff-scroll {
+  container: company-stock-diff / inline-size;
+  min-width:0;
+  max-height:clamp(180px,36vh,380px);
+  margin:12px 0;
+  overflow:auto;
+  scrollbar-gutter:stable;
+  isolation:isolate;
+}
+.company-diff-table {
+  width:100%;
+  min-width:0;
+  table-layout:fixed;
+  border-collapse:separate;
+  border-spacing:0;
+  color:var(--ef-ink);
+}
+.company-diff-part-col { width:32%; }
+.company-diff-table :is(th,td) {
+  padding:8px 7px;
+  border-bottom:1px solid var(--ef-rule);
+  text-align:left;
+  vertical-align:top;
+  white-space:normal;
+  overflow-wrap:anywhere;
+}
+.company-diff-table th {
+  position:sticky;
+  top:0;
+  z-index:2;
+  background:var(--ef-chip);
+  color:var(--ef-ink);
+}
+.company-diff-part strong,.company-diff-part small { display:block; }
+.company-diff-part small,.company-diff-cell-label,.company-diff-value small,.company-diff-value .is-unknown { color:var(--ef-ink-2); }
+.company-diff-part small { margin-top:3px; }
+.company-diff-cell-label { display:none; }
+.company-diff-value {
+  display:grid;
+  grid-template-columns:1.25em minmax(0,1fr);
+  gap:4px;
+  align-items:baseline;
+  padding:2px 4px;
+  font-variant-numeric:tabular-nums;
+}
+.company-diff-value.is-changed {
+  background:color-mix(in srgb,var(--ef-signal) 19%,var(--ef-panel));
+  box-shadow:inset 2px 0 var(--ef-trace);
+  font-weight:700;
+}
+@container company-stock-diff (max-width:680px) {
+  .company-diff-table,.company-diff-table tbody { display:block; }
+  .company-diff-table colgroup { display:none; }
+  /* 窄窗在每项上方展示字段名，保留语义表头供读屏关联。 */
+  .company-diff-table thead {
+    position:absolute;
+    width:1px;
+    height:1px;
+    overflow:hidden;
+    clip-path:inset(50%);
+  }
+  .company-diff-table tbody tr {
+    display:grid;
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    border-bottom:1px solid var(--ef-rule);
+  }
+  .company-diff-table tbody td { display:block; min-width:0; border:0; }
+  .company-diff-table tbody :is(.company-diff-price,.company-diff-empty td) { grid-column:1/-1; }
+  .company-diff-table .company-diff-part {
+    grid-column:1/-1;
+    background:var(--ef-paper);
+    border-bottom:1px solid var(--ef-rule);
+  }
+  .company-diff-cell-label { display:block; margin-bottom:2px; font-weight:600; }
+  .company-diff-table tbody .company-diff-price {
+    display:grid;
+    grid-template-columns:repeat(3,minmax(0,1fr));
+    align-items:baseline;
+    gap:2px 6px;
+  }
+  .company-diff-price .company-diff-cell-label { grid-column:1/-1; }
+}
 .erp-sync-stack .form-grid{display:grid;gap:12px;grid-template-columns:repeat(3,minmax(0,1fr))}
 @media(max-width:620px){.erp-sync-stack .form-grid{display:grid;gap:12px;grid-template-columns:1fr 1fr}}

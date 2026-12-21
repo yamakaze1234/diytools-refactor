@@ -78,7 +78,7 @@ function checkHardware(document){
 }
 
 function missingSource(id,shop){
- if(isSpecialPresetId(id,shop))fail('UNSAVED_SOURCE','特殊配件预设尚未保存到 NAS 输出源：'+id);
+ if(isSpecialPresetId(id,shop))fail('UNSAVED_SOURCE','特殊配件预设尚未保存到服务端输出源：'+id);
  fail('INVALID_DEPENDENCY','未找到本店有效输出源：'+id);
 }
 
@@ -97,7 +97,7 @@ export async function previewAgentDraft(params,api){
    const entry=await client.resource('sources',id);
    const row=entry.document;
    if(entry.id!==id||row?.sourceId!==id||row.deletedAt||row.shopId&&row.shopId!=='shared'&&row.shopId!==shop)missingSource(id,shop);
-   if(typeof entry.version!=='string'||!(/^[1-9]\d{0,18}$/).test(entry.version))fail('INVALID_API_RESPONSE','NAS 来源版本无效');
+   if(typeof entry.version!=='string'||!(/^[1-9]\d{0,18}$/).test(entry.version))fail('INVALID_API_RESPONSE','服务端来源版本无效');
    // 同一份正式来源回读既构造配件也提供提交版本，防止在两次读之间混用新旧数据。
    memo.set(JSON.stringify(['sources',id]),Promise.resolve(entry));
    return row;
@@ -122,7 +122,7 @@ export async function previewAgentDraft(params,api){
   }
   changes.push({id:doc.id,action:'create',document:doc,dependencies});
  }
- if(bytes({operation_id:operationId,changes})>1048576)fail('PLAN_TOO_LARGE','生成的 NAS 草稿保存正文超过 1 MiB，请缩小批次');
+ if(bytes({operation_id:operationId,changes})>1048576)fail('PLAN_TOO_LARGE','生成的服务端草稿保存正文超过 1 MiB，请缩小批次');
  const describe=({slot,sourceId,goodsId,name,qty})=>({slot,sourceId,goodsId,name,qty});
  return {plan:{shop,request,steps:[{kind:'configurations',shopId:shop,changes}]},summary:{
   shopId:shop,mode:request.mode,productId:product.id,productName:product.name,hardwareWarnings,

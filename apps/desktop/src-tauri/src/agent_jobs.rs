@@ -15,7 +15,7 @@ use std::{
 use uuid::Uuid;
 
 const MAX_JOBS: usize = 1000;
-pub(crate) const DATA_EXPORT_NAS_REQUIRED: &str = "全量数据导出需要三店 NAS 工作台";
+pub(crate) const DATA_EXPORT_NAS_REQUIRED: &str = "全量数据导出需要三店工作台";
 mod inventory;
 pub(crate) mod steps;
 // 批量配置计划包含完整前后快照及导图上下文，32MiB 无法容纳真实批次的完成回执。
@@ -187,16 +187,16 @@ impl AgentJobs {
         if self.store.is_some() && (steps::stepped(method) || steps::preview(method)) {
             return Err(error(
                 "NAS_MODE_REQUIRED",
-                "草稿与输出源写入需要三店 NAS 工作台",
+                "草稿与输出源写入需要三店工作台",
             ));
         }
         validate(method, params)?;
         if self.store.is_some() && matches!(params["request"]["action"]["type"].as_str(), Some("appendActual" | "rematchActual" | "removePart" | "updateBoundErp")) {
-            return Err(error("NAS_MODE_REQUIRED", "实际配件操作仅支持 NAS 已保存配置"));
+            return Err(error("NAS_MODE_REQUIRED", "实际配件操作仅支持服务端已保存配置"));
         }
         if method == "inventory.check" {
             if self.store.is_some() {
-                return Err(error("NAS_MODE_REQUIRED", "库存巡检需要三店 NAS 工作台"));
+                return Err(error("NAS_MODE_REQUIRED", "库存巡检需要三店工作台"));
             }
             if let Some(id) = params["jobId"].as_str() {
                 return self.inventory_page(id, params);
@@ -732,7 +732,7 @@ impl AgentJobs {
             } else if steps::stepped(&job.method) && !steps::confirmed(&job.steps) {
                 Err(error(
                     "SAVE_UNCONFIRMED",
-                    "尚有未确认的 NAS 步骤，不能标记任务成功",
+                    "尚有未确认的服务端步骤，不能标记任务成功",
                 ))
             } else {
                 Ok(())

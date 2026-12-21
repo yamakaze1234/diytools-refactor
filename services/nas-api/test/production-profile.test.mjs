@@ -8,7 +8,7 @@ import {Fault} from '../src/config.mjs';
 import {combineImageHandlers} from '../src/images.mjs';
 const self=fileURLToPath(import.meta.url);
 const production={NAS_PROFILE:'intel-production',NAS_DATASET:'intel_live',PGDATABASE:'diy_workbench',PGUSER:'diy_api_intel_production',
- WORKSPACE_ID:'workbench-main',AUTH_ORIGIN:'https://accounts.test.local',PGPASSWORD:'fixture-only',NAS_ENABLE_WRITES:'true',
+ WORKSPACE_ID:'workbench-main',PGPASSWORD:'fixture-only',NAS_ENABLE_WRITES:'true',
  NAS_DEPLOYMENT_ID:'intel-production-v1',NAS_BOOTSTRAP_BATCH_ID:'intel-8151-9824e38b051851d8-fd417cd8',NAS_TLS_CERT_FILE:self,NAS_TLS_KEY_FILE:self,
  NAS_TLS_LAN_CIDR:'192.168.201.0/24',NAS_TLS_LISTEN_HOST:'192.168.201.10',NAS_TLS_PORT:'19443',LISTEN_HOST:'127.0.0.1',PORT:'19080'};
 
@@ -112,4 +112,24 @@ test('公开摘要只在第一家店无有效字节时继续寻找，已发送�
   async()=>{assert.fail('不能发送第二次响应');}
  ]);
  await assert.rejects(partial('sha','png',req,res),/断开/);
+});
+
+test('历史认证模式不能回退外部验密，单店不能签发员工会话',()=>{
+ assert.equal(settings(production).authMode,'disabled');
+ for(const mode of ['cloud','migration'])assert.throws(()=>settings({...production,NAS_AUTH_MODE:mode}),/INVALID_AUTH_MODE/);
+ assert.throws(()=>settings({...production,NAS_AUTH_MODE:'local'}),/LOCAL_AUTH_REQUIRES_THREE_STORE_TLS/);
+});
+
+test('三店 HTTPS 正式配置仅依赖已登记的 NAS 账号',()=>{
+ const env={...production,NAS_AUTH_MODE:'local'};
+ for(const shop of ['gigabyte','jonsbo']){
+  const prefix='NAS_'+shop.toUpperCase()+'_';
+  env[prefix+'BOOTSTRAP_BATCH_ID']=shop+'-7-1234567890abcdef-12345678';
+  env[prefix+'PASSWORD_FILE']=shop==='gigabyte'?self:fileURLToPath(new URL('./local-auth.test.mjs',import.meta.url));
+  env[prefix+'IMAGE_ROOT']='/fixture/'+shop;
+  env[prefix+'IMAGE_WRITE_ROOT']='/uploads/'+shop;
+ }
+ assert.equal(settings(env).authMode,'local');
+ delete env.NAS_AUTH_MODE;
+ assert.equal(settings(env).authMode,'local');
 });

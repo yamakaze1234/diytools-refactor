@@ -1,11 +1,11 @@
 /** 使用合成配置验证型号匹配、选号单和临时核算价回到正常同步。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {blankConfig} from '../../public/workbench/core.js';
+import {blankConfig,importTemplateConfigs} from '../../public/workbench/core.js';
 import {erpCatalogIndex,erpDescription,partColor,searchErpParts} from '../../public/workbench/erp-part-description.js';
-import {applyTemplateAppearance,editTemplate,gpuSpec,insertTemplateRow,newTemplateDraft,rankedTemplateGpus,
+import {applyTemplateAppearance,editTemplate,followTemplateSources,gpuSpec,insertTemplateRow,newTemplateDraft,rankedTemplateGpus,setTemplatePart,
  templateCatalog,templateDirty,templateHistory,templateIssues,templateSelectionText} from '../../public/workbench/host-template-model.js';
-import {draftLinkFromTemplate} from '../../public/workbench/template-library.js';
+import {draftLinkFromTemplate,isLegacyTemplateConfig} from '../../public/workbench/template-library.js';
 import {planNasErpRows} from '../../public/workbench/nas-cost-overlay.js';
 const profile={id:'t',shopId:'intel',name:'测试模板',category:'主机模板',configs:[]};
 const config=()=>blankConfig(null,profile);
@@ -82,6 +82,10 @@ test('模板只发送勾选项，撤销可恢复行，草稿不带旧链接平�
  assert.equal(added.productDraft,true);assert.equal(added.productCategory,'');assert.equal(added.skuId,'');assert.equal(added.spu,'');
  assert.equal(added.productUrl,'');assert.notEqual(added.productId,profile.id);
  assert.equal(added.templatePlatform,undefined);
+ const old={...first,isTemplate:true,templateId:'old-template'};
+ const [imported]=importTemplateConfigs([old],{id:'normal-link',shopId:'intel',name:'目标链接',configs:[]});
+ assert.equal(isLegacyTemplateConfig(imported),false);
+ assert.equal(imported.templateId,undefined);
 });
 
 test('选定 RTX5070 时按当前店来源带上延长线并同步实际与展示槽',()=>{
@@ -93,6 +97,49 @@ test('选定 RTX5070 时按当前店来源带上延长线并同步实际与展�
  assert.equal(item.parts.find(row=>row.slot==='显卡').goodsId,'200');
  assert.equal(item.actualParts.find(row=>row.slot==='配件1').goodsId,'41283');
  assert.throws(()=>applyTemplateAppearance(item,sources,appearance(),'missing'),/货号已变化/);
+});
+
+test('三店模板换件和重开统一跟随名称、说明及结构化报价，保护人工字段',()=>{
+ for(const shopId of ['intel','gigabyte','jonsbo']){
+  const template={...profile,shopId};
+  const initial=blankConfig(null,template);
+  const source={shopId,goodsId:'0200',sourceId:shopId+':ssd',name:'初始固态',
+   addonChoices:[{id:'choice',enabled:true,label:'扩至 2TB',goodsId:'0201',priceCents:17900,qty:1,originalQty:1}]};
+  const changed={...source,name:'固态新描述',
+   addonChoices:[{...source.addonChoices[0],label:'更换为双 2TB',goodsId:'0202',qty:2,priceCents:19999}]};
+  setTemplatePart(initial,'硬盘',source,1);
+  assert.match(initial.parts.find(p=>p.slot==='硬盘').upgrade,/扩至 2TB/);
+  assert.equal(initial.addons[0].choices[0].priceCents,17900);
+  const saved=JSON.parse(JSON.stringify(initial));
+  const {data,baseline}=newTemplateDraft({...template,configs:[saved]},new Map([[source.sourceId,changed]]));
+  const row=data.configs[0],part=row.parts.find(p=>p.slot==='硬盘');
+  assert.equal(part.name,changed.name);assert.match(part.upgrade,/双 2TB/);
+  assert.deepEqual(row.addons[0].choices,changed.addonChoices);
+  assert.deepEqual(data,baseline);assert.equal(saved.addons[0].choices[0].goodsId,'0201');
+  // 明确只跟随文案的旧模板仍跟随文字，无需凭文本新增结构化报价。
+  const textOnly=structuredClone(row);
+  const textPart=textOnly.parts.find(p=>p.slot==='硬盘');
+  textOnly.parts=[textPart];textOnly.actualParts=[];textOnly.addons=[];
+  textPart.sourceFollow.upgrade={mode:'follow',value:textPart.upgrade,textOnly:true};
+  followTemplateSources(textOnly,new Map([[source.sourceId,{...changed,addonText:'仅更新展示说明'}]]));
+  assert.equal(textPart.upgrade,'仅更新展示说明');assert.deepEqual(textOnly.addons,[]);
+  const addon=structuredClone(row.addons[0]);addon.followPolicy='snapshot';addon.followAll=false;
+  row.addons=[addon];
+  part.displayName='人工展示名称';part.upgrade='人工展示说明';
+  part.sourceFollow.name={mode:'manual',value:part.displayName};
+  part.sourceFollow.upgrade={mode:'manual',value:part.upgrade};
+  followTemplateSources(row,new Map([[source.sourceId,{...changed,shopId:'other',name:'其他店来源'}]]));
+  followTemplateSources(row,new Map([[source.sourceId,source]]));
+  assert.equal(part.displayName,'人工展示名称');assert.equal(part.upgrade,'人工展示说明');
+  assert.deepEqual(row.addons,[addon]);
+  const next={...source,sourceId:shopId+':new',goodsId:'0300',name:'另一个固态',addonChoices:[]};
+  setTemplatePart(row,'硬盘',next,2);
+  assert.equal(part.displayName,undefined);assert.equal(part.upgrade,'');
+  assert.equal(row.actualParts.find(p=>p.slot==='硬盘').qty,2);
+  assert.ok(row.addons.every(a=>a.sourceId===next.sourceId));
+  followTemplateSources(row,new Map([[next.sourceId,{...next,deletedAt:'2026-12-18'}]]));
+  assert.deepEqual(row.addons,[]);
+ }
 });
 
 test('临时价与表价相等也要接管，手工价跳过',()=>{

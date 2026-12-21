@@ -108,3 +108,17 @@ test('索引分页期间取消或切换成员时放弃所有已读取页',async(
   await checked;
  }
 });
+
+test('核对版本只传店铺和视图，拒绝缺失的摘要与跨账号响应',async()=>{
+ let mode='ok';
+ const client=createNasApiClient({shopId:'jonsbo',nativeRequest:async route=>{
+  const params=new URL(route,'https://fixture.invalid').searchParams;
+  assert.deepEqual(Object.fromEntries(params),{shop_id:'jonsbo',workspace_view:'revision'});
+  if(mode==='switch')client.bindIdentity('sandbox','other');
+  return reply({revision:mode==='invalid'?'':token});
+ }});
+ client.bindIdentity('sandbox','viewer');
+ assert.deepEqual(await client.workspaceRevision(),{revision:token});
+ mode='invalid';await assert.rejects(client.workspaceRevision(),{code:'INVALID_API_RESPONSE'});
+ mode='switch';await assert.rejects(client.workspaceRevision(),{code:'MEMBER_CHANGED'});
+});

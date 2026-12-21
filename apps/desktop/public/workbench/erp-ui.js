@@ -6,18 +6,24 @@ import {bindSqlSync} from './sql-sync-ui.js';
 /** 连接顶部 ERP 操作与统一反馈，不在控件层自行保存业务数据。 */
 export function bindErpSync(api){
  const button=document.querySelector('#erp-sync'),last=document.querySelector('#erp-last');
- const refresh=async()=>{try{let status;if(api.nas)status=await api.erpStatus();else{const response=await fetch('/api/erp-sync/status');status=await response.json();if(!response.ok)throw Error(status.error||'ERP 状态读取失败');}const success=status.lastSuccess;last.textContent=success?.stockUpdatedAt?'SQL 库存 '+new Date(success.stockUpdatedAt).toLocaleString('zh-CN'):success?.updatedAt?'上次同步 '+new Date(success.updatedAt).toLocaleString('zh-CN'):'库存 / ERP 尚未同步';last.title=last.textContent;}catch{last.textContent='库存 / ERP 尚未同步';last.title='公司数据库尚未完成同步';}};
+ const refresh=async()=>{try{let status;if(api.nas)status=await api.erpStatus();else{const response=await fetch('/api/erp-sync/status');status=await response.json();if(!response.ok)throw Error(status.error||'ERP 状态读取失败');}const success=status.lastSuccess;last.textContent=success?.stockUpdatedAt?(api.company?'ERP 库存 ':'SQL 库存 ')+new Date(success.stockUpdatedAt).toLocaleString('zh-CN'):success?.updatedAt?'上次同步 '+new Date(success.updatedAt).toLocaleString('zh-CN'):'库存 / ERP 尚未同步';last.title=last.textContent;}catch{last.textContent='库存 / ERP 尚未同步';last.title='公司数据库尚未完成同步';}};
  // 同一窗口上下分区，所有读取和应用共用互斥锁，避免预览互相覆盖。
  const dialog=document.querySelector('#dialog');let owner=null;
  const sectionApi=id=>({...api,inline:true,root:()=>document.querySelector('#'+id),
   canStart:()=>!owner||owner===id,
-  busy:value=>{owner=value?id:null;for(const node of dialog.querySelectorAll('.erp-sync-block'))node.disabled=value;const close=dialog.querySelector('.dialog-title .close');if(close)close.disabled=value;},
+  busy:value=>{owner=value?id:null;for(const node of dialog.querySelectorAll('.erp-sync-block'))node.disabled=value||!!(api.readonly&&node.id==='erp-cost-content');const close=dialog.querySelector('.dialog-title .close');if(close)close.disabled=value;},
   openDialog:(_title,html)=>{const root=document.querySelector('#'+id);if(root)root.innerHTML=html;},
  });
  dialog.addEventListener('cancel',event=>{if(owner)event.preventDefault();});
  const sql=bindSqlSync({...sectionApi('erp-stock-content'),receive:async result=>{const accepted=await api.receive(result);await refresh();return accepted;}});
  const costs=bindCostSync(sectionApi('erp-cost-content'));
- const setup=()=>{if(owner)return;api.openDialog('ERP 同步',`<div id="erp-inline-shell" class="erp-sync-stack"><section><header class="erp-sync-heading"><h3>ERP 库存同步</h3><p>更新公司库存与 ERP 成本，保留核算成本。</p></header><fieldset class="erp-sync-block" id="erp-stock-content"></fieldset></section><section><header class="erp-sync-heading"><h3>核算成本更新</h3><p>${api.nas?'选择 Excel 表格，按 goods_id 更新。':'选择 Excel 表格或云端成本，按 goods_id 更新。'}</p></header><fieldset class="erp-sync-block" id="erp-cost-content"><p>正在读取成本来源…</p></fieldset></section></div>`);sql.setup();costs.setup();};
+ const setup=()=>{
+  if(owner)return;
+  api.openDialog('ERP 同步',`<div id="erp-inline-shell" class="erp-sync-stack"><section><header class="erp-sync-heading"><h3>ERP 库存同步</h3><p>${api.readonly?'按授权读取公司库存，和本机配置样本核对。':api.formal?'从公司库存读取，确认后更新工作台，保留核算价。':'更新公司库存与 ERP 成本，保留核算成本。'}</p></header><fieldset class="erp-sync-block" id="erp-stock-content"></fieldset></section><section><header class="erp-sync-heading"><h3>${api.readonly?'核算成本来源':'核算成本更新'}</h3><p>${api.readonly?'核算价沿用主机成本表及已设置的人工价。':'选择 Excel 表格，按 goods_id 更新。'}</p></header><fieldset class="erp-sync-block" id="erp-cost-content">${api.readonly?'':'<p>正在读取成本来源…</p>'}</fieldset></section></div>`);
+  sql.setup();
+  if(!api.readonly)costs.setup();
+  if(api.readonly)dialog.querySelector('#erp-cost-content').disabled=true;
+ };
  button.disabled=false;button.title='ERP 库存同步与核算成本更新';button.onclick=setup;
  refresh();
  return {setup,refresh};

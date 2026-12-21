@@ -101,7 +101,7 @@ export function createNasOverviewActions(api){
   const [head,catalog,ids]=await Promise.all([access.client.workspaceIndex(),access.client.workspaceCatalog(),access.client.sourceUsage([],goodsId?[goodsId]:[])]);
   const documents=[];
   for(let i=0;i<ids.length;i+=6)documents.push(...await Promise.all(ids.slice(i,i+6).map(id=>access.client.detail(id))));
-  if((await access.client.workspaceIndex()).revision!==head.revision)throw Error('读取期间配置已变化，请重新预览');
+  if((await (access.readRevision?.()??access.client.workspaceIndex())).revision!==head.revision)throw Error('读取期间配置已变化，请重新预览');
   return {shop,access,head,catalog,documents:documents.filter(row=>ordinary(row.document))};
  }
  const counts=rows=>`${new Set(rows.map(c=>c.productId)).size} 个链接 · ${rows.length} 套配置`;

@@ -16,14 +16,14 @@ pub(super) fn client(pem: Option<&[u8]>) -> Result<reqwest::Client, String> {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15));
     if let Some(pem) = pem {
-        let ca = reqwest::Certificate::from_pem(pem).map_err(|_| "NAS 局域网根证书无效")?;
+        let ca = reqwest::Certificate::from_pem(pem).map_err(|_| "服务端局域网根证书无效")?;
         builder = builder
             .tls_built_in_root_certs(false)
             .add_root_certificate(ca);
     }
     builder
         .build()
-        .map_err(|_| "无法初始化 NAS 启动连接".into())
+        .map_err(|_| "无法初始化服务端启动连接".into())
 }
 
 // 取消优先。直接丢弃发送或读取中的 future，不留下继续等待网络的后台任务。
@@ -85,6 +85,7 @@ impl CloudTransport {
             &fallback
         };
         if let Some(deployment) = &self.nas_deployment {
+            self.check_formal_target(&endpoint)?;
             interruptible(&mut cancel, async {
                 let health = endpoint.join("/healthz").map_err(|_| MISMATCH)?;
                 let reply = client
@@ -117,18 +118,19 @@ impl CloudTransport {
         if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return Err(CANCELLED.into());
         }
-        let (epoch, access) = self.nas_access(expected)?;
+        let (epoch, access, apikey) = self.nas_access(expected)?;
         let limit = nas_response_limit(&reqwest::Method::GET, endpoint.path());
         let (status, bytes) = interruptible(&mut cancel, async {
             let mut request = client
                 .get(endpoint)
                 .header(
                     AUTHORIZATION,
-                    HeaderValue::from_str(&format!("Bearer {access}"))
-                        .map_err(|_| (401, "UNAUTHENTICATED"))?,
+                    super::secret_header(&format!("Bearer {access}"))
+                        .ok_or((401, "UNAUTHENTICATED"))?,
                 )
                 .header(reqwest::header::ACCEPT, "application/json")
                 .timeout(Duration::from_secs(14));
+            if let Some(apikey) = &apikey { request = request.header("apikey",super::secret_header(apikey).ok_or((401,"UNAUTHENTICATED"))?); }
             if let Some(deployment) = &self.nas_deployment {
                 request = request.header("x-workbench-deployment", deployment);
             }

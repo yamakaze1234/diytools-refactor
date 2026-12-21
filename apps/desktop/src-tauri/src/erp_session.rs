@@ -353,6 +353,9 @@ pub async fn erp_session_request(
     if !["status","connect","query_goods","disconnect","match_status","match_detail","match_direct","match_preview","match_execute","match_recover","match_stop","match_clear","match_search"].contains(&input.action.as_str()) {
         return Err("SQL 操作请通过 ERP 同步入口使用。".into());
     }
+    if cfg!(feature = "company-workbench-acceptance") {
+        return Err("完整测试版的 ERP 入口只提供公司库存查询".into());
+    }
     // ERP 匹配走独立辅助程序。发起、重跑和清理前核验运营身份，状态和停止保留原离线处理。
     if input.action.starts_with("match_") && !matches!(input.action.as_str(), "match_status" | "match_stop") {
         crate::cloud_native::require_erp_matching_operator(runtime.inner().clone()).await?;

@@ -11,7 +11,7 @@ export function visibleNasCosts(config,byId,{erpOnly=false}={}){
  return config;
 }
 /** ERP 快照只能应用当前店明确请求且存在的 ID；缺行保留原样，真实零与 null 分开。 */
-export function planNasErpRows(rows,before,kind,at){
+export function planNasErpRows(rows,before,kind,at,{companyLocalEdits=false}={}){
  if(!Array.isArray(rows))throw Error('查询结果无效。');
  const seen=new Set(),changes=[],protectedRows=[],autoFollowRows=[];
  for(const row of rows){
@@ -23,19 +23,21 @@ export function planNasErpRows(rows,before,kind,at){
   const stock=v=>v===null||typeof v==='number'&&Number.isFinite(v);
   let fields;
   if(kind==='erp'){
-   const category=requireErpSyncObservation(row);
+   const category=companyLocalEdits?{}:requireErpSyncObservation(row);
    if(!amount(row.erp)||!stock(row.stockAvailable)||!stock(row.stockIncomingAvailable??null)||typeof row.name!=='string'||typeof row.sku!=='string')
     throw Error('ERP 结果缺少完整成本或库存字段。');
    // 兼容只存 name 的旧行；已存的 ERP 原名与本次观察不一致时也要写回。
    const staleName=Object.hasOwn(old.document,'erpName')&&old.document.erpName!==row.name;
    if(old.document.nasErpOverride&&row.erp===old.document.erp&&row.stockAvailable===old.document.stockAvailable&&(row.stockIncomingAvailable??null)===(old.document.stockIncomingAvailable??null)&&
-    !staleName&&(row.erpCategory===undefined||old.document.erpCategory===row.erpCategory)&&row.name===old.document.name&&row.sku===old.document.sku)continue;
-   fields={...category,erp:row.erp,stockAvailable:row.stockAvailable,stockIncomingAvailable:row.stockIncomingAvailable,name:row.name,sku:row.sku,stockUpdatedAt:at};
+    !staleName&&(row.erpCategory===undefined||old.document.erpCategory===row.erpCategory)&&row.name===old.document.name&&row.sku===old.document.sku&&
+    (!companyLocalEdits||row.stockUpdatedAt===old.document.stockUpdatedAt))continue;
+   fields={...category,erp:row.erp,stockAvailable:row.stockAvailable,stockIncomingAvailable:row.stockIncomingAvailable,name:row.name,sku:row.sku,stockUpdatedAt:row.stockUpdatedAt??at,
+    ...(companyLocalEdits?{erpManualSyncedAt:at}:{})};
   }else{
    if(!amount(row.tax))throw Error('成本表金额无效。');
    if(old.document.nasManualTax===true){
     const item={goodsId:id,before:old.document.tax??null,after:row.tax};
-    if(!sameTaxCents(old.document.tax,row.tax)){protectedRows.push(item);continue;}
+    if(companyLocalEdits||!sameTaxCents(old.document.tax,row.tax)){protectedRows.push(item);continue;}
     autoFollowRows.push(item);
    }else if(old.document.nasTaxOverride&&old.document.nasProvisionalTax!==true&&row.tax===old.document.tax)continue;
    fields={tax:row.tax,taxUpdatedAt:at};

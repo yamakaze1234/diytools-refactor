@@ -33,7 +33,7 @@ export type WorkbenchWindow = Window & {
   workbenchExportDiagnostics?: () => Promise<string>;
   workbenchDiagnosticText?: () => string;
   workbenchRecordDiagnostic?: (stage: string, error?: unknown) => void;
-  resolveWorkbenchAsset?: (url: string) => string;
+  resolveWorkbenchAsset?: (url: string, shop?: string) => string;
   pywebview?: { api?: { save_export_file?: (payload: {defaultName: string; base64: string}) => Promise<unknown>; export_image_folder?: (payload: WorkbenchFolderPayload) => Promise<unknown>; export_image_folder_session?: (payload: Record<string, unknown>) => Promise<unknown> } };
 };
 
@@ -54,7 +54,7 @@ export const LOCAL_WORKBENCH_ROUTES = [
 
 const installations = new WeakMap<object, Promise<void>>();
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
-const CLOUD_ACTIONS = new Set(['login', 'logout', 'resume', 'status', 'connect', 'load', 'commit', 'call', 'assetsEnsure', 'assetsDownload', 'assetsCancel', 'costsPreview', 'planPreview', 'planApply']);
+const CLOUD_ACTIONS = new Set(['login', 'logout', 'resume', 'status', 'connect', 'load', 'commit', 'call', 'assetsEnsure', 'assetsDownload', 'assetsCancel', 'planPreview', 'planApply']);
 
 /** Only the company SQL read/preview/confirmed-apply contract is enabled. */
 /** 只放行已实现的公司 SQL 只读查询、预览和确认应用路由。 */
@@ -100,9 +100,13 @@ export function resolveWorkbenchAsset(url: string, origin?: string): string {
 }
 
 /** 仅在图片读取时把迁移后的内容摘要映射到独立原生协议，不改业务文档。 */
-export function resolveNasWorkbenchAsset(url: string, origin: string): string {
+export function resolveNasWorkbenchAsset(url: string, origin: string, shop?: string): string {
   const match=/^\/uploads\/([0-9a-f]{64}\.(?:png|jpg|jpeg))$/.exec(url);
-  if(match)return origin+'/images/'+match[1];
+  if(match){
+    const scoped=shop&&/^(?:intel|gigabyte|jonsbo)$/.test(shop);
+    // 浏览器可能复用同文档内的 IMG；随机读取标识只留在本机协议，不进入 NAS 请求。
+    return origin+'/images/'+match[1]+(scoped?'?shop_id='+shop+'&image_request='+crypto.randomUUID():'');
+  }
   if(url.startsWith(origin+'/images/') || /^(?:blob:|data:image\/|\/workbench\/assets\/)/.test(url))return url;
   if(url.startsWith('/assets/'))return '/workbench'+url;
   return '/workbench/nas-asset-unavailable';
@@ -155,7 +159,9 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
   const independentPrice=nasMain&&new URLSearchParams(targetWindow.location.search).get('window')==='price-profit';
   const origin = native ? options.assetOrigin ?? nativeAssetOrigin() : undefined;
   const nasOrigin=/Windows|Android/.test(globalThis.navigator?.userAgent??'')?'http://nas-workbench-asset.localhost':'nas-workbench-asset://localhost';
-  targetWindow.resolveWorkbenchAsset = url => nasMain?resolveNasWorkbenchAsset(url,nasOrigin):resolveWorkbenchAsset(url, origin);
+  targetWindow.resolveWorkbenchAsset = (url,shop) => nasMain?resolveNasWorkbenchAsset(url,nasOrigin,
+    shop??(targetWindow.document?.querySelector<HTMLSelectElement>('#shop-picker')?.value||
+      new URLSearchParams(targetWindow.location.search).get('shop')||undefined)):resolveWorkbenchAsset(url, origin);
 
   // 两个编辑窗共用 NAS 桥，仅跨窗导航和通知需要单独命令。
   if (nasMain && invoke) targetWindow.workbenchPriceWindow = {
@@ -173,7 +179,7 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
     const nasErp=nasMain&&path==='/api/native-nas/erp-read';
     // 在路由入口总拦截旧数据库、ERP、云同步和本机素材；即使误触旧按钮也不会调用旧 IPC。
     if(nasMain&&(path==='/catalog.json'||assetPath(path)||path.startsWith('/api/'))&&
-      !path.startsWith('/api/native-nas/')&&!nasIdentity)return errorResponse('NAS 工作区不提供此本机功能',403);
+      !path.startsWith('/api/native-nas/')&&!nasIdentity)return errorResponse('服务端工作区不提供此本机功能',403);
     if (path === '/catalog.json') {
       // 真实配件目录只在本机 data 中读取，发布程序仅内置空目录。
       if (!invoke) return originalFetch(new URL('/workbench/catalog.json' + url.search, url).href, init);
@@ -184,7 +190,7 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
     }
     if (!path.startsWith('/api/') && !assetPath(path)) return originalFetch(input, init);
     const request = new Request(typeof input === 'object' && 'url' in input ? input : url.href, init);
-    if(nasIdentity&&(request.method!=='POST'||url.search||!invoke))return errorResponse('NAS 账号操作无效',400);
+    if(nasIdentity&&(request.method!=='POST'||url.search||!invoke))return errorResponse('服务端账号操作无效',400);
     const unavailable = unavailableWorkbenchOperation(path, request.method);
     if (request.signal.aborted) throw abortError(request.signal);
     if (unavailable) return errorResponse(unavailable);
@@ -220,21 +226,23 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
       // Credentials belong in the body only. SQL routes do not accept query parameters.
       try {
         if(nasUpload){
-          if(request.method!=='POST'||url.search||!body)return errorResponse('NAS 图片请求无效',400);
+          const sampleScope=url.searchParams.get('sample_scope');
+          if(request.method!=='POST'||url.search&&([...url.searchParams].length!==1||!sampleScope||!/^[a-f0-9]{64}$/.test(sampleScope))||!body)
+            return errorResponse('服务端图片请求无效',400);
           const owner=request.headers.get('x-workbench-nas-owner');
-          if(!owner)return errorResponse('NAS 图片请求缺少已确认的身份',403);
+          if(!owner)return errorResponse('服务端图片请求缺少已确认的身份',403);
           const expectedActor:unknown=JSON.parse(decodeURIComponent(owner));
           const image=JSON.parse(body) as {mime?:unknown;operationId?:unknown;base64?:unknown;shopId?:unknown};
           if(typeof image.mime!=='string'||typeof image.operationId!=='string'||typeof image.base64!=='string')
-            return errorResponse('NAS 图片请求无效',400);
-          result=await invoke<WorkbenchResponse>('nas_upload_request',{mime:image.mime,operationId:image.operationId,base64:image.base64,shopId:image.shopId??'intel',expectedActor});
+            return errorResponse('服务端图片请求无效',400);
+          result=await invoke<WorkbenchResponse>('nas_upload_request',{mime:image.mime,operationId:image.operationId,base64:image.base64,shopId:image.shopId??'intel',expectedActor,sampleScope});
         } else if(nasErp){
-          if(request.method!=='POST'||url.search||!body)return errorResponse('NAS ERP 只读请求无效',400);
+          if(request.method!=='POST'||url.search||!body)return errorResponse('服务端 ERP 只读请求无效',400);
           const owner=request.headers.get('x-workbench-nas-owner');
-          if(!owner)return errorResponse('NAS ERP 请求缺少已确认的身份',403);
+          if(!owner)return errorResponse('服务端 ERP 请求缺少已确认的身份',403);
           const input=JSON.parse(body) as {kind?:unknown;goodsIds?:unknown;connection?:unknown;shopId?:unknown;requireSyncSnapshot?:unknown};
           if(!['erp','erp-saved','erp-status','erp-clear','erp-form','erp-catalog','tax-file','tax-status','tax-choose','tax-read','tax-current','quote-file'].includes(String(input.kind))||!Array.isArray(input.goodsIds))
-            return errorResponse('NAS ERP 查询范围无效',400);
+            return errorResponse('服务端 ERP 查询范围无效',400);
           // 连接表单只交给本机命令，不能进入 NAS HTTP 请求或诊断记录。
           result=await invoke<WorkbenchResponse>('nas_erp_read',{kind:input.kind,goodsIds:input.goodsIds,shopId:input.shopId??'intel',connection:input.connection??null,expectedActor:JSON.parse(decodeURIComponent(owner)),...(input.requireSyncSnapshot===true?{requireSyncSnapshot:true}:{})});
         } else if(nasIdentity){
@@ -277,6 +285,11 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
   // Native batch export preserves the old file contract; a failed native command rejects visibly.
   // Browser preview has no pywebview bridge, so the existing browser ZIP download remains active.
   if (invoke) {
+    // 只开放固定的公司商品命令，凭据和请求地址留在原生层。
+    (targetWindow as Window & {workbenchCompanyProduct?: (input:Record<string,unknown>)=>Promise<unknown>}).workbenchCompanyProduct =
+      input => invoke('company_saved_product',input);
+    (targetWindow as Window & {workbenchCompanyInventory?: (input:unknown)=>Promise<WorkbenchResponse>}).workbenchCompanyInventory =
+      input => invoke('cq360_inventory_page', input as Record<string,unknown>);
     // 维护表在桌面 iframe 内沿用当前宿主，只开放固定命令。
     // 指纹核验与完整读表分别暴露，写回既有预览时无需重复传输整表。
     const sheetCommands = new Set(['status', 'pick_file', 'read', 'verify', 'publish', 'sales_settle', 'open'].map(action => 'lite_maintenance_' + action));
@@ -294,11 +307,16 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
       action => action === 'check' ? invoke('erp_runtime_check') : action === 'install' ? invoke('erp_runtime_install') : Promise.reject(Error('未知组件操作'));
     targetWindow.workbenchDiagnosticText = () => diagnosticText();
     targetWindow.workbenchRecordDiagnostic = (stage, error) => { diagnostics.begin(stage)(error); };
+    const testShop = () => (targetWindow as Window & {workbenchAgentShop?:()=>string}).workbenchAgentShop?.();
+    const exportArgs = (payload:unknown) => {
+      const shop=testShop();
+      return shop?{payload,testShopId:shop}:{payload};
+    };
     targetWindow.pywebview = { api: {
       // 单文件另存为沿用用户在系统对话框里选择的位置。
-      save_export_file: payload => invoke('workbench_save_file', { payload }),
-      export_image_folder: payload => invoke('workbench_export_folder', { payload }),
-      export_image_folder_session: payload => invoke('workbench_export_folder', { payload })
+      save_export_file: payload => invoke('workbench_save_file', exportArgs(payload)),
+      export_image_folder: payload => invoke('workbench_export_folder', exportArgs(payload)),
+      export_image_folder_session: payload => invoke('workbench_export_folder', exportArgs(payload))
     } };
   }
 

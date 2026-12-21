@@ -1,4 +1,4 @@
-import {addonOriginalIds,addonOriginalLimit,addonPackCopy,addonPackLine,addonPackValidationIssue,addonPartSlot,addonPartsCopy,assessAddonPack,isAddonRemoval} from './link-addon-packs.js';
+import {addonOriginalIds,addonOriginalLimit,addonPackCopy,addonPackDisplayRules,addonPackLine,addonPackValidationIssue,addonPartSlot,addonPartsCopy,assessAddonPack,isAddonRemoval} from './link-addon-packs.js';
 import {sameNasDocument} from './nas-main-workspace.js';
 import {moneyCents} from './pricing.js';
 import {destroyProductSearch,mountProductSearch} from './product-search.js';
@@ -161,10 +161,11 @@ export function mountAddonPackEditor(root,api){
    };
    $('pack-trial').onchange=event=>api.activate(event.currentTarget.value);
    for(const [id,kind] of [['pack-replace','replace'],['pack-add','add']])$(id).onclick=()=>{
+    if(!Array.isArray(draft.rules))draft.rules=[];
     draft.rules.push({kind,originalGoodsId:'',slot:'',sourceId:'',targetGoodsId:'',qtyMode:kind==='replace'?'match':'fixed',qty:1});write();render();
     $('pack-rules').lastElementChild.querySelector('input')?.focus();
    };
-   draft.rules.forEach(mountRule);
+   addonPackDisplayRules(draft).forEach(mountRule);
   }
   if($('pack-preset'))$('pack-preset').onchange=event=>{draft.preset=event.currentTarget.value;change(true);};
   $('pack-copy').oninput=event=>{
@@ -235,7 +236,7 @@ export function mountAddonPackEditor(root,api){
   $('pack-manifest-status').textContent=dirty&&issue?'草稿待补齐':stateLabel();
   $('pack-details').innerHTML=result.lines.length?partDetails(result,esc,draft.priceCents):`<p class="pack-empty">${esc(result.issue||'暂无配件明细')}</p>`;
   if(result.lines.length&&result.issue)$('pack-details').insertAdjacentHTML('beforeend',`<p class="hint pack-rule-note">${esc(result.issue)}</p>`);
-  for(const [index,line] of draft.rules.entries()){
+  for(const [index,line] of addonPackDisplayRules(draft).entries()){
    const summary=$('pack-rules').children[index].querySelector('.pack-rule-summary'),row=result.lines[index];
    if(row)summary.innerHTML=`<strong>${esc(trial.name)}试算</strong>　${row.target?'':removalBadge+' '}${esc(addonPackLine(row,true))}`;
    else if(line.originalGoodsId&&isAddonRemoval(line))summary.innerHTML=removalBadge+' '+esc(result.issue);
@@ -322,13 +323,26 @@ export function mountAddonPackEditor(root,api){
   if($('pack-save').disabled)return;
   const pack=candidate();
   busy=true;notice='正在保存…';root.inert=true;draw(false);
+  let receipt;
   try{
-   await api.save({id:pack.id,productId:product.id,pack},base);
+   receipt=await api.save({id:pack.id,productId:product.id,pack},base);
    base=structuredClone(pack);baseline=editablePlan(pack);
    drafts.delete(pack.id);api.refresh();
-   if(alive()){notice='已保存';render();$('pack-save').focus();}
-  }catch(error){notice=api.errorText(error);}
-  finally{busy=false;if(alive()){root.inert=false;draw(false);}}
+   if(alive()){notice=receipt?.addonRefreshPending?'已保存，页面刷新未完成。请刷新工作台。':'已保存';render();$('pack-save').focus();}
+  }catch(error){notice=receipt?'已保存，页面刷新未完成。请刷新工作台。':api.errorText(error);}
+  finally{
+   busy=false;
+   if(alive()){
+    root.inert=false;
+    try{draw(false);}
+    catch(error){
+     if(!receipt)throw error;
+     const status=$('pack-status'),button=$('pack-save');
+     if(status)status.textContent='已保存，页面刷新未完成。请刷新工作台。';
+     if(button)button.disabled=true;
+    }
+   }
+  }
  }
  function reuse(mode){
   api.openDialog(mode==='parts'?'套用已有加购包':'套用链接文案',`<div class="pack-reuse-fields"><p class="hint">目标链接：${esc(product.name)}</p>

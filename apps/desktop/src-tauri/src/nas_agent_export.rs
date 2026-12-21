@@ -102,7 +102,7 @@ impl NasAgent {
         {
             return Err(AgentError::new(
                 "PERMISSION_REVOKED",
-                "导出期间 NAS 店铺权限已变化",
+                "导出期间服务端店铺权限已变化",
             ));
         }
         self.cloud.nas_agent_with_actor(actor, || {
@@ -156,7 +156,7 @@ impl NasAgent {
                 if selection.configs {
                     return Err(AgentError::new(
                         "UNSUPPORTED_SERVER_VERSION",
-                        "请升级 NAS API 后再导出全量配置和实际 BOM",
+                        "请升级服务端接口后再导出全量配置和实际 BOM",
                     ));
                 }
                 let mut catalog = read("workspace-catalog", "")?;

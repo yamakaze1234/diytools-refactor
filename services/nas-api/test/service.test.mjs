@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import {PGlite} from '@electric-sql/pglite';
 import {Store} from '../src/store.mjs';
 import {serve} from '../src/http.mjs';
-import {createAuth} from '../src/auth.mjs';
 import {settings,Fault} from '../src/config.mjs';
 const db=new PGlite();
 await db.exec(`CREATE SCHEMA intel_v2;
@@ -40,9 +39,7 @@ test('非法分页及注入内容不能改变查询范围',async()=>{assert.equa
 test('无凭证拒绝且错误不暴露SQL或密码',async()=>{const r=await request('/api/v1/me','bad');assert.equal(r.status,401);assert.deepEqual(Object.keys(r.body).sort(),['error','ok','request_id']);});
 test('本地停用下个请求即时生效',async()=>{await db.exec("UPDATE nas_business.members SET enabled=false WHERE uid='sales'");assert.equal((await request('/api/v1/me')).status,403);await db.exec("UPDATE nas_business.members SET enabled=true WHERE uid='sales'");});
 test('缺失价格不补零',async()=>{await db.exec("UPDATE intel_v2.configuration_prices SET amount_cents=NULL WHERE configuration_id='visible'");const r=await request('/api/v1/sales/configurations');assert.equal(r.body.data[0].final_price_cents,null);assert.equal(r.body.data[0].quotation_status,'unavailable');});
-test('原账号使用session.get核验，缓存过期后上游失败不延长',async()=>{let now=0,calls=0;const auth=createAuth({authOrigin:'https://auth.example',workspace:'w',sessionCacheMs:30},{now:()=>now,fetchImpl:async(url,opts)=>{calls++;assert.equal(JSON.parse(opts.body).action,'session.get');return calls===1?new Response(JSON.stringify({ok:true,uid:'op',workspaceId:'w'})):new Response('',{status:503});}});assert.equal((await auth('Bearer token')).uid,'op');await auth('Bearer token');assert.equal(calls,1);now=31;await assert.rejects(auth('Bearer token'),{code:'AUTH_UNAVAILABLE'});});
-test('伪造、匿名与跨工作区身份拒绝',async()=>{for(const body of [{ok:true,uid:'op',workspaceId:'w',isAnonymous:true},{ok:true,uid:'op',workspaceId:'other'},{ok:false}]){const auth=createAuth({authOrigin:'https://auth.example',workspace:'w'},{fetchImpl:async()=>new Response(JSON.stringify(body))});await assert.rejects(auth('Bearer token'));}});
-test('启动拒绝正式库',()=>assert.throws(()=>settings({AUTH_ORIGIN:'https://auth.example',WORKSPACE_ID:'w',PGDATABASE:'diy_workbench',PGUSER:'reader',PGPASSWORD:'test'}),{code:'INVALID_DATABASE_OR_WORKSPACE'}));
+test('启动拒绝正式库',()=>assert.throws(()=>settings({WORKSPACE_ID:'w',PGDATABASE:'diy_workbench',PGUSER:'reader',PGPASSWORD:'test'}),{code:'INVALID_DATABASE_OR_WORKSPACE'}));
 
 test('加购跟随/覆盖与未确认快照明确区分，过滤构造配件',async()=>{
  await db.exec(`CREATE TABLE intel_v2.components(component_id text,goodsid text,name text,is_example boolean);

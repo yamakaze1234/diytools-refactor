@@ -11,7 +11,7 @@ export async function lookupNasSourceProduct(read,goodsId){
  return {row:result.rows.find(row=>row.goodsId===goodsId)};
 }
 
-export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,sharedTaxes=Boolean(readSyncSnapshot),shopId,context,apply,shopName='英特尔',now=()=>Date.now(),id=()=>crypto.randomUUID()}){
+export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,sharedTaxes=Boolean(readSyncSnapshot),shopId,context,apply,shopName='英特尔',now=()=>Date.now(),id=()=>crypto.randomUUID(),companyLocalEdits=false,partTypes=null}){
  const plans=new Map();
  let layout={sheet:REPAIRED_HOST_COST.sheet,goodsColumn:13,taxColumn:26};
  const settings=fields=>({mode:'nas',path:'',...layout,...fields});
@@ -21,28 +21,52 @@ export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,sharedTaxe
    if(!goods.length)throw Error('三店没有可同步的商品 ID。');
    const source=await read(mode,goods,input,undefined,kind==='erp');
    if(source.cancelled)return {cancelled:true};
+   // 三店共用计划要求同一货号有统一类别。公司大分类不能替代工作台原类别。
+   if(kind==='erp'&&source.companyErp){
+    source.rows=source.rows.flatMap(row=>{
+     const existing=Object.values(before.stores).map(store=>store[row.goodsId]).filter(Boolean);
+     const categories=new Set(existing.map(item=>item.erpCategory).filter(v=>v!==undefined));
+     // 服务端要求同一货号的类别、名称及编码合法；异常仅跳过该货号。
+     if(categories.size>1||[row.name,row.sku].some(v=>v.length>512||/[\x00-\x1f\x7f]/.test(v))||
+        row.erp>100000000000||[row.stockAvailable,row.stockIncomingAvailable].some(v=>Math.abs(v)>Number.MAX_SAFE_INTEGER))return [];
+     const [erpCategory=null]=categories;
+     return [{...row,erpCategory}];
+    });
+    if(!source.rows.length)throw Error('三店货号分类或库存字段异常，已保留原数据。');
+   }
    const plan=planSharedCostSync(before,source.rows,kind,shopId),key=id();
+   // 每个货号只归类一次，三店差异分别展示。筛选不改动提交计划。
+   const classified=kind==='erp'&&source.companyErp===true;
+   if(classified){
+    const classify=partTypes?.(),types=new Map();
+    for(const row of source.rows){
+     types.set(row.goodsId,classify?.(row.goodsId,row)||row.erpCategory||'其他配件');
+    }
+    for(const item of plan.examples)item.partType=types.get(item.goodsId);
+   }
    plans.set(kind,{id:key,at:now(),stamp,changes:plan.changes,protectedCount:plan.protectedRows.length,autoFollow:plan.autoFollowRows.length});
-   return {id:key,source:source.settings||input?.settings,total:source.rows.length,matched:source.rows.length,
+   return {id:key,...(classified?{priceVisible:true}:{}),source:source.settings||input?.settings,total:source.rows.length,matched:source.rows.length,
     unmatched:plan.missing,unknown:kind==='erp'?source.rows.filter(row=>row.stockAvailable===null).length:0,
     changes:plan.examples,examples:plan.examples.slice(0,80),changed:plan.changes.length,
     invalidCount:source.invalidCount||0,protectedCount:plan.protectedRows.length,protectedRows:plan.protectedRows,autoFollowRows:plan.autoFollowRows};
   }
   const before=snapshot();
   if(!before.size)throw Error('本店没有可核对的商品 ID。');
-  const stamp=context(),source=await read(mode,[...before.keys()],input,undefined,kind==='erp');
+  const stamp=context(),partType=kind==='erp'?partTypes?.():null;
+  const source=await read(mode,[...before.keys()],input,undefined,kind==='erp');
   if(source.cancelled)return {cancelled:true};
-  const at=now(),plan=planNasErpRows(source.rows,before,kind,new Date(at).toISOString()),key=id();
+  const at=now(),plan=planNasErpRows(source.rows,before,kind,new Date(at).toISOString(),{companyLocalEdits}),key=id();
   const table=plan.changes.map(row=>{
    const old=before.get(row.id).document;
    return kind==='erp'?{area:shopName,goodsId:row.id,name:row.fields.name||old.name,before:old.stockAvailable??null,
+    ...(partType?{partType:partType(row.id,old)}:{}),
     ...(row.fields.erpCategory!==undefined&&row.fields.erpCategory!==old.erpCategory?
      {categoryBefore:old.erpCategory,categoryAfter:row.fields.erpCategory}:{}),
     after:row.fields.stockAvailable,incomingBefore:old.stockIncomingAvailable??null,incomingAfter:row.fields.stockIncomingAvailable??null,erpBefore:old.erp??null,erpAfter:row.fields.erp}:
     {goodsId:row.id,before:old.tax??null,after:row.fields.tax};
   });
   plans.set(kind,{id:key,at,stamp,changes:plan.changes,protectedCount:plan.protectedCount,autoFollow:plan.autoFollowRows.length});
-  return {id:key,source:source.settings||input?.settings,total:source.rows.length,matched:source.rows.length,unmatched:plan.missing,
+  return {id:key,priceVisible:companyLocalEdits,group:input?.group,stockUpdatedAt:source.rows[0]?.stockUpdatedAt,source:source.settings||input?.settings,total:source.rows.length,matched:source.rows.length,unmatched:plan.missing,
    unknown:kind==='erp'?source.rows.filter(row=>row.stockAvailable===null).length:0,changes:table,
    examples:table.slice(0,80),changed:table.length,invalidCount:source.invalidCount||0,protectedCount:plan.protectedCount,
    protectedRows:plan.protectedRows,autoFollowRows:plan.autoFollowRows};
@@ -61,7 +85,7 @@ export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,sharedTaxe
   async sqlRequest(route,data){
    if(route==='credentials')return read('erp-status');
    if(route==='credentials/clear'){plans.delete('erp');return read('erp-clear');}
-   if(route==='preview')return data.useSaved?preview('erp','erp'):
+   if(route==='preview')return data.useSaved?preview('erp','erp',{group:data.group}):
     preview('erp','erp-form',{settings:data.settings,password:data.password,remember:data.remember});
    if(route==='apply')return confirm('erp',data);
    throw Error('不支持该 ERP 操作。');

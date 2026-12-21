@@ -39,7 +39,7 @@ export async function renderPoster(c,width=defaultPosterWidth(c),{interactive=fa
   return {...detail,canvas,redrawImages:undefined,redrawLayout:undefined,base:width,height:width,previewContentRect:{x:(width-contentWidth)/2,y:(width-contentHeight)/2,width:contentWidth,height:contentHeight},regions:[],textRegions:[],imageRegion:null,addedImageRegions:[],padding:true,readOnly:true};
  }
  if(c.layout==='square'){c=normalizePosterDesign(structuredClone(c));c.textStyles=c.skuTextStyles||{};c.caseVisible=false;c.posterImages=[];}
- const square=c.layout==='square',image=c.caseVisible===false?null:await getImage(c.caseImage),dark=c.theme==='dark';
+ const square=c.layout==='square',image=c.caseVisible===false?null:await getImage(c.caseImage,c.shopId),dark=c.theme==='dark';
  const fixed=c.freeCanvasLayouts?.[c.layout],mobile=square?false:fixed?.compact??false,autoWidth=square?false:fixed?(fixed.autoWidth??false):c.autoWidth===true;
  const tightRows=fixed?fixed.tightRows===true:autoWidth;
  const unifiedPanel=fixed?fixed.unifiedPanel===true:true;
@@ -47,8 +47,8 @@ export async function renderPoster(c,width=defaultPosterWidth(c),{interactive=fa
  const titleUnderLogo=centeredHeader&&(!fixed||fixed.titleUnderLogo===true);
  let base=fixed?.base||(square?700:668);
  const shop=shopById(c.shopId),colors={...(c.shopId?shopPalette(c.shopId,c.theme):posterPalette(c.theme)),...c.palette};
- const brandLogo=shop.brandLogo?await getImage(shop.brandLogo.src):null;
- const layerImages=new Map(await Promise.all((c.posterImages||[]).map(async layer=>[layer.url,await getImage(layer.url)])));
+ const brandLogo=shop.brandLogo?await getImage(shop.brandLogo.src,c.shopId):null;
+ const layerImages=new Map(await Promise.all((c.posterImages||[]).map(async layer=>[layer.url,await getImage(layer.url,c.shopId)])));
  // All asynchronous font/material loads finish before admission to synchronous
  // layout. The preview leaves this callback undefined and adds no gate waits.
  if(beforeDraw)await beforeDraw('layout');

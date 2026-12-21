@@ -1,3 +1,4 @@
+import {workbenchPreferences} from './workbench-preferences.js';
 import {profitTone} from './profit-tone.js';
 import {copyPlainText} from './clipboard.js';
 import {DEFAULT_PROFIT_ALERT,DEFAULT_PRICING_RULE,normalizeProfitAlert,normalizeProfitAlerts,validatePricingRule,productInstallment,moneyCents} from './pricing.js';
@@ -210,7 +211,7 @@ export function mountPriceProfit(root,api){
  sheetButton.onclick=openPriceSheet;
  const widthKey='diy-price-column-widths-v3';
  let widths=columns.map(c=>c[1]),resize=null,suppressSortUntil=0;
- try{const saved=JSON.parse(localStorage.getItem(widthKey));if(Array.isArray(saved)&&saved.length===columns.length&&saved.every(v=>Number.isFinite(v)&&v>=38&&v<=640))widths=saved;}catch{}
+ try{const saved=JSON.parse(workbenchPreferences.getItem(widthKey));if(Array.isArray(saved)&&saved.length===columns.length&&saved.every(v=>Number.isFinite(v)&&v>=38&&v<=640))widths=saved;}catch{}
  function applyWidths(){
   table.querySelectorAll(':scope > colgroup > col').forEach((col,i)=>col.style.width=widths[i]+'px');
   table.style.setProperty('--pp-width',widths.slice(0,moreColumns?columns.length:defaultVisibleColumns).reduce((a,b)=>a+b,0)+'px');
@@ -549,7 +550,7 @@ export function mountPriceProfit(root,api){
    if(!cellUpdate){
     const stockShop=shop==='all'?links.get(product)?.shopId:shop,badge=$('#pp-stock-badge');
     $('#pp-stock-check').disabled=!stockShop||waiting();
-    const stock=waiting()?{status:'loading',text:'加载中'}:priceInventoryBadge(inShop.map(r=>r.config),api.costs?.()??[],stockShop);
+    const stock=waiting()?{status:'loading',text:'加载中'}:priceInventoryBadge(inShop.map(r=>r.config),api.stockCosts?.(stockShop)??api.costs?.()??[],stockShop);
     badge.dataset.status=stock.status;badge.textContent=stock.text;
    }
    if(!patch&&!cellUpdate){
@@ -619,7 +620,7 @@ export function mountPriceProfit(root,api){
    // 可销按实际配件及用量折算；缺少库存时显示未知。
    if(!patch&&!cellUpdate){
     stockIndex=new Map();
-    for(const part of costs){if(!stockIndex.has(part.goodsId))stockIndex.set(part.goodsId,[]);stockIndex.get(part.goodsId).push(part);}
+    for(const part of api.stockCosts?.(shop)??costs){if(!stockIndex.has(part.goodsId))stockIndex.set(part.goodsId,[]);stockIndex.get(part.goodsId).push(part);}
    }
    let sequence=0;
    applyWidths();
@@ -963,9 +964,9 @@ export function mountPriceProfit(root,api){
   if(!resize||resize.id!==event.pointerId)return;
   widths[resize.col]=Math.round(Math.max(resize.col===0?38:48,Math.min(640,resize.width+event.clientX-resize.x)));applyWidths();
  });
- const endResize=event=>{if(!resize||resize.id!==event.pointerId)return;resize=null;suppressSortUntil=performance.now()+400;localStorage.setItem(widthKey,JSON.stringify(widths));};
+ const endResize=event=>{if(!resize||resize.id!==event.pointerId)return;resize=null;suppressSortUntil=performance.now()+400;workbenchPreferences.setItem(widthKey,JSON.stringify(widths));};
  table.tHead.addEventListener('pointerup',endResize);table.tHead.addEventListener('pointercancel',endResize);
- table.tHead.addEventListener('dblclick',event=>{const handle=event.target.closest('[data-pp-resize]');if(!handle)return;event.preventDefault();const col=Number(handle.dataset.ppResize);widths[col]=columns[col][1];applyWidths();localStorage.setItem(widthKey,JSON.stringify(widths));});
+ table.tHead.addEventListener('dblclick',event=>{const handle=event.target.closest('[data-pp-resize]');if(!handle)return;event.preventDefault();const col=Number(handle.dataset.ppResize);widths[col]=columns[col][1];applyWidths();workbenchPreferences.setItem(widthKey,JSON.stringify(widths));});
  $('#pp-expand-links').onclick=()=>{activeCollapsed.clear();refresh({force:true});};
  $('#pp-collapse-links').onclick=()=>{for(const key of visibleGroups.keys())activeCollapsed.add(key);refresh({force:true});};
  $('#pp-more').onclick=()=>{moreColumns=!moreColumns;root.toggleAttribute('data-pp-more',moreColumns);$('#pp-more').setAttribute('aria-pressed',String(moreColumns));refresh({force:true});};
@@ -1455,6 +1456,9 @@ export function mountPriceProfit(root,api){
   const opening=!visible();
   root.hidden=false;workspace.classList.add('price-profit-active');if(opening)beginDetails();refreshSheetIndicator(sheetShop());
   refresh({force:true});grid.focus({preventScroll:true});
+  if(opening&&api.refreshStock)void api.refreshStock(shop).then(()=>{
+   if(visible())refresh({force:true,restoreFocus:false});
+  });
  }
  let leaving=false;
  async function hide(target){

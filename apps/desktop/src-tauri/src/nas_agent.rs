@@ -58,7 +58,7 @@ impl NasAgent {
     fn scope(&self) -> Result<(String, Actor)> {
         self.cloud
             .nas_agent_scope()
-            .ok_or_else(|| AgentError::new("UNAUTHENTICATED", "请先登录三店 NAS 工作台"))
+            .ok_or_else(|| AgentError::new("UNAUTHENTICATED", "请先登录三店工作台"))
     }
 
     fn jobs(&self, endpoint: &str, actor: &Actor) -> Result<Arc<AgentJobs>> {
@@ -103,7 +103,7 @@ impl NasAgent {
             let Ok(slot) = self.query_slots.clone().try_acquire_owned() else {
                 return Response::failure(
                     &request,
-                    AgentError::new("QUERY_BUSY", "先前的 NAS 请求仍在收尾，请稍后重试"),
+                    AgentError::new("QUERY_BUSY", "先前的服务端请求仍在收尾，请稍后重试"),
                 );
             };
             let (send, recv) = std::sync::mpsc::sync_channel(1);
@@ -124,7 +124,7 @@ impl NasAgent {
                 .unwrap_or_else(|_| {
                     Response::failure(
                         &request,
-                        AgentError::new("QUERY_TIMEOUT", "NAS 查询超过时限，请缩小范围或稍后重试"),
+                        AgentError::new("QUERY_TIMEOUT", "服务端查询超过时限，请缩小范围或稍后重试"),
                     )
                 });
         }
@@ -328,7 +328,7 @@ impl NasAgent {
         if shops.is_empty() || requested_shop.is_some_and(|shop| !shops.contains(&shop)) {
             return Err(AgentError::new(
                 "FORBIDDEN",
-                "当前账号没有该店铺的 NAS 运营权限",
+                "当前账号没有该店铺的服务端运营权限",
             ));
         }
         if method == "shops.list" {
@@ -442,7 +442,7 @@ impl NasAgent {
                 if Instant::now() >= deadline {
                     return Err(AgentError::new(
                         "QUERY_TIMEOUT",
-                        "NAS 查询超时，请指定单店或缩小查询范围",
+                        "服务端查询超时，请指定单店或缩小查询范围",
                     ));
                 }
                 let matches = if let Some(goods) = filter.goods {
@@ -587,12 +587,12 @@ fn nas_config(config: &Value, detail: bool) -> Value {
     value
 }
 fn bad_response() -> AgentError {
-    AgentError::new("INVALID_API_RESPONSE", "NAS 查询响应不完整")
+    AgentError::new("INVALID_API_RESPONSE", "服务端查询响应不完整")
 }
 fn stale() -> AgentError {
     AgentError::new(
         "REVISION_CONFLICT",
-        "NAS 已保存版本变化，请从第一页重新查询",
+        "服务端已保存版本变化，请从第一页重新查询",
     )
 }
 fn rows(value: &Value) -> &[Value] {

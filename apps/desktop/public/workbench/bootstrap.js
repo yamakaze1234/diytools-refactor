@@ -20,10 +20,10 @@ async function start(){
   }).catch(error=>console.warn('销售同步恢复入口未能载入',error));
  }
  if(nas){
-  document.querySelector('#login-title').textContent='正在打开 NAS 工作台';
+  document.querySelector('#login-title').textContent='正在打开服务端工作台';
   document.querySelector('#login-screen .hint').textContent='正在获取账号权限和店铺资料。';
   window.workbenchStartupProgress=text=>{if(!window.workbenchStartupCancelled)message.textContent=text;};
-  window.workbenchStartupProgress('正在连接 NAS…');
+  window.workbenchStartupProgress('正在连接服务端…');
   window.parent.postMessage({type:'workbench-loading'},location.origin);
   // 只重载工作台子页面，保留宿主登录状态；新文档拥有独立的请求和计时器。
   retry=document.createElement('button');

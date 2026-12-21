@@ -9,7 +9,7 @@ const config=(id,productId,shortName)=>({id,shopId:'intel',productId,name:'配�
  skuId:'',price:6999,addons:[],parts:[structuredClone(part)],actualParts:[structuredClone(part)]});
 const configTarget=(row,price=7099)=>({configId:row.id,expected:{spu:row.spu,shortName:row.shortName,price:row.price},changes:{price}});
 const partTarget={configId:'a',partIndex:0};
-function fixture(){
+function fixture(readRevision){
  const configs=[config('a','link-a','配置1'),config('b','link-a','配置2'),config('c','link-b','配置3')];
  const sourceCatalog=[{sourceId:'new',shopId:'intel',goodsId:'102',name:'Intel i7 14700F'}];
  const calls={writes:[],lookups:[]};
@@ -30,7 +30,7 @@ function fixture(){
     changes:body.changes.map(row=>({configuration_id:row.id,shop_id:'intel',operation_id:body.operation_id,archived:false,version:'2'}))};
   },
  };
- const run=createNasAgentWorkflow({access:async()=>({client,assertWritable(){},assertDrafts:async()=>{}}),
+ const run=createNasAgentWorkflow({access:async()=>({client,readRevision,assertWritable(){},assertDrafts:async()=>{}}),
   lock:()=>()=>{},blocked:()=>false,refresh:async()=>true,native:async()=>{}});
  const previewId=crypto.randomUUID(),operationId=crypto.randomUUID();
  const preview=request=>run({method:'changes.preview',params:{request,operationId:previewId}});
@@ -128,4 +128,17 @@ test('换件预览先查全量身份，草稿不进保存计划',async()=>{
  configs[0].productDraft=true;
  await assert.rejects(preview(task),/全部为商品草稿/);
  assert.equal(calls.writes.length,0);
+});
+
+test('保存前后仅查版本，版本不符禁止写入，成功后读取新版本',async()=>{
+ const revisions=['changed','baseline','saved'];
+ const f=fixture(async()=>({revision:revisions.shift()}));
+ const {plan}=await f.preview({shopId:'intel',action:{type:'configFields'},targets:[configTarget(f.configs[0])]});
+ await assert.rejects(f.apply(plan),{code:'REVISION_CONFLICT'});
+ assert.equal(f.calls.writes.length,0);
+ const result=await f.apply(plan);
+ assert.equal(result.nasSave,'saved');
+ assert.equal(f.calls.writes.length,1);
+ assert.equal(revisions.length,0);
+ assert.ok(Number.isSafeInteger(result.revision)&&result.revision!==plan.revision);
 });

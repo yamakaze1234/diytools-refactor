@@ -11,11 +11,13 @@ function fixture(count=1){
  const idb={indexedDB:new IDBFactory(),keyRange:IDBKeyRange},cache=createNasDetailCache(idb);
  const f={ids:Array.from({length:count},(_,i)=>'c'+i),user:'u',workspace:'w',endpoint:'e',version:'1',versions:new Map(),rev:'r1',saved:new Map(),
   drafts:createNasDraftStorage(idb),calls:{details:[],me:0,head:0,catalog:0},source:'原加购'};
- const member=()=>({uid:f.user,workspace_id:f.workspace,shops:['intel','jonsbo'].map(shop_id=>({shop_id,role:'operations'})),
+ const member=()=>({workspace_views:f.views,uid:f.user,workspace_id:f.workspace,shops:['intel','jonsbo'].map(shop_id=>({shop_id,role:'operations'})),
+  ...(f.company?{sample_scope:f.sampleScope}:{}),
   shop_capabilities:{intel:{data_source:'intel_live',configuration_writes:true,...f.permissions},jonsbo:{data_source:'jonsbo_live'}}});
  const doc=(id,shop)=>({id,shopId:shop,name:'配置'+id,parts:[],actualParts:[],addons:[{sourceId:'s',text:'旧',followPolicy:'follow'}]});
  const client=shop=>({
   bindIdentity(){},async me(){f.calls.me++;return member();},
+  async workspaceRevision(){f.calls.revisions=(f.calls.revisions??0)+1;return {revision:f.rev};},
   async workspaceIndex(){f.calls.head++;return {revision:f.rev,summaries:f.ids.map(id=>({id,shopId:shop,parts:[],nasVersion:f.versions.get(id)??f.version}))};},
   async workspaceCatalog(){f.calls.catalog++;return {shopSettings:{[shop]:{}},
    sourceCatalog:f.archived?[]:[{sourceId:'s',addonText:f.source}],costSource:[],
@@ -35,7 +37,7 @@ function fixture(count=1){
   },
  });
  const build=(shop='intel',options={})=>createNasMainWorkspace({createClient:({shopId})=>client(shopId??'intel'),
-  nativeRequest:async()=>Response.json({configured:true,main_editor:true,endpoint_id:f.endpoint}),requestedShop:shop,
+  nativeRequest:async()=>Response.json({configured:true,main_editor:true,endpoint_id:f.endpoint,company_local_edits:f.company===true}),requestedShop:shop,
   draftStorage:f.drafts,storage:{length:0,getItem(){return null;}},planStorage:new Map(),detailCache:cache,...options});
  const load=(workspace,options={})=>workspace.loadPriceDetails(f.ids,{revision:f.rev,...options});
  return {f,build,load,cache,idb,doc};
@@ -99,6 +101,32 @@ test('缺少读取票据时保留已接受序号，拒绝更早的目录对账',
   assert.ok(token);
   assert.equal(await cache.reconcile(scope,'stale',valid,valid,first,'old'),null);
  }
+});
+
+test('同员工、同店、同配置版本的项目组隔离详情、草稿和旧页面',async()=>{
+ const {f,build,load,cache,doc}=fixture(),id='c0',a='a'.repeat(64),b='b'.repeat(64);
+ f.company=true;f.version='2';f.sampleScope=a;
+ const groupA=build(),groupB=build();
+ const read=async workbench=>{
+  const visible=[];
+  await workbench.request('/api/workspace/index');
+  await load(workbench,{onRow(raw){visible.push(raw.name);workbench.attach(raw);}});
+  return visible;
+ };
+ const set=name=>f.saved.set(id,{...doc(id,'intel'),name});
+ set('A 保存');assert.deepEqual(await read(groupA),['A 保存']);
+ groupA.stage({...doc(id,'intel'),name:'A 草稿'});await groupA.flushDrafts();
+ f.sampleScope=b;set('B 保存');assert.deepEqual(await read(groupB),['B 保存']);
+ assert.deepEqual(groupB.drafts(),[]);
+ groupB.stage({...doc(id,'intel'),name:'B 草稿'});await groupB.flushDrafts();
+ assert.notEqual(groupA.serverDisplayScope(),groupB.serverDisplayScope());
+ assert.equal((await cache.get(['e:'+a,'w','u','intel'],id)).document.name,'A 保存');
+ assert.equal((await cache.get(['e:'+b,'w','u','intel'],id)).document.name,'B 保存');
+ await assert.rejects(groupA.verifySalesActor(),{code:'MEMBER_CHANGED'});
+ groupA.close();groupB.close();
+ f.sampleScope=a;set('A 保存');const reopened=build();
+ assert.deepEqual(await read(reopened),['A 草稿']);reopened.close();
+ f.sampleScope=undefined;await assert.rejects(build().initialize(),{code:'FORBIDDEN'});
 });
 
 test('六路完成即补，优先级变化可插队；逐套恢复仅对有草稿的键读取并保留原版本',async t=>{
@@ -266,4 +294,16 @@ test('三次并发打开同一套按领取顺序恢复，同版保留已附着�
  assert.equal(main.priceDetailReady('c0'),false);
  await load(main,{onRow:deliver});assert.equal(replaced.at(-1),true);
  assert.equal(main.priceDetailReady('c0'),false);
+});
+
+test('新服务维护表只读一次完整索引，结束前仍会发现版本变化',async()=>{
+ const {f,build}=fixture();f.views=1;
+ const main=build();await main.request('/api/workspace/index');
+ const initial=f.calls.head;
+ const saved=await main.maintenanceSnapshot();
+ assert.equal(saved.configs[0].id,'c0');
+ assert.deepEqual([f.calls.head-initial,f.calls.revisions],[1,1]);
+ f.version='2';f.beforeDetail=()=>{f.rev='changed';};
+ await assert.rejects(main.maintenanceSnapshot(),{code:'VERSION_CONFLICT'});
+ assert.equal(f.calls.revisions,2);
 });

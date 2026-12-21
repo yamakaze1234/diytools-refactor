@@ -5,6 +5,7 @@ import {isSpecialComponent} from './special-components.js';
 import {mountAddPart} from './source-sheet-add.js';
 import {mountDeletedSources} from './source-deleted-ui.js';
 import {splitErpName} from './erp-part-description.js';
+import {exactStockId} from './cq360-inventory.js';
 import {excludedComponent} from './component-policy.js';
 import {sourceAddonFields} from './addon-data.js';
 import {mountSharedAddons} from './shared-source-editor.js';
@@ -81,7 +82,7 @@ export function openSourceSheet(root,api){
 
  root.innerHTML=`<header class="ss-header">
   ${action('back','← 返回配置','class="ss-back"')}<h1 id="source-sheet-title">输出源维护</h1>
-  <span class="ss-sync-state">${api.nas?(api.sharedSources?.preview?'本机预览':'已连接 NAS'):'本机工作区'}</span>
+  <span class="ss-sync-state">${api.nas?(api.sharedSources?.preview?'本机预览':'已连接服务端'):'本机工作区'}</span>
   <div class="ss-header-actions">
    <label class="ss-shop"><span>店铺</span><select id="source-sheet-shop" aria-label="切换店铺">${shopIds.map(id=>`<option value="${esc(id)}"${id===shop?' selected':''}>${esc(shopById(id).shortName)}</option>`).join('')}</select></label>
    ${action('export','导出表格')}${action('audit','检查加购差价')}
@@ -632,21 +633,34 @@ export function openSourceSheet(root,api){
   comboItems=items;comboIndex=items.length?0:-1;
   options.hidden=false;combo.setAttribute('aria-expanded','true');
   options.innerHTML=items.map((entry,index)=>`<button type="button" id="source-sheet-option-${index}" tabindex="-1" role="option" aria-selected="${index===comboIndex}" data-sheet-action="erp-pick" data-index="${index}"><strong>${esc(entry.name)}</strong><small>${esc(entry.description)}</small></button>`).join('')+
-   (searching||error||!items.length?`<p role="status">${esc(error||(searching?'正在查询 ERP…':'没有匹配的配件'))}</p>`:'');
+   (searching||error||!items.length?`<p role="status">${esc(error||(searching?(api.readCompanyStock?'正在查询公司库存…':'正在查询 ERP…'):'没有匹配的配件'))}</p>`:'');
   if(comboIndex>=0)combo.setAttribute('aria-activedescendant','source-sheet-option-'+comboIndex);
   else combo.removeAttribute('aria-activedescendant');
  }
  function comboSearch(){
   clearTimeout(comboTimer);
   const text=combo.value.trim(),serial=++comboSerial;
-  if(text.length<2){closeCombo();return;}
+  if(text.length<2&&!(api.readCompanyStock&&exactStockId(text))){closeCombo();return;}
   comboActive=true;
   const local=[...views.values()].filter(row=>sourceSheetMatches(row,{query:text})).slice(0,10)
-   .map(row=>({id:row.id,name:row.common.name||row.erpName,description:`已有输出源 · ${row.base.goodsId||'特殊配件'} · ${row.category}`}));
-  comboResults(local,!!api.erpSearch);
-  if(!api.erpSearch)return;
+   .map(row=>({id:row.id,name:row.common.name||row.erpName,description:`${api.readCompanyStock?'本机输出源样本':'已有输出源'} · ${row.base.goodsId||'特殊配件'} · ${row.category}`}));
+  comboResults(local,!!(api.readCompanyStock||api.erpSearch));
+  if(!api.readCompanyStock&&!api.erpSearch)return;
   comboTimer=setTimeout(async()=>{
    try{
+    if(api.readCompanyStock){
+     const rows=await api.readCompanyStock(text);
+     if(disposed||!comboActive||serial!==comboSerial)return;
+     const observed=rows.map(row=>{
+      const stock=row.available==null?'未知':row.available;
+      const cost=Number.isFinite(row.erp)?` · ERP ${money(Math.round(row.erp*100))}`:'';
+      const accounting=Number.isFinite(row.accounting)?` · 核算 ${money(Math.round(row.accounting*100))}`:'';
+      const reason=row.reason?` · ${row.reason}`:'';
+      return {observed:true,name:row.name||`货号 ${row.goodsId}`,description:`公司库存 · ${row.goodsId} · 最终可销 ${stock}${cost}${accounting}${reason}`};
+     });
+     comboResults([...observed,...local],false,observed.length?'':'公司库存视图未找到匹配记录');
+     return;
+    }
     const results=await api.erpSearch(text,new Set([...views.values()].map(row=>row.base.goodsId).filter(Boolean)));
     if(disposed||!comboActive||serial!==comboSerial)return;
     const existing=new Set([...views.values()].map(row=>row.base.goodsId));
@@ -662,6 +676,7 @@ export function openSourceSheet(root,api){
  async function selectErp(index){
   const entry=comboItems[index];if(!entry||busy)return;
   combo.value='';closeCombo();
+  if(entry.observed)return message(`${entry.name} · ${entry.description}`);
   if(entry.id)return locate(entry.id);
   if(api.canManage===false)return message('当前账号只能查看输出源');
   const candidate=entry.candidate;
@@ -692,6 +707,7 @@ export function openSourceSheet(root,api){
    if(draft)setDraft(item,draft);
    return {id:item.id,notice:draft?'已加入当前店铺，硬件资料已加入草稿，请点击「保存全部更改」':'已加入当前店铺输出源'};
   }
+  if(!special&&api.verifyErp)candidate=await api.verifyErp(candidate);
   const {item,draft}=createSourceSheetDraft(candidate,{shop,shops:shopIds,managed:!!api.sharedSources,special,...initialTax});
   created.set(item.id,item);setDraft(item,draft);
   const missing=!special&&[candidate.erp,candidate.stockAvailable,candidate.stockIncomingAvailable].some(v=>v==null);

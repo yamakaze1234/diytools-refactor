@@ -7,6 +7,7 @@ import {readHardwareFields} from './source-hardware-ui.js';
 import {shortCpu} from './legacy-names.js';
 import {gpuSpec} from './host-template-model.js';
 import {sourceGoodsId} from './shared-source-fields.js';
+import {exactStockId} from './cq360-inventory.js';
 import {sheetTaxInput,sourceSheetCategories,sourceSheetCategory,sourceSheetDefaultTax,sourceSheetTaxCompare} from './source-sheet-model.js';
 
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -95,9 +96,9 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
   const warning=existing?(existing.base.deletedAt!=null?'该货号在已删除列表中，请前往左侧「已删除」恢复':'该货号已存在输出源'):!special&&(miss||blocked)?info:'';
   $('.ss-part-feedback').hidden=!warning;$('[data-feedback]').textContent=warning;
   jump.hidden=!existing||existing.base.deletedAt!=null;
-  lookup.disabled=!valid||!!existing||loading||saving;
+  lookup.disabled=!(api.companyInventory?exactStockId(goodsId):valid)||!!existing||loading||saving;
   add.disabled=!display||!!error||saving||(!special&&(!valid||!!existing||blocked||loading||(adoptOnly&&!candidate)));
-  $('[role=status]').textContent=error||(warning?'请核对 ERP 商品定位':info)||
+  $('[role=status]').textContent=error||(api.companyInventory&&candidate&&!valid?'已按完整货号查到库存。输出源只接受非前导零的 ERP 货号。':'')||(warning?'请核对 ERP 商品定位':info)||
    (special?'特殊配件无 ERP 货号，成本固定 ¥0':adoptOnly?'请先查询 ERP，再加入当前店铺。':'准备就绪：将创建 1 条待保存输出源草稿');
   const delta=sourceSheetTaxCompare(tax.value,Number.isFinite(candidate?.erp)?Math.round(candidate.erp*100):null);
   const amount=Math.abs(delta.diffCents/100).toFixed(2);
@@ -153,7 +154,7 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
    try{
     const rows=await api.erpSearch(query,new Set());
     if(!current(token)||document.activeElement!==id)return;
-    choices=rows.filter(r=>sourceGoodsId(String(r.goodsId))&&!excludedComponent(r)).slice(0,12);
+    choices=rows.filter(r=>(api.companyInventory?exactStockId(r.goodsId):sourceGoodsId(String(r.goodsId)))&&!excludedComponent(r)).slice(0,12);
     results.innerHTML=choices.map((r,i)=>`<button type="button" role="option" id="ss-add-option-${i}" data-choice-index="${i}"><strong>${esc(splitErpName(r.erpName||r.name).main)}</strong><small>#${esc(r.goodsId)} · ERP ${price(r.erp)} · ${stockBadges(r)}</small></button>`).join('');
     results.hidden=!choices.length;id.setAttribute('aria-expanded',String(!!choices.length));
    }catch(e){if(current(token)){info='ERP 联想搜索失败：'+e.message;update();}}

@@ -15,13 +15,13 @@ export function draftLinkFromTemplate(sources,shopId,name){
  return importTemplateConfigs(sources,product).map((config,index)=>{
   config.productDraft=true;
   if(sources[index].shortNameAuto!==true&&String(config.shortName??'').trim())config.shortNameAuto=false;
-  for(const key of ['quotation','published','final_price_cents','isTemplate','templateId','templatePlatform','templateColor'])delete config[key];
+  for(const key of ['quotation','published','final_price_cents','templatePlatform','templateColor'])delete config[key];
   return config;
  });
 }
 
 export function isLegacyTemplateConfig(config){
- return config?.productCategory===LEGACY_TEMPLATE_CATEGORY;
+ return config?.productCategory===LEGACY_TEMPLATE_CATEGORY||config?.isTemplate===true;
 }
 
 export function ordinaryConfigs(configs){

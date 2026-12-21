@@ -136,7 +136,7 @@ try{
  await closeWorkbenchDialog(page);
  await page.evaluate(ids=>window.workbenchDiscardAddonDrafts(ids),[part.id,text.id]);
  drafts=await readDrafts();assert.deepEqual(drafts,[]);
- assert.equal(await page.locator('#workspace-sync-status').textContent(),'乔思伯 · NAS');
+ assert.equal(await page.locator('#workspace-sync-status').textContent(),'乔思伯 · 服务端');
  assert.deepEqual(errors,[]);
  console.log('三店界面验收通过：旧接口降级、双主题布局、筛选清理、两种加购模式定位、总览及孤儿草稿放弃');
 }finally{await browser?.close();await api.close();}

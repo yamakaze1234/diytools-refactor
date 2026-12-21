@@ -3,7 +3,8 @@ import {categoryFromErp} from './component-category.js';
 import {blankConfig,clone} from './core.js';
 import {partCapacity,capacityText} from './component-capacity.js';
 import {shortCpu} from './legacy-names.js';
-import {replaceSourcePart} from './source.js';
+import {replaceSourcePart,sourceUpgradeDescription} from './source.js';
+import {sourceAddonsForSync} from './addon-data.js';
 import {effectivePartColor} from './erp-part-description.js';
 import {excludedComponent} from './component-policy.js';
 
@@ -113,12 +114,13 @@ export function rankedTemplateGpus(catalog,spec,color){
  });
 }
 
-export function newTemplateDraft(template){
+export function newTemplateDraft(template,sources){
  const platform=template.platform??template.configs[0]?.templatePlatform;
  const color=template.color??template.configs[0]?.templateColor;
  const data={name:template.name,
   platform:['intel','amd'].includes(platform)?platform:(template.configs.some(row=>amdCpu(partText(templatePart(row,'CPU'))))||/AMD|锐龙/i.test(template.name)?'amd':'intel'),
   color:['white','black'].includes(color)?color:(/白/.test(template.name)?'white':'black'),configs:clone(template.configs)};
+ for(const config of data.configs)followTemplateSources(config,sources);
  return {data,baseline:clone(data),undo:[],redo:[]};
 }
 export const templateDirty=draft=>JSON.stringify(draft.data)!==JSON.stringify(draft.baseline);
@@ -134,23 +136,82 @@ export function templateHistory(draft,redo=false){
  to.push(draft.data);draft.data=from.pop();
 }
 
-/** 修改主机模板配件时保留展示与实际的既有其他槽位及本行数量。 */
+function followsTemplateField(part,field,value,legacyDefault){
+ const follow=part.sourceFollow?.sourceId===part.sourceId&&part.sourceFollow[field];
+ return follow?follow.mode==='follow'&&follow.value===value:legacyDefault;
+}
+
+/** 模板的默认文案和可执行加购使用同一份本店来源；旧的明确手工值仍按原方式保留。 */
+export function followTemplateSources(config,sources){
+ if(!sources)return config;
+ const existing=config.addons??[];
+ const groups=new Map();
+ for(const a of existing){
+  if(!a.sourceId)continue;
+  if(!groups.has(a.sourceId))groups.set(a.sourceId,[]);
+  groups.get(a.sourceId).push(a);
+ }
+ const refreshed=new Map();
+ for(const part of [...(config.parts??[]),...(config.actualParts??[])]){
+  const row=sources.get(part.sourceId);
+  if(!row||row.shopId!==config.shopId||row.goodsId!==part.goodsId)continue;
+  const name=part.displayName||part.name||'';
+  const upgrade=part.upgrade??'',attached=groups.get(row.sourceId)??[];
+  // 未读到来源时保留模板原值；明确停用时只清理自动跟随报价。
+  const unavailable=Boolean(row.deletedAt||excludedComponent(row));
+  const oldText=attached.map(a=>a.text?.trim()).filter(Boolean).join('');
+  const hasManualGroup=attached.some(a=>a.followPolicy!=='follow');
+  const track=part.sourceFollow?.sourceId===row.sourceId?part.sourceFollow:{sourceId:row.sourceId};
+  const textOnly=track.upgrade?.textOnly===true;
+  const text=unavailable?'':textOnly?String(row.addonText??''):sourceUpgradeDescription(row);
+  if(!unavailable&&followsTemplateField(part,'name',name,!part.displayName&&(!name||name===row.name))){
+   part.name=row.name||part.name;delete part.displayName;
+   track.name={mode:'follow',value:part.name,sourceValue:part.name};
+   part.sourceFollow=track;
+  }
+  const oldMatch=!hasManualGroup&&!!oldText&&upgrade===oldText;
+  if(!followsTemplateField(part,'upgrade',upgrade,!upgrade||upgrade===text||oldMatch))continue;
+  if(hasManualGroup&&!textOnly)continue;
+  part.upgrade=text;
+  part.sourceFollow=track;
+  track.upgrade={mode:'follow',value:text,sourceValue:text,...(textOnly?{textOnly:true}:{structured:true})};
+  if(!textOnly&&(config.parts??[]).includes(part)&&!refreshed.has(row.sourceId)){
+   const next=unavailable?[]:sourceAddonsForSync(row,{follow:true,keepEmpty:true});
+   for(const a of next){
+    const old=attached.find(b=>b.followPolicy==='follow'&&a.variantId===b.variantId);
+    if(old?.hardwareUpgradeConfirmed)a.hardwareUpgradeConfirmed=old.hardwareUpgradeConfirmed;
+   }
+   refreshed.set(row.sourceId,next);
+  }
+ }
+ if(refreshed.size){
+  config.addons=existing.filter(a=>!refreshed.has(a.sourceId)||a.followPolicy!=='follow');
+  for(const [id,group] of refreshed){
+   if(!config.addons.some(a=>a.sourceId===id))config.addons.push(...group);
+  }
+ }
+ return config;
+}
+
+/** 修改主机模板配件时保留其它槽位及本行数量，并使换入行开始跟随。 */
 export function setTemplatePart(config,slot,source,quantity){
  const index=config.parts.findIndex(p=>p.slot===slot),aIndex=config.actualParts.findIndex(p=>p.slot===slot);
- const previous=config.parts[index]?.sourceId;
+ const previous=config.parts[index]?.sourceId,previousGoods=config.parts[index]?.goodsId;
  function apply(parts,position,document){
   if(position<0){position=parts.length;parts.push({slot,lineId:crypto.randomUUID(),name:'',goodsId:'',qty:1});}
   const old=parts[position],qty=quantity??old.qty??1;
   if(source?.sourceId){
-   replaceSourcePart(document,position,source);
+   if(old.sourceId!==source.sourceId||old.goodsId!==source.goodsId)replaceSourcePart(document,position,source,{syncAddons:false});
    delete parts[position].templateSpec;
    parts[position].qty=qty;
   }else parts[position]={slot,lineId:old.lineId||crypto.randomUUID(),name:source?.name??'',goodsId:'',qty,
    erp:source?.name==='无卡'?0:null,tax:source?.name==='无卡'?0:null,upgrade:'',...(source?.templateSpec?{templateSpec:source.templateSpec}:{})};
  }
  apply(config.parts,index,config);apply(config.actualParts,aIndex,{...config,parts:config.actualParts,addons:[]});
- if(previous&&previous!==source?.sourceId&&!config.parts.some(row=>row.sourceId===previous))
-  config.addons=config.addons.filter(row=>row.sourceId!==previous);
+ if(previous&&(previous!==source?.sourceId||previousGoods!==source?.goodsId)&&
+  !config.parts.some(row=>row.sourceId===previous&&row.goodsId===previousGoods))
+  config.addons=(config.addons??[]).filter(row=>row.sourceId!==previous);
+ if(source?.sourceId)followTemplateSources(config,new Map([[source.sourceId,source]]));
  delete config.emptyLinkDraft;
 }
 export function insertTemplateRow(data,index,shopId,duplicate=false){

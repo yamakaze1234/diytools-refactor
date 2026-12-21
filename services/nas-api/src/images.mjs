@@ -94,7 +94,7 @@ export function createImageWriter(root,legacyRoot){
 export function createImageHandler(pool,root,uploads=null){
  const directories=[root,uploads].filter(Boolean).map(dir=>resolve(dir));
  const verified=new Map();
- return async(sha,extension,req,res,{download=false}={})=>{
+ return async(sha,extension,req,res,{download=false,authenticated=false}={})=>{
   const {rows:[asset]}=await pool.query('SELECT byte_count::text FROM intel_live.assets WHERE sha256=$1 AND extension=$2',[sha,extension]);
   if(!asset)throw new Fault('NOT_FOUND',404);
   let file=null;
@@ -125,7 +125,13 @@ export function createImageHandler(pool,root,uploads=null){
     headers['cache-control']='no-store';
     delete headers['access-control-allow-origin'];
    }
-   if(req.headers['if-none-match']===headers.etag){
+   if(authenticated){
+    // 受限原图的权限随会话变化，不允许中间代理或浏览器复用已返回的字节。
+    headers['cache-control']='private, no-store';
+    delete headers['etag'];
+    delete headers['access-control-allow-origin'];
+   }
+   if(headers.etag&&req.headers['if-none-match']===headers.etag){
     delete headers['content-length'];res.writeHead(304,headers);res.end();return;
    }
    res.writeHead(200,headers);

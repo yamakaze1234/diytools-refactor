@@ -283,11 +283,13 @@ const setParts=async(db,id,document)=>{
 };
 
 export class LiveStore extends Store{
- constructor(pool,{shopId='intel',writable=false,catalogWritable=false,workspaceWritable=false,writeImage=null,sharedGallery=false,sharedSources=false,onCostCommitted=null}={}){
+ constructor(pool,{shopId='intel',writable=false,catalogWritable=false,workspaceWritable=false,writeImage=null,sharedGallery=false,sharedSources=false,onCostCommitted=null,projectAccess=null,beforeCommit=null}={}){
   if(!Object.hasOwn(liveScopes,shopId))throw Error('unsupported live store');
   super(pool);this.writable=writable;
   this.workspaceWritable=workspaceWritable;this.shopId=shopId;this.dataSource=liveScopes[shopId].dataSchema;
   this.sharedGallery=sharedGallery;this.sharedSources=sharedSources;this.onCostCommitted=onCostCommitted;
+  this.projectAccess=projectAccess;
+  this.beforeCommit=beforeCommit;
   this.catalog=new CatalogStore(pool,{shopId,tx:(mode,task)=>this.tx(mode,task),writable:catalogWritable,workspaceWritable,writeImage,sharedGallery,sharedSources,
    applyTemplate:(db,document,body)=>this.applyTemplate(db,document,body),onCostCommitted:()=>this.notifyCostCommitted()});
  }
@@ -365,6 +367,7 @@ export class LiveStore extends Store{
     for(const scope of Object.values(liveScopes))await connection.query('SELECT pg_advisory_xact_lock(814518,$1::integer)',[scope.writeLock]);
    }else if(write===true)await connection.query('SELECT pg_advisory_xact_lock(814518,$1::integer)',[liveScopes[this.shopId].writeLock]);
    const result=await use(connection);
+   if(write&&this.beforeCommit)await this.beforeCommit({shop:this.shopId,mode:write,db:connection});
    await connection.query('COMMIT');return result;
   }catch(error){
    try{await connection.query('ROLLBACK');}catch{}
@@ -464,11 +467,14 @@ export class LiveStore extends Store{
   if(!row)throw new Fault('RECEIPT_NOT_FOUND',404);
   return row.result;
  }
- async exportCoupon(db,shop){
+ async savedShopSettings(db,shop){
   const {rows:[row]}=await db.query('SELECT settings FROM intel_live.shops WHERE shop_id=$1',[shop]);
   requireValue(row,'NOT_FOUND',404);
   const override=this.workspaceWritable?(await db.query('SELECT settings FROM intel_live.intel_settings_overrides WHERE shop_id=$1',[shop])).rows[0]:null;
-  const cents=moneyCents((override?.settings??row.settings)?.coupon??0);
+  return override?.settings??row.settings;
+ }
+ async exportCoupon(db,shop){
+  const cents=moneyCents((await this.savedShopSettings(db,shop))?.coupon??0);
   return cents===null?null:cents/100;
  }
  async sourceReferences(db,shop){
@@ -488,7 +494,34 @@ export class LiveStore extends Store{
  async workspaceSourceReferences(shop){
   return this.tx(false,db=>this.sourceReferences(db,shop));
  }
- async workspaceExportSnapshot(member,shop,{include,includeDeleted}){
+ async companyPreviewSnapshot(shop,productIds){
+  return this.tx(false,async db=>{
+   // 与维护表使用相同的已保存正文、可见配件目录和生效店铺设置。
+   // 左连接保留缺失正文的状态，避免整份候选悄悄漏掉配置。
+   const {rows}=await db.query(`SELECT d.document,c.configuration_id AS id,c.product_id AS product,c.spu,c.sku,c.version::text AS version
+    FROM intel_live.configurations c LEFT JOIN intel_live.configuration_documents d
+     ON d.configuration_id=c.configuration_id AND d.shop_id=c.shop_id
+    WHERE c.shop_id=$1 AND c.archived_at IS NULL
+     AND (c.product_id=ANY($2::text[]) OR c.spu IN (
+      SELECT s.spu FROM intel_live.configurations s WHERE s.shop_id=$1 AND s.archived_at IS NULL
+       AND s.product_id=ANY($2::text[]) AND s.spu<>''))
+    ORDER BY c.workspace_order,c.configuration_id`,[shop,productIds]);
+   // 加购与轻量维护表复用同一份已保存正文和可见配件目录。
+   // 正文仅供只读生成器在服务端投影，不直接作为预览字段返回。
+   const configs=rows.map(({document,id,product,spu,sku,version})=>{
+    const same=document?.id===id&&document.shopId===shop&&document.productId===product&&document.spu===spu&&document.skuId===sku;
+    return {...document,id,shopId:shop,productId:product,spu,skuId:sku,nasVersion:version,
+     ...(same?{}:{savedInputError:document?'正文店铺或 SPU/SKU 与当前保存记录不符。':'缺少当前版本的完整保存正文。'})};
+   });
+   const sources=(await this.workspaceCatalogSources(db,shop)).filter(row=>!row.archived)
+     .map(({document})=>({...document,shopId:shop}));
+   const settings=await this.savedShopSettings(db,shop);
+   return {configs,sources,settings,erpShopId:settings?.erpShopId,
+    complete:rows.every(row=>row.document!==null)&&Boolean(settings),
+    revision:sha(canonical({configs,sources,settings}))};
+  });
+ }
+ async workspaceExportSnapshot(member,shop,{include,includeDeleted,readShared=true}){
   return this.tx(false,async db=>{
    const snapshot={shopId:shop,shopCoupon:await this.exportCoupon(db,shop)};
    if(include.includes('configs')){
@@ -501,7 +534,8 @@ export class LiveStore extends Store{
    if(include.includes('sources')){
     const resources=(await this.catalog.read(db,'sources')).filter(row=>includeDeleted||row.document.deletedAt==null);
     const costs=await effectiveCosts(db,shop,null,this.workspaceWritable);
-    const shared=this.sharedSources?await listSharedSources(db,member,shop,null):[];
+    // 只读成员可导出本店镜像目录，共用管理接口仍执行其原有数据库门禁。
+    const shared=this.sharedSources&&readShared?await listSharedSources(db,member,shop,null):[];
     Object.assign(snapshot,{sourceResources:resources,costSource:costs.map(row=>row.document),
      costVersions:Object.fromEntries(costs.map(row=>[row.goodsid,row.version])),
      sharedSources:shared,references:await this.sourceReferences(db,shop)});
@@ -510,19 +544,31 @@ export class LiveStore extends Store{
    return {...snapshot,revision:sha(canonical(snapshot))};
   });
  }
- async workspaceIndex(shop,{includeActualGoodsIds=false}={}){
+ // 写表前的第二次核对只需有序的配置编号和版本，与全量索引使用同一摘要。
+ async workspaceRevision(shop){
+  return this.tx(false,async db=>{
+   const {rows}=await db.query(`SELECT configuration_id,version::text AS server_version
+    FROM intel_live.configurations WHERE shop_id=$1 AND archived_at IS NULL
+    ORDER BY workspace_order,configuration_id`,[shop]);
+   return {revision:sha(JSON.stringify(rows.map(r=>[r.configuration_id,r.server_version])))};
+  });
+ }
+ async workspaceIndex(shop,{includeActualGoodsIds=false,shipment=false}={}){
   return this.tx(false,async db=>{
    const {rows:[info]}=await db.query('SELECT loaded_at, shop_id FROM intel_live.bootstrap WHERE shop_id=$1',[shop]);
    if(!info)throw new Fault('NOT_FOUND',404);
    // 左侧目录只带定位和搜索字段；完整编辑文档始终另取，不能拿摘要保存。
    // 旧索引调用保持原有投影与体积。只有显式协商分页的调用才读取实际货号。
-   const actualGoods=includeActualGoodsIds?`'actualGoodsIds',coalesce((SELECT jsonb_agg(ids.goods_id ORDER BY ids.goods_id COLLATE "C") FROM (
+   const actualGoods=includeActualGoodsIds?`'actualGoodsIds',coalesce((SELECT json_agg(ids.goods_id ORDER BY ids.goods_id COLLATE "C") FROM (
       SELECT DISTINCT btrim(p.goodsid) AS goods_id FROM intel_live.parts p
       WHERE p.configuration_id=c.configuration_id AND p.part_kind='actual'
       AND p.attrs->'specialComponent' IS DISTINCT FROM 'true'::jsonb
       AND btrim(p.goodsid) ~ '^[0-9]{1,20}$' AND btrim(p.goodsid) !~ '^0+$'
-    ) ids),'[]'::jsonb),`:'';
-   const {rows}=await db.query(`SELECT c.version::text AS server_version, jsonb_build_object(
+    ) ids),'[]'::json),`:'';
+   // 只在传输层生成 JSON，不需要 JSONB 的二次归一化。公司核对仍读取全店绑定和版本，配件另按详情取。
+   const projection=shipment?`'id',c.configuration_id,'shopId',c.shop_id,'productId',c.product_id,'name',c.name,
+    'skuId',c.sku,'spu',c.spu,'productCategory',c.fields->'productCategory','productDraft',c.fields->'productDraft',
+    'emptyLinkDraft',c.fields->'emptyLinkDraft'`:`
     'id',c.configuration_id,'shopId',c.shop_id,'productId',c.product_id,'name',c.name,'skuId',c.sku,'spu',c.spu,
     'workspaceOrder',c.workspace_order,'price',c.workbench_price_cents/100.0,
     'product',c.fields->'product','productCategory',c.fields->'productCategory','productUrl',c.fields->'productUrl',
@@ -530,31 +576,48 @@ export class LiveStore extends Store{
     'installment',c.fields->'installment','pricingRule',c.fields->'pricingRule','emptyLinkDraft',c.fields->'emptyLinkDraft',
     'productDraft',c.fields->'productDraft','overviewPrice99',c.fields->'overviewPrice99','overviewAccessoryLimit',c.fields->'overviewAccessoryLimit',
     ${actualGoods}
-    'parts',coalesce((SELECT jsonb_agg(jsonb_build_object('slot',p.slot,'name',p.name,'qty',p.qty,'goodsId',p.goodsid) ORDER BY p.position)
-      FROM intel_live.parts p WHERE p.configuration_id=c.configuration_id AND p.part_kind='display'),'[]'::jsonb)
-   ) AS summary FROM intel_live.configurations c WHERE shop_id=$1 AND archived_at IS NULL ORDER BY workspace_order,configuration_id`,[shop]);
+    'parts',coalesce((SELECT json_agg(json_build_object('slot',p.slot,'name',p.name,'qty',p.qty,'goodsId',p.goodsid) ORDER BY p.position)
+      FROM intel_live.parts p WHERE p.configuration_id=c.configuration_id AND p.part_kind='display'),'[]'::json)
+   `;
+   const {rows}=await db.query(`SELECT c.version::text AS server_version,json_build_object(${projection}) AS summary
+    FROM (
+     -- 先排配置列，再构造含配件的 JSON，避免宽行排序写入临时文件。
+     -- OFFSET 0 保留子查询边界，外层重复声明顺序以保证分页和版本摘要稳定。
+     SELECT configuration_id,shop_id,product_id,name,sku,spu,workspace_order,workbench_price_cents,fields,design,version
+     FROM intel_live.configurations WHERE shop_id=$1 AND archived_at IS NULL
+     ORDER BY workspace_order,configuration_id OFFSET 0
+    ) c ORDER BY c.workspace_order,c.configuration_id`,[shop]);
    return {revision:sha(JSON.stringify(rows.map(r=>[r.summary.id,r.server_version]))),updatedAt:info.loaded_at,
     shopCoupon:await this.exportCoupon(db,shop),
     preservesExplicitNumbering:this.workspaceWritable,
     summaries:rows.map(r=>this.workspaceWritable?{...r.summary,nasVersion:r.server_version}:r.summary)};
   });
  }
- async workspaceCatalog(shop){
+ async workspaceCatalogSources(db,shop){
+  return (await db.query(`SELECT source_id,goodsid,version::text,attrs->>'deletedAt' IS NOT NULL AS archived,
+    attrs||jsonb_build_object('sourceId',source_id,'goodsId',goodsid,'name',name) AS document
+    FROM intel_live.sources WHERE owner_shop=$1 OR owner_shop='shared' OR shared ORDER BY source_id`,[shop])).rows;
+ }
+ async workspaceCatalog(shop,{view='full'}={}){
   return this.tx(false,async db=>{
    const {rows:[entry]}=await db.query('SELECT profile,settings FROM intel_live.shops WHERE shop_id=$1',[shop]);
    if(!entry)throw new Fault('NOT_FOUND',404);
    // 目录同时返回不可见的归档来源版本，旧正文可能仍持有这些引用。
-   const sources=(await db.query(`SELECT source_id,goodsid,version::text,attrs->>'deletedAt' IS NOT NULL AS archived,
-    attrs||jsonb_build_object('sourceId',source_id,'goodsId',goodsid,'name',name) AS document
-    FROM intel_live.sources WHERE owner_shop=$1 OR owner_shop='shared' OR shared ORDER BY source_id`,[shop])).rows;
+   const sources=await this.workspaceCatalogSources(db,shop);
    const sourceCatalog=sources.filter(row=>!row.archived).map(row=>row.document);
-   const costs=await effectiveCosts(db,shop,null,this.workspaceWritable),costSource=costs.map(row=>row.document);
+
    const [shopOverride]=this.workspaceWritable?(await db.query('SELECT settings,version::text FROM intel_live.intel_settings_overrides WHERE shop_id=$1',[shop])).rows:[];
+   // 公司同步只读取出货所依赖的设置和来源，完整维护表仍使用原始目录。
+   const sourceBasis={sourceVersions:Object.fromEntries(sources.map(row=>[row.source_id,row.version])),
+    sourceArchives:Object.fromEntries(sources.filter(row=>row.archived).map(row=>[row.source_id,true])),
+    settingsVersion:shopOverride?.version??null};
+   if(view==='shipment'&&this.workspaceWritable)return {shops:[entry.profile],shopSettings:{[shop]:shopOverride?.settings??entry.settings},sourceCatalog,...sourceBasis};
+   const costs=await effectiveCosts(db,shop,null,this.workspaceWritable),costSource=costs.map(row=>row.document);
    // 摘要与展示的目录在同一只读事务中取得，组长移回时据此核对来源与组合包。
    const review=this.workspaceWritable&&await salesFreezeInstalled(db)?await readSalesReview(db,shop):{};
    const imageInstalled=this.workspaceWritable&&await salesPendingImageInstalled(db);
    const salesBatchVersion=imageInstalled&&await this.salesRecoveryInstalled(db)?3:0;
-   const pendingImageFreezes=imageInstalled?await readPendingImageFreezes(db,shop,review):[];
+   const pendingImageFreezes=imageInstalled?await readPendingImageFreezes(db,shop,review,{summary:view==='summary'}):[];
    const draftProducts=review.sourceDigest?(await db.query(`SELECT DISTINCT product_id FROM intel_live.configurations
     WHERE shop_id=$1 AND archived_at IS NULL AND fields->'productDraft'='true'::jsonb`,[shop])).rows.map(row=>row.product_id):[];
    const {reviews:linkReviews}=await readLinkSalesReviews(db,shop,[...new Set([...draftProducts,...pendingImageFreezes.map(row=>row.productId)])],
@@ -568,10 +631,9 @@ export class LiveStore extends Store{
    const caseGallery=galleryRows.map(row=>row.document);
    return {dataVersion:3,shops:[entry.profile],shopSettings:{[shop]:shopOverride?.settings??entry.settings},sourceCatalog,costSource,caseGallery,templates:[],logs:[],
     ...(this.workspaceWritable?{costVersions:Object.fromEntries(costs.map(row=>[row.goodsid,row.version])),
-     sourceVersions:Object.fromEntries(sources.map(row=>[row.source_id,row.version])),
-     sourceArchives:Object.fromEntries(sources.filter(row=>row.archived).map(row=>[row.source_id,true])),
+     ...sourceBasis,
      sourceGoods:Object.fromEntries(sources.map(row=>[row.source_id,row.document.goodsId])),
-     settingsVersion:shopOverride?.version??null,...review,linkReviews:Object.fromEntries(linkReviews),pendingImageFreezes,
+     ...review,linkReviews:Object.fromEntries(linkReviews),pendingImageFreezes,
      salesBatchVersion,addonPacksSupported:true}:{})};
   });
  }
@@ -591,7 +653,14 @@ export class LiveStore extends Store{
    }
    let next;
    if(action==='create'||action==='replace'){
-    const document={...body.document};
+    let document={...body.document};
+    if(this.projectAccess?.protectCosts(member,shop)){
+     // 在原事务及版本锁内取回隐去的值，浏览器端无需持有成本。
+     const previous=old?(await db.query('SELECT document FROM intel_live.configuration_documents WHERE shop_id=$1 AND configuration_id=$2',[shop,id])).rows[0]?.document:null;
+     const ids=[...new Set([...document.parts,...document.actualParts].map(part=>part.goodsId).filter(Boolean))];
+     const costs=new Map((await effectiveCosts(db,shop,ids,this.workspaceWritable)).map(row=>[row.goodsid,row.document]));
+     document=this.projectAccess.restoreCosts(document,previous,costs);
+    }
     if(old&&(document.productId!==product||(document.productDraft===true)!==(old.draft===true)))
      throw new Fault('LINK_ZONE_REQUIRED',409,{configuration_id:id});
     if(!old){
@@ -682,8 +751,13 @@ export class LiveStore extends Store{
   requireValue(this.writable,'WRITES_DISABLED',405);
   failure(plain(body)&&operationId(body.operation_id),'operation_id');
   const op=body.operation_id.toLowerCase();
-  const item=omit(body,['operation_id']);
+  const item=omit(body,['operation_id','queue_shipment']);
   validateChange(shop,id,action,item);
+  if(own(body,'queue_shipment'))failure(body.queue_shipment===true&&action==='replace'&&
+   identity(item.document.productId)&&identity(item.document.spu)&&identity(item.document.skuId)&&
+   item.document.spu.trim()&&item.document.skuId.trim()&&
+   !item.document.productDraft&&!item.document.emptyLinkDraft&&!item.document.isTemplate&&
+   item.document.productCategory!=='主机模板','queue_shipment');
   const hash=sha(canonical({shop,id,action,...body,operation_id:op}));
   return this.tx(true,async db=>{
    // 同一员工的相同请求串行校验。唯一约束同时兜底，写回执之前不提前提交。
@@ -702,6 +776,16 @@ export class LiveStore extends Store{
     if(await this.workspaceReceiptRow(db,[member.workspaceId,member.uid,op]))throw new Fault('OPERATION_REUSED',409);
    }
    if(item.observed)await checkObservations(db,shop,[{id,doc:item}],this.workspaceWritable);
+   // 在同一事务保留销售端旧稿。按链接合并待办，版本冲突或撤权时一起回滚。
+   if(body.queue_shipment){
+    if(!this.workspaceWritable||!await salesPendingImageInstalled(db))throw new Fault('NAS_SALES_PENDING_IMAGE_NOT_INSTALLED',503);
+    const product=item.document.productId;
+    await lockProduct(db,shop,product);
+    const current=await db.query('SELECT product_id FROM intel_live.configurations WHERE shop_id=$1 AND configuration_id=$2',[shop,id]);
+    failure(current.rows[0]?.product_id===product,'productId');
+    const held=await holdPendingImageProduct(db,shop,product,op,{source:'普通保存',batch_id:product,config_ids:[id]});
+    if(held.skipped)throw new Fault('INVALID_CONFIGURATION_STATE',409);
+   }
    const {result,previousVersion}=await this.configurationChange(db,shop,id,action,item,op,member);
    if(action==='archive')await guardFrozenArchives(db,shop,[id]);
    await db.query('INSERT INTO intel_live.save_receipts(workspace_id,actor_uid,operation_id,shop_id,configuration_id,request_sha256,result) VALUES($1,$2,$3,$4,$5,$6,$7)',[member.workspaceId,member.uid,op,shop,id,hash,JSON.stringify(result)]);
@@ -721,7 +805,7 @@ export class LiveStore extends Store{
    return receipt.result;
   });
  }
- async workspaceOperation(member,shop,kind,body,requestId,apply,{shared=false,action=null}={}){
+ async workspaceOperation(member,shop,kind,body,requestId,apply,{shared=false,action=null,batchAudit=false}={}){
   requireValue(this.workspaceWritable,'WRITES_DISABLED',405);
   failure(shop===this.shopId&&plain(body)&&operationId(body.operation_id),'operation_id');
   const op=body.operation_id.toLowerCase(),actor=[member.workspaceId,member.uid,op];
@@ -749,7 +833,13 @@ export class LiveStore extends Store{
    changedCosts=kind==='costs'&&changes.some(row=>!row.result.skipped);
    await db.query('INSERT INTO intel_live.workspace_receipts(workspace_id,actor_uid,operation_id,shop_id,kind,request_sha256,result) VALUES($1,$2,$3,$4,$5,$6,$7)',
     [...actor,shop,kind,hash,JSON.stringify(result)]);
-   for(const [index,row] of changes.entries())
+   if(batchAudit){
+    // 回执先落库，按原输入顺序一次登记逐条审计，仍与业务覆盖共用同一事务。
+    const audit=changes.map((row,index)=>({position:index+1,id:row.id,action:row.action,before:row.previousVersion,after:row.result.version}));
+    await db.query(`INSERT INTO intel_live.workspace_audit(workspace_id,actor_uid,operation_id,position,resource_id,action,previous_version,next_version,request_id)
+     SELECT $1,$2,$3,r.position,r.id,r.action,r.before,r.after,$5 FROM jsonb_to_recordset($4::jsonb)
+     AS r(position integer,id text,action text,before bigint,after bigint)`,[...actor,JSON.stringify(audit),requestId]);
+   }else for(const [index,row] of changes.entries())
     await db.query('INSERT INTO intel_live.workspace_audit(workspace_id,actor_uid,operation_id,position,resource_id,action,previous_version,next_version,request_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
      [...actor,index+1,row.id,row.action,row.previousVersion,row.result.version,requestId]);
    // 自动编号也属于同一操作，在父回执写入之后登记审计，保留外键与事务边界。
@@ -1141,7 +1231,7 @@ export class LiveStore extends Store{
     const f=row.fields;
     failure(/^\d{1,20}$/.test(row.id)&&plain(f)&&safeValue(f)&&Object.keys(f).length&&['erp_snapshot','tax_edit','tax_file','tax_resume'].includes(row.action),'changes.costs');
     const erp=row.action==='erp_snapshot';
-    failure(Object.keys(f).every(k=>(erp?['erp','stockAvailable','stockIncomingAvailable','erpCategory','name','sku','stockUpdatedAt']:['tax','taxUpdatedAt']).includes(k))&&
+    failure(Object.keys(f).every(k=>(erp?['erp','stockAvailable','stockIncomingAvailable','erpCategory','name','sku','stockUpdatedAt',...(this.projectAccess?.localInventoryApply?['erpManualSyncedAt']:[])]:['tax','taxUpdatedAt']).includes(k))&&
      (erp?own(f,'erp')&&own(f,'stockAvailable'):own(f,'tax')),'changes.cost_fields');
     for(const k of ['erp','tax'])if(own(f,k))failure(f[k]===null||(typeof f[k]==='number'&&Number.isFinite(f[k])&&f[k]>=0&&f[k]<=Number.MAX_SAFE_INTEGER/100),'changes.'+k);
     if(row.action==='tax_resume')failure(f.tax!==null,'changes.tax');
@@ -1149,7 +1239,7 @@ export class LiveStore extends Store{
     // 两种可销都可能为负，null 表示未取得该观察值。
     for(const key of ['stockAvailable','stockIncomingAvailable'])if(own(f,key))
      failure(f[key]===null||Number.isFinite(f[key])&&Math.abs(f[key])<=Number.MAX_SAFE_INTEGER,'changes.'+key);
-    for(const k of ['name','sku','stockUpdatedAt','taxUpdatedAt'])if(own(f,k))failure(goodText(f[k],512),'changes.'+k);
+    for(const k of ['name','sku','stockUpdatedAt','taxUpdatedAt','erpManualSyncedAt'])if(own(f,k))failure(goodText(f[k],512),'changes.'+k);
    }else if(kind==='settings'){
     validated(row,['fields']);
     const f=row.fields;
@@ -1180,17 +1270,25 @@ export class LiveStore extends Store{
      /^[a-f0-9]{64}$/.test(row.workbook_sha256||'')&&Number.isInteger(row.workbook_row)&&row.workbook_row>0&&row.workbook_row<=1048576,'changes.workbook');
    }else throw new Fault('NOT_FOUND',404);
   }
+  const batchLocalErp=Boolean(this.projectAccess?.localInventoryApply&&kind==='costs'&&entries.every(row=>row.action==='erp_snapshot'));
   return this.workspaceOperation(member,shop,kind,body,requestId,async(db,op)=>{
    const rows=[],priceChanges=new Map();
+   // 仅临时试用库的纯 ERP 批走集合读写；已持有同一店写锁，仍逐条检查预期版本。
+   const priorCosts=batchLocalErp?new Map((await effectiveCosts(db,shop,entries.map(row=>row.id),true)).map(row=>[row.goodsid,row])):null;
+   const erpOverrides=[];
    const followTaxFile=this.sharedSources&&kind==='costs'&&entries.some(row=>row.action==='tax_file')&&
     (await db.query("SELECT to_regprocedure('workbench_sources.note_tax(text,text,text,text,jsonb,boolean)') IS NOT NULL AS installed")).rows[0].installed;
    for(const row of entries){
     const {id,action,fields}=row;let previousVersion,updated,autoFollow=false;
     if(kind==='costs'){
-     const [old]=await effectiveCosts(db,shop,[id],true);
+     const old=priorCosts?priorCosts.get(id):(await effectiveCosts(db,shop,[id],true))[0];
      previousVersion=old?.version??null;
      // 成本表同分才解除手动保护。预览后新增或变动的手改仍受版本校验。
      if(action==='tax_file'&&old?.document.nasManualTax===true){
+      if(this.projectAccess?.localInventoryApply){
+       rows.push({id,action,previousVersion,result:{id,version:previousVersion,skipped:'manual_tax'}});
+       continue;
+      }
       autoFollow=sameTaxCents(old.document.tax,fields.tax);
       if(!autoFollow){
        rows.push({id,action:'tax_file_skipped',previousVersion,result:{id,version:previousVersion,skipped:'manual_tax'}});
@@ -1217,7 +1315,8 @@ export class LiveStore extends Store{
      if(document.tax!==old?.document.tax||document.erp!==old?.document.erp||document.erpUnknown!==old?.document.erpUnknown||document.erpMissing!==old?.document.erpMissing)
       priceChanges.set(id,{before:old?.document,after:document});
      updated=(BigInt(previousVersion||'0')+1n).toString();
-     await db.query(`INSERT INTO intel_live.intel_cost_overrides(goodsid,document,version) VALUES($1,$2,$3)
+     if(batchLocalErp)erpOverrides.push({goodsid:id,document,version:updated});
+     else await db.query(`INSERT INTO intel_live.intel_cost_overrides(goodsid,document,version) VALUES($1,$2,$3)
       ON CONFLICT(goodsid) DO UPDATE SET document=excluded.document,version=excluded.version`,[id,JSON.stringify(document),updated]);
      if(this.sharedSources&&action!=='erp_snapshot'&&(action==='tax_resume'||autoFollow||document.tax!==old?.document.tax)){
       const args=[shop,member.workspaceId,member.uid,id,JSON.stringify(document.tax)];
@@ -1265,8 +1364,11 @@ export class LiveStore extends Store{
     }
     rows.push({id,action:autoFollow?'tax_resume':action,previousVersion,result:{id,version:updated,...(autoFollow?{autoFollow:true}:{}),...(kind==='quotations'?{published:action==='publish'}:{})}});
    }
+   if(batchLocalErp)await db.query(`INSERT INTO intel_live.intel_cost_overrides(goodsid,document,version)
+    SELECT r.goodsid,r.document,r.version FROM jsonb_to_recordset($1::jsonb) AS r(goodsid text,document jsonb,version bigint)
+    ON CONFLICT(goodsid) DO UPDATE SET document=excluded.document,version=excluded.version`,[JSON.stringify(erpOverrides)]);
    if(priceChanges.size)await this.recordPriceHistory(db,shop,op,priceChanges,entries.every(row=>row.action==='erp_snapshot')?'ERP 库存与成本同步':entries.every(row=>['tax_file','tax_resume'].includes(row.action))?'含税成本表更新':'成本价维护');
    return rows;
-  });
+  },{batchAudit:batchLocalErp});
  }
 }

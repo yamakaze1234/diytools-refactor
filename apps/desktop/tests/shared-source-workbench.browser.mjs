@@ -251,7 +251,7 @@ try{
  assert.match(await el('#cost-paste-diff').innerText(),/72\.00 → 82\.00/);
  assert.equal(await el('#cost-paste-apply').isEnabled(),true);
  await el('#cost-workbook-refresh').click();
- await frame.getByText(/当前显示 NAS 已保存价/).waitFor();
+ await frame.getByText(/当前显示服务端已保存价/).waitFor();
  assert.equal(await costInput.inputValue(),'13');
  assert.equal(await el('#cost-paste-apply').isDisabled(),true);
  assert.equal(await el('#cost-paste-diff').innerText(),'');

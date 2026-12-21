@@ -765,6 +765,10 @@ fn lite_link(raw: &Value) -> String {
 }
 
 // 在同一 SQLite 写事务的原快照上模拟整批结果。只检查受影响的链和目标编号，保留历史无关数据。
+fn lite_template(config: &Value) -> bool {
+    config["isTemplate"] == true || config["productCategory"] == "主机模板"
+}
+
 fn lite_identity_conflict(configs: &[Value], rows: &[Value]) -> Option<&'static str> {
     let shop = rows[0]["base"]["shopId"].as_str().unwrap_or("intel");
     let mut changed = HashMap::new();
@@ -792,7 +796,7 @@ fn lite_identity_conflict(configs: &[Value], rows: &[Value]) -> Option<&'static 
     let mut link_spus = HashMap::new();
     let mut spu_links = HashMap::new();
     for raw in configs.iter().filter(|c| c["shopId"].as_str().unwrap_or("intel") == shop
-        && c["archived"] != true && (c["deletedAt"].is_null() || c["deletedAt"] == "")) {
+        && !lite_template(c) && c["archived"] != true && (c["deletedAt"].is_null() || c["deletedAt"] == "")) {
         let id = raw["id"].as_str();
         let current_sku = lite_id(&raw["skuId"]);
         if target_skus.get(current_sku.as_str()).is_some_and(|owner| *owner != id) {
@@ -952,7 +956,7 @@ fn save_batch(store: &WorkbenchStore, input: &Value) -> Result<ApiResponse> {
         let Some(current) = configs.iter_mut().find(|c| {
             c["id"].as_str() == Some(id)
                 && c.get("deletedAt").is_none_or(|v| v.is_null() || v == "")
-                && (!lite_sheet || c["archived"] != true)
+                && (!lite_sheet || c["archived"] != true && !lite_template(c))
         }) else {
             return Ok(failure(409, "目标配置已删除或不存在"));
         };
@@ -1637,7 +1641,10 @@ fn finish_single_export(path: Option<&Path>, extension: &str, bytes: &[u8]) -> R
 }
 
 #[tauri::command]
-pub async fn workbench_save_file(payload: Value) -> Result<Value> {
+pub async fn workbench_save_file(payload: Value, _test_shop_id:Option<String>,
+    _runtime: tauri::State<'_, std::sync::Arc<crate::cloud_native::CloudRuntime>>) -> Result<Value> {
+    #[cfg(feature="dingtalk-project-test")]
+    crate::cloud_native::require_test_permission(_runtime.inner().clone(),_test_shop_id.ok_or("请先核验导出店铺")?,"export").await?;
     let name = payload["defaultName"].as_str().ok_or("文件名无效")?;
     let extension = single_export_extension(name).ok_or("文件名或扩展名无效")?;
     let bytes = single_export_bytes(
@@ -1764,7 +1771,10 @@ fn write_export_files(folder: &Path, files: &[(String, Vec<u8>)], mut write: imp
 }
 #[tauri::command]
 // 等待用户选定导出父目录；取消时不写文件，确定后后台生成独立文件夹。
-pub async fn workbench_export_folder(payload: Value) -> Result<Value> {
+pub async fn workbench_export_folder(payload: Value, _test_shop_id:Option<String>,
+    _runtime: tauri::State<'_, std::sync::Arc<crate::cloud_native::CloudRuntime>>) -> Result<Value> {
+    #[cfg(feature="dingtalk-project-test")]
+    crate::cloud_native::require_test_permission(_runtime.inner().clone(),_test_shop_id.ok_or("请先核验导出店铺")?,"export").await?;
     if let Some(phase) = payload["phase"].as_str() {
         if phase != "begin" {
             return tauri::async_runtime::spawn_blocking(move || export_session::dispatch(&payload))

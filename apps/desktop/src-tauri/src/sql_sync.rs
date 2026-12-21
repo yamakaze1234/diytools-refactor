@@ -44,7 +44,7 @@ async fn dispatch(store: WorkbenchStore, worker: &ErpSessionState, method: &str,
                 if !wanted.insert(id) { return Err("成本表货号重复".into()); }
             }
             let settings=workbench_store::cost_sync::settings(&store)?;
-            let path=settings["path"].as_str().filter(|path| !path.is_empty() && settings["mode"]=="nas").ok_or("请先选择并保存本地 NAS 成本来源")?.to_owned();
+            let path=settings["path"].as_str().filter(|path| !path.is_empty() && settings["mode"]=="nas").ok_or("请先选择并保存本地成本表来源")?.to_owned();
             let result=worker.sql_request(json!({"action":"sql_cost_file","settings":settings})).await?;
             let rows=result["rows"].as_array().ok_or("成本表读取结果不完整")?.iter()
                 .filter(|row| row["goods_id"].as_str().is_some_and(|id| wanted.contains(id))).collect::<Vec<_>>();
@@ -56,7 +56,7 @@ async fn dispatch(store: WorkbenchStore, worker: &ErpSessionState, method: &str,
         ("POST", "/api/sql-sync/cost-preview") => {
             let started=std::time::Instant::now();
             let settings=workbench_store::cost_sync::settings(&store)?;
-            if settings["mode"]!="nas" {return Err("请先选择并保存本地 NAS 成本来源".into());}
+            if settings["mode"]!="nas" {return Err("请先选择并保存本地成本表来源".into());}
             let result=worker.sql_request(json!({"action":"sql_cost_file","settings":settings})).await?;
             let rows=result["rows"].clone();
             tauri::async_runtime::spawn_blocking(move || {let mut plan=workbench_store::cost_sync::preview(&store,rows,&settings)?;plan["invalidCount"]=result["invalidCount"].clone();plan["invalid"]=result["invalid"].clone();plan["sourceSha256"]=result["sourceSha256"].clone();plan["fileReadMs"]=result["fileReadMs"].clone();plan["fileCacheHit"]=result["cacheHit"].clone();plan["elapsedMs"]=(started.elapsed().as_millis() as u64).into();Ok(plan)}).await.map_err(|_|"成本预览失败")?

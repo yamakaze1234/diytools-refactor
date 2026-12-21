@@ -21,7 +21,16 @@ export const shops=[
 ];
 
 /** 按固定店铺 ID 读取内置店铺信息。 */
-export const shopById=id=>shops.find(shop=>shop.id===id)||shops[0];
+let runtimeShortNames={};
+// 简称是本次进程的展示配置，店铺资料、编号及本机数据范围继续用原注册表。
+export function setRuntimeShopShortNames(value){
+ runtimeShortNames=Object.fromEntries(shops.flatMap(({id})=>typeof value?.[id]==='string'&&value[id]?
+  [[id,value[id]]]:[]));
+}
+export function shopById(id){
+ const shop=shops.find(shop=>shop.id===id)||shops[0],label=runtimeShortNames[shop.id];
+ return label?{...shop,shortName:label}:shop;
+}
 export const shopIdFromName=name=>shops.find(shop=>shop.name===name)?.id||SHOP_IDS.intel;
 
 export function shopPalette(shopId,theme='light'){

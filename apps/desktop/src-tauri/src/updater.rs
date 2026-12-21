@@ -624,6 +624,9 @@ fn create_directory(root: &Path) -> Result<PathBuf, String> {
 #[tauri::command]
 // 后台读取并校验发布信息，缓存已验证结果供下载阶段复用。
 pub async fn updater_check(app: tauri::AppHandle) -> Result<CheckReport, String> {
+    if cfg!(feature = "company-workbench-acceptance") {
+        return Err("完整测试版不连接正式更新通道".into());
+    }
     // 试验宿主即使通过环境变量进入 NAS，也不能误走旧本地版更新通道。
     if !cfg!(feature="formal-nas-client") && app.try_state::<std::sync::Arc<crate::cloud_native::CloudRuntime>>()
         .is_some_and(|runtime|runtime.nas_main()) {
@@ -749,6 +752,9 @@ fn stream_artifact(
 #[tauri::command]
 // 下载到本次独立更新目录，校验完成后登记待安装状态，不直接覆盖运行程序。
 pub async fn updater_download(app: tauri::AppHandle) -> Result<DownloadReport, String> {
+    if cfg!(feature = "company-workbench-acceptance") {
+        return Err("完整测试版不连接正式更新通道".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         install_capability()?;
         let state = app.state::<UpdaterState>();
@@ -862,6 +868,9 @@ impl Drop for HelperChild {
 #[tauri::command]
 // 再次校验新程序并启动隐藏助手，确认助手就绪后才请求主程序退出。
 pub async fn updater_install(app: tauri::AppHandle) -> Result<InstallReport, String> {
+    if cfg!(feature = "company-workbench-acceptance") {
+        return Err("完整测试版不连接正式更新通道".into());
+    }
     let _price_window = crate::price_window::prepare_close(&app).await?;
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {

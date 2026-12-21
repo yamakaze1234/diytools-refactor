@@ -2,27 +2,32 @@
 export const DEFAULT_SERVICE_TEXT='官方直营 | 直播装机 | 顺丰包邮 | 保价双11';
 export const LEGACY_SERVICE_TEXT='官方直营 | 直播装机 | 顺丰包邮 | 保价双十一';
 export const INTEL_SERVICE_TEXT='官方直营 | 直播装机 | 顺丰包邮 | 保价15天';
-const builtins=new Set([DEFAULT_SERVICE_TEXT,LEGACY_SERVICE_TEXT,INTEL_SERVICE_TEXT]);
 
-export const usesTemplateService=c=>!!c?.shopId&&(c.productCategory==='主机模板'||c.isTemplate===true);
+export const usesTemplateService=c=>c?.productCategory==='主机模板'||c?.isTemplate===true;
 
-// 只替换模板中的完整内置值。旧版可能还在文字样式里保存了一份覆盖值。
-export function templateService(config,modules,state){
- // 始终使用模板所属店铺，包括新增店铺。沿用店铺设置的缺省规则并保留显式空串。
+// 模板画布只读取所属店设置，旧正文和逐字覆盖都不再提供承诺内容。
+export function templateService(config,modules,text=''){
  if(!usesTemplateService(config))return config;
- const text=defaultServiceText(state,config.shopId);
- const styles={...config.textStyles};
- const rows=modules.map(m=>{
-  if(m.type!=='service')return m;
-  const key=m.id+'.text',style=styles[key];
-  if(builtins.has(style?.text)){
-   styles[key]={...style};
-   delete styles[key].text;
+ const clearText=values=>{
+  const styles={...values};
+  for(const module of modules.filter(row=>row.type==='service')){
+   const key=module.id+'.text';
+   if(styles[key]&&Object.hasOwn(styles[key],'text')){
+    styles[key]={...styles[key]};
+    delete styles[key].text;
+   }
   }
-  return builtins.has(m.text)?{...m,text}:m;
- });
- return {...config,modules:rows,textStyles:styles};
+  return styles;
+ };
+ return {...config,modules:modules.map(module=>module.type==='service'?{...module,text}:module),
+  textStyles:clearText(config.textStyles),skuTextStyles:clearText(config.skuTextStyles)};
 }
+
+export const templateServiceText=settings=>{
+ const text=settings&&Object.hasOwn(settings,'serviceText')?settings.serviceText:null;
+ return typeof text==='string'&&text.length<=1000&&text.trim()?text:'';
+};
+
 /** 读取店铺自定义服务承诺，缺失时使用内置默认文案。 */
 export const defaultServiceText=(state,shopId)=>state.shopSettings?.[shopId]?.serviceText??DEFAULT_SERVICE_TEXT;
 

@@ -59,7 +59,7 @@ export async function planSourceFollow(client,shop,projected){
  const steps=[];let batch=[];
  const flush=()=>{if(batch.length)steps.push({kind:'configurations',shopId:shop,action:'follow',body:{changes:batch}});batch=[];};
  for(const row of changes){
-  if(bytes(row)+100>limit)fail('PLAN_TOO_LARGE','单套配置正文超过 NAS 限制');
+  if(bytes(row)+100>limit)fail('PLAN_TOO_LARGE','单套配置正文超过服务端限制');
   if(batch.length===100||bytes([...batch,row])+100>limit)flush();
   batch.push(row);
  }

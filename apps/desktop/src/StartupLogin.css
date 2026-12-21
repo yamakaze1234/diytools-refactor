@@ -9,3 +9,79 @@
 @keyframes startup-login-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.startup-login-spinner{animation:none}}@media(max-width:480px){.startup-login-shell{padding:20px}.startup-login-card{padding:30px 24px 24px}.startup-login-card h1{font-size:25px}}
 .startup-data-choices{display:grid;gap:12px;margin-top:20px}.startup-data-choice{display:grid;gap:7px;width:100%;text-align:left;white-space:normal;padding:17px 18px;background:#f4f7fb;color:#233746;border:1px solid #c8d7ea;border-radius:8px}.startup-data-choice strong{font-size:15px;line-height:1.5}.startup-data-choice span{font-size:13px;font-weight:400;line-height:1.65;color:#607685}.startup-data-choice:hover:enabled{background:#edf3fa;border-color:#245bd6}.startup-data-choice:focus-visible{outline:3px solid #7aa2f5;outline-offset:3px}.startup-data-choice:disabled{opacity:.6;cursor:wait}.startup-data-note{font-size:12px;color:#607685;line-height:1.6;margin:0}
 .startup-login-form .startup-login-remember{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:400}.startup-login-form .startup-login-remember input{width:16px;height:16px;margin:0;accent-color:#1677ff}
+.dingtalk-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:20px}
+.dingtalk-gate{min-height:100dvh;display:grid;place-items:center;padding:18px;background:var(--ef-paper);color:var(--ef-ink);font-family:var(--ef-font-text)}
+.dingtalk-card{width:min(470px,100%);border:1px solid var(--ef-rule);border-radius:18px;background:var(--ef-panel);text-align:center;padding:22px 26px}
+.dingtalk-card-entry{width:min(980px,100%);padding:12px 16px}
+.dingtalk-card h1{margin:10px 0 7px;font-size:24px;line-height:1.35;font-weight:700;font-family:var(--ef-font-ui)}
+.dingtalk-brand{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.dingtalk-label{display:inline-block;background:var(--ef-signal);color:var(--ef-on-signal);padding:3px 9px;margin-top:10px;font-size:12px;font-weight:650}
+.dingtalk-gate p{margin:6px 0;font-size:14px}
+.dingtalk-gate .dingtalk-sim-note{color:var(--ef-ink-2);font-size:13px}
+.dingtalk-gate .dingtalk-actions{justify-content:center;margin-top:13px}
+.dingtalk-qr{display:block;width:174px;height:174px;background:white;fill:#161616;border:1px solid var(--ef-rule);border-radius:8px;margin:14px auto 0}
+.dingtalk-phone,.dingtalk-desktop-account{display:grid;place-items:center;border:1px solid var(--ef-rule);border-top:2px solid var(--ef-signal);margin:14px auto 0;background:var(--ef-chip)}
+.dingtalk-phone{width:132px;height:146px;border-radius:16px}
+.dingtalk-phone div{display:grid;gap:8px}
+.dingtalk-phone span{font-size:12px;color:var(--ef-ink-2)}
+.dingtalk-desktop-account{padding:12px}
+.dingtalk-simulation{margin-top:13px;padding:4px 0 0;border:0;text-align:center;color:var(--ef-ink-2);font-size:13px}
+.dingtalk-simulation summary{cursor:pointer;width:max-content;margin:auto}
+.dingtalk-simulation label,.dingtalk-simulation button{margin:5px 4px 0}
+.dingtalk-simulation select{margin-left:5px;max-width:185px}
+.dingtalk-error{padding:8px;background:var(--ef-chip);color:var(--ef-danger);border-left:2px solid var(--ef-danger);overflow-wrap:anywhere}
+.dingtalk-preview-region{height:clamp(365px,calc(100dvh - 258px),690px);margin:9px 0 4px;border:1px solid var(--ef-rule);background:var(--ef-paper)}
+
+/* 经确认的单卡登录布局。扫码、账号确认和业务授权仍由官方子窗口处理。 */
+.company-login-shell{
+  --login-paper:#f4f4f2;--login-card:#fff;--login-surface:#fff;--login-border:#d9d9d6;
+  --login-text:#161616;--login-muted:#585854;--login-trace:#161616;--login-danger:#b3261e;
+  min-height:100dvh;display:grid;place-items:center;padding:24px 16px;
+  background:repeating-linear-gradient(135deg,transparent 0 14px,color-mix(in srgb,var(--login-text) 2.6%,transparent) 14px 15px),var(--login-paper);
+  color:var(--login-text);font-family:var(--ef-font-text);
+}
+:root[data-workbench-theme="dark"] .company-login-shell{
+  --login-paper:#191919;--login-card:#222;--login-surface:#1b1b1a;--login-border:#353535;
+  --login-text:#f4f4f2;--login-muted:#b4b4ae;--login-trace:#fffa00;--login-danger:#ff8a7a;
+}
+.company-login-card{position:relative;width:min(440px,100%);border:1px solid var(--login-border);border-top:3px solid var(--login-trace);background:var(--login-card)}
+.company-login-card::before{position:absolute;inset:-3px 0 auto auto;width:72px;height:3px;content:"";background:linear-gradient(90deg,#ff00f0 0 33.33%,#fffa00 33.33% 66.67%,#00ffa2 66.67%)}
+.company-login-header,.company-login-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 22px;min-width:0}
+.company-login-header{min-height:54px;border-bottom:1px solid var(--login-border)}
+.company-login-header strong{display:flex;align-items:center;gap:10px;font:700 15px/1.3 var(--ef-font-ui)}
+.company-login-mark{display:flex;align-items:end;gap:3px;height:18px}
+.company-login-mark i{width:6px;height:11px;background:var(--login-text)}
+.company-login-mark i:nth-child(2){height:18px;background:#fffa00;border:1px solid #161616}
+.company-login-mark i:last-child{height:14px}
+.company-login-card .company-login-header #workbench-theme-toggle{min-height:28px;height:28px;padding:0 9px;border:1px solid var(--login-border);border-radius:0;background:transparent;color:var(--login-muted);font-size:12px;box-shadow:none;clip-path:none}
+.company-login-body{padding:20px 22px 16px}
+.company-login-panel{position:relative;height:416px;box-sizing:content-box;border:1px solid var(--login-border);background:var(--login-surface)}
+.company-login-webview,.company-login-state{position:absolute;inset:0}
+.company-login-state{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:20px;text-align:center}
+.company-login-state h1{margin:0;font:700 16px/1.4 var(--ef-font-ui)}
+.company-login-state p{max-width:29ch;margin:0;color:var(--login-muted);font-size:13px;overflow-wrap:anywhere}
+.company-login-state[role="alert"]{box-shadow:inset 2px 0 var(--login-danger)}
+/* 未绑定时保留原登录布局，长身份编号可换行并完整选择。 */
+.company-login-state:has(.company-binding){box-shadow:none}
+.company-binding{box-sizing:border-box;width:100%;min-height:0;overflow:auto;text-align:left;padding:15px;border-left:3px solid var(--login-danger);border-radius:5px;background:color-mix(in srgb,var(--login-danger) 8%,var(--login-card));color:var(--login-text)}
+.company-binding h1{color:var(--login-danger);font-size:15px}
+.company-binding p{margin:6px 0 12px;max-width:none;line-height:1.55}
+.company-binding dl{margin:0 0 12px;user-select:text;cursor:text}
+.company-binding dl div{display:grid;grid-template-columns:58px minmax(0,1fr);margin:5px 0;font:12px/1.5 Consolas,monospace}
+.company-binding dt{color:var(--login-muted)}
+.company-binding dd{margin:0;overflow-wrap:anywhere;user-select:text}
+.company-binding button{cursor:pointer;border:1px solid var(--login-border);color:var(--login-text);background:var(--login-card);padding:6px 10px;border-radius:4px;font-size:13px}
+.company-binding button:hover{border-color:currentColor}
+.company-binding span{font-size:12px;margin-left:8px}
+.company-login-spinner{width:18px;height:18px;border:2px solid var(--login-border);border-top-color:var(--login-trace);border-radius:50%;animation:startup-login-spin .9s linear infinite}
+.company-login-primary{background:#fffa00;color:#161616;clip-path:polygon(0 0,100% 0,100% calc(100% - 5px),calc(100% - 5px) 100%,0 100%);border-radius:0;min-height:32px}
+.company-login-primary:hover:not(:disabled){background:#efef00;color:#161616}
+.company-login-footer{min-height:50px;border-top:1px solid var(--login-border);font-size:12px;color:var(--login-muted)}
+.company-login-footer div{display:flex;gap:12px;align-items:center}
+.company-login-card .company-login-footer button{padding:5px 2px;white-space:nowrap;color:var(--login-text);font:inherit;cursor:pointer;background:transparent;border:0;box-shadow:none;clip-path:none}
+.company-login-footer button:hover{color:var(--ef-ink);text-decoration:underline}
+.company-login-footer button:disabled{opacity:.48;cursor:default;text-decoration:none}
+.company-login-card button:focus-visible{outline:2px solid var(--login-trace);outline-offset:2px}
+@media(max-height:620px){.company-login-shell{padding:12px}.company-login-body{padding-block:12px}.company-login-panel{height:clamp(340px,calc(100dvh - 160px),416px)}}
+@media(max-width:440px){.company-login-body,.company-login-header,.company-login-footer{padding-inline:12px}.company-login-footer div{gap:6px}}
+@media(prefers-reduced-motion:reduce){.company-login-spinner{animation:none}}

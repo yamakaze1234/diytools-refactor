@@ -1,9 +1,12 @@
+import {isLegacyTemplateConfig} from './template-library.js';
+
 /** 按链接替换整份快照，在第一次出现的位置插入原已发布成员。 */
 export function applyPublishedSalesView(rawConfigs, pendingImageFreezes = []) {
  const frozen = new Map(pendingImageFreezes.filter(row=>row.frozenConfigs?.length)
-  .map(row=>[row.productId,row.frozenConfigs]));
+  .map(row=>[row.productId,row.frozenConfigs.filter(c=>!isLegacyTemplateConfig(c))]).filter(([,rows])=>rows.length));
  const configs = [], inserted = new Set();
  for(const config of rawConfigs){
+  if(isLegacyTemplateConfig(config))continue;
   if(!frozen.has(config.productId)){configs.push(config);continue;}
   if(inserted.has(config.productId))continue;
   configs.push(...frozen.get(config.productId));inserted.add(config.productId);

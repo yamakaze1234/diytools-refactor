@@ -112,7 +112,7 @@ function openNasActivity({openDialog,esc,loadNasPage,purgeNas,locate,toast,shop,
    cleanupOpen.hidden=!purgeNas||result.supportsPurge!==true;
    if(cleanupOpen.hidden)$('#activity-cleanup').hidden=true;
    $('#activity-kind-filter').hidden=!enhanced;
-   $('#activity-rule').textContent=enhanced?'默认保留 30 天，服务端定时清理；成本同步已按次合并。日期按北京时间。':'日期按北京时间。当前 NAS 支持日期筛选和分页。';
+   $('#activity-rule').textContent=enhanced?'默认保留 30 天，服务端定时清理；成本同步已按次合并。日期按北京时间。':'日期按北京时间。服务端支持日期筛选和分页。';
    $('#activity-count').textContent=`共 ${result.total} 条记录`;
    renderOperators(result.operators);
    renderRows(result.rows.map(row=>nasActivityRow(row,shop?.id)));
