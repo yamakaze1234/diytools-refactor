@@ -9,7 +9,6 @@ import AgentPermissionsMenu from './AgentPermissionsDialog';
 /** 桌面 React 宿主：组织启动登录、工作台导航和更新流程，统一阻止未完成保存时的切换。 */
 import { useCallback, useEffectEvent, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import { emitTo } from '@tauri-apps/api/event';
 import LegacyWorkbench from "./LegacyWorkbench";
 import UpdateDialog from "./UpdateDialog";
 import type { UpdateCheck } from './updater-controller';
@@ -23,7 +22,6 @@ import type { CloudApiResponse } from './startup-login-controller';
 import "./App.css";
 
 const savedSkuAuditRun=import.meta.env.VITE_SAVED_SKU_AUDIT==='1';
-const roleScope=(shops:Record<string,unknown>)=>JSON.stringify(Object.entries(shops).sort(([a],[b])=>a.localeCompare(b)));
 
 /** 根据登录阶段挂载页面，将脏状态与更新冻结状态集中管理。 */
 export default function App() {
@@ -55,11 +53,8 @@ export default function App() {
   const [companyNas,setCompanyNas]=useState(false);
   const [companyActor,setCompanyActor]=useState<string|null>(null);
   const [ff07Trial,setFf07Trial]=useState(false);
-  const companyShopRoles=useRef('');
-  const authorizeCompany=useCallback((uid:string,shops:Record<string,unknown>)=>{
-    companyShopRoles.current=roleScope(shops);
-    setCompanyActor(uid);
-  },[]);
+  // 登录后保留编辑界面，启动和业务请求负责核验，空闲时不轮询员工权限。
+  const authorizeCompany=useCallback((uid:string)=>setCompanyActor(uid),[]);
   const [companyLocalEdits,setCompanyLocalEdits]=useState(false);
   const dingtalk=useDingTalkTest(dingtalkTest,companyLive);
   const verifiedCompany=useCallback(()=>void dingtalk.run('verify'),[dingtalk.run]);
@@ -70,28 +65,6 @@ export default function App() {
   const [connectionRequired,setConnectionRequired]=useState(false);
   const header = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  useEffect(()=>{
-    if(!companyNas||!companyActor)return;
-    let disposed=false,busy=false;
-    const check=async()=>{
-      if(disposed||busy)return;
-      busy=true;
-      try{
-        const result=await invoke<{uid?:string;shops?:Record<string,unknown>}>('company_employee_auth',{action:'verify'});
-        if(result.uid===companyActor&&result.shops&&roleScope(result.shops)===companyShopRoles.current)return;
-      }catch{/* 核验失败时收起工作界面并从原生登录页重试。 */}
-      finally{busy=false;}
-      if(disposed)return;
-      const frame=content.current?.querySelector<HTMLIFrameElement>('iframe');
-      if(frame){frame.inert=true;frame.style.visibility='hidden';}
-      void emitTo('price-profit','price-profit:permission-lost').catch(()=>{});
-      try{await Promise.race([frame?.contentWindow?.workbenchFlushPermissionDrafts?.(),
-        new Promise(resolve=>window.setTimeout(resolve,800))]);}catch{/* 保留已保存的本地草稿。 */}
-      if(!disposed)setCompanyActor(null);
-    };
-    const timer=window.setInterval(()=>void check(),30000);
-    return ()=>{disposed=true;window.clearInterval(timer);};
-  },[companyNas,companyActor]);
   useEffect(() => {
     let disposed=false,controller:ReturnType<typeof createStartupLoginController>|null=null;
     void (async()=>{

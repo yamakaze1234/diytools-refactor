@@ -290,7 +290,15 @@ impl CloudTransport {
             if !check_remote && !p.blocked && current.is_some() {
                 return Ok(p.access.clone());
             }
-            if !check_remote && p.blocked { return Err(Failure::Temporary); }
+            if !check_remote && p.blocked {
+                // 正式端临时失败冷却后，仅在下一次业务请求重新核权，不复用受阻权限，不重放上一次写入。
+                #[cfg(feature="company-nas-client")]
+                let recoverable = self.formal_company_nas.is_some() && p.access.is_some()
+                    && matches!(p.retry, Some((_, Failure::Temporary | Failure::Expired)));
+                #[cfg(not(feature="company-nas-client"))]
+                let recoverable = false;
+                if !recoverable { return Err(Failure::Temporary); }
+            }
             (credential, current.map(|(session, apikey)|(session.tokens.access.clone(), apikey.clone())))
         };
         let checked = self.exchange_and_check(&credential, current.clone());

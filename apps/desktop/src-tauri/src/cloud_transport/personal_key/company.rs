@@ -1027,7 +1027,21 @@ mod tests {
         let access=transport.personal_verify().unwrap();
         assert_eq!(access["shops"]["intel"],"viewer");
         assert!(!access.to_string().contains("fixture-key"));
-        transport.state().unwrap().personal.renew_at=Some(Instant::now());
+        // 模拟断网后冷却、明确拒绝和冷却结束，只有临时失败允许按需重新核验。
+        for (reason,deadline) in [(Failure::Temporary,Instant::now()+Duration::from_secs(30)),
+                                  (Failure::Forbidden,Instant::now()),(Failure::Identity,Instant::now())] {
+            {
+                let mut state=transport.state().unwrap();
+                state.personal.blocked=true;
+                state.personal.retry=Some((deadline,reason));
+            }
+            assert!(transport.personal_access(None).is_err());
+        }
+        {
+            let mut state=transport.state().unwrap();
+            state.personal.retry=Some((Instant::now(),Failure::Temporary));
+            state.personal.renew_at=Some(Instant::now());
+        }
         let (status,body)=transport.nas_request(base.join("/api/v1/me").unwrap(),reqwest::Method::GET,None,None).unwrap();
         assert_eq!(status,200);
         assert_eq!(body["uid"],"cq360:10000000-0000-4000-8000-000000000001");
