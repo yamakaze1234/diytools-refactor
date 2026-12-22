@@ -337,13 +337,29 @@ export function createLiteSession(api, shop) {
    (!saved||rows.some(c=>saved.has(c.id))));
   // 公司阶段从本机表格完成后单独计时，包含 NAS 核验、公司提交与回读。
   const started=performance.now();
-  let done=0,pilot=false;
-  try{await runShipmentBatch(links,cache,async ([product_id,rows])=>{
+  let done=0,skipped=0,pilot=false;
+  try{
+   // 先核对整组并计入成功及跳过件数，只有其余商品才进入写入队列。
+   const pending=[];
+   for(let i=0;i<links.length;i+=12){
+    const part=links.slice(i,i+12);
+    api.companyProgress?.(done+skipped,links.length,((performance.now()-started)/1000).toFixed(1));
+    const hits=api.compareCompanyGroups&&part.length>1?await api.publishSheetProduct(snapshot,
+     part.map(([product_id,rows])=>({product_id,members:rows.map(c=>({id:c.id,version:c.nasVersion}))})),cache):new Map();
+    for(const link of part){
+     const id=link[1].find(c=>c.spu?.trim())?.spu,hit=hits.get(link[0]);
+     if(hit?.skipped===id)skipped++;
+     else if(hit?.verified===id)done++;
+     else pending.push(link);
+    }
+   }
+   await runShipmentBatch(pending,cache,async ([product_id,rows])=>{
    const spu=rows.find(c=>c.spu?.trim())?.spu;
    try{
-    api.companyProgress?.(done,links.length,((performance.now()-started)/1000).toFixed(1));
+    api.companyProgress?.(done+skipped,links.length,((performance.now()-started)/1000).toFixed(1));
     const members=rows.map(c=>({id:c.id,version:c.nasVersion}));
     const receipt=await api.publishSheetProduct(snapshot,{product_id,members},cache);
+    if(spu&&receipt?.skipped===spu){skipped++;return;}
     if(receipt?.verified!==spu)throw Error('商品回读未确认');
     pilot=receipt.pilot===true;
     done++;
@@ -351,9 +367,10 @@ export function createLiteSession(api, shop) {
     throw Error('SPU '+spu+' '+(error?.message||String(error)));
    }
   });}catch(error){
-   throw Error('本机维护表已更新。商品回读确认 '+done+'/'+links.length+'，'+error.message+' 未自动重发。');
+   throw Error('本机维护表已更新。无变化跳过 '+skipped+' 件，商品回读确认 '+done+'/'+links.length+'，'+error.message+' 未自动重发。');
   }
-  if(done)state.message+=' · '+(pilot?'试点本机模拟回读':'公司商品回读')+'一致 '+done+' 条链接，公司同步耗时 '+((performance.now()-started)/1000).toFixed(1)+' 秒。';
+  if(skipped)state.message+=' · 无变化跳过 '+skipped+' 件';
+  if(done||skipped)state.message+=' · '+(pilot?'试点本机模拟回读':'公司商品回读')+'一致 '+done+' 条链接，公司同步耗时 '+((performance.now()-started)/1000).toFixed(1)+' 秒。';
  }
  function clear() {
   state.rebuild=null; state.input = null; state.guard = null; state.message = ''; state.rejected.clear();
@@ -709,7 +726,7 @@ export function createLiteMaintenanceSync(api) {
  }
  function changeShop(shop) {
   session = createLiteSession({...api,companyProgress:(done,total,elapsed)=>{
-   busy='本机表格已更新，正在同步公司数据库，最多 3 路，已核对 '+done+'/'+total+' 个，已用 '+elapsed+' 秒…';
+   busy='本机表格已更新，正在同步公司数据库，最多 3 路，已处理 '+done+'/'+total+' 个，已用 '+elapsed+' 秒…';
    find('.lms-foot-hint').textContent=busy;
   }}, shop); tab = 'preview'; error = '';
   return run('正在读取本机绑定…', () => session.status());

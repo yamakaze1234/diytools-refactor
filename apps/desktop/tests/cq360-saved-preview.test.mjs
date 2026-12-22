@@ -439,3 +439,83 @@ test('公司三路失败收齐在途结果，停止派发且不自动重试',asy
  assert.deepEqual(started,[1,2,3]);
  assert.deepEqual(finished,[3]);
 });
+
+test('本机按部署、店铺、SPU 和上传正文跳过已确认项，结果未知、模拟、变动和回退均须重查',async()=>{
+ const {shipmentReceipt}=await import('../public/workbench/cq360-saved-preview.js');
+ const data=new Map(),store={getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};
+ const original={店铺名称:'甲',SPU编码:'00001234567891234567',SKU信息:{a:{到手价:0,SKU明细:[{n:1}]}}};
+ const peek=(p=original,ns='prod')=>shipmentReceipt(ns,p,store);
+ const ok={verified:original.SPU编码};
+ (await peek()).confirm({...ok,pilot:true});
+ (await peek()).confirm({verified:'其他'});
+ assert.equal(data.size,0);
+ (await peek()).confirm(ok);
+ assert.equal((await peek({...original,SKU信息:{a:{SKU明细:[{n:1}],到手价:0}}})).skipped,ok.verified);
+ assert.equal((await peek(original,'其他部署')).skipped,undefined);
+ assert.equal((await peek({...original,店铺名称:'乙'})).skipped,undefined);
+ assert.equal((await peek({...original,SPU编码:'其他'})).skipped,undefined);
+ assert.equal((await peek({...original,SKU信息:{a:{到手价:0,SKU明细:[{n:2}]}}})).skipped,undefined);
+ assert.equal((await peek()).skipped,undefined);
+});
+
+test('108 件首次批量核对 9 次，原样复用不查，变动只留下对应 SPU',async()=>{
+ const {shipmentReceipt,compareShipmentGroup}=await import('../public/workbench/cq360-saved-preview.js');
+ const db=new Map(),store={getItem:k=>db.get(k)??null,setItem:(k,v)=>db.set(k,v),removeItem:k=>db.delete(k)};
+ const items=Array.from({length:108},(_,i)=>({店铺名称:'甲',SPU编码:String(i+1),SKU信息:{a:{到手价:9}}}));
+ let calls=0;
+ async function run(){
+  const pending=[];
+  for(let i=0;i<108;i+=12){
+   const group=await Promise.all(items.slice(i,i+12).map(async product=>({key:product.SPU编码,product,local:await shipmentReceipt('prod',product,store)})));
+   const hits=await compareShipmentGroup(group,async({compare})=>{
+    calls++;assert.ok(compare.length<=12);
+    return {verifiedIds:compare.map(row=>row.SPU编码)};
+   });
+   pending.push(...group.filter(x=>!hits.has(x.key)).map(x=>x.key));
+  }
+  return pending;
+ }
+ assert.deepEqual(await run(),[]);assert.equal(calls,9);
+ calls=0;assert.deepEqual(await run(),[]);assert.equal(calls,0);
+ items[19].SKU信息.a.到手价=10;
+ assert.deepEqual(await run(),['20']);assert.equal(calls,0);
+ const group=[{key:'20',product:items[19],local:await shipmentReceipt('prod',items[19],store)}];
+ await assert.rejects(compareShipmentGroup(group,async()=>({verifiedIds:['123']})),/核对/);
+ assert.equal((await compareShipmentGroup(group,async()=>({verifiedIds:[]}))).size,0);
+});
+
+test('真实工作台入口首次走批量对照，二次零请求，版本变化拦截',async t=>{
+ const shop='gigabyte',rev='a'.repeat(64);
+ let revision=rev,changeCatalog=false;
+ const f=await fixture(t,{mutate:({index,isCatalog,data,path})=>{
+  if(path==='/api/v1/me')data.workspace_views=1;
+  if(index){data.data.revision=rev;data.data.summaries=data.data.summaries.slice(0,2);}
+  if(changeCatalog&&isCatalog)data.data.settingsVersion='8';
+ }});
+ let revisions=0;
+ const app=createNasMainWorkspace({requestedShop:shop,detailCache:null,planStorage:{},storage:{getItem:()=>null,setItem(){},removeItem(){}},
+  nativeRequest:async(route,opt)=>{
+   if(route==='/settings')return Response.json({configured:true,main_editor:true,endpoint_id:'http-fixture',deployment_id:deployment,company_nas:true,shipment_sync:true,company_erp:true});
+   if(route.includes('workspace_view=revision')){revisions++;return Response.json({ok:true,data:{revision}});}
+   return f.request(route,opt);
+  }});
+ await app.initialize();
+ await app.request('/api/workspace/index');const snapshot=await app.maintenanceSnapshot();
+ snapshot.configs[0].actualParts[0].qty=100;
+ const proof={product_id:link,members:snapshot.configs.map(c=>({id:c.id,version:c.nasVersion}))};
+
+ const data=new Map(),saved=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+ Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
+  getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)}});
+ t.after(()=>{if(saved)Object.defineProperty(globalThis,'localStorage',saved);else delete globalThis.localStorage;});
+ let calls=0;
+ const run=()=>app.syncSavedShipment([proof],async({input})=>{
+  calls++;assert.equal(input.compare.length,1);assert.equal(input.compare[0].SPU编码,spu);
+  return {verifiedIds:[spu]};
+ },new Map(),snapshot.shipmentToken);
+ assert.equal((await run()).get(link).verified,spu);
+ assert.equal((await run()).get(link).skipped,spu);
+ revision='b'.repeat(64);
+ await assert.rejects(run(),{code:'CQ360_SNAPSHOT_CHANGED'});
+ assert.equal(calls,1);
+});

@@ -1,5 +1,5 @@
 /** 将原主编辑器数据接到 NAS。保留原业务文档，显示兼容值不自动变成保存内容。 */
-import {checkShipmentBatch,readSavedSkuAudit,readSavedSkuPreview,prepareCompanyShipment} from './cq360-saved-preview.js';
+import {compareShipmentGroup,shipmentReceipt,checkShipmentBatch,readSavedSkuAudit,readSavedSkuPreview,prepareCompanyShipment} from './cq360-saved-preview.js';
 import {createNasApiClient,NasApiError,nasShopIds,nasOperationsCapability,nasWorkbenchCapability,nasWorkbenchEndpoint} from './nas-api-client.js';
 import {createNasDraftController,dependencyParts,ensureNasPartLineIds,nasDependencies} from './nas-draft-controller.js';
 import {setWorkbenchPreferenceOwner} from './workbench-preferences.js';
@@ -1242,12 +1242,39 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
    if(snapshot&&(snapshot.shop!==shop||snapshot.identity!==owner))throw new NasApiError('MEMBER_CHANGED',403);
    const reader=savedSkuReader(shop);
    if(identity.workspace_views===1)reader.workspaceRevision=()=>call(()=>client.workspaceRevision());
+   // 只有正式部署会产生可复用回执，模拟结果不能影响正式提交。
+   const namespace=identity.deployment_id&&JSON.stringify([identity.deployment_id,identity.workspace_id,shop]);
+   // 分组预检仅在同一批次使用，组尾复核 NAS 版本后再发起只读比对。
+   if(Array.isArray(proof)){
+    const hits=new Map();
+    if(!companyErp||identity.workspace_views!==1)return hits;
+    for(let start=0;start<proof.length;start+=12){
+     const group=[],part=proof.slice(start,start+12);
+     for(const row of part){
+      const product=await prepareCompanyShipment({me:verifyMember,...reader},{
+       shop,productId:row.product_id,members:row.members,lookupName,batch:cache,
+       owner:JSON.stringify([identity.deployment_id,...actor]),savedDetails:snapshot?.details,
+       deferBasisCheck:row!==part.at(-1)});
+      group.push({key:row.product_id,product,local:await shipmentReceipt(namespace,product)});
+     }
+     checkShipmentBatch(cache);
+     const result=await compareShipmentGroup(group,invoke);
+     if(shop!==shopId||JSON.stringify([ready().workspace_id,ready().uid])!==owner)throw Error('店铺或账号已变化，请重新核对。');
+     for(const [key,value] of result)hits.set(key,value);
+    }
+    return hits;
+   }
    const product=await prepareCompanyShipment({me:verifyMember,...reader},
     {shop,productId:proof.product_id,members:proof.members,lookupName,batch:cache,
      owner:JSON.stringify([identity.deployment_id,...actor]),savedDetails:snapshot?.details});
    checkShipmentBatch(cache);
+   const local=await shipmentReceipt(namespace,product);
+   if(shop!==shopId||JSON.stringify([ready().workspace_id,ready().uid])!==owner)throw Error('账号或店铺已变化，请重新核对。');
+   checkShipmentBatch(cache);
+   if(local?.skipped)return local;
    const result=await invoke(product);
    if(result.verified!==product.SPU编码)throw Error(product.SPU编码+' 公司商品回读未确认');
+   local?.confirm(result);
    return result;
   },
   companyPreview:ids=>call(()=>client.companyPreview(ids)),

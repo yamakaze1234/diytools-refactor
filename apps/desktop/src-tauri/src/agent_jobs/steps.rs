@@ -123,6 +123,7 @@ pub(super) fn validate_request(method: &str, params: &Value) -> Result<()> {
                 "action",
                 "sourceId",
                 "goodsId",
+                "goodsIds",
                 "fields",
                 "restoreFields",
                 "resumeTax",
@@ -136,6 +137,10 @@ pub(super) fn validate_request(method: &str, params: &Value) -> Result<()> {
             _ => return Err(invalid()),
         };
         let action = r["action"].as_str().ok_or_else(invalid)?;
+        // 补齐仅限显式列出的单店货号，不接受覆盖值或配置跟随。
+        if action != "link_shared" && r.get("goodsIds").is_some() {
+            return Err(invalid());
+        }
         let optional_flag = |key| r.get(key).is_none_or(Value::is_boolean);
         if !optional_flag("followConfigs")
             || !optional_flag("resumeTax")
@@ -148,6 +153,17 @@ pub(super) fn validate_request(method: &str, params: &Value) -> Result<()> {
             "edit" | "archive" | "restore" if action == "edit" || !shared => {
                 text(r, "sourceId")?;
                 if r.get("goodsId").is_some() {
+                    return Err(invalid());
+                }
+            }
+            "link_shared" if !shared => {
+                fields(r, &["shopId","scope","action","goodsIds","followConfigs"], &["goodsIds"])?;
+                let ids = r["goodsIds"].as_array().ok_or_else(invalid)?;
+                let mut seen = std::collections::HashSet::new();
+                if r["followConfigs"] == true || !(1..=50).contains(&ids.len()) || !ids.iter().all(|v| {
+                    v.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 20 && !id.starts_with('0')
+                        && id.bytes().all(|b| b.is_ascii_digit()) && seen.insert(id))
+                }) {
                     return Err(invalid());
                 }
             }
@@ -208,10 +224,10 @@ fn catalog_scope_matches(request: &Value, step: &Value) -> bool {
         }
         (Some("shared-sources"), "create") => {
             if request["scope"] == "shop" {
-                request["action"] == "adopt_erp"
+                (request["action"] == "adopt_erp" || request["action"] == "link_shared")
                     && doc["erpAdoption"].is_object()
                     && doc.get("edits").is_none()
-                    && step["resourceId"] == request["goodsId"]
+                    && (request["action"] == "link_shared" || step["resourceId"] == request["goodsId"])
             } else {
                 matches!(
                     request["action"].as_str(),
@@ -273,6 +289,18 @@ pub(super) fn validate_plan(job: &Job, plan: &Value) -> Result<()> {
                 "INVALID_PLAN",
                 "草稿计划只能在同一全新草稿链接中创建配置，禁止带入正式商品标识",
             ));
+        }
+    }
+    // 冻结计划必须和输入逐项同序，防止插入额外店铺、货号或成本写入。
+    if r["action"] == "link_shared" {
+        let ids = r["goodsIds"].as_array().ok_or_else(invalid)?;
+        if ids.len() != steps.len() || steps.iter().zip(ids).any(|(step,id)| {
+            let doc = &step["body"]["document"];
+            step["kind"] != "catalog" || step["catalogKind"] != "shared-sources" ||
+            step["action"] != "create" || &step["resourceId"] != id || &doc["id"] != id ||
+            doc["erpAdoption"].get("taxOverride").is_some() || doc["erpAdoption"].get("tableTax").is_some()
+        }) {
+            return Err(invalid());
         }
     }
     for step in steps {
@@ -472,15 +500,15 @@ pub(super) fn public_result(job: &Job, value: &Value) -> Value {
 }
 fn source_requirements(r: &Value, steps: Option<&Vec<Value>>) -> SourceScope {
     let mut spec = SourceScope {
-        shared: r["scope"] == "shared",
+        shared: r["scope"] == "shared" || r["action"] == "link_shared",
         follow: r["followConfigs"] == true,
         ..Default::default()
     };
-    if r["action"] == "adopt_erp"
+    if (r["action"] == "adopt_erp" || r["action"] == "link_shared")
         && let Some(shop) = r["shopId"].as_str()
     {
         spec.shared_api_shops.insert(shop.to_owned());
-        if !spec.shared {
+        if !spec.shared || r["action"] == "link_shared" {
             spec.workspace_shops.insert(shop.to_owned());
         }
     }

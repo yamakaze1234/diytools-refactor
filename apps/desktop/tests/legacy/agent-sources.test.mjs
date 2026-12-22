@@ -188,3 +188,27 @@ test('仅提供结构化加购自动生成跟随展示文案，预览冻结原�
  assert.equal(plan.steps[0].body.document.addonText,'扩展');
  assert.deepEqual(plan.request.fields,fields);
 });
+
+test('补共用来源仅查已保存目录，不拉 ERP，不复制其他店铺库存，且复核缺口',async()=>{
+ const f=fixture({managed:true});
+ const request={action:'link_shared',goodsIds:['88'],followConfigs:false};
+ f.env.failErp=true;
+ await assert.rejects(f.plan(request),{code:'CATALOG_EXISTS'});
+ await assert.rejects(f.plan({...request,goodsIds:['88','88']}),{code:'INVALID_PARAMS'});
+ await assert.rejects(f.plan({...request,followConfigs:true}),{code:'INVALID_PARAMS'});
+ delete f.env.shared.document.stores.intel;
+ f.env.data.intel.source.document.goodsId='89';
+ Object.assign(f.env.data.gigabyte.source.document,{stockAvailable:500,erp:88,erpName:'共用配件'});
+ const {plan}=await f.plan(request);
+ const doc=plan.steps[0].body.document;
+ assert.equal(doc.erpAdoption.stockAvailable,null);
+ assert.equal(doc.erpAdoption.erp,88);
+ assert.equal(doc.name,'原名称');
+ const j=f.job(plan);
+ f.env.shared.document.common.name='另一名称';
+ await assert.rejects(f.agent.apply(j),{code:'REVISION_CONFLICT'});
+ f.env.shared.document.common.name='原名称';
+ const result=await f.agent.apply(j);
+ assert.equal(result.receipts[0].sourceId,'erp:intel:88');
+ assert.equal(result.receipts.length,1);
+});

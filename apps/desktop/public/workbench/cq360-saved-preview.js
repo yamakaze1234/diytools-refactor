@@ -12,6 +12,29 @@ const fail=(code,status)=>{throw new NasApiError(code,status);};
 const stamp=value=>JSON.stringify(value,(_,entry)=>object(entry)
  ?Object.fromEntries(Object.keys(entry).sort().map(id=>[id,entry[id]])):entry);
 
+// 按部署、工作区、店铺和完整 SPU 共享本机回执。只存摘要，不存明文商品或登录信息。
+export async function shipmentReceipt(namespace,product,storage){
+ const id=product.SPU编码;
+ if(!id||!namespace)return null;
+ try{
+  storage??=globalThis.localStorage;
+  if(!storage||!globalThis.crypto?.subtle)return null;
+  const hash=async value=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+   new TextEncoder().encode(stamp(value)))),n=>n.toString(16).padStart(2,'0')).join('');
+  const key='diy-shipment-v1:'+await hash([namespace,product.店铺名称,id]);
+  const signature=await hash(product);
+  const previous=storage.getItem(key);
+  if(previous===signature)return {skipped:id};
+  // 先废弃旧确认，防止提交结果未知后改回旧内容被错误跳过。
+  if(previous!==null)storage.removeItem(key);
+  return {changed:previous!==null,confirm(result){
+   if(result?.verified===id&&!result.pilot){
+    try{storage.setItem(key,signature);}catch{/* 空间不足时下次正常查重。 */}
+   }
+  }};
+ }catch{return null;}
+}
+
 function actorBasis(me){
  if(!key(me?.uid)||!key(me.workspace_id)||!key(me.deployment_id))fail('INVALID_API_RESPONSE',502);
  return [me.deployment_id,me.workspace_id,me.uid,me.sample_scope??null];
@@ -278,6 +301,25 @@ export async function runShipmentBatch(items,cache,run){
  await Promise.all(Array.from({length:Math.min(items.length,3)},worker));
  if(errors.length)throw Error(errors.join('；')+' 未开始 '+(items.length-next)+' 件。');
 }
+// 首次或无记录时批量只读核对，一致项不再走单件提交。变动项保留写前复核与写后回读。
+export async function compareShipmentGroup(group,invoke){
+ const result=new Map(),unknown=[];
+ for(const item of group){
+  if(item.local?.skipped)result.set(item.key,item.local);
+  else if(!item.local?.changed)unknown.push(item);
+ }
+ if(!unknown.length)return result;
+ const ids=unknown.map(x=>x.product.SPU编码);
+ const {verifiedIds}=await invoke({compare:unknown.map(x=>x.product)});
+ if(!Array.isArray(verifiedIds)||verifiedIds.some(id=>!ids.includes(id))||new Set(verifiedIds).size!==verifiedIds.length)
+  throw Error('公司商品批量核对结果不完整');
+ for(const {key,product,local} of unknown){
+  if(!verifiedIds.includes(product.SPU编码))continue;
+  const receipt={verified:product.SPU编码};
+  local?.confirm(receipt);result.set(key,receipt);
+ }
+ return result;
+}
 export function checkShipmentBatch(cache){
  if(stoppedBatches.has(cache))throw Error('同批其他商品异常，已暂停提交');
 }
@@ -287,7 +329,7 @@ export async function prepareCompanyShipment(client,options){
  try{return await prepareOne(client,options);}
  catch(error){if(batch)shipmentBatches.delete(batch);throw error;}
 }
-async function prepareOne(client,{shop,productId,members,lookupName,signal,batch,owner,savedDetails}){
+async function prepareOne(client,{shop,productId,members,lookupName,signal,batch,owner,savedDetails,deferBasisCheck}){
  const fast=batch&&owner&&typeof client.workspaceRevision==='function';
  let prior=fast&&shipmentBatches.get(batch);
  if(prior&&(prior.shop!==shop||prior.owner!==owner))fail('MEMBER_CHANGED',403);
@@ -314,6 +356,11 @@ async function prepareOne(client,{shop,productId,members,lookupName,signal,batch
  const names=new Set(preview.skus.map(r=>r.product));
  const [name]=names;
 
+ // 同组只读准备共用快照，组尾统一复核；实际提交仍必须逐件核验。
+ const product=preview.status==='ready'&&names.size===1&&key(name)&&name.trim()&&companyStores[shop]?
+  {店铺名称:companyStores[shop],SPU编码:preview.spu,SPU名称:name,
+   SKU信息:Object.fromEntries(preview.skus.map(row=>[row.sku,row.value]))}:null;
+ if(fast&&product&&deferBasisCheck)return product;
  if(fast){
   // 版本摘要覆盖全店配置 ID 和保存版本。来源可独立修改，仍逐件核对目录及权限。
   signal?.throwIfAborted();
@@ -331,6 +378,5 @@ async function prepareOne(client,{shop,productId,members,lookupName,signal,batch
  }
  if(names.size!==1||!key(name)||!name.trim()||!companyStores[shop])throw Error('请核对已保存的商品名称与店铺。');
  checkShipmentBatch(batch);
- return {店铺名称:companyStores[shop],SPU编码:preview.spu,SPU名称:name,
-  SKU信息:Object.fromEntries(preview.skus.map(row=>[row.sku,row.value]))};
+ return product;
 }

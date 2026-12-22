@@ -344,11 +344,14 @@ export function openSourceSheet(root,api){
   const restore=sourceSheetRestorePlan(row);
   const restoreControls=row.differences.length?action('restore-all',restoreLabel(restore),editable(row)&&restore.targets.length?'':'disabled')+
    `<small class="ss-muted" data-sheet-restore-hint${restore.blocked.length?'':' hidden'}>${restore.blocked.length?esc(restoreHint(restore.blocked)):''}</small>`:'';
+  // 字段无差异不代表各店都有可选记录。
+  const absent=row.managed&&!row.created?shopIds.filter(id=>!row.entry.stores[id]?.length):[];
+  const coverage=absent.length?'<strong class="ss-muted">未建源：'+esc(absent.map(scopeName).join('、'))+'</strong>':'';
   const diff=shopIds.length<2?'<span class="ss-muted">本店可见</span>':row.differences.length?
    row.differences.map(diff=>overrideCard(row,diff,restore)).join('')+restoreControls+
    (row.differences.some(diff=>diff.fields.includes('name'))?'<small class="ss-muted" data-sheet-name-protection>独享名称继续生效，选择恢复共用后才会跟随。</small>':''):
-   '<span class="ss-muted">三店一致</span>'+action('store-addons','＋ 单店设置',`data-scope="${shop}"`);
-  const middle=mode==='common'?`<td>${nameField(row,scope)}</td><td>${rowAddons(row,scope)}</td><td class="ss-differences">${diff}</td>`:shopIds.map(id=>scopeCell(row,id,restore)).join('');
+   (coverage?'':'<span class="ss-muted">三店一致</span>')+action('store-addons','＋ 单店设置',`data-scope="${shop}"`);
+  const middle=mode==='common'?`<td>${nameField(row,scope)}</td><td>${rowAddons(row,scope)}</td><td class="ss-differences">${coverage}${diff}</td>`:shopIds.map(id=>scopeCell(row,id,restore)).join('');
   return `<tr data-sheet-row="${esc(row.id)}" tabindex="-1" class="${isMarked?'is-marked ':''}${row.draft?'is-pending':''}">
    ${identity}${tax}${middle}<td>${action('details',esc(baseInfo(row)||'查看基础信息'),'class="ss-cell-action"')}
    ${mode==='stores'?restoreControls:''}

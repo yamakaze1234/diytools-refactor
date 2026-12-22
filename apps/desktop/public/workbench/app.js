@@ -30,7 +30,7 @@ import {createNasAutosave} from './nas-autosave.js';
 import {erpCatalogIndex,latestErpName,searchErpParts,splitErpName} from './erp-part-description.js';
 import {openSourceSheet} from './source-sheet-ui.js';
 import {localDeletedSources,changeLocalDeletedSources,deletedSourceUses,historyReferencesDeletedSource} from './source-sheet-model.js';
-import {erpCategoryFields,validateSnapshot as validateErpSnapshot} from './erp-sync.js';
+import {creationErpFields,erpCategoryFields,validateSnapshot as validateErpSnapshot} from './erp-sync.js';
 import {createNasDraftStorage} from './nas-draft-storage.js';
 import {salesRecoveryLockKey} from './sales-recovery-record.js';
 const nasMain=nasMainMode(location.search);
@@ -215,7 +215,7 @@ const sidebarChosen=()=>$('#search').value.trim()?listedConfigs().filter(row=>se
 import {openGlobalBatch,openUpgradeDescriptionBatch,applyReplacement,validateReplacement,exportBatchImages,hasBatchDetail} from './global-batch.js';
 import {batchSalesHold,createPendingImageSync,mountPendingImageBar,salesRecoveryStorageKey} from './pending-image-bar.js';
 import {companyPreviewMarkup,savedSkuPreviewMarkup,savedSkuAuditMarkup,savedSkuAuditReport} from './cq360-company-preview-ui.js';
-import {sourceSheetCategory} from './source-sheet-model.js';
+import {sourceSheetDefaultTax,sourceSheetCategory} from './source-sheet-model.js';
 import {createCompanyInventory,companyStockRows,exactStockId} from './cq360-inventory.js';
 import {createLiteSession} from './lite-maintenance-sync.js';
 import {applyBatchContent} from './batch-content.js';
@@ -324,17 +324,33 @@ const currentSettings=()=>settingsFor(state,activeShopId);
 const currentPricingSettings=()=>({...currentSettings(),linkInstallment:currentProduct()?.installment});
 const currentCatalog=()=>sourcesFor(state,activeShopId);
 const upgradeCatalog=()=>catalog.filter(row=>!row.deletedAt);
-let erpCandidateFlight=null,erpCandidateCache=null;
+// 公司模式按目标店和当前登录人取完整目录，避免切店时沿用其他店铺候选。
+let erpCandidateCache,erpCandidateFlight;
+async function companySourceCatalog(shop,ids=[]){
+ const workspace=nasWorkspace,owner=JSON.stringify(workspace.agentActor()),start=activeShopId;
+ if(!owner||owner==='null'||!workspace.shops().includes(shop))throw Error('请核对当前账号与店铺权限。');
+ const snapshot=await companyInventory.query(shop,undefined,null,{erpPreview:true});
+ if(workspace!==nasWorkspace||start!==activeShopId||owner!==JSON.stringify(workspace.agentActor()))
+  throw Error('店铺或账号已变化，请重新查询。');
+ return companyInventory.forSource(snapshot,ids);
+}
 async function findErpCandidates(query,existing=null,limit=20){
  // 工作表离线时沿用相同搜索口径，只从本机已经缓存的 ERP 配件读出候选。
  if(!nasMain)return existing?searchErpParts(erpCatalogIndex(state.costSource.map(row=>({...row,name:latestErpName(row)}))),query,existing,limit):[];
  if(!nasWorkspace.canManage()||!nasWorkspace.canPlan()||!nasWorkspace.hasSharedSources())return [];
- if(!erpCandidateCache||Date.now()>=erpCandidateCache.until){
-  erpCandidateFlight??=(nasWorkspace.projectTest()?readCompanyErp(activeShopId,[]):nasWorkspace.readErp('erp-catalog')).then(snapshot=>{
-   erpCandidateCache={rows:erpCatalogIndex(validateErpSnapshot(snapshot)),until:Date.now()+300000};
-   return erpCandidateCache;
-  }).finally(()=>{erpCandidateFlight=null;});
-  await erpCandidateFlight;
+ const shop=activeShopId,workspace=nasWorkspace,owner=JSON.stringify(workspace.agentActor());
+ const current=entry=>entry&&entry.shop===shop&&entry.workspace===workspace&&entry.owner===owner;
+ if(!current(erpCandidateCache)||Date.now()>=erpCandidateCache.until){
+  if(!current(erpCandidateFlight)){
+   const request=workspace.companyErp()?companySourceCatalog(shop):workspace.projectTest()?readCompanyErp(shop,[]):workspace.readErp('erp-catalog');
+   erpCandidateFlight={shop,workspace,owner,request};
+  }
+  const flight=erpCandidateFlight;
+  try{
+   const snapshot=await flight.request;
+   if(workspace!==nasWorkspace||shop!==activeShopId||owner!==JSON.stringify(workspace.agentActor()))return [];
+   erpCandidateCache={shop,workspace,owner,rows:erpCatalogIndex(validateErpSnapshot(snapshot)),until:Date.now()+60000};
+  }finally{if(erpCandidateFlight===flight)erpCandidateFlight=null;}
  }
  return searchErpParts(erpCandidateCache.rows,query,existing??new Set(currentCatalog().map(row=>row.goodsId)),limit);
 }
@@ -381,7 +397,7 @@ async function readSourceSheetTax(goodsId){
 /** 单店建源沿用正式 adopt_erp 目录事务，收到回执后才刷新表格。 */
 async function adoptSourceSheetErp(item,{tax,taxMode}){
  const shop=activeShopId;
- if(nasWorkspace.projectTest())item=await verifyCompanySourceItem(shop,item);
+ if(nasWorkspace.companyErp()||nasWorkspace.projectTest())item=await verifyCompanySourceItem(shop,item);
  const {goodsId,name,erp,stockAvailable,stockIncomingAvailable,sku}=item;
  const found=currentCatalog().find(row=>row.goodsId===goodsId&&!row.deletedAt);
  if(found)return found.sourceId;
@@ -409,7 +425,7 @@ async function adoptErpCandidate(id,slot,item){
  const original=JSON.stringify(target.actualParts.find(row=>row.slot===slot)??null);
  const lookup=()=>currentCatalog().find(row=>row.goodsId===item.goodsId&&!row.deletedAt);
  const existing=lookup();if(existing)return existing.sourceId;
- if(nasWorkspace.projectTest())item=await verifyCompanySourceItem(shop,item);
+ if(nasWorkspace.companyErp()||nasWorkspace.projectTest())item=await verifyCompanySourceItem(shop,item);
  const {goodsId,name,erp,stockAvailable,stockIncomingAvailable,sku}=item;
  const observation={...erpCategoryFields(item),name:name.trim(),erp,stockAvailable,stockIncomingAvailable:stockIncomingAvailable??null,sku:sku??''};
  if(!Number.isFinite(state.costSource.find(row=>row.goodsId===goodsId)?.tax)){
@@ -420,18 +436,27 @@ async function adoptErpCandidate(id,slot,item){
   }catch(error){if(['MEMBER_CHANGED','UNAUTHENTICATED','FORBIDDEN'].includes(error.code))throw error;}
  }
  if(activeShopId!==shop||!state.configs.some(c=>c.id===id&&!c.deletedAt))throw Error('当前配置已切换，请重新选择。');
- let receipt;
+ let receipt,shared=false;
  try{
-  receipt=await nasWorkspace.catalog().save('shared-sources',goodsId,'create',{
-   document:{id:goodsId,name:splitErpName(name).main,erpAdoption:observation},
-  });
+  // 三店新品使用原子建源，已有共用资料时只补当前缺口，保留人工文案与价格。
+  const client=nasWorkspace.catalog(),display=splitErpName(name).main;
+  if(nasWorkspace.companyErp()&&nasWorkspace.shops().length===3){
+   const entries=await client.list('shared-sources');
+   shared=!entries.some(row=>row.id===goodsId);
+  }
+  if(activeShopId!==shop)throw Error('店铺已切换，请重新选择。');
+  const defaults=sourceSheetDefaultTax(observation.tableTax,erp);
+  const document=shared?{id:goodsId,erpName:name,...creationErpFields(item,goodsId),...erpCategoryFields(item),
+   taxMode:defaults.taxMode,edits:{shared:{values:{name:display,tax:defaults.tax},restore:[]}}}:
+   {id:goodsId,name:display,erpAdoption:observation};
+  receipt=await client.save('shared-sources',goodsId,'create',{document});
  }catch(error){throw Error(nasErrorText(error));}
  finally{syncNasControls();}
  await readNasIndex();await loadNasCatalog('sources');scheduleNasDataTime();
  const latest=state.configs.find(c=>c.id===id&&!c.deletedAt&&c.shopId===shop);
  if(latest?.id!==id||JSON.stringify(latest.actualParts.find(row=>row.slot===slot)??null)!==original)
   throw Error('输出源已准备好，当前配置已变化，请重新选入。');
- const selected=currentCatalog().find(row=>row.sourceId===receipt.document?.sourceId&&row.goodsId===goodsId);
+ const selected=currentCatalog().find(row=>row.sourceId===(shared?'shared-src:'+goodsId:receipt.document?.sourceId)&&row.goodsId===goodsId);
  if(!selected)throw Error('已确认建源，当前店铺目录尚未读到可选配件。');
  return selected.sourceId;
 }
@@ -2648,6 +2673,13 @@ async function searchCompanySourceStock(shop,query){
  return companyInventory.search(snapshot,query);
 }
 async function verifyCompanySourceItem(shop,item){
+ // 提交前重查，不能把缓存的名称、编码或价格用于另一配件。
+ if(nasWorkspace.companyErp()){
+  const verified=(await companySourceCatalog(shop,[item.goodsId])).rows[0];
+  if(!verified||shop!==activeShopId||verified.sku!==item.sku||verified.name!==(item.erpName||item.name)||verified.erp!==item.erp)
+   throw Error('商品信息变化或不可用，请重新查询。');
+  return {...item,...verified};
+ }
  const snapshot=await companyInventory.query(shop,undefined,item.goodsId);
  const verified=companyInventory.forErp(snapshot,[item.goodsId],{strict:true,preserveCategory:nasWorkspace.companyLocalEdits()}).rows[0];
  if(activeShopId!==shop||verified?.sku!==item.sku||verified?.name!==item.name)throw Error('当前店铺或商品观察已变化，请重新查询。');
@@ -3435,11 +3467,12 @@ async function refreshPendingImageBar(recoveryKey,refresh=false){
     mainWindowRequired:independentPrice&&nasWorkspace.shipmentSyncEnabled?.(),
     refresh:()=>pendingImageCatalog(true),verify,errorText:error=>error.code?.startsWith('LITE_')?error.message:nasErrorText(error),
     // 与本店待同步回执绑定。旧版本和隔离预览不启用此分支。
+    compareCompanyGroups:nasWorkspace.companyErp(),
     publishCompany:nasWorkspace.shipmentSyncEnabled?.()?async (proof,cache,shipmentToken)=>{
      if(shop!==activeShopId||deployment!==nasWorkspace.deploymentId()||JSON.stringify(actor)!==JSON.stringify(nasWorkspace.agentActor()))
       throw Error('公司商品同步中止，店铺或账号已变化。');
      if(!window.workbenchCompanyProduct)throw Error('当前窗口缺少公司商品同步入口。');
-     try{await nasWorkspace.syncSavedShipment(proof,window.workbenchCompanyProduct,cache,shipmentToken);}
+     try{return await nasWorkspace.syncSavedShipment(proof,window.workbenchCompanyProduct,cache,shipmentToken);}
      catch(error){throw error instanceof Error?error:Error(String(error));}
     }:null,
     salesPublish:body=>nasWorkspace.salesPublish(body),
@@ -4763,7 +4796,9 @@ async function openNasSources({storeOnly=false,focusSourceId=null,quickEdit=fals
   if(activeShopId!==shop)return;
   // 行内修改只写当前店的输出源字段，不改三店共用值。
   if(quickEdit&&sharedSources)sharedSources={...sharedSources,defaultScope:shop,scopes:[shop]};
-  const lookupProduct=nasWorkspace.canPlan()&&!webLite?goodsId=>nasWorkspace.projectTest()
+  const lookupProduct=nasWorkspace.canPlan()&&!webLite?goodsId=>nasWorkspace.companyErp()
+   ?companySourceCatalog(shop,[goodsId]).then(result=>({row:result.rows[0]}))
+   :nasWorkspace.projectTest()
    ?readCompanyErp(shop,[goodsId],{point:true}).then(result=>({row:result.rows[0]}))
    :lookupNasSourceProduct((kind,ids)=>{
    if(nasWorkspace.shop()!==shop)throw Error('已切换店铺，请重新打开输出源。');
@@ -4772,7 +4807,7 @@ async function openNasSources({storeOnly=false,focusSourceId=null,quickEdit=fals
   let follow;
   await openSourceMaintenance({nas:true,webLite,focusSourceId,quickEdit,canManage:nasWorkspace.canManage(),project:projectNasEdits,lookupProduct,sharedSources,companyInventory:nasWorkspace.projectTest(),
    readCompanyStock:nasWorkspace.companyLive()?query=>searchCompanySourceStock(shop,query):null,
-   verifyErp:nasWorkspace.projectTest()?item=>verifyCompanySourceItem(shop,item):null,
+   verifyErp:nasWorkspace.companyErp()||nasWorkspace.projectTest()?item=>verifyCompanySourceItem(shop,item):null,
    shopIds:storeOnly?[shop]:nasWorkspace.shops(),
    getDeletedSources:async()=>{
     const latest=await nasWorkspace.catalog().list('sources');
@@ -5732,6 +5767,7 @@ function bind(){
   liteMaintenance:sheetEnabled?{...liteSalesSheetApi,
    mainWindowRequired:independentPrice&&nasMain&&nasWorkspace.shipmentSyncEnabled?.(),
    // 只给人工打开的维护表面板提供公司同步。销售回执补表不能再发一遍。
+   compareCompanyGroups:nasMain&&nasWorkspace.companyErp(),
    publishSheetProduct:nasMain&&nasWorkspace.shipmentSyncEnabled?.()?async(snapshot,proof,cache)=>{
     checkSheetShop(snapshot.shopId);
     if(snapshot.deployment!==nasWorkspace.deploymentId()||JSON.stringify(snapshot.shipmentActor)!==JSON.stringify(nasWorkspace.agentActor()))
@@ -6223,7 +6259,7 @@ if(!webLite)window.workbenchAgentExecute=nasMain?createNasAgentWorkflow({
  erp:erpMatchingRequest,
  // 来源写入在各新步骤前核对未保存资料，恢复任务可先读取已发出步骤的正式回执。
  sourceHasPending:()=>Boolean(window.workbenchSourceEditor?.hasPending()),
- readErp:(kind,ids,shop)=>nasWorkspace.readErp(kind,ids,undefined,shop),
+ readErp:(kind,ids,shop)=>kind==='erp-catalog'&&nasWorkspace.companyErp()?companySourceCatalog(shop,ids):nasWorkspace.readErp(kind,ids,undefined,shop),
  blocked:method=>!window.workbenchReady||nasBusy||erpMatching?.active()||!!nasDraftFailure||detailLoads.size>0||exportJobs>0||
   (hasDraftDialog()&&!(method==='sources.apply'&&window.workbenchSourceEditor?.sheet))||
   (method!=='sources.apply'&&!!window.workbenchSourceEditor?.hasPending())||Boolean(window.parent.workbenchClosePending||window.parent.workbenchUpdatePending),

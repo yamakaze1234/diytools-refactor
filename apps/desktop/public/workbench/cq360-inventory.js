@@ -140,7 +140,16 @@ export function createCompanyInventory(readPage,now=Date.now,{preferFull=()=>fal
   if(!result.rows.length)throw Error('没有可用的库存和单价记录，请核对公司同步时间及权限。原数据已保留。');
   return {...result,companyErp:true};
  }
- return {query,read,forErp,forFormalErp,current,search};
+ // 新建来源只接受完整且编码唯一的非星号商品，分类只用于新记录。
+ function forSource(snapshot,ids=[]){
+  const result=forErp(snapshot,ids,{localApply:true});
+  for(const row of result.rows){
+   const category=snapshot.rows.get(row.goodsId)?.category;
+   if(typeof category==='string'&&category.trim())row.erpCategory=category;
+  }
+  return result;
+ }
+ return {query,read,forErp,forFormalErp,forSource,current,search};
 }
 
 // 仅向显示及库存校验提供新数量。保留成本行及人工价格，并补齐有货号但缺少成本的配件。

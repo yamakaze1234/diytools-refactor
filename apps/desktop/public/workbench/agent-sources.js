@@ -30,10 +30,10 @@ function checkCapability(me,request,shop,kind){
  const ids=request.scope==='shared'?nasShopIds:[request.shopId];
  for(const id of ids){
   const cap=nasOperationsCapability(me,id);
-  if(!cap?.catalog_writes||(request.scope==='shared'||request.action==='adopt_erp')&&!cap.shared_sources)denied();
+  if(!cap?.catalog_writes||(request.scope==='shared'||['adopt_erp','link_shared'].includes(request.action))&&!cap.shared_sources)denied();
  }
  const cap=nasOperationsCapability(me,shop);
- if(!cap||kind==='costs'&&!cap.workspace_writes||request.action==='adopt_erp'&&request.scope==='shop'&&!cap.workspace_writes||
+ if(!cap||kind==='costs'&&!cap.workspace_writes||['adopt_erp','link_shared'].includes(request.action)&&request.scope==='shop'&&!cap.workspace_writes||
    kind==='configurations'&&!(request.followConfigs&&cap.workspace_writes&&cap.configuration_writes))denied();
  return cap;
 }
@@ -62,6 +62,31 @@ async function tableTax(api,goods,shop,required){
  if(rows.length>1||rows.length===1&&(!Number.isFinite(rows[0].tax)||rows[0].tax<0))fail('INVALID_API_RESPONSE','成本表价格重复或无效');
  if(!rows.length&&required)fail('NOT_FOUND','成本表中没有有效核算价，已保留手工核算价');
  return rows[0]?.tax??null;
+}
+// 补已有共用配件仅查 NAS。每批一次读取目标店目录，库存不从外店复制。
+async function linkSharedSteps(api,r,client){
+ const shop=r.shopId;
+ const [entries,local,catalog]=await Promise.all([client.catalog('shared-sources'),client.catalog('sources'),client.workspaceCatalog()]);
+ const peers=new Map();
+ const steps=[];
+ for(const id of r.goodsIds){
+  const entry=entries.find(x=>x.id===id)?.document;
+  if(entry?.id!==id||!entry.common?.name||!entry.stores||entry.stores[shop]?.length||
+   local.some(x=>x.document.goodsId===id||x.id==='erp:'+shop+':'+id))fail('CATALOG_EXISTS','目标已存在、已归档或缺少共用资料 '+id);
+  const peer=nasShopIds.find(s=>s!==shop&&entry.stores[s]?.length===1);
+  if(!peer)fail('NOT_FOUND','无法核对原店来源 '+id);
+  if(!peers.has(peer))peers.set(peer,await (await api.access(peer)).client.catalog('sources'));
+  const key=entry.stores[peer][0].sourceId;
+  const source=checkRow(peers.get(peer).find(x=>x.id===key),peer,key);
+  if(source.deletedAt||source.goodsId!==id||excludedComponent(source)||excludedComponent(entry.common))fail('SOURCE_EXCLUDED','原店配件不可用 '+id);
+  const cost=catalog.costSource.find(x=>x.goodsId===id);
+  const name=(source.erpName||source.name).trim();
+  // 已有本店成本由服务端保留；无库存时传未知，禁止用外店数量和当前时间伪造库存。
+  const erpAdoption={name,erp:cost?.erp??source.erp??null,sku:cost?.sku??'',stockAvailable:null,stockIncomingAvailable:null,
+   ...erpCategoryFields(source)};
+  steps.push(catalogStep(shop,'shared-sources',id,'create',{document:{id,name:entry.common.name,erpAdoption}}));
+ }
+ return steps;
 }
 async function createStep(api,r,client){
  const shop=r.shopId,fields=effectiveSourceFields(r);
@@ -225,7 +250,8 @@ export function createAgentSources(api){
   const r=validatedSourceRequest(params.request),ctx=await api.access(r.shopId),me=await ctx.client.me();
   const cap=checkCapability(me,r,r.shopId,'catalog');
   const steps=[],follow=[];
-  if(['adopt_erp','create_special'].includes(r.action))steps.push(await createStep(api,r,ctx.client));
+  if(r.action==='link_shared')steps.push(...await linkSharedSteps(api,r,ctx.client));
+  else if(['adopt_erp','create_special'].includes(r.action))steps.push(await createStep(api,r,ctx.client));
   else{
    const wrapper=await ctx.client.catalog('sources',r.sourceId);
    checkRow(wrapper,r.shopId,r.sourceId);
@@ -259,6 +285,16 @@ export function createAgentSources(api){
   const {plan,stepStates}=job.params,r=validatedSourceRequest(plan.request);
   if(plan.shop!==r.shopId||!Array.isArray(stepStates)||stepStates.length!==plan.steps.length)fail('INVALID_PLAN','缺少来源步骤日志');
   const receipts=[];let checked=false;
+  // 恢复时先核验已提交的步骤，只重查尚未发送的货号。
+  if(r.action==='link_shared'){
+   const pending=plan.steps.filter((_,i)=>stepStates[i].state==='pending');
+   if(pending.length){
+    const ctx=await api.access(r.shopId);
+    checkCapability(await ctx.client.me(),r,r.shopId,'catalog');
+    const latest=await linkSharedSteps(api,{...r,goodsIds:pending.map(s=>s.resourceId)},ctx.client);
+    if(!equal(pending,latest))stale();
+   }
+  }
   for(const [index,step] of plan.steps.entries()){
    const state=stepStates[index];
    if(state.index!==index||!state.operationId||!['confirmed','submitted','pending'].includes(state.state))fail('INVALID_PLAN','来源步骤状态无效');

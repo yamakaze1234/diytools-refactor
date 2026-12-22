@@ -219,8 +219,13 @@ impl CompanyRequest<'_> {
 
     // 仅核对本地清单中的商品。公司端按全局 SPU 查重，避免店铺过滤漏掉异店记录。
     fn duplicates(&self, ids: &[String]) -> Result<Vec<Value>,String> {
+        self.read_many(ids,"店铺名称,SPU编码")
+    }
+
+    // 多件核对仍要求精确总数，禁止把截断的结果当成商品不存在。
+    fn read_many(&self,ids:&[String],fields:&str)->Result<Vec<Value>,String>{
         let mut url=self.endpoint()?;
-        url.query_pairs_mut().append_pair("select","店铺名称,SPU编码")
+        url.query_pairs_mut().append_pair("select",fields)
             .append_pair("SPU编码",&format!("in.({})",ids.join(",")))
             .append_pair("order","SPU编码");
         let reply=self.client.get(url).bearer_auth(self.jwt).header("apikey",self.apikey)
@@ -326,6 +331,34 @@ impl CompanyRequest<'_> {
     }
 }
 
+// 手动同步以已核验的整条 SPU 为准，旧 SKU 和旧升级项允许随整件替换消失。
+// 仍拦截无法识别的旧明细及全权限账号可能清空的利润字段。
+fn check_replacement(old:&Value,all_groups:bool,id:&str)->Result<(),String>{
+    let prev=old["SKU信息"].as_object().ok_or("原商品明细不可用")?;
+    for sku in prev.values(){
+        if all_groups && ["当前ERP利润","当前核算利润"].iter().any(|key| !sku[*key].is_null()){
+            return Err(format!("{id} 含已有利润，已暂停全权限覆盖，请使用运营账号同步"));
+        }
+        let parts=sku["SKU明细"].as_array().ok_or("原商品 SKU 明细格式异常")?;
+        if parts.iter().any(|p|!p.is_object()||(!p["升级项"].is_null()&&!p["升级项"].is_array())){
+            return Err("原商品升级项格式异常，请核对公司数据".into());
+        }
+    }
+    Ok(())
+}
+
+// 无升级项可表示为省略、null 或空数组。非空项残留时绝不能确认覆盖成功。
+fn same_shipment_parts(expected:&Value,actual:&Value)->bool{
+    let (Some(left),Some(right))=(expected.as_array(),actual.as_array()) else{return false};
+    left.len()==right.len()&&left.iter().zip(right).all(|(a,b)|{
+        if a==b{return true}
+        if a.get("升级项").is_some() || !(b["升级项"].is_null()||b["升级项"].as_array().is_some_and(Vec::is_empty)){return false}
+        let mut normalized=b.clone();
+        if let Some(part)=normalized.as_object_mut(){part.remove("升级项");}
+        a==&normalized
+    })
+}
+
 fn matches_saved(expected: &Value, actual: &Value) -> bool {
     if ["店铺名称", "SPU编码", "SPU名称"]
         .iter()
@@ -342,7 +375,8 @@ fn matches_saved(expected: &Value, actual: &Value) -> bool {
     expected_skus.len() == actual_skus.len()
         && expected_skus.iter().all(|(sku, expected)| {
             actual_skus.get(sku).is_some_and(|actual| {
-                ["SKU名称", "分期", "SKU明细"]
+                same_shipment_parts(&expected["SKU明细"],&actual["SKU明细"])
+                    && ["SKU名称", "分期"]
                     .iter()
                     .all(|key| expected[*key] == actual[*key])
                     && expected["到手价"].as_f64() == actual["到手价"].as_f64()
@@ -622,6 +656,27 @@ mod tests {
         assert!(!matches_saved(&expected, &actual));
     }
 
+    #[test]
+    fn ff07_replace_obsolete_skus_and_upgrades_requires_exact_readback(){
+        let new=sample();
+        let mut old=new.clone();
+        old["SKU信息"]["002"]=old["SKU信息"]["001"].clone();
+        old["SKU信息"]["001"]["SKU明细"][0]["升级项"]=json!([{"goods_id":"321"}]);
+        assert!(check_replacement(&old,false,SPU).is_ok());
+        assert!(!matches_saved(&new,&old));
+        old["SKU信息"].as_object_mut().unwrap().remove("002");
+        assert!(!matches_saved(&new,&old));
+        for empty in [Value::Null,json!([])]{
+            old["SKU信息"]["001"]["SKU明细"][0]["升级项"]=empty;
+            assert!(matches_saved(&new,&old));
+        }
+        old["SKU信息"]["001"]["当前核算利润"]=json!(0);
+        assert!(check_replacement(&old,true,SPU).is_err());
+        old["SKU信息"]["001"]["SKU明细"][0]["升级项"]=json!("异常");
+        assert!(check_replacement(&old,false,SPU).is_err());
+        assert!(!matches_saved(&new,&old));
+    }
+
     type Reply = (u16, &'static str, Option<&'static str>, Value);
     fn with_http(
         replies: Vec<Reply>,
@@ -844,7 +899,9 @@ mod tests {
 impl Trial {
     pub(crate) fn publish_saved(&self,t:&CloudTransport,shop:&str,actor:&[String;2],input:Value)->Result<Value,String>{
         // 只并行核权、查重和回读。实际 POST 仍持有会话锁，退出或换人不能穿过提交。
-        let work = if let Some(id) = input["lookup"].as_str() {
+        let work = if input.get("compare").is_some(){
+            format!("compare:{shop}")
+        } else if let Some(id) = input["lookup"].as_str() {
             format!("goods:{id}")
         } else {
             input["SPU编码"].as_str().ok_or("缺少商品编码")?.to_owned()
@@ -860,6 +917,32 @@ impl Trial {
             return Err("当前账号没有本店同步权限".into())
         }
         let scope=scope_for(&me,&cred.subject,epoch,store).map_err(|_|"请核对当前项目组与商品管理权限")?;
+        // 本机尚无回执时每组最多核对十二件，只向界面返回一致的货号，绝不在此分支写入。
+        #[cfg(not(feature="company-nas-pilot"))]
+        if let Some(items)=input["compare"].as_array(){
+            if items.is_empty()||items.len()>12{return Err("商品核对数量无效".into())}
+            let mut ids=Vec::new();
+            for item in items {
+                let id=item["SPU编码"].as_str().filter(|s|code(s)).ok_or("缺少商品编码")?;
+                validate_product(item,store,id).map_err(|_|format!("{id} 实际出货明细不完整"))?;
+                if ids.iter().any(|i:&String|i==id){return Err("同批商品编码重复".into())}
+                ids.push(id.to_string());
+            }
+            let req=CompanyRequest{client:&self.client,jwt:&jwt,apikey:&key,origin:ORIGIN};
+            let rows=req.read_many(&ids,"店铺名称,SPU编码,SPU名称,SKU信息")
+                .map_err(|e|format!("公司商品批量查重未完成（{e}），本组未提交"))?;
+            let mut verified=Vec::new();
+            for (id,item) in ids.iter().zip(items){
+                let mut hits=rows.iter().filter(|row|row["SPU编码"]==id.as_str());
+                if let Some(old)=hits.next(){
+                    if hits.next().is_some()||old["店铺名称"]!=store{return Err(format!("{id} 重复或跨店，已停止"))}
+                    if matches_saved(item,old){verified.push(id);}
+                }
+            }
+            let state=t.state()?;
+            if state.epoch!=epoch||state.personal.blocked||!state.session.as_ref().is_some_and(|s|s.tokens.access==jwt&&s.tokens.expires>Instant::now()){return Err("会话已变化".into())}
+            return Ok(json!({"verifiedIds":verified}))
+        }
         // 合成货号只在内网试点核对，不向公司库存接口混入虚构货号。
         #[cfg(feature="company-nas-pilot")]
         if input["lookup"]=="995551"{return Ok(json!({"name":"合成配件原名"}))}
@@ -893,18 +976,21 @@ impl Trial {
         {
         let req=CompanyRequest{client:&self.client,jwt:&jwt,apikey:&key,origin:ORIGIN};
         let read=||req.rows_for(id,"店铺名称,SPU编码,SPU名称,SKU信息");
-        if let Some(old)=read().map_err(|_|"公司商品查重未完成")?.first(){
+        // 只展示内部定义的状态和错误类别，不透传响应正文或认证信息。
+        if let Some(old)=read().map_err(|code|{
+            let reason=match code.as_str(){
+                "FF07_GLOBAL_GET_AMBIGUOUS"=>"返回数量或商品身份不唯一",
+                "FF07_GLOBAL_GET_COUNT_UNKNOWN"=>"未返回总数",
+                "FF07_GLOBAL_GET_INCOMPLETE"=>"响应不完整",
+                "FF07_GLOBAL_GET_INVALID_RESPONSE"=>"响应格式异常",
+                s if s.starts_with("FF07_GLOBAL_GET_HTTP_")=>s.trim_start_matches("FF07_GLOBAL_GET_"),
+                _=>"请求失败",
+            };
+            format!("公司商品查重未完成（{reason}），该商品尚未提交")
+        })?.first(){
             if old["店铺名称"]!=store{return Err(format!("{id} 已在其他店铺登记"))}
             if matches_saved(&input,old){return Ok(json!({"verified":id}))}
-            // 整件覆盖会删除未传的 SKU 及升级项；常规同步不静默删除这些已有数据。
-            let prev=old["SKU信息"].as_object().ok_or("原商品明细不可用")?;
-            // 全权限整件替换会清除省略的利润，零值也要保护。
-            if scope.all_groups && prev.values().any(|sku| ["当前ERP利润","当前核算利润"].iter().any(|key| !sku[*key].is_null())){
-                return Err(format!("{id} 含已有利润，已暂停全权限覆盖，请使用运营账号同步"))
-            }
-            if prev.iter().any(|(k,v)|input["SKU信息"].get(k).is_none()||!v["SKU明细"].as_array().is_some_and(|parts|parts.iter().all(|p|p.get("升级项").is_none_or(|a|a.as_array().is_some_and(Vec::is_empty))))){
-                return Err(format!("{id} 涉及已有 SKU 或升级项删除，请先核对"))
-            }
+            check_replacement(old,scope.all_groups,id)?;
         }
         let bytes=serde_json::to_vec(&input).map_err(|_|"商品无法编码")?;
         if bytes.len()>MAX_BODY{return Err("商品超过单次上传限制".into())}

@@ -29,6 +29,13 @@ function validateStructuredAddon(value){
  if(a.variants!==undefined)for(const v of a.variants){valid(subset(v,variantKeys),'加购变体字段无效');check(v);}
 }
 export function validatedSourceRequest(r){
+ // 仅已有共用来源补店，禁止附带字段覆盖、改价或跟随配置。
+ if(r?.action==='link_shared'){
+  valid(subset(r,['shopId','scope','action','goodsIds','followConfigs'])&&nasShopIds.includes(r.shopId)&&r.scope==='shop'&&
+   (!own(r,'followConfigs')||r.followConfigs===false)&&Array.isArray(r.goodsIds)&&r.goodsIds.length>0&&r.goodsIds.length<=50&&
+   r.goodsIds.every(sourceGoodsId)&&new Set(r.goodsIds).size===r.goodsIds.length,'请指定单店与不重复的共用货号');
+  return r;
+ }
  valid(subset(r,['shopId','scope','action','sourceId','goodsId','fields','restoreFields','resumeTax','followConfigs']),'包含未知来源维护参数');
  valid(nasShopIds.includes(r.shopId)&&['shop','shared'].includes(r.scope),'请明确店铺和维护范围');
  valid(['edit','adopt_erp','create_special','archive','restore'].includes(r.action),'不支持的来源操作');

@@ -202,3 +202,15 @@ test('公司库存正式预览按货号同步零值并跳过缺项，三店原�
  assert.throws(()=>inventory.forFormalErp({error:'无当前店铺库存权限'},['00051']),/无当前/);
  assert.throws(()=>inventory.forFormalErp({rows:new Map()},['00051']),/保留/);
 });
+
+test('正式建源按货号查名称、分类，拒绝歧义编码、过期库存与星号新品',()=>{
+ const now=Date.now(),inventory=createCompanyInventory(()=>{},()=>now);
+ const row={name:'固态硬盘',category:'硬盘',sku:'P',available:0,incoming:0,erp:0,updatedAt:new Date(now).toISOString()};
+ const snapshot={checkedAt:now,rows:new Map([['212619',row],['2',{...row,sku:'A'}],['3',{...row,sku:'A'}],
+  ['4',{...row,sku:'B',name:'测试*'}],['5',{...row,sku:'C',updatedAt:'2000-01-01T00:00:00Z'}]])};
+ const result=inventory.forSource(snapshot);
+ assert.deepEqual(result.rows.map(r=>[r.goodsId,r.name,r.erpCategory,r.erp,r.stockAvailable]),[['212619','固态硬盘','硬盘',0,0]]);
+ assert.equal(inventory.forSource(snapshot,['2']).total,0);
+ assert.equal(inventory.forSource(snapshot,['212619']).total,1);
+ assert.throws(()=>inventory.forSource({error:'拒绝访问'}),/拒绝访问/);
+});
