@@ -435,3 +435,23 @@ html:is(.dark,[data-workbench-theme="dark"]) #inventory-check-page { color-schem
 #inventory-check-page #stock-history::-webkit-scrollbar-track { background:var(--wb-control); }
 #stock-links,#stock-picker { padding-right: 4px; }
 .erp-match-floating small { overflow-wrap: anywhere; }
+
+/* 换件任务单独滚动，勾选数、查询进度与提交按钮保持可见。 */
+dialog.stock-match-picker[open] {
+ display:flex;flex-direction:column;gap:12px;padding:20px;width:min(820px,92vw);
+ background:var(--wb-panel,Canvas);color:var(--wb-text,CanvasText);
+ & :is(header,footer,div,label) {display:flex;align-items:center;gap:10px}
+ & header {justify-content:space-between;font-size:17px}
+ & div {flex-wrap:wrap}
+ & select {flex:1 1 150px;width:auto;min-width:130px}
+ & [data-count] {white-space:nowrap;font-variant-numeric:tabular-nums}
+ & footer {justify-content:flex-end}
+ & p {margin:0;line-height:1.6}
+ & section {min-height:80px;max-height:50vh;overflow:auto;overscroll-behavior:contain}
+ & label {padding:8px;border-bottom:1px solid var(--wb-line,#8885);cursor:pointer;overflow-wrap:anywhere}
+ & label:has(:checked) {background:var(--wb-soft,#8881)}
+ & label span {flex:1}
+ & small {display:block;font-size:12px;opacity:.8}
+ & label>small {max-width:34%}
+ & input[type=checkbox] {flex:none;width:16px;height:16px}
+}

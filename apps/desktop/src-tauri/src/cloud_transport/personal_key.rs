@@ -318,6 +318,12 @@ impl CloudTransport {
         };
         let mut state = self.state().map_err(|_| Failure::Temporary)?;
         if state.epoch != epoch { return Err(Failure::Temporary); }
+        // 核权期间可能发生网络等待，返回时再次核对票期，不把过期结果写回会话。
+        let checked=checked.and_then(|ready|{
+            let expires=ready.0.as_ref().map(|ticket|ticket.expires)
+                .or_else(||state.session.as_ref().map(|session|session.tokens.expires));
+            if expires.is_some_and(|at|at>Instant::now()){Ok(ready)}else{Err(Failure::Expired)}
+        });
         let (ticket, access, member) = match checked {
             Ok(ready) => ready,
             Err(error) => {
@@ -370,6 +376,14 @@ impl CloudTransport {
         } else { None };
         let session=ticket.as_ref().map(|ticket|(ticket.jwt.as_str(),ticket.apikey.as_str()))
             .or_else(||current.as_ref().map(|(jwt,key)|(jwt.as_str(),key.as_str()))).ok_or(Failure::Temporary)?;
+        // 新票已核对签发主体，正式 NAS 的本人查询同时完成公司核权及本地准入。
+        #[cfg(feature="company-employee-auth")]
+        if self.formal_company_nas.is_some() && ticket.is_some() {
+            let (mut access,mut member)=self.company_login_access(None,credential,session.0,session.1,None)?;
+            scrub_value(&mut access,&[&credential.personal_key,session.0,session.1]);
+            scrub_value(&mut member,&[&credential.personal_key,session.0,session.1]);
+            return Ok((ticket,access,member));
+        }
         let me=match checked {
             Some(me) => me,
             None => self.employee_http(ME, None, Some(session), Some(&json!({})))?,

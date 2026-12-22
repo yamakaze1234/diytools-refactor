@@ -213,7 +213,7 @@ body:has(.topbar #workbench-theme-toggle):not(:has(.workspace:is(.price-profit-a
 .dingtalk-account-panel select { min-width:0; max-width:100%; }
 #preview-close { display: none; }
 body.preview-collapsed .workspace { grid-template-columns: var(--sidebar-w) minmax(0,1fr); }
-body.preview-collapsed .preview-side:not(.preview-expanded) { display: none; }
+body.preview-collapsed .workspace > .preview-side:not(.preview-expanded) { display: none; }
 @media (min-width: 1800px) { :root { --preview-w: 310px; } }
 @media (max-width: 1279px) {
   #preview-close { display: inline-block; }
@@ -254,7 +254,7 @@ body.overview-mode .main .product-heading small { display: block; margin: 4px 0 
 /* 总表菜单高于页签，右上快捷区再高一层；链接菜单展开时不能盖住快捷按钮。 */
 body.overview-mode .main .page-heading, body.overview-mode .main .page-heading:has(.action-menu[open]) { position: absolute; inset: 12px var(--ov-gutter) auto auto; width: auto; margin: 0; z-index: 5; }
 body.overview-mode .main .page-heading > div:first-child { display: none; }
-body.overview-mode .main #product-panel { margin: 0; padding: 13px var(--ov-gutter) 0; background: var(--ov-sheet); }
+body.overview-mode .main #product-panel, body.overview-mode .saved-template-editor .product-panel { margin: 0; padding: 13px var(--ov-gutter) 0; background: var(--ov-sheet); }
 body.overview-mode .main #product-panel:has(.action-menu[open]) { z-index: 4; }
 body.overview-mode .main .product-actions { margin: 0 0 8px; gap: 5px; }
 body.overview-mode .main :is(.product-actions,.heading-actions) :is(button,.action-menu > summary) { min-height: 25px; padding: 4px 8px; font-size: 11px; }
@@ -1258,10 +1258,10 @@ html body :is(#continuous-workbench,[data-pp-card]) .ov-controls button { min-he
 body.overview-mode .main > .tabs { align-items: center; flex-wrap: wrap; overflow: visible; }
 .main > .tabs > #ov-tabs-tools { display: none; }
 body.continuous-mode .main > .tabs > #ov-tabs-tools { display: block; flex: 1 1 280px; min-width: 0; }
-#ov-tabs-tools .ov-toolbar { padding: 4px 0; background: none; align-items: center; }
-#ov-tabs-tools .ov-search input { min-height: 32px; }
-#ov-tabs-tools .ov-search::before { top: 9px; }
-#ov-tabs-tools .ov-search::after { top: 20px; }
+:is(#ov-tabs-tools,.saved-template-editor .tabs-tools) .ov-toolbar { padding: 4px 0; background: none; align-items: center; }
+:is(#ov-tabs-tools,.saved-template-editor .tabs-tools) .ov-search input { min-height: 32px; }
+:is(#ov-tabs-tools,.saved-template-editor .tabs-tools) .ov-search::before { top: 9px; }
+:is(#ov-tabs-tools,.saved-template-editor .tabs-tools) .ov-search::after { top: 20px; }
 /* 显示开关和整链设置放进每套配置的黑色区，跟运营费率在一起。 */
 :is(#continuous-workbench,[data-pp-card]) .ov-view-toggles { display: flex; flex-wrap: wrap; gap: 3px 12px; font-size: 12px; color: #e6eae4; }
 :is(#continuous-workbench,[data-pp-card]) .ov-view-toggles label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
@@ -1290,8 +1290,8 @@ html body :is(#continuous-workbench,[data-pp-card]) .ov-count-form input[aria-in
  body.overview-mode .main #product-panel .product-heading { padding-right: 0; }
  body.overview-mode.continuous-mode .main #product-panel .product-heading { padding-right: 0; }
  body.continuous-mode .main > .tabs > #ov-tabs-tools { flex-basis: 100%; }
- #ov-tabs-tools .ov-search { min-width: 0; }
- #ov-tabs-tools .ov-hint-pop { width: min(460px, calc(100cqw - 2 * var(--ov-gutter))); }
+ :is(#ov-tabs-tools,.saved-template-editor .tabs-tools) .ov-search { min-width: 0; }
+ :is(#ov-tabs-tools,.saved-template-editor .tabs-tools) .ov-hint-pop { width: min(460px, calc(100cqw - 2 * var(--ov-gutter))); }
 }
 /* 总表加购识别使用同一组边线和胶囊，颜色随 Endfield 主题调整。 */
 :is(#continuous-workbench,[data-pp-card],#dialog.overview-special-dialog) {
@@ -1411,3 +1411,174 @@ body .topbar #task-status-button[data-waiting=true]{border-color:#cd8619}
  box-shadow:0 6px 24px #0002;
 }
 #task-status-panel::first-line{font-weight:700}
+
+/* 模板列表留在背景，单套编辑在大弹窗内沿用普通总表布局与独立预览。 */
+dialog.saved-template-dialog {
+ --ov-gutter: clamp(12px,1.12vw,22px);
+ --ov-ink: #181a19; --ov-muted: #5d645f; --ov-line: #dbdfdb;
+ --ov-page: #f1f3f0; --ov-sheet: #fff; --ov-columns: #f5f7f4; --ov-display: #faf9ed;
+ --ov-numbers: 'Cascadia Mono',Consolas,'Microsoft YaHei UI',monospace;
+ --template-preview-w: clamp(282px,21vw,380px);
+ width: min(1560px, calc(100vw - 32px));
+ max-width: calc(100vw - 32px);
+ height: min(940px, calc(100dvh - 32px));
+ max-height: calc(100dvh - 32px);
+ margin: auto;
+ padding: 0;
+ border: 1px solid var(--ef-rule, var(--ov-line));
+ background: var(--ov-page);
+ color: var(--ov-ink);
+ /* 弹窗本体保持可见溢出，确保挂载其内的选件与版本下拉不被裁切。 */
+ overflow: visible;
+}
+html.dark dialog.saved-template-dialog {
+ --ov-ink: var(--ef-ink); --ov-muted: var(--ef-ink-2); --ov-line: var(--ef-rule);
+ --ov-page: var(--ef-paper); --ov-sheet: var(--ef-panel); --ov-columns: var(--ef-chip); --ov-display: var(--ef-chip);
+}
+dialog.saved-template-dialog::backdrop { background: rgba(16,18,17,.56); }
+dialog.saved-template-dialog[open] { display: flex; }
+.saved-template-shell {
+ flex: 1;
+ width: 100%;
+ height: 100%;
+ min-width: 0;
+ min-height: 0;
+ display: grid;
+ grid-template-columns: minmax(0,1fr) var(--template-preview-w);
+ grid-template-rows: minmax(0,1fr);
+ overflow: hidden;
+ background: var(--ov-page);
+}
+dialog.saved-template-dialog[data-no-preview="true"] .saved-template-shell { grid-template-columns: minmax(0,1fr); }
+.saved-template-shell > .saved-template-editor {
+ display: flex;
+ flex-direction: column;
+ min-width: 0;
+ min-height: 0;
+ overflow: hidden;
+ padding: 0 !important;
+ background: var(--ov-page);
+ container-type: inline-size;
+}
+.saved-template-shell > .saved-template-editor > * { flex-shrink: 0; }
+.saved-template-shell > .saved-template-editor > section[data-pp-card] {
+ flex: 1;
+ min-height: 0;
+ display: flex;
+ flex-direction: column;
+ overflow: hidden;
+}
+.saved-template-shell > .saved-template-editor .product-panel {
+ margin: 0;
+ padding: 10px var(--ov-gutter) 0;
+ background: var(--ov-sheet);
+ border: 0;
+ border-radius: 0;
+ box-shadow: none;
+}
+.saved-template-shell > .saved-template-editor .product-heading {
+ display: flex;
+ padding-right: 0;
+ align-items: baseline;
+ gap: 4px 12px;
+ flex-wrap: wrap;
+}
+.saved-template-shell > .saved-template-editor .product-heading strong {
+ font: 760 clamp(20px,1.5vw,24px)/1.3 'Microsoft YaHei UI','Segoe UI',sans-serif;
+ letter-spacing: -.035em;
+ overflow-wrap: anywhere;
+ color: var(--ov-ink);
+}
+.saved-template-shell > .saved-template-editor .product-heading small {
+ display: inline;
+ margin: 0;
+ font-size: 12px;
+ line-height: 1.45;
+ color: var(--ov-muted);
+}
+.saved-template-shell > .saved-template-editor .product-actions {
+ display: flex;
+ flex-wrap: wrap;
+ gap: 6px;
+ margin: 6px 0 8px;
+}
+.saved-template-shell > .saved-template-editor .product-actions button {
+ min-height: 26px;
+ padding: 4px 10px;
+ font-size: 12px;
+}
+.saved-template-shell > .saved-template-editor [data-save] { background: var(--ov-ink); color: var(--ov-sheet); }
+.saved-template-shell > .saved-template-editor > .tabs {
+ position: relative;
+ top: 0;
+ z-index: 4;
+ display: flex;
+ align-items: center;
+ flex-wrap: wrap;
+ overflow: visible;
+ gap: 14px;
+ padding-inline: var(--ov-gutter);
+ margin: 0;
+ background: var(--ov-sheet);
+ border: 0;
+ border-bottom: 1px solid var(--ov-line);
+}
+.saved-template-shell > .saved-template-editor > .tabs > button {
+ flex: 0 0 auto;
+ min-height: 34px;
+ padding: 7px 2px 6px;
+ font-size: 13px;
+ color: var(--ov-muted);
+ background: none;
+ border: 0;
+ border-bottom: 2px solid transparent;
+}
+.saved-template-shell > .saved-template-editor > .tabs > button.active {
+ color: var(--ov-ink);
+ border-bottom-color: var(--ov-ink);
+}
+.saved-template-shell > .saved-template-editor > .tabs > .tabs-tools { display: block; flex: 1 1 280px; min-width: 0; }
+.saved-template-shell > .saved-template-preview {
+ position: static;
+ top: auto;
+ grid-column: auto;
+ display: flex;
+ flex-direction: column;
+ width: auto;
+ height: auto;
+ min-width: 0;
+ min-height: 0;
+ overflow: hidden;
+ padding: 13px 11px 10px;
+ gap: 8px;
+ background: var(--ef-panel, #f6f8fa);
+ border-left: 1px solid var(--ov-line);
+}
+.saved-template-preview .preview-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.saved-template-preview .preview-head h2 { margin: 0; font-size: 14px; color: var(--ov-ink); }
+.saved-template-preview .ov-preview-modes { display: flex; flex: none; gap: 5px; flex-wrap: nowrap; order: 1; }
+.saved-template-preview .template-poster { order: 2; flex: 1; min-height: 0; overflow: auto; background: color-mix(in srgb,var(--ov-page),#8a9889 10%); padding: 11px; }
+.saved-template-preview canvas { display: block; width: 100%; height: auto; }
+@media (max-width: 1120px) {
+ dialog.saved-template-dialog {
+  width: calc(100vw - 20px);
+  max-width: calc(100vw - 20px);
+  height: calc(100dvh - 20px);
+  max-height: calc(100dvh - 20px);
+ }
+ dialog.saved-template-dialog:not([data-no-preview="true"]) .saved-template-shell {
+  grid-template-columns: minmax(0,1fr);
+  grid-template-rows: minmax(360px,1fr) minmax(200px,34dvh);
+  overflow: auto;
+ }
+ .saved-template-shell > .saved-template-preview {
+  grid-column: 1;
+  min-height: 0;
+  height: auto;
+  border-left: 0;
+  border-top: 1px solid var(--ov-line);
+ }
+}
+@media (max-height: 540px) {
+ .saved-template-shell { overflow: auto; }
+}

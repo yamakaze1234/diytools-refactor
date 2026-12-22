@@ -48,11 +48,17 @@ try{
   if(path==='/api/erp-matching'){
    const {action,payload}=req.postDataJSON();matchingCalls.push({action,payload});
    if(action==='status')value={connected:true,supportsShopMatching:true,supportsDirectUpdate:true,supportsDirectCreate:true};
-   else if(action==='match_direct'){
+   else if(action==='match_preview'){
+    assert.equal(payload.bindingOnly,true);
+    matchingJob={bindingOnly:true,recordId:payload.recordId,id:'scan',phase:'bindings',offset:0,total:payload.items.length,
+     items:payload.items.map((r,i)=>({...r,action:'bound',state:'previewed',goodsId:String(90+i)}))};
+    value={job:matchingJob};
+   }else if(action==='match_direct'){
+    assert.equal(payload.bindingJobId,matchingJob.id);
     // 库存换件与勾选使用同一指令。未绑定与冲突只留下对应未完成编号。
     const count=payload.items.length,partial=matchingMixed||matchingConflict;
     const unfinishedIds=partial?['c1']:[];
-    matchingJob={id:payload.jobId,recordId:payload.recordId,matchingProtocol:2,supportsShopMatching:true,
+    matchingJob={bindingJobId:payload.bindingJobId,id:payload.jobId,recordId:payload.recordId,matchingProtocol:2,supportsShopMatching:true,
      phase:partial?'partial':'done',direct:true,updateOnly:true,hasConflicts:matchingConflict,total:count,
      actionCounts:matchingConflict?{conflict:1}:matchingMixed?{update:count-1,unbound:1}:{update:count},
      finished:count,verifiedCount:count-unfinishedIds.length,unfinishedIds,active:false,items:[]};
@@ -63,7 +69,7 @@ try{
     Object.assign(matchingJob,{phase:'done',unfinishedIds:[],verifiedCount:1});
     value={job:matchingJob};
    }else if(action==='match_clear'){matchingJob=null;value={job:null};}
-   else value={job:matchingJob};
+   else value={job:matchingJob,supportsBindingScan:true};
   }
   else if(path==='/api/workspace/index'){const {configs,...metadata}=state;value={revision:state.revision,updatedAt:state.updatedAt,metadata,summaries:configs.map(summaryOf)};}
   else if(path==='/api/configs/load')value={revision:state.revision,configs:state.configs.filter(c=>payload.ids.includes(c.id))};
@@ -328,7 +334,20 @@ try{
  }
  matchingMixed=true;
  await page.locator('#stock-direct').click();
- await page.locator('#stock-direct',{hasText:'直接重试未完成项'}).waitFor();
+ const picker=page.locator('.stock-match-picker');
+ const submitStock=()=>picker.locator('[data-submit]').click();
+ assert.equal(await picker.locator('input:checked').count(),1);
+ assert.match(await picker.locator('label').innerText(),/MF400 银色[\s\S]*3798883899774468182[\s\S]*本次任务 2 套/);
+ await picker.locator('input').first().uncheck();
+ await picker.locator('[data-close]').click();
+ await page.locator('#stock-direct').click();
+ assert.equal(await picker.locator('input:checked').count(),0);
+ await picker.locator('[data-none]').click();
+ assert.ok(await picker.locator('[data-submit]').isDisabled());
+ await picker.locator('[data-all]').click();
+ assert.ok(!matchingCalls.some(r=>r.action==='match_preview'||r.action==='match_direct'));
+ await submitStock();
+ await page.locator('#stock-direct',{hasText:'勾选匹配（1 个链接 · 1 套）'}).waitFor();
  await page.locator('#stock-history-tab').click();
  const record=page.locator('#stock-history .history-card');
  await record.locator('.history-item-box').getByText('统一 ×3').waitFor();
@@ -351,12 +370,16 @@ try{
   assert.equal(await record.locator('.history-export-note').evaluate(el=>getComputedStyle(el).backgroundColor),theme==='light'?'rgb(234, 245, 237)':'rgb(30, 53, 40)');
   if(screenshotDir)await page.locator('.stock-side').screenshot({path:join(screenshotDir,'history-'+theme+'.png')});
  }
- assert.match(await rematch.innerText(),/直接重试未完成项（1 套）/);
+ assert.match(await rematch.innerText(),/勾选匹配（1 个链接 · 1 套）/);
  matchingMixed=false;matchingConflict=true;
  await rematch.click();
- await page.locator('.erp-match-floating').getByText(/部分完成 1\/1/).waitFor();
+ // 同 SPU 已成功的 c0 不得随剩余的 c1 重发。
+ assert.equal(await picker.locator('input:checked').count(),1);
+ assert.match(await picker.locator('label').innerText(),/本次任务 1 套/);
+ await submitStock();
+ await page.locator('.erp-match-floating').getByText(/部分完成 1 \/ 1/).waitFor();
  matchingConflict=false;unknownWrite=true;
- await rematch.click();
+ await rematch.click();await submitStock();
  await record.getByText(/回读未确认结果/).waitFor();
  await rematch.click();
  await page.locator('.erp-match-floating').getByText(/已完成/).waitFor();
@@ -367,7 +390,7 @@ try{
  const submit=matchingCalls.filter(row=>row.action==='match_direct');
  assert.deepEqual(submit.map(row=>row.payload.items.map(item=>item.configId)),[['c0','c1'],['c1'],['c1']]);
  assert.ok(submit.every(({payload})=>payload.updateOnly===true&&!payload.allowCreate&&!payload.repairOrders&&!payload.repairOnly));
- assert.ok(!matchingCalls.some(row=>['match_preview','match_execute'].includes(row.action)));
+ assert.ok(!matchingCalls.some(row=>row.action==='match_execute'));
  assert.deepEqual(errors,[]);
  console.log(JSON.stringify({status:'passed',checks:['current link all configurations','rescan scope','replacement scope','global entry unchanged','price badge, shop and link restoration','direct recycle bin and removed controls','locate from price page','switch link','双主题和分组颜色','1360×900 三栏与固定底栏','影响数及库存排序','默认替代件和在途筛选','1300/900px toolbar','workspace unchanged','no page errors']}));
 }finally{await browser.close();}

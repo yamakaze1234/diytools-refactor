@@ -338,8 +338,13 @@ impl CloudTransport {
     }
 
     pub(crate) fn check_nas_deployment(&self, endpoint: &reqwest::Url) -> Result<(), (u16,&'static str)> {
+        self.check_nas_identity_support(endpoint).map(|_|())
+    }
+
+    // 复用已有健康检查协商登录能力，未声明能力的旧 NAS 继续走原核验流程。
+    fn check_nas_identity_support(&self, endpoint: &reqwest::Url) -> Result<bool, (u16,&'static str)> {
         self.check_formal_target(endpoint)?;
-        let Some(expected)=&self.nas_deployment else{return Ok(());};
+        let Some(expected)=&self.nas_deployment else{return Ok(false);};
         let bad=(409,"NAS_DEPLOYMENT_MISMATCH");
         let endpoint=endpoint.join("/healthz").map_err(|_|bad)?;
         let client=self.nas_client.as_ref().ok_or(bad)?;
@@ -353,15 +358,16 @@ impl CloudTransport {
         self.validate_nas_health(expected, &bytes)
     }
 
-    fn validate_nas_health(&self, expected: &str, bytes: &[u8]) -> Result<(), (u16, &'static str)> {
+    fn validate_nas_health(&self, expected: &str, bytes: &[u8]) -> Result<bool, (u16, &'static str)> {
         let bad = (409, "NAS_DEPLOYMENT_MISMATCH");
-        if bytes.len()>4096||!serde_json::from_slice::<Value>(bytes).is_ok_and(|health|
-            health["deployment_id"]==expected&&health["ok"]==true&&
-                (!self.nas_local_auth||matches!(health["auth_mode"].as_str(),Some("local"|"migration")))&&
-                (self.formal_company_nas.is_none()||health["company_login"]=="short-ticket-v1")){
+        if bytes.len()>4096{return Err(bad);}
+        let health=serde_json::from_slice::<Value>(bytes).map_err(|_|bad)?;
+        if health["deployment_id"]!=expected||health["ok"]!=true||
+                (self.nas_local_auth&&!matches!(health["auth_mode"].as_str(),Some("local"|"migration")))||
+                (self.formal_company_nas.is_some()&&health["company_login"]!="short-ticket-v1"){
             return Err(bad);
         }
-        Ok(())
+        Ok(self.formal_company_nas.is_some()&&health["company_identity"]=="verified-name-v1")
     }
 
     // 公司短票只允许发往同一受信 NAS HTTPS 来源。响应模式改变时不切换为旧认证。

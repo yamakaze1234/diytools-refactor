@@ -1,3 +1,4 @@
+import {stockMatchLinks,stockMatchPicker} from './stock-match-picker.js';
 import {workbenchPreferences} from './workbench-preferences.js';
 import {isProductDraft} from './product-drafts.js';
 // 库存全屏页按同一报告筛选和分组，替换业务继续使用统一预览与保存校验。
@@ -60,6 +61,14 @@ export function openInventoryCheck(api){
  const tasks=stockTaskEditor({$,esc,getCatalog,getCosts,getConfigs:getAllConfigs,shop,invalidate,drawReport});
  // 当前保存结果和历史记录共享同一个编号、回执和未完成清单。
  const currentButton=$('#stock-direct');
+ const validIdentity=value=>/^\d{1,24}$/.test(value)&&(typeof value!=='number'||Number.isSafeInteger(value));
+ function selectable(row){
+  const live=new Map((api.matchingConfigs??getAllConfigs)().filter(c=>c.shopId===shop.id&&!c.deletedAt&&!isProductDraft(c)).map(c=>[c.id,c]));
+  return [...new Set(row.matching?.ids??row.configs.map(c=>c.id))].flatMap(configId=>{
+   const c=live.get(configId);
+   return c&&validIdentity(c.spu)&&validIdentity(c.skuId)?[{configId,shopId:api.erpShopId,spu:String(c.spu),sku:String(c.skuId),product:c.product,name:c.name}]:[];
+  });
+ }
  // 历史原文保留，按钮只统计当前可提交范围。未知回执始终沿用原任务。
  function effective(row){
   const skip=new Set((api.matchingConfigs??getAllConfigs)().filter(c=>c.shopId===shop.id&&!c.deletedAt&&isProductDraft(c)).map(c=>c.id));
@@ -71,11 +80,13 @@ export function openInventoryCheck(api){
   if(task?.unknown&&task.remaining)return '查看原任务 · 未处理 '+task.remaining+' 套';
   if(task?.unknown)return '查看任务 / 回读未确认结果';
   if(task&&!Array.isArray(task.ids))return '记录异常，请核验';
-  if(task?.excluded)return '续跑已结束 · '+task.excluded+' 套未核验';
-  if(task&&!task.ids.length)return '已全部核验';
-  const live=effective(row).filter(c=>!task||task.ids.includes(c.id));
+  if(task?.excluded&&!task.ids.length)return '续跑已结束 · '+task.excluded+' 套未核验';
+  if(task&&!task.ids.length)return '已选项已核验';
+  const live=selectable(row);
   const skipped=(task?.ids??row.configs).length-live.length;
-  return (task?'直接重试未完成项':'直接匹配')+'（'+live.length+' 套）'+(skipped?' · 跳过草稿 '+skipped+' 套':'');
+  const omitted=new Set(row.omitted);
+  const chosen=live.filter(c=>!omitted.has(c.configId));
+  return '勾选匹配（'+stockMatchLinks(chosen).length+' 个链接 · '+chosen.length+' 套）'+(skipped?' · 跳过 '+skipped+' 套':'');
  }
  function drawHistory(){
   if(!history)return;
@@ -128,17 +139,36 @@ export function openInventoryCheck(api){
    const all=record.configs.map(c=>c.id),previous=record.matching;
    if(previous&&(!Array.isArray(previous.ids)||typeof previous.unknown!=='boolean'||!previous.jobId))
     throw Error('匹配记录不完整，请先核验原任务。');
-   const configIds=previous?.ids??all;
+   const configIds=[...new Set(previous?.ids??all)];
    if(!configIds.length||!configIds.every(id=>all.includes(id)))throw Error('记录中的待匹配范围无效。');
    const save=matching=>{
     const existing=history.read().find(row=>row.id===id);
     if(!existing)throw Error('替换记录已移除，无法保存回执。');
+    // 旧窗口的延迟轮询不能重新占用已取消或已由下一批接管的记录。
+    if(existing.cancelledJobs?.includes(matching.jobId)||
+       (existing.matching?.jobId!==previous?.jobId&&existing.matching?.jobId!==matching.jobId))
+     throw Error('匹配记录已变化，请重新查看。');
+    // 未勾选和筛查跳过项不能并入未知回执，也不能因本批完成而消失。
+    const queued=previous?.unknown?previous.queued??[]:configIds.filter(key=>!sent.has(key));
+    matching=matching.unknown?{...matching,queued}:{...matching,ids:[...new Set([...matching.ids,...queued])]};
     if(JSON.stringify(existing.matching)===JSON.stringify(matching))return;
     history.update(id,{matching});
     if(root.isConnected&&$('#stock-history'))drawHistory();
    };
-   await api.rematch({configIds,shopId:shop.id,sourceLabel:'来自替换记录 '+stockTime(Date.parse(record.savedAt)),
-    recordId:'stock-'+id,save,previous});
+   let sent=new Set();
+   const submit=selection=>{
+    // 其他窗口已提交、或上次请求丢失回执时，原清单不能再次发送。
+    const latest=history.read().find(row=>row.id===id);
+    if(!latest||JSON.stringify(latest.matching)!==JSON.stringify(previous))
+     throw Error('任务记录已变化，请关闭清单并回读原任务。');
+    return api.rematch({configIds,shopId:shop.id,sourceLabel:'来自替换记录 '+stockTime(Date.parse(record.savedAt)),
+     recordId:'stock-'+id,save,previous,selection,markSent:ids=>{sent=new Set(ids);}});
+   };
+   if(previous?.unknown){await submit();return;}
+   const rows=selectable(record);
+   if(!rows.length)throw Error('没有可匹配的正式配置，请核对店铺、SPU 和 SKU。');
+   await stockMatchPicker({rows,excluded:new Set(record.omitted),remember:omitted=>history.update(id,{omitted}),esc,run:submit});
+   drawHistory();
   }
   catch(error){api.toast?.(errorText(error));}
   finally{lock(false);}
@@ -316,5 +346,5 @@ export function openInventoryCheck(api){
   }finally{lock(false);}
  };
  scan();
- return {busy:()=>busy,dispose:()=>{void retry?.native?.finish().catch(()=>{});void releaseFolder().catch(()=>{});root.replaceChildren();}};
+ return {drawHistory,busy:()=>busy,dispose:()=>{void retry?.native?.finish().catch(()=>{});void releaseFolder().catch(()=>{});root.replaceChildren();}};
 }

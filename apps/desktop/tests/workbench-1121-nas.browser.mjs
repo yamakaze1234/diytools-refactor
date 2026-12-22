@@ -19,6 +19,8 @@ try{
   WHERE template_id='fixture-template'`,[JSON.stringify([{slot:'主板',lineId:'test-display-board',sourceId:'fixture-cost-history',
    goodsId:'9900011',name:'独立展示配件',qty:1}])]);
  // 单独的配置组只随索引返回摘要，先拦住详情回执再检查切换。
+ const templateOnly=process.argv.includes('--saved-template-row');
+ let denyTemplates=false;
  const delayed=new Map();
  for(const [key,name] of [['slow-a','慢加载模板甲'],['slow-b','慢加载模板乙']]){
   const rowId=key+'-row';
@@ -65,6 +67,15 @@ try{
   for(const [kind,qty] of [['display',index+1],['actual',index+2]])
    await api.db.query(`INSERT INTO intel_live.parts(configuration_id,part_kind,position,line_id,slot,goodsid,name,qty,source_id,attrs)
     VALUES($1,$2,1,'memory-line','内存',$3,$4,$5,$6,'{}')`,[id,kind,oldMemory.goodsId,oldMemory.name,qty,oldMemory.sourceId]);
+ }
+ if(templateOnly){
+  // 同一草稿两套配置，用真实目录回读检查未编辑行。
+  await api.db.query(`UPDATE intel_live.configurations SET product_id=$1,design='{"modules":[]}'::jsonb,fields=fields||'{"productDraft":true,"product":"整组草稿","shortNameAuto":true,"shortName":"验收旧简称"}'::jsonb
+   WHERE configuration_id IN ($1,$2)`,batchIds);
+  // 同槽位尾行独立保留，即使行名重复也不能按名称覆盖其它 lineId。
+  await api.db.query(`INSERT INTO intel_live.parts(configuration_id,part_kind,position,line_id,slot,goodsid,name,qty,source_id,attrs)
+   VALUES($1,'actual',2,'extra-memory','内存',$2,$3,1,$4,'{}')`,[batchIds[0],oldMemory.goodsId,oldMemory.name,oldMemory.sourceId]);
+  delayed.get('slow-a-row').resolve();
  }
  await api.db.query(`UPDATE intel_live.templates SET configurations=jsonb_set(
   jsonb_set(configurations,'{0,parts}',(configurations#>'{0,parts}')||$1::jsonb),'{0,actualParts}',$1::jsonb)
@@ -120,15 +131,269 @@ try{
   const gate=delayed.get(path.split('/').at(-1));
   if(gate)await gate.promise;
   const response=await send(path+url.search,{method:req.method(),headers:req.headers(),body:req.postData()??undefined});
-  await route.fulfill({status:response.status,contentType:'application/json',body:await response.text()});
+  const content=await response.text();
+  // 保持普通配置可写，单独撤掉目录维护权限。
+  await route.fulfill({status:response.status,contentType:'application/json',body:denyTemplates?content.replaceAll('"catalog_writes":true','"catalog_writes":false'):content});
  });
- page.on('dialog',dialog=>void dialog.accept());
+ let dialogAction='accept';
+ const dialogMessages=[];
+ page.on('dialog',dialog=>{dialogMessages.push(dialog.message());void (dialogAction==='dismiss'?dialog.dismiss():dialog.accept());});
  await page.goto(base+'/workbench/1121-nas-fixture?workspace=nas');
  await page.waitForFunction(()=>window.workbenchReady===true,undefined,{timeout:10000});
  // 批量事务完成后的按钮必须在当前链接生效，中途不切换链接或主动重绘。
  await page.locator('[data-product-toggle="'+batchIds[0]+'"]').click();
  const overview=page.locator('#continuous-workbench');
  await overview.locator('.ov-config[data-active="true"]').waitFor();
+ if(templateOnly){
+
+ const layout=async container=>container.locator('.ov-table').first().evaluate(table=>{
+  const styles=selector=>{const node=table.querySelector(selector),css=getComputedStyle(node);
+   return [node.getBoundingClientRect().width,css.fontSize,css.backgroundColor,css.color];};
+  return ['.ov-dark','.ov-quantity','.ov-actual','.ov-display','[data-row-slot]'].map(styles);
+ });
+ const ordinaryLayout=await layout(overview);
+ const totals=container=>container.locator('.ov-sum-values').first().locator('td').allTextContents();
+ const ordinaryTotals=await totals(overview);
+ if(process.env.TEMPLATE_COMPARE_DIR)await page.screenshot({path:join(process.env.TEMPLATE_COMPARE_DIR,'ordinary.png')});
+ const active=overview.locator('.ov-config[data-active="true"]');
+ const sheet=page.locator('#host-template-sheet');
+ const card=page.locator('[data-template-snapshot="fixture-template"]');
+ // 从草稿保存整组，快照与原草稿共用 ID。编辑必须只写快照。
+ const sourceId=await active.getAttribute('data-continuous-config');
+ const originalDraft=await client.detail(sourceId);
+ assert.equal(originalDraft.document.productDraft,true);
+ const countLinks=async()=> (await api.db.query('SELECT count(*) FROM intel_live.products')).rows[0].count;
+ const oldCount=await countLinks();
+ // 原商品先留一份同 ID 未提交改动，比较持久化草稿、原页和全部写请求。
+ const readDrafts=()=>page.evaluate(()=>new Promise((resolve,reject)=>{
+  const req=indexedDB.open('diy-nas-drafts');
+  req.onsuccess=()=>{const db=req.result,r=db.transaction('drafts').objectStore('drafts').getAll();
+   r.onsuccess=()=>{resolve(r.result);db.close();};r.onerror=()=>reject(r.error);};
+  req.onerror=()=>reject(req.error);
+ }));
+ const sourceDisplay=active.locator('[aria-label="CPU展示明细"]');
+ await sourceDisplay.fill('仅来源未保存');await sourceDisplay.press('Enter');
+ await page.locator('#save:enabled').waitFor();
+ await page.waitForFunction(()=>document.querySelector('#save-status').textContent.includes('待保存'));
+ const pending=await readDrafts();
+ assert.ok(JSON.stringify(pending).includes('仅来源未保存'));
+ await page.locator('.ov-link-more > summary').click();
+ await page.locator('#save-product-template').click();
+ await page.locator('#template-name').fill('单套编辑验收');
+ await page.locator('#template-save').click();
+ await sheet.getByRole('heading',{name:'单套编辑验收'}).waitFor();
+ const savedCard=page.locator('[data-template-snapshot]').filter({hasText:'单套编辑验收'});
+ const key=await savedCard.getAttribute('data-template-snapshot');
+ const before=await client.catalog('templates',key);
+ assert.equal(before.document.configs[0].id,sourceId);
+ const writes=[];
+ page.on('request',req=>{if(['PUT','PATCH','POST','DELETE'].includes(req.method())&&req.url().includes('/api/v1/'))writes.push([req.method(),new URL(req.url()).pathname.split('/api/v1/')[1]]);});
+ const edit=sheet.locator('[data-host-template-edit]').first();
+ const modal=page.locator('dialog.saved-template-dialog');
+ const editor=modal.locator('.saved-template-editor');
+ const previewSide=modal.locator('.saved-template-preview');
+ const qty=editor.locator('tr').filter({has:page.getByRole('button',{name:'内存',exact:true})}).locator('.ov-quantity input');
+ const changeQty=async n=>{await qty.fill(String(n));await qty.press('Tab');};
+ const picks=sheet.locator('[data-host-template-pick]');
+ await picks.first().check();
+ await edit.click();
+ await modal.waitFor({state:'visible'});
+ await editor.locator('.ov-table').waitFor();
+ await previewSide.locator('canvas').waitFor();
+ // 模板列表留在背景，不跳页；大弹窗适配窗口、不裁切且保留普通配置完整编辑布局。
+ assert.equal(await sheet.isVisible(),true);
+ assert.equal(await modal.evaluate(el=>el.open),true);
+ const modalBox=await modal.boundingBox(),editorBox=await editor.boundingBox(),previewBox=await previewSide.boundingBox();
+ assert.ok(modalBox&&modalBox.x>=0&&modalBox.y>=0&&modalBox.x+modalBox.width<=1800&&modalBox.y+modalBox.height<=1050);
+ assert.ok(editorBox&&previewBox&&editorBox.x+editorBox.width<=previewBox.x+1);
+ const modalLayout=await layout(editor);
+ // 样式、字体、配色与普通配置总表完全一致，列宽比例保持同一总表规格，未退回旧简化卡片。
+ assert.deepEqual(modalLayout.map(row=>row.slice(1)),ordinaryLayout.map(row=>row.slice(1)));
+ assert.ok(modalLayout.every((row,i)=>row[0]>0&&row[0]>=ordinaryLayout[i][0]*0.85));
+ assert.deepEqual(await totals(editor),ordinaryTotals);
+ assert.equal(await page.evaluate(async()=>{try{await window.workbenchBeforeQuit();return false;}catch(e){return e.message.includes('模板');}}),true);
+ if(process.env.TEMPLATE_COMPARE_DIR)await page.screenshot({path:join(process.env.TEMPLATE_COMPARE_DIR,'template.png')});
+ // 校验独立预览模式切换正常工作，不触碰普通页预览。
+ await previewSide.getByRole('button',{name:'SKU 补白',exact:true}).click();
+ await page.waitForFunction(()=>document.querySelector('dialog.saved-template-dialog [data-mode="padded"]')?.getAttribute('aria-pressed')==='true');
+ await previewSide.locator('canvas').waitFor();
+ await previewSide.getByRole('button',{name:'清单图',exact:true}).click();
+ await page.waitForFunction(()=>document.querySelector('dialog.saved-template-dialog [data-mode="long"]')?.getAttribute('aria-pressed')==='true');
+ // 版本下拉挂载在顶层弹窗内且不被遮挡，按 Esc 只关闭下拉不关弹窗。
+ const versionBtn=editor.locator('.ov-table thead .ov-version button');
+ await versionBtn.click();
+ const versionMenu=modal.locator('.ov-version-menu');
+ await versionMenu.waitFor({state:'visible'});
+ const menuHit=await versionMenu.evaluate(el=>{
+  const r=el.getBoundingClientRect();
+  return r.width>0&&r.height>0&&r.right<=window.innerWidth&&r.bottom<=window.innerHeight&&el.contains(document.elementFromPoint(r.left+r.width/2,r.top+Math.min(14,r.height/2)));
+ });
+ assert.equal(menuHit,true);
+ await editor.locator('.ov-table thead .ov-version input').press('Escape');
+ await versionMenu.waitFor({state:'detached'});
+ assert.equal(await modal.evaluate(el=>el.open),true);
+ // 配件选择器挂载在顶层弹窗内且不被遮挡，按 Esc 只关闭选件弹层不关弹窗。
+ await editor.locator('tr').filter({has:page.getByRole('button',{name:'内存',exact:true})}).locator('.ov-actual').dblclick();
+ const pickerInput=editor.getByRole('combobox',{name:/内存 实际配件/});
+ await pickerInput.fill(nextMemoryId);
+ const popup=modal.locator('.continuous-part-popup');
+ await popup.waitFor({state:'visible'});
+ const popupHit=await popup.evaluate(el=>{
+  const r=el.getBoundingClientRect();
+  const hit=document.elementFromPoint(r.left+Math.min(40,r.width/2),r.top+Math.min(20,r.height/2));
+  return r.width>0&&r.height>0&&r.right<=window.innerWidth&&r.bottom<=window.innerHeight&&el.contains(hit);
+ });
+ assert.equal(popupHit,true);
+ await page.waitForFunction(()=>{
+  const el=document.querySelector('dialog.saved-template-dialog .continuous-part-popup');
+  return el&&Number(getComputedStyle(el).opacity)>=0.99;
+ });
+ if(process.env.TEMPLATE_COMPARE_DIR)await page.screenshot({path:join(process.env.TEMPLATE_COMPARE_DIR,'template-picker.png')});
+ await pickerInput.press('Escape');
+ await popup.waitFor({state:'detached'});
+ assert.equal(await modal.evaluate(el=>el.open),true);
+ // 无未保存修改时 Esc 直接关闭，不弹确认框。
+ dialogMessages.length=0;
+ await editor.locator('[data-cancel]').press('Escape');
+ await modal.waitFor({state:'detached'});
+ assert.equal(dialogMessages.length,0);
+ assert.equal(await picks.first().isChecked(),true);
+ assert.equal(await edit.evaluate(node=>node===document.activeElement),true);
+ // 注入固定滚动容器高度，保持第 1 行编辑按钮可见的同时产生横纵滚动，核对取消和保存后全部恢复。
+ const scrollMetrics=await page.evaluate(()=>{
+  const style=document.createElement('style');
+  style.id='test-template-scroll-cap';
+  style.textContent='#host-template-sheet .host-template-scroll{max-height:110px!important;max-width:640px!important;}';
+  document.head.append(style);
+  const el=document.querySelector('#host-template-sheet .host-template-scroll');
+  el.scrollTo(el.scrollWidth,20);
+  return [el.scrollLeft,el.scrollTop];
+ });
+ assert.ok(scrollMetrics[0]>0&&scrollMetrics[1]>0);
+ // 重新打开验证自动保存隔离、列切换、撤销重做、未保存取消/Esc保护及窄窗适配。
+ await edit.click();
+ await modal.waitFor({state:'visible'});
+ await editor.locator('.ov-table').waitFor();
+ // 将焦点唤醒推进到自动保存到期，原商品仍不得提交。
+ await page.evaluate(()=>{
+  const now=Date.now;Date.now=()=>now()+7500000;
+  try{window.dispatchEvent(new Event('focus'));}finally{Date.now=now;}
+ });
+ assert.equal(await page.evaluate(()=>window.workbenchHasPendingChanges()),true);
+ const toggle=editor.locator('thead').getByText('实际配件',{exact:true}).filter({has:page.locator('input')});
+ await toggle.click();
+ assert.equal(await editor.locator('.ov-actual').count(),0);
+ await toggle.click();
+ await changeQty(6);
+ await editor.getByRole('button',{name:'撤销',exact:true}).click();
+ await page.waitForFunction(([input,value])=>input.value===value,[await qty.elementHandle(),String(before.document.configs[0].actualParts.find(p=>p.slot==='内存').qty)]);
+ await editor.getByRole('button',{name:'重做',exact:true}).click();
+ await page.waitForFunction(input=>input.value==='6',await qty.elementHandle());
+ // 窄窗口下大弹窗仍完整适配视口、可滚动且预览可见不遮挡。
+ await page.setViewportSize({width:1080,height:720});
+ await page.waitForTimeout(120);
+ const narrowModal=await modal.boundingBox(),narrowPreview=await previewSide.boundingBox();
+ const narrowTabs=await editor.locator(':scope > .tabs').boundingBox(),narrowTable=await editor.locator('.ov-table').boundingBox();
+ assert.ok(narrowModal&&narrowModal.width<=1080&&narrowModal.height<=720);
+ assert.ok(narrowPreview&&narrowPreview.height>100);
+ assert.ok(narrowTabs&&narrowTable&&narrowTabs.y+narrowTabs.height<=narrowTable.y+1);
+ if(process.env.TEMPLATE_COMPARE_DIR)await page.screenshot({path:join(process.env.TEMPLATE_COMPARE_DIR,'template-narrow.png')});
+ await page.setViewportSize({width:1800,height:1050});
+ // 有未保存修改时，Esc 和取消按钮拒绝确认都必须保留编辑，确认后才关闭并恢复滚动/勾选/焦点。
+ dialogAction='dismiss';dialogMessages.length=0;
+ await editor.locator('[data-cancel]').press('Escape');
+ assert.equal(dialogMessages.length,1);
+ assert.match(dialogMessages[0],/未保存/);
+ assert.equal(await modal.evaluate(el=>el.open),true);
+ assert.equal(await qty.inputValue(),'6');
+ await editor.locator('[data-cancel]').click();
+ assert.equal(dialogMessages.length,2);
+ assert.equal(await modal.evaluate(el=>el.open),true);
+ assert.equal(await qty.inputValue(),'6');
+ dialogAction='accept';
+ await editor.locator('[data-cancel]').press('Escape');
+ await modal.waitFor({state:'detached'});
+ assert.deepEqual(await client.catalog('templates',key),before);
+ assert.deepEqual(await sheet.locator('.host-template-scroll').evaluate(el=>[el.scrollLeft,el.scrollTop]),scrollMetrics);
+ assert.equal(await picks.first().isChecked(),true);
+ assert.equal(await edit.evaluate(node=>node===document.activeElement),true);
+ await edit.click();
+ await editor.locator('tr').filter({has:page.getByRole('button',{name:'内存',exact:true})}).locator('.ov-actual').dblclick();
+ await editor.getByRole('combobox',{name:/内存 实际配件/}).fill(nextMemoryId);
+ await modal.locator('.continuous-candidate').filter({hasText:'GoodID '+nextMemoryId}).click();
+ await changeQty(3);
+ const display=editor.getByRole('textbox',{name:'内存展示明细',exact:true});
+ await display.fill('模板展示内存');await display.press('Enter');
+ const memoryRow=editor.locator('tr').filter({has:page.getByRole('button',{name:'内存',exact:true})});
+ await memoryRow.getByText('添加加购',{exact:true}).click();
+ const addon=editor.getByRole('textbox',{name:'内存加购',exact:true});
+ await addon.fill('模板加购文案');await addon.press('Enter');
+ await editor.locator('[data-save]').click();
+ await modal.waitFor({state:'detached'});
+ assert.deepEqual(await sheet.locator('.host-template-scroll').evaluate(el=>[el.scrollLeft,el.scrollTop]),scrollMetrics);
+ assert.equal(await picks.first().isChecked(),true);
+ assert.equal(await edit.evaluate(node=>node===document.activeElement),true);
+ await page.evaluate(()=>document.getElementById('test-template-scroll-cap')?.remove());
+ const after=await client.catalog('templates',key);
+ assert.equal(after.document.configs[0].actualParts.find(p=>p.slot==='内存').qty,3);
+ assert.equal(after.document.configs[0].actualParts.find(p=>p.slot==='内存').goodsId,nextMemoryId);
+ assert.deepEqual(after.document.configs[0].actualParts.map(p=>p.lineId),before.document.configs[0].actualParts.map(p=>p.lineId));
+ assert.deepEqual(after.document.configs[0].actualParts.find(p=>p.lineId==='extra-memory'),before.document.configs[0].actualParts.find(p=>p.lineId==='extra-memory'));
+ assert.equal(after.document.configs.length,2);
+ assert.equal(after.document.configs[0].shortNameAuto,true);
+ assert.notEqual(after.document.configs[0].shortName,before.document.configs[0].shortName);
+ assert.deepEqual(writes,[['PUT','operations/catalog/templates/'+key]]);
+ assert.deepEqual(await readDrafts(),pending);
+ assert.equal(await active.getAttribute('data-continuous-config'),sourceId);
+ assert.equal(await sourceDisplay.textContent(),'仅来源未保存');
+ assert.deepEqual(after.document,{...before.document,configs:[after.document.configs[0],before.document.configs[1]]});
+ await card.click();await savedCard.click();await edit.click();
+ assert.equal(await qty.inputValue(),'3');
+ assert.equal(await display.innerText(),'模板展示内存');
+ assert.equal(await addon.innerText(),'模板加购文案');
+ // 另一客户端改名后，旧版本不得覆盖对方，编辑页保留本次改动。
+ await changeQty(5);
+ const remote={...after.document,name:'并发改名'};
+ await client.saveCatalog('templates',key,'replace',{operation_id:randomUUID(),expected_version:after.version,document:remote});
+ await editor.locator('[data-save]').click();
+ await editor.getByText(/未覆盖/).waitFor();
+ assert.equal(await qty.inputValue(),'5');
+ assert.deepEqual((await client.catalog('templates',key)).document,remote);
+ await editor.locator('[data-cancel]').click();
+ await sheet.locator('#host-template-reload').click();
+ await sheet.getByRole('heading',{name:'并发改名'}).waitFor();
+ // 表内还有未保存修改时，不切走或隐式提交。
+ const inline=sheet.locator('[data-template-qty]').first();
+ await inline.fill('7');await inline.press('Tab');
+ await edit.click();
+ assert.equal(await editor.count(),0);
+ assert.equal(await inline.inputValue(),'7');
+ assert.deepEqual((await client.catalog('templates',key)).document,remote);
+ assert.deepEqual(await client.detail(sourceId),originalDraft);
+ assert.equal(await countLinks(),oldCount);
+ // 既有配置组仍在原工作区编辑。
+ await page.locator('[data-template-product-toggle="slow-a"]').click();
+ await sheet.locator('[data-host-template-edit="slow-a-row"]').click();
+ await overview.locator('[data-continuous-config="slow-a-row"]').waitFor();
+ assert.equal(await editor.count(),0);
+ // 切回同一个双配置草稿，比较同一滚动条条件下的布局与核算。
+ await page.locator('[data-product-toggle="'+batchIds[0]+'"]').click();
+ await overview.locator('[data-continuous-config="'+sourceId+'"]').waitFor();
+ assert.deepEqual(await layout(overview),ordinaryLayout);
+ assert.deepEqual(await totals(overview),ordinaryTotals);
+ assert.equal(await page.locator('.sidebar').evaluate(node=>node.inert),false);
+ assert.deepEqual(errors,[]);
+ denyTemplates=true;
+ await page.reload();
+ await page.waitForFunction(()=>window.workbenchReady===true);
+ if(!await savedCard.count()&&!await page.locator('[data-template-snapshot]').count())await page.locator('#template-section-toggle .zone-arrow').click();
+ await page.locator('[data-template-snapshot="'+key+'"]').click();
+ await sheet.getByRole('heading',{name:'并发改名'}).waitFor();
+ assert.equal(await edit.count(),0);
+ assert.deepEqual(await readDrafts(),pending);
+ assert.deepEqual(errors,[]);
+ console.log(JSON.stringify({savedTemplateRow:true,permissions:true,sourceDraftPreserved:true,isolatedWrite:true}));
+ }else{
  await page.getByRole('button',{name:'维护',exact:true}).click();
  await page.locator('#rail-tool-panel').getByRole('button',{name:'批量修改配件 / 加购 / 导图',exact:true}).click();
  await page.locator('#global-query').fill(oldMemory.goodsId);
@@ -138,8 +403,9 @@ try{
  await page.locator('#global-product-search [data-product-id="'+nextMemory.sourceId+'"]').click();
  await page.locator('#global-qty').fill('4');
  await page.locator('#global-preview').click();
- await page.locator('#global-apply').click();
- await page.waitForFunction(()=>document.querySelector('#global-status')?.textContent.startsWith('已统一修改'));
+ // 现行 NAS 批量换件中 #global-apply 仅应用到本机草稿，直接写入服务端并登记总表撤销记录须走 #global-save。
+ await page.locator('#global-save').click();
+ await page.waitForFunction(()=>document.querySelector('#global-status')?.textContent.startsWith('已保存到服务端'));
  await page.locator('#dialog').press('Escape');
  await page.locator('#dialog').waitFor({state:'hidden'});
  const readMemoryBatch=async()=>Promise.all(batchIds.map(async id=>{
@@ -152,7 +418,9 @@ try{
  const restoredMemory=batchIds.map((_,index)=>[[oldMemory.goodsId,index+1],[oldMemory.goodsId,index+2]]);
  const replacedMemory=batchIds.map(()=>[[nextMemoryId,4],[nextMemoryId,4]]);
  assert.deepEqual(await readMemoryBatch(),replacedMemory);
- const undo=overview.getByRole('button',{name:'撤销',exact:true}),redo=overview.getByRole('button',{name:'重做',exact:true});
+ // 总表工具栏现通过 portal 挂到页签行 #ov-tabs-tools，仍保留批量直存后的原地撤销与重做校验。
+ const historyTools=page.locator('#ov-tabs-tools');
+ const undo=historyTools.getByRole('button',{name:'撤销',exact:true}),redo=historyTools.getByRole('button',{name:'重做',exact:true});
  await undo.click({timeout:2500});
  await redo.click({trial:true,timeout:2500});
  assert.deepEqual(await readMemoryBatch(),restoredMemory);
@@ -334,4 +602,5 @@ try{
  console.log(JSON.stringify({passed:true,nasTemplateSaved:true,nasDraftGenerated:true,erpSourceSelected:true,stableTemplatePanel:true,
   initialButtonsStable:true,slowTemplateSwitch:true,quickEditActualSource:true,singleShopSources:true,hardwareColors:true,
   batchHistoryWithoutLinkSwitch:true}));
+ }
 }finally{await browser?.close();await api.close();}

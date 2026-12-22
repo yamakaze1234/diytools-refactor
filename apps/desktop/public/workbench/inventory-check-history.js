@@ -18,3 +18,22 @@ export function stockHistoryRecord(approved,shop){
    qty:task.qty,adjustment:task.delta/100,comparisons:task.changes.flatMap(row=>row.comparisons??[])})),
   directory:'',images:0};
 }
+
+// 组件清空的是当前会话，磁盘回执仍可查看。仅释放明确未执行的编号和此前未勾选项。
+export function releaseStockMatch(task,scope){
+ if(!task.recordId?.startsWith('stock-')||!scope?.history||scope.shop!==task.resumeShop||
+    !task.direct||!task.updateOnly||task.active!==false||task.reviewCount!==0||
+    !['partial','failed','stopped'].includes(task.phase))return false;
+ const id=task.recordId.slice(6),record=scope.history.read().find(row=>row.id===id);
+ const prior=record?.matching,remaining=task.resumeIds,queued=prior?.queued??[];
+ if(!prior?.unknown||prior.jobId!==task.id||!Array.isArray(prior.ids)||prior.ids.length!==task.total||
+    !Array.isArray(remaining)||!remaining.length||remaining.length!==task.remainingCount||
+    !Array.isArray(queued)||!Array.isArray(task.unfinishedIds))return false;
+ const all=new Set(record.configs.map(c=>c.id)),sent=new Set(prior.ids);
+ if(sent.size!==task.total||prior.ids.some(key=>!all.has(key))||
+    queued.some(key=>!all.has(key)||sent.has(key))||new Set(remaining).size!==remaining.length||
+    remaining.some(key=>!sent.has(key)||!task.unfinishedIds.includes(key)))return false;
+ const matching={jobId:task.id,unknown:false,ids:[...new Set([...remaining,...queued])]};
+ scope.history.update(id,{matching,cancelledJobs:[...(record.cancelledJobs??[]),task.id]});
+ return true;
+}

@@ -43,6 +43,17 @@ struct Server {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+// 公司认证测试复用本机回环服务，不读取本机配置和凭据。
+#[cfg(feature="company-nas-client")]
+pub(super) fn company_fixture(handler:impl Fn(&str,&str)->Value+Send+'static)->(String,impl Drop){
+    let server=Server::new(move |wire|{
+        let mut reply=Reply::json(handler(&wire.path,&wire.headers.to_ascii_lowercase()));
+        reply.extra_headers="x-workbench-deployment: test-nas\r\n".into();
+        reply
+    });
+    (server.url.clone(),server)
+}
+
 impl Server {
     fn new(handler: impl Fn(Wire) -> Reply + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -195,13 +195,13 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
   html[data-workbench-design] :is(button, input, textarea, select, summary, dialog, [data-slot], .continuous-sheet, .config-item, .gallery-card, .source-item, .app-more-menu, .update-dialog, .login-card):not(:where(.memory-review,.memory-review *,.startup-update-notice, .startup-update-notice *, #inventory-check-page *)) {
     border-radius: 0 !important; box-shadow: none !important;
   }
-  html[data-workbench-design] :is(input:not([type=checkbox]):not([type=radio]):not([type=color]), select, textarea):not(:where(#continuous-workbench *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *)) {
+  html[data-workbench-design] :is(input:not([type=checkbox]):not([type=radio]):not([type=color]), select, textarea):not(:where(#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *)) {
     background-color: var(--ef-panel) !important; color: var(--ef-ink) !important; border-color: var(--ef-rule) !important;
   }
   html[data-workbench-design] :is(input,select,textarea):not(:where(#source-sheet-page *,#inventory-check-page *,#lite-maintenance-dialog *))::placeholder { color: var(--ef-ink-2) !important; opacity: .8; }
   html[data-workbench-design] :is(input,select,textarea):focus:not(:where(#source-sheet-page *,#inventory-check-page *,#lite-maintenance-dialog *)) { outline-color: var(--ef-trace) !important; border-color: var(--ef-trace) !important; }
   html[data-workbench-design] [aria-invalid=true] { border-color: var(--ef-trace) !important; outline: 2px solid var(--ef-trace) !important; background-color: var(--ef-signal) !important; color: var(--ef-on-signal) !important; }
-  html[data-workbench-design] :where(button:not(.color-swatch):not(.poster-resize-handle):not([data-slot=checkbox]):not([data-slot=autocomplete-trigger]):not([data-slot=autocomplete-clear]):not([role=checkbox])):not(:where(.memory-review,.memory-review *,#continuous-workbench *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *,.startup-update-notice *)) {
+  html[data-workbench-design] :where(button:not(.color-swatch):not(.poster-resize-handle):not([data-slot=checkbox]):not([data-slot=autocomplete-trigger]):not([data-slot=autocomplete-clear]):not([role=checkbox])):not(:where(.memory-review,.memory-review *,#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *,.startup-update-notice *)) {
     clip-path: polygon(0 0,100% 0,100% calc(100% - 5px),calc(100% - 5px) 100%,0 100%);
     background-color: var(--ef-chip) !important; color: var(--ef-ink) !important; border-color: transparent !important;
     transition: background-color 100ms var(--ef-mech),color 100ms var(--ef-mech) !important;
@@ -232,7 +232,7 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
     background:#f3f134!important; color:#181a19!important; font-weight:700; box-shadow:inset 4px 0 #181a19!important;
   }
   html[data-workbench-design] :is(button.danger,button[data-ui-destructive=true]) { color: var(--ef-danger) !important; }
-  html[data-workbench-design] button:not(:disabled):not(.color-swatch):not(.poster-resize-handle):not([role=checkbox]):is(:hover,:focus-visible):not(:where(.memory-review,.memory-review *,#continuous-workbench *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *,.ov-preview-modes *)) {
+  html[data-workbench-design] button:not(:disabled):not(.color-swatch):not(.poster-resize-handle):not([role=checkbox]):is(:hover,:focus-visible):not(:where(.memory-review,.memory-review *,#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *,.ov-preview-modes *)) {
     background-color: var(--ef-signal) !important; color: var(--ef-on-signal) !important;
   }
   html[data-workbench-design] :is(button,summary,[role=button],input,select,textarea):focus-visible:not(:where(.memory-review,.memory-review *,#source-sheet-page *,#inventory-check-page *,#lite-maintenance-dialog *)) {
@@ -243,7 +243,7 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
   html[data-workbench-design] [role=checkbox][aria-checked=true] { color: var(--ef-on-signal) !important; background: var(--ef-signal) !important; border-color: var(--ef-ink) !important; }
   html[data-workbench-design] :is(.hint,.muted,.sidebar-note,.preview-hint,.storage-note,.image-status,.breadcrumb,.product-heading small,.selection-tools,.field,.dialog-title small) { color: var(--ef-ink-2) !important; }
   html[data-workbench-design] :is(.workspace > .main,.workspace > .sidebar,.workspace > .preview-side,.config-editor,.config-sidebar,.login-card,.checks,.config-fields,.parts-scroll,dialog:not(:where(.memory-review,.memory-review *,.startup-update-notice,#lite-maintenance-dialog)),.update-dialog,.update-versions) { background: var(--ef-panel) !important; color: var(--ef-ink) !important; border-color: var(--ef-rule) !important; box-shadow: none !important; }
-  html[data-workbench-design] :is(h1,h2,h3,.product-heading strong,.preview-head h2,.side-title,.config-item strong,.source-item strong,.gallery-card strong):not(:where(#continuous-workbench *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *)) { color: var(--ef-ink) !important; }
+  html[data-workbench-design] :is(h1,h2,h3,.product-heading strong,.preview-head h2,.side-title,.config-item strong,.source-item strong,.gallery-card strong):not(:where(#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *)) { color: var(--ef-ink) !important; }
   html[data-workbench-design] :is(.topbar,.app-shell > .app-header) { background: #161616 !important; color: #ededed !important; border-color: #353535 !important; box-shadow: none !important; }
   html[data-workbench-design] :is(.topbar,.app-shell > .app-header) :is(.brand,.brand span,#save-status,small,.prototype,.sandbox-label,.app-more > summary) { color: #a3a3a3 !important; border-color: #353535 !important; }
   html[data-workbench-design] :is(.topbar,.app-shell > .app-header) .brand { color: #ededed !important; }
@@ -278,9 +278,9 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
   html[data-workbench-design] .config-finance :is(.tabular-nums,input[type=number]) { font-family: var(--ef-font-ui) !important; font-stretch: 112%; font-variant-numeric: tabular-nums; font-weight: 650; }
   html[data-workbench-design] .config-finance input[type=number] { border-color: var(--ef-ink) !important; }
   html[data-workbench-design] :is(.tabular-nums,td.numeric,[data-slot=autocomplete-item] [data-price]) { font-family: var(--ef-font-ui) !important; font-stretch: 112%; font-variant-numeric: tabular-nums; }
-  html[data-workbench-design] :is(th,td):not(:where(#continuous-workbench *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#host-template-sheet *)) { border-color: var(--ef-rule) !important; }
-  html[data-workbench-design] th:not(:where(#continuous-workbench *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#host-template-sheet *)) { background: var(--ef-paper) !important; color: var(--ef-ink-2) !important; }
-  html[data-workbench-design] :is(td,[data-slot=data-grid-table-cell]):not(:where(#continuous-workbench *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#host-template-sheet *)) { background: var(--ef-panel); color: var(--ef-ink); }
+  html[data-workbench-design] :is(th,td):not(:where(#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#host-template-sheet *)) { border-color: var(--ef-rule) !important; }
+  html[data-workbench-design] th:not(:where(#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#host-template-sheet *)) { background: var(--ef-paper) !important; color: var(--ef-ink-2) !important; }
+  html[data-workbench-design] :is(td,[data-slot=data-grid-table-cell]):not(:where(#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#host-template-sheet *)) { background: var(--ef-panel); color: var(--ef-ink); }
   html[data-workbench-design] :is([data-slot=autocomplete-popup],[data-slot=select-popup],[data-slot=popover-content],[data-slot=dropdown-menu-content]) { background: var(--ef-panel) !important; color: var(--ef-ink) !important; border: 1px solid var(--ef-trace) !important; box-shadow: none !important; }
   html[data-workbench-design] [data-slot=autocomplete-item]:is([data-highlighted],:hover) { background: var(--ef-signal) !important; color: var(--ef-on-signal) !important; }
   html[data-workbench-design] [data-slot=autocomplete-item]:is([data-highlighted],:hover) * { color: var(--ef-on-signal) !important; }
@@ -294,7 +294,7 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
   html[data-workbench-design] .preview-side #preview-scroll { background: var(--ef-chip) !important; }
   html[data-workbench-design] #poster-stage { box-shadow: none !important; }
   html[data-workbench-design] :is(.dialog-title,.preview-bottom,.nav-section,.source-toolbar,.gallery-toolbar,.source-editor-fields) { border-color: var(--ef-rule) !important; }
-  html[data-workbench-design] #dialog::backdrop { background: #0009 !important; backdrop-filter: none !important; }
+  html[data-workbench-design] :is(#dialog,dialog.saved-template-dialog)::backdrop { background: #0009 !important; backdrop-filter: none !important; }
   html[data-workbench-design] :is(.source-item.active,.gallery-card.selected) { border-color: var(--ef-trace) !important; background: var(--ef-paper) !important; box-shadow: none !important; }
   html[data-workbench-design] :is(.app-more-menu,#desktop-host-actions .app-more-menu) { background: var(--ef-panel) !important; color: var(--ef-ink) !important; border-color: var(--ef-rule) !important; box-shadow: none !important; }
   html[data-workbench-design] .app-more-menu button { background: var(--ef-panel) !important; color: var(--ef-ink) !important; }
@@ -786,24 +786,27 @@ body.continuous-mode .main .page-heading:has(.action-menu[open]) { position:rela
   html[data-workbench-design] body:has(.topbar #workbench-theme-toggle) .topbar { height:auto !important; }
  }
  html[data-workbench-design] body.overview-mode .workspace > .main { padding: 0 !important; background: var(--ov-page) !important; }
- html[data-workbench-design] body.overview-mode .main #product-panel { background: var(--ov-sheet) !important; }
- html[data-workbench-design] body.overview-mode .main > .tabs { background: var(--ov-sheet) !important; border-width: 0 0 1px !important; border-color: var(--ov-line) !important; }
- html[data-workbench-design] body.overview-mode .main > .tabs button.active { border-bottom-color: var(--ov-ink) !important; }
+ html[data-workbench-design] body.overview-mode .main #product-panel,
+ html[data-workbench-design] dialog.saved-template-dialog .saved-template-editor .product-panel { background: var(--ov-sheet) !important; margin-bottom: 0 !important; }
+ html[data-workbench-design] body.overview-mode .main > .tabs,
+ html[data-workbench-design] dialog.saved-template-dialog .saved-template-editor > .tabs { background: var(--ov-sheet) !important; border-width: 0 0 1px !important; border-color: var(--ov-line) !important; }
+ html[data-workbench-design] body.overview-mode .main > .tabs button.active,
+ html[data-workbench-design] dialog.saved-template-dialog .saved-template-editor > .tabs button.active { border-bottom-color: var(--ov-ink) !important; }
  html[data-workbench-design] body.overview-mode .main .maintenance-tools > summary { background: var(--ov-sheet) !important; border-color: var(--ov-line) !important; }
  html[data-workbench-design] body.overview-mode .workspace > .sidebar { padding: 13px 12px !important; }
  html[data-workbench-design] body.overview-mode .workspace > .preview-side:not(.preview-expanded) { padding: 13px 11px 10px !important; gap: 8px !important; }
  html[data-workbench-design] body.overview-mode .preview-side:not(.preview-expanded) :is(.preview-canvas-actions,.canvas-tools,.preview-settings-scroll) { display: none !important; }
  html[data-workbench-design] body.overview-mode .preview-side:not(.preview-expanded) .preview-canvas-panel { min-height: 0 !important; padding: 0 !important; border: 0 !important; }
  html[data-workbench-design] body.overview-mode .preview-side:not(.preview-expanded) #preview-scroll { background: color-mix(in srgb,var(--ov-page),#8a9889 10%) !important; border: 0 !important; padding: 11px !important; }
- html[data-workbench-design] body.overview-mode .preview-side:not(.preview-expanded) :is(.ov-preview-modes,.ov-preview-footer) button {
+ html[data-workbench-design] :is(body.overview-mode .preview-side:not(.preview-expanded), dialog.saved-template-dialog .saved-template-preview) :is(.ov-preview-modes,.ov-preview-footer) button {
   clip-path: none; border: 1px solid var(--ov-line) !important; background: var(--ov-sheet) !important; color: var(--ov-ink) !important;
   min-height: 25px; padding: 4px 8px; font-size: 11px;
  }
  /* 悬停只改变未选按钮，选中时用亮黄文字和底边标记当前预览。 */
- html[data-workbench-design] body.overview-mode .preview-side:not(.preview-expanded) .ov-preview-modes button[aria-pressed=false]:is(:hover,:focus-visible) {
+ html[data-workbench-design] :is(body.overview-mode .preview-side:not(.preview-expanded), dialog.saved-template-dialog .saved-template-preview) .ov-preview-modes button[aria-pressed=false]:is(:hover,:focus-visible) {
   background: color-mix(in srgb,var(--ov-sheet),var(--ov-ink) 12%) !important;
  }
- html[data-workbench-design] body.overview-mode .preview-side:not(.preview-expanded) .ov-preview-modes button[aria-pressed=true] {
+ html[data-workbench-design] :is(body.overview-mode .preview-side:not(.preview-expanded), dialog.saved-template-dialog .saved-template-preview) .ov-preview-modes button[aria-pressed=true] {
   background: #181a19 !important; color: #f3f134 !important; border-color: #181a19 !important;
   border-bottom-color: #f3f134 !important; font-weight: 600;
  }

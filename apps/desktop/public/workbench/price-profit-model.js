@@ -1,3 +1,4 @@
+import {isUpgradePage} from './config-order.js';
 import {totals} from './core.js';
 import {pricing,moneyCents,chargeCents,DEFAULT_PROFIT_ALERT,PROFIT_ALERT_BASES,normalizeProfitAlerts} from './pricing.js';
 import {priceForTarget,snap99} from './batch-profit-price.js';
@@ -25,6 +26,32 @@ export function parseIdPaste(text,field){
  if(lines[0]&&new RegExp('^'+field+'(?:\\s*(?:id|编码))?$','i').test(lines[0].trim()))lines.shift();
  if(!lines.length||lines.some(line=>line.includes('\t')))throw Error('请复制单独一列完整编号。');
  return lines.map(line=>parseId(line,field));
+}
+
+/** 清单原序按配置 ID 定位，多规格可重名，空 SKU 的普通新配置仍占一行。 */
+export function skuPasteTargets(rows,visible,focus,selection,count,sorted){
+ const current=rows.find(c=>c.id===focus);
+ if(!current)throw Error('当前配置已变化，请重新选择。');
+ const key=linkKey(current),partial=selection.size>1;
+ if(!selection.has(focus)||[...selection.values()].some(mask=>mask!==(1<<2)))
+  throw Error('请仅连续框选 SKU 列。');
+ if(!partial&&count===1)return [focus];
+ if(sorted)throw Error('批量粘贴 SKU 前请取消排序，恢复链接原序。');
+ const chain=rows.filter(c=>linkKey(c)===key&&(!isUpgradePage(c)||String(c.skuId??'').trim())).map(c=>c.id);
+ const members=new Set(chain),shown=visible.filter(id=>members.has(id));
+ if(!members.has(focus))throw Error('无 SKU 展示页不能作为批量粘贴目标。');
+ if(shown.length!==chain.length||shown.some((id,i)=>id!==chain[i]))throw Error('请清除筛选并按原序显示该链接全部 SKU 行。');
+ if(!partial){
+  if(focus!==chain[0])throw Error('整链粘贴请从首个 SKU 行开始，局部修改请连续框选 SKU 列。');
+  if(count!==chain.length)throw Error('该链接应填 '+chain.length+' 行 SKU，实际粘贴 '+count+' 行。');
+  return chain;
+ }
+ // 从选区顶部写入，不能使用鼠标松开时的焦点，也不能跨越未选行。
+ const ids=visible.filter(id=>selection.has(id)),start=visible.indexOf(ids[0]);
+ if(ids.length!==selection.size||ids.some((id,i)=>!members.has(id)||visible[start+i]!==id))
+  throw Error('请连续框选同店同链接的 SKU 行，不能跨链接或包含无 SKU 展示页。');
+ if(count!==ids.length)throw Error('已框选 '+ids.length+' 行 SKU，实际粘贴 '+count+' 行。');
+ return ids;
 }
 
 /** 对照粘贴后的完整身份再应用，允许同批交换编号，任何无效目标都不产生修改。 */

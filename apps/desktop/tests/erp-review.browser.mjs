@@ -26,6 +26,8 @@ try{
   const ui=createErpMatchingUi({
    openDialog(_,html){dialog.querySelector('div').innerHTML=html;dialog.showModal();},
    selectedIds:()=>['c1'],closeDialog:()=>dialog.close(),errorText:e=>e.message,
+   // 最后一页的缺项也必须挡住整批，不能只检查当前页。
+   resumeScope:()=>({shop:'32',ids:new Set(Array.from({length:window.restored?343:342},(_,i)=>'c'+(99+i)))}),
    async snapshots(ids,{verifyFresh}){
     if(!verifyFresh)throw Error('未复核保存版本');
     return ids.map(configId=>({configId,shopId:'32',savedVersion:8}));
@@ -36,8 +38,10 @@ try{
     if(action==='match_status'){
      if(job?.phase==='recovering')Object.assign(job,{phase:'partial',active:false,finished:98,reviewCount:0,
       recoveryProgress:{total:1,finished:1,verified:1,unconfirmed:0,errors:0},resumeReady:true,resumeShop:'32',
+      items:[{configId:'c99',sku:'100',state:'pending'}],reviewTargets:null,
       resumeRevision:'fresh',resumeIds:Array.from({length:343},(_,i)=>'c'+(99+i))});
      const view=structuredClone(job);
+     if(window.newReceipt&&view?.resumeIds)view.resumeRevision='new';
      if(view?.reviewTargets){
       const rows=view.items.filter(r=>payload.filter==='all'||r.action===payload.filter);
       view.filteredTotal=rows.length;
@@ -46,6 +50,7 @@ try{
      return {job:view,supportsReviewQueue:true};
     }
     if(action==='match_direct'){
+     if(window.rejectSnapshot)throw Error('原批配置版本、身份或明细变化，请重新核对，未续跑。');
      window.sent=payload;
      return {job:{...job,active:true,phase:'running',resumeIds:[]}};
     }
@@ -137,6 +142,21 @@ try{
  assert.match(await progress.innerText(),/原批累计 97 \/ 441/);
  await page.getByText(/最近只读核验 1 \/ 1/).waitFor();
  assert.match(await progress.innerText(),/未处理 343/);
+ assert.ok(await page.isDisabled('#erp-match-resume'));
+ assert.match(await page.innerText('#erp-match-message'),/缺少 1 套/);
+ assert.match(await page.innerText('#erp-match-results tbody'),/未处理/);
+ assert.doesNotMatch(await page.innerText('#erp-match-results tbody'),/读取中/);
+ await page.evaluate(()=>{window.restored=true;});
+ await page.click('[data-erp-filter="remaining"]');
+ await page.waitForSelector('#erp-match-resume:enabled');
+ // 即使索引完整，组件拒绝旧快照后也不能反复提交同一回执。
+ await page.evaluate(()=>{window.rejectSnapshot=true;});
+ page.once('dialog',d=>d.accept());
+ await page.click('#erp-match-resume');
+ assert.ok(await page.isDisabled('#erp-match-resume'));
+ await page.evaluate(()=>{window.rejectSnapshot=false;window.newReceipt=true;});
+ await page.click('[data-erp-filter="all"]');
+ await page.waitForSelector('#erp-match-resume:enabled');
  assert.equal(await page.evaluate(()=>window.sent),undefined);
  page.once('dialog',d=>d.dismiss());
  await page.click('#erp-match-resume');
@@ -147,7 +167,7 @@ try{
  assert.equal(sent.items.length,343);
  assert.equal(sent.updateOnly,true);
  assert.equal(sent.allowCreate,undefined);
- assert.equal(sent.resumeRevision,'fresh');
+ assert.equal(sent.resumeRevision,'new');
  assert.deepEqual(errors,[]);
  console.log('待核验队列、差异、取消及确认人工结束、只读核验异常通过');
 }finally{await browser.close();}

@@ -166,9 +166,13 @@ try{
  assert.equal(await page.locator('[data-pp-filter="all"] strong').innerText(),'0');
  await page.locator('#pp-search').fill('');
  await page.locator('#pp-undo').click();await page.locator('#pp-undo').click();
- await paste('b','sku',"SKU\r\n'00090071992547409931234\r\n'00090071992547409931235\r\n");
+ // 倒序时拒绝整链粘贴，取消排序后按清单顺序写入。
+ await paste('b','sku','555\n556');
+ assert.equal(await value('b','sku'),'002');assert.equal(await value('a','sku'),'001');
+ await page.locator('[data-pp-sort="arrival"]').click();
+ await paste('a','sku',"SKU\r\n'00090071992547409931235\r\n'00090071992547409931234\r\n");
  assert.equal(await value('b','sku'),'00090071992547409931234');assert.equal(await value('a','sku'),'00090071992547409931235');
- await paste('b','sku','555\n555');
+ await paste('a','sku','555\n555');
  assert.equal(await value('b','sku'),'00090071992547409931234');assert.equal(await value('a','sku'),'00090071992547409931235');
  await page.locator('#pp-undo').click();
  assert.equal(await value('b','sku'),'002');assert.equal(await value('a','sku'),'001');

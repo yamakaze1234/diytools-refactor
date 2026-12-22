@@ -435,17 +435,37 @@ impl CloudTransport {
 
     pub(super) fn company_workbench_access(&self, me:&Value, credential:&PersonalCredential,
         jwt:&str, apikey:&str)->Result<(Value,Value),Failure>{
-        let Some(base)=&self.formal_company_nas else{return project(me,credential);};
-        // 厂商确认主体；正式 NAS 单独确认该主体的工作区、店与角色。
-        if me["user"]["id"]!=credential.subject||!me["permissions"].is_object(){return Err(Failure::Identity);}
-        self.check_nas_deployment(base).map_err(|(status,_)|{
-            record("nas","health_failed",Some(status));
-            Failure::Temporary
-        })?;
+        self.company_login_access(Some(me),credential,jwt,apikey,None)
+    }
+
+    pub(super) fn company_login_access(&self, checked:Option<&Value>, credential:&PersonalCredential,
+        jwt:&str, apikey:&str, attempt:Option<uuid::Uuid>)->Result<(Value,Value),Failure>{
+        let base=self.formal_company_nas.as_ref();
+        let combined=base.map(|url|self.check_nas_identity_support(url)).transpose()
+            .map_err(|(status,_)|{record("nas","health_failed",Some(status));Failure::Temporary})?
+            .unwrap_or(false) && checked.is_none();
+        // 旧 NAS 和独立公司业务仍使用原本人接口。新版只接受同一部署核实的姓名和账号。
+        let fetched;
+        let checked=if !combined && checked.is_none(){
+            fetched=self.employee_http(ME,None,Some((jwt,apikey)),Some(&json!({})))?;
+            Some(&fetched)
+        }else{checked};
+        if let Some(me)=checked {
+            if me["user"]["id"]!=credential.subject||!me["permissions"].is_object(){return Err(Failure::Identity);}
+            if base.is_none(){return project(me,credential);}
+        }
+        let base=base.ok_or(Failure::Identity)?;
+        // 延续扫码取消检查，健康检查或旧版核权期间结束的尝试不能再发起建档。
+        if let Some(id)=attempt {
+            self.company.as_ref().ok_or(Failure::Identity)?.completing(id).map_err(|_|Failure::Temporary)?;
+        }
+        let uid=format!("cq360:{}",credential.subject.to_ascii_lowercase());
         let deployment=self.nas_deployment.as_deref().ok_or(Failure::Identity)?;
-        let reply=self.nas_client.as_ref().ok_or(Failure::Identity)?
+        let mut request=self.nas_client.as_ref().ok_or(Failure::Identity)?
             .get(base.join("/api/v1/me").map_err(|_|Failure::Identity)?)
-            .header("x-workbench-deployment",deployment).header("apikey",secret_header(apikey).ok_or(Failure::Identity)?)
+            .header("x-workbench-deployment",deployment).header("apikey",secret_header(apikey).ok_or(Failure::Identity)?);
+        if combined {request=request.header("x-workbench-company-uid",&uid);}
+        let reply=request
             .bearer_auth(jwt).timeout(Duration::from_secs(8)).send().map_err(|error|{
                 network_error("nas",&error);
                 Failure::Temporary
@@ -458,7 +478,6 @@ impl CloudTransport {
         if matches!(status,401|403){return Err(Failure::Forbidden);}
         if status!=200{return Err(Failure::Temporary);}
         let member=read_nas_json(reply,LIMIT).map_err(|_|Failure::Temporary)?;
-        let uid=format!("cq360:{}",credential.subject.to_ascii_lowercase());
         let workspace=member["workspace_id"].as_str().filter(|id|valid_field(id,128)).ok_or(Failure::Identity)?;
         if member["uid"]!=uid||member["deployment_id"]!=deployment||member["ok"]!=true{return Err(Failure::Identity);}
         let mut shops=serde_json::Map::new();
@@ -468,7 +487,8 @@ impl CloudTransport {
             if shops.insert(shop.into(),json!(role)).is_some(){return Err(Failure::Identity);}
         }
         if shops.is_empty(){return Err(Failure::Forbidden);}
-        let name=me["user"]["name"].as_str().filter(|name|valid_field(name,128)).ok_or(Failure::Identity)?;
+        let name=checked.map_or(&member["company_name"],|me|&me["user"]["name"])
+            .as_str().filter(|name|valid_field(name,128)).ok_or(Failure::Identity)?;
         Ok((json!({"uid":uid,"name":name,"shops":shops}),json!({"uid":uid,"workspaceId":workspace,"name":name})))
     }
 
@@ -638,18 +658,11 @@ impl CloudTransport {
         })?;
         company.completing(id)?;
         record("permissions", "started", None);
-        let checked = self
-            .employee_http(
-                ME,
-                None,
-                Some((&ticket.jwt, &ticket.apikey)),
-                Some(&json!({})),
-            )
-            .map_err(|error| format!("公司核权阶段：{}", error.message()))?;
-        company.completing(id)?;
-        record("permissions","identity_checked",None);
-        let (mut access, mut member) = self.company_workbench_access(&checked,&credential,&ticket.jwt,&ticket.apikey)
+        let (mut access, mut member) = self.company_login_access(None,&credential,&ticket.jwt,&ticket.apikey,Some(id))
             .map_err(|error| format!("公司员工准入：{}",error.message()))?;
+        company.completing(id)?;
+        if ticket.expires<=Instant::now(){return Err(Failure::Expired.message().into());}
+        record("permissions","identity_checked",None);
         scrub_value(&mut access,&[&credential.personal_key,&ticket.jwt,&ticket.apikey]);
         scrub_value(&mut member,&[&credential.personal_key,&ticket.jwt,&ticket.apikey]);
         record("permissions", "verified", None);
@@ -1005,6 +1018,60 @@ mod tests {
             "project_groups":["公司返回的授权组"],"all_project_groups":false,
             "module_levels":{"商品管理":2,"库存":1,"核算成本":0}
         }})
+    }
+
+    #[cfg(feature="company-nas-client")]
+    #[test]
+    fn login_verifies_once_on_new_nas_and_supports_old_nas(){
+        use std::sync::{Arc,Mutex};
+        for combined in [true,false] {
+            let calls=Arc::new(Mutex::new(Vec::new()));
+            let seen=calls.clone();
+            let (url,_server)=crate::cloud_transport::tests::company_fixture(move |path,headers|{
+                seen.lock().unwrap().push(path.to_string());
+                match path {
+                    EXCHANGE=>json!({"user":{"id":credential().subject},"permissions":{},
+                        "access_token":"a.b.c","apikey":"test-project","expires_in":300,
+                        "expires_at":chrono::Utc::now().timestamp()+300}),
+                    ME=>me(),
+                    "/healthz"=>json!({"ok":true,"deployment_id":"test-nas","company_login":"short-ticket-v1",
+                        "company_identity":if combined {"verified-name-v1"}else{""}}),
+                    "/api/v1/me"=>{
+                        assert_eq!(headers.contains("x-workbench-company-uid: cq360:"),combined);
+                        json!({"ok":true,"uid":format!("cq360:{}",credential().subject),"workspace_id":"test",
+                            "deployment_id":"test-nas","company_name":if combined {"验收员工"}else{""},
+                            "shops":[{"shop_id":"intel","role":"viewer"}]})
+                    }
+                    _=>panic!("意外请求"),
+                }
+            });
+            let mut t=CloudTransport::unconfigured().unwrap();
+            let client=Client::builder().no_proxy().build().unwrap();
+            t.nas_client=Some(client.clone());
+            t=t.with_nas_deployment("test-nas".into()).unwrap()
+                .with_formal_company(&reqwest::Url::parse(&url).unwrap()).unwrap();
+            let provider=t.company.as_mut().unwrap();
+            provider.fixture_origin=Some(url);
+            provider.http=client;
+            let mut employee=credential();
+            employee.environment=t.environment.clone();
+            t.state().unwrap().personal.credential=Some(employee);
+            let access=t.personal_verify().unwrap();
+            assert_eq!(access["name"],"验收员工");
+            assert_eq!(access["shops"],json!({"intel":"viewer"}));
+            assert!(t.personal_access(None).is_ok());
+            assert!(t.personal_access(Some(("test".into(),"other".into()))).is_err());
+            let expected=if combined {vec![EXCHANGE,"/healthz","/api/v1/me"]}
+                else {vec![EXCHANGE,"/healthz",ME,"/api/v1/me"]};
+            assert_eq!(*calls.lock().unwrap(),expected);
+            // 本机到达换票点后，下一次业务必须重新兑换并核权。
+            t.state().unwrap().personal.renew_at=Some(Instant::now());
+            calls.lock().unwrap().clear();
+            assert!(t.personal_access(None).is_ok());
+            assert_eq!(*calls.lock().unwrap(),expected);
+            t.logout().unwrap();
+            assert!(t.personal_access(None).is_err());
+        }
     }
 
     #[cfg(feature="company-nas-client")]

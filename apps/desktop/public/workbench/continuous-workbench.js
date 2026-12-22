@@ -143,12 +143,14 @@ export function setAutoHiddenAddon(config,slot,show,catalog){
 }
 
 export function createContinuousWorkbench(api){
- const host=document.createElement('section');host.id='continuous-workbench';document.querySelector('.tabs').after(host);
+ // 模板单卡在独立弹窗内渲染，不插入第二张总表，也不注册全局快捷键。
+ const host=api.cardHost??document.createElement('section');
+ if(!api.cardHost){host.id='continuous-workbench';document.querySelector('.tabs').after(host);}
  let epoch=0,clipboard=null,loading=false,lastError='',disposed=false;
  let renderedCanUndo,renderedCanRedo,historySyncQueued=false;
  const inlinePriceShifts=new Map();
  // 11-19：总表显示时，在页面任意位置按 Ctrl/⌘+Z 撤销、Ctrl+Y 或 Ctrl/⌘+Shift+Z 重做；输入框里交给浏览器自己处理。
- host.ownerDocument.addEventListener('keydown',event=>{
+ if(!api.cardHost)host.ownerDocument.addEventListener('keydown',event=>{
    if(disposed||host.hidden||document.querySelector('.workspace:is(.price-profit-active,.source-sheet-active,.inventory-check-active)')||document.body.classList.contains('host-template-mode')||event.defaultPrevented||event.isComposing||event.altKey||!(event.ctrlKey||event.metaKey))return;
   const target=event.target;if(target instanceof HTMLElement&&(target.isContentEditable||target.closest('input, textarea, select')))return;
   const key=event.key.toLowerCase(),redo=key==='y'||key==='z'&&event.shiftKey;
@@ -174,7 +176,8 @@ export function createContinuousWorkbench(api){
  // 只复制展示和实际配件，保护原配置及其草稿基线。
  function withErpCosts(config,costs){
   const copyPart=part=>({...normalizeSpecialComponent(part)});
-  return visibleNasCosts({...config,parts:(config.parts||[]).map(copyPart),actualParts:actualParts(config).map(copyPart)},costs,{erpOnly:true});
+  // 配置详情在载入时已有本店核算价；模板快照缺少这一步，只在投影副本补齐。
+  return visibleNasCosts({...config,parts:(config.parts||[]).map(copyPart),actualParts:actualParts(config).map(copyPart)},costs,{erpOnly:!api.templateRow});
  }
  function project(summary,settings,term,costs){
   const config=find(summary.id);

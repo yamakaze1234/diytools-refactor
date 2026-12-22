@@ -2,7 +2,7 @@ import {workbenchPreferences} from './workbench-preferences.js';
 import {profitTone} from './profit-tone.js';
 import {copyPlainText} from './clipboard.js';
 import {DEFAULT_PROFIT_ALERT,DEFAULT_PRICING_RULE,normalizeProfitAlert,normalizeProfitAlerts,validatePricingRule,productInstallment,moneyCents} from './pricing.js';
-import {flagsFor,linkKey,parseArrival,planPriceMatrix,priceProfitRow} from './price-profit-model.js';
+import {flagsFor,linkKey,parseArrival,parseIdPaste,planIdEdit,skuPasteTargets,planPriceMatrix,priceProfitRow} from './price-profit-model.js';
 import {planPriceTemplateExport,priceTemplateWorkbook} from './price-template-export.js';
 import {saveExportFolder} from './folder-export.js';
 import {overviewFeeRate,readOverviewFeeRate} from './overview-table-model.js';
@@ -847,7 +847,7 @@ export function mountPriceProfit(root,api){
   if(event.target.closest('.pp-expanded'))return;
   if(readOnly){event.preventDefault();return;}
   const input=event.target,text=(event.clipboardData?.getData('text/plain')??'').replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
-  if(input.matches('[data-pp-cell]')&&!/[\t\n]/.test(text))return;
+  if(input.matches('[data-pp-cell]')&&input.dataset.ppCell!=='sku'&&!/[\t\n]/.test(text))return;
   const pos=cellPosition(input)??range?.end;if(!pos)return;
   event.preventDefault();
   try{
@@ -856,8 +856,13 @@ export function mountPriceProfit(root,api){
    if(lines.length>1&&['spu','sku'].includes(key)&&new RegExp('^'+key+'(?:\\s*(?:id|编码))?$','i').test(lines[0].trim()))lines.shift();
    const matrix=lines.map(line=>line.split('\t')),i=drawnIds.indexOf(pos.id);
    if(i<0)throw Error('当前行已改变，请重新选择单元格。');
-   if(!matrix.length||matrix.length>drawnIds.length-i)throw Error('粘贴内容超过当前单元格后可见行数。');
-   const ids=drawnIds.slice(i,i+matrix.length),keys=columns.slice(pos.col,moreColumns?columns.length:defaultVisibleColumns).map((_,offset)=>writableColumns[pos.col+offset]??null);
+   const sku=key==='sku',values=sku?parseIdPaste(text,'sku'):null;
+   const selection=new Map(selectedRows);
+   const targets=()=>skuPasteTargets(api.rows(),drawnIds,pos.id,selection,values.length,sort);
+   if(sku&&missingLinks.has(linkKey(rowCache.get(pos.id).config)))throw Error('请等待该链接价格明细加载完成。');
+   if(!sku&&(!matrix.length||matrix.length>drawnIds.length-i))throw Error('粘贴内容超过当前单元格后可见行数。');
+   const ids=sku?targets():drawnIds.slice(i,i+matrix.length);
+   const keys=columns.slice(pos.col,moreColumns?columns.length:defaultVisibleColumns).map((_,offset)=>writableColumns[pos.col+offset]??null);
    if(ids.some(id=>missingDetails.has(id)))throw Error('请等待所选配置的价格明细加载完成。');
    const editor=input.matches('[data-pp-cell]')?input:null;
    if(editor&&pendingInputs.has(editor))throw Error('请等待当前编辑完成');
@@ -867,11 +872,17 @@ export function mountPriceProfit(root,api){
    // 载入所有 linkId 后才整批验证；统一提交一次，Ctrl+Z 一步撤销。
    let plan=[];
    mutate(()=>api.apply(configs=>{
-    plan=planPriceMatrix(configs,ids,keys,matrix,api.settings);return plan;
+    // 异步加载后再核对目标，延迟加载的详情数组不能代表清单顺序。
+    if(sku){
+     const fresh=targets();
+     if(fresh.length!==ids.length||fresh.some((id,index)=>id!==ids[index]))throw Error('链接配置已变化，请重新选择。');
+     plan=planIdEdit(configs,'sku',ids,values);
+    }else plan=planPriceMatrix(configs,ids,keys,matrix,api.settings);
+    return plan;
    },'表格矩阵粘贴',{scopeIds:ids,cellEdit:true})).then(()=>{
     if(editor)editor.value=editor.defaultValue;
     unlock();
-    scheduleRefresh(plan.map(row=>row.id));flushRowRefresh();announce('已粘贴 '+matrix.length+' 行，可撤销。');
+    scheduleRefresh(plan.map(row=>row.id));flushRowRefresh();announce('已粘贴 '+ids.length+' 行，可撤销。');
    },error=>{unlock();announce(api.errorText?.(error)||error.message);});
   }catch(error){announce(api.errorText?.(error)||error.message);}
  });

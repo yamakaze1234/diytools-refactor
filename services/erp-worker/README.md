@@ -35,6 +35,8 @@ pwsh -File tools/build-erp-worker.ps1
 
 ### 直接匹配
 
+库存换件记录先用 `match_status(probeBindings:true)` 确认 `supportsBindingScan`。用户点击查询后直接更新时，桌面将本次勾选的身份交给 `match_preview(bindingOnly:true)`，按同店 SPU 只读查询平台绑定，终态 `bindings` 不可用于 `match_execute`。未绑定、未上架、缺失及冲突项跳过。桌面收齐分页后最多提交 500 个候选，超限需缩小范围再查。提交的 `match_direct` 携带原 `bindingJobId` 和 `recordId`，核对账号、身份、原货号与套餐类型，写前及回读反查同店关联，共用套餐阻断。未选项独立保留，不并入未知回执。
+
 价格页勾选入口还需确认 `supportsDirectCreate:true`，使用 `updateOnly:false`、`allowCreate:true` 和随机 `jobId`。已绑定时按原规则更新。仅同店 SPU、精确 SKU 都确认未绑定且有效、无同名候选和未确认创建回执时新建并绑定。复用、改料再绑定需另行预览，直接匹配不修复订单。重试固定原任务模式。
 
 库存、换件记录和旧版入口继续仅更新原套餐。

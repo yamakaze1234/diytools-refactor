@@ -31,6 +31,42 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(job['phase'], phase, job)
         return job
 
+    def scan(self, snapshots):
+        # 模拟桌面仅提交店铺和平台身份，检查结果不允许作为普通预览执行。
+        items = [{k:r[k] for k in ('configId','shopId','spu','sku')} for r in snapshots]
+        self.service.preview(dict(bindingOnly=True, matchingProtocol=2, recordId='stock-offline', items=items))
+        return self.wait('bindings')
+
+    def test_stock_scan_grouped_and_selected_only(self):
+        rows = [snapshot(str(n)) for n in range(100,1159)]
+        g = self.gateway
+        g.platform.extend([{**g.platform[2],'sku':row['sku']} for row in rows[3:]])
+        job = self.scan(rows)
+        self.assertEqual(job['actionCounts'], dict(bound=2,unbound=1057))
+        self.assertEqual([op for op,*_ in g.calls], ['platform_goods'])
+        self.assertFalse(g.writes)
+        with self.assertRaises(MatchError):
+            self.service.direct(request([snapshot()],recordId='stock-offline'))
+        options = dict(recordId='stock-offline',bindingJobId=job['id'])
+        for batch in ([snapshot('102')], [snapshot('101',spu='901')], rows[:501], []):
+            with self.assertRaises(MatchError):
+                self.service.direct(request(batch, **options))
+        self.service.direct(request([snapshot('101')], **options))
+        self.wait('done')
+        self.assertEqual([(op,p['goodsId']) for op,p,_ in g.writes], [('save_bom','91')])
+
+    def test_stock_changed_binding_or_shared_blocks(self):
+        g = self.gateway
+        job = self.scan([snapshot(),snapshot('101')])
+        g.package('92',parts={'1':3})
+        g.platform[0]['goodsId']='92'
+        g.platform[2].update(goodsId='91',spu='901')
+        self.service.direct(request([snapshot(),snapshot('101')],recordId='stock-offline',bindingJobId=job['id']))
+        self.assertEqual(self.wait('partial')['actionCounts'],dict(conflict=2))
+        self.assertFalse(g.writes)
+        g.platform[2]['spu']='900'
+        self.assertEqual(self.scan([snapshot('101')])['items'][0]['blockCode'],'BINDING_CONFLICT')
+
     def test_direct_scope_and_retry(self):
         g, service = self.gateway, self.service
         items = [snapshot(), snapshot('102'), snapshot('101', actualParts=[{'goodsId':'1','qty':0}])]

@@ -53,7 +53,7 @@ export function renderValidationRow(row){
  <td class="erp-action-cell"><b class="erp-badge conflict">校验未通过</b><small>阻断</small></td><td><ul class="erp-validation-reasons">${problems}</ul></td></tr>`;
 }
 
-export function renderMatchRow(row,partName,complete,seen,selectable=false){
+export function renderMatchRow(row,partName,complete,seen,selectable=false,remaining=''){
  const diff=row.diff??[],expected=Object.entries(row.expected??{}),kind=Object.hasOwn(actions,row.action)?row.action:'loading';
  const qty=expected.reduce((sum,[,count])=>sum+count,0);
  const truncated=!complete&&(row.expectedTotal>expected.length||row.diffTotal>diff.length);
@@ -73,7 +73,7 @@ export function renderMatchRow(row,partName,complete,seen,selectable=false){
  const operation=row.pendingStep?' · '+(steps[row.pendingStep.operation]??'待核对原提交'):'';
  return `<tr><td>${selectable?'<label class="erp-review-row"><input type="checkbox" data-review-id="'+esc(row.configId)+'" aria-label="勾选 SKU '+esc(row.sku)+'">人工核对</label>':''}<strong>${esc(row.name)}</strong><div class="erp-identities"><span>店铺 ${esc(row.shopId)}</span><span>SPU ${esc(row.spu)}</span><span>SKU ${esc(row.sku)}</span></div>
  ${kind==='conflict'?`<button type="button" data-erp-locate="${esc(row.configId)}">定位配置</button>`:''}</td>
- <td class="erp-action-cell"><b class="erp-badge ${kind}">${actions[kind]??'读取中…'}</b><small>${esc(states[row.state]??'待核对')}</small>${row.orderRepair==='confirmed'?'<small>订单修复已受理</small>':''}</td>
+ <td class="erp-action-cell"><b class="erp-badge ${kind}">${actions[kind]??(esc(remaining)||'读取中…')}</b><small>${remaining?'未执行':esc(states[row.state]??'待核对')}</small>${row.orderRepair==='confirmed'?'<small>订单修复已受理</small>':''}</td>
  <td>${row.goodsId?`<strong>套餐 #${esc(row.goodsId)}</strong>`:''}
  ${row.reason?'<div class="erp-reason">'+esc(row.reason)+'</div>':''}${row.firstFailure||operation?'<div class="erp-reason">首次异常 · '+esc(steps[row.firstStep]||operation.slice(3))+' · '+esc(row.firstFailure||'旧回执未记录原因')+'</div>':''}
  ${row.reviewResult?'<div class="erp-reason">只读核验 · '+esc(row.reviewResult)+(review?' · '+esc(review):'')+'</div>':''}

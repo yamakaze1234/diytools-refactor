@@ -304,6 +304,8 @@ class Session:
                 # 兼容普通桌面状态合同，只有后台补件探针请求此能力。
                 if payload.get('probeReviews') is True:
                     status['supportsReviewQueue']=True
+                if payload.get('probeBindings') is True:
+                    status['supportsBindingScan']=True
                 if payload.get('probeActual') is True:
                     status['supportsActualAppend']=True
                 return status

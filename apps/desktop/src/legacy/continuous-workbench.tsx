@@ -180,7 +180,7 @@ function DisplayPart({row,c,model,addons}:{row:Row;c:Row;model:Row;addons:boolea
  const part=row.part,slot=row.slot,name=part?.displayName||part?.name||'',hidden=part?.posterVisible===false;
  const [showEmpty,setShowEmpty]=useState(false),editor=useRef<HTMLDivElement>(null);
  useLayoutEffect(()=>{if(showEmpty)editor.current?.querySelector<HTMLElement>('[contenteditable]')?.focus();},[showEmpty]);
- const sourceAction=(row.actual?.sourceId||row.actual?.goodsId||row.actual?.name||part?.sourceId||part?.goodsId||part?.name)&&
+ const sourceAction=!model.templateRow&&(row.actual?.sourceId||row.actual?.goodsId||row.actual?.name||part?.sourceId||part?.goodsId||part?.name)&&
   <button className="ov-edit-source" onClick={()=>model.editSource(c.id,slot)}>修改输出源</button>;
  if(hidden)return <div className="ov-display-line"><span className="ov-missing">展示明细已隐藏</span><button onClick={()=>model.partField(c.id,slot,false,'posterVisible',true)}>恢复展示</button>{sourceAction}</div>;
  // 空描述有独立的添加入口，原有描述仍可隐藏或显示。
@@ -193,7 +193,7 @@ function DisplayPart({row,c,model,addons}:{row:Row;c:Row;model:Row;addons:boolea
  const unbound=status?.kind==='unbound',special=status?.kind==='special',loss=status?.lossOver50;
  const stateClass=loss?' ov-addon-loss':special?' ov-addon-special':unbound?' ov-addon-unbound':'';
  const editSpecial=()=>model.editSpecialAddon(c.id,slot);
- const shift=addonVisible?model.inlinePriceShift?.(c.id,slot):null;
+ const shift=addonVisible&&!model.templateRow?model.inlinePriceShift?.(c.id,slot):null;
  const shortReason=auto?.memory&&!auto.memoryConfirmed?'2条内存重复升级':'主板机箱不兼容';
  const reasons=[
   auto?.memory&&!auto.memoryConfirmed&&'本配置已有 2 条内存，双条升级文案已自动隐藏。',
@@ -209,7 +209,7 @@ function DisplayPart({row,c,model,addons}:{row:Row;c:Row;model:Row;addons:boolea
  {addons&&<div className={'ov-addon-line'+(auto?' ov-addon-auto-line':'')}>
   {collapsed&&<div className="ov-addon-collapsed" title={autoTitle}>⚠ {shortReason}·自动隐藏 · {part.upgrade}</div>}
   {addonVisible&&<div className={'ov-addon ov-addon-bracket'+(forced?' ov-addon-forced':'')+stateClass} ref={editor} title={status?.title||autoTitle}>
-    {loss||unbound?<button type="button" className="ov-addon-tag" onClick={editSpecial}
+    {(loss||unbound)&&!model.templateRow?<button type="button" className="ov-addon-tag" onClick={editSpecial}
       title={status.title}>{loss?`⚠ 独立亏¥${Number((status.lossCents/100).toFixed(2))}`:'⚠ 仅文案'}</button>:
       special&&<span className="ov-addon-tag" title={status.title}>独立</span>}
     {!bracketed&&<span className="ov-bracket">【</span>}<EditableText value={hasAddon?part.upgrade:''} label={slot+'加购'} placeholder="填写加购描述" segments={auto?.segments}
@@ -217,9 +217,9 @@ function DisplayPart({row,c,model,addons}:{row:Row;c:Row;model:Row;addons:boolea
   </div>}
   <span className="ov-addon-apply">
    {sourceAction}
-   {(part?.sourceId||part?.goodsId||part?.name)&&<button type="button" className={unbound?'ov-addon-fix-btn':'ov-addon-special-btn'} title={specialAddonTitle} onClick={editSpecial}>
+   {!model.templateRow&&(part?.sourceId||part?.goodsId||part?.name)&&<button type="button" className={unbound?'ov-addon-fix-btn':'ov-addon-special-btn'} title={specialAddonTitle} onClick={editSpecial}>
     {unbound?'补绑独立':hasAddon?'独立加购':'＋独立加购'}</button>}
-   {addonVisible&&hasAddon&&<><button onClick={()=>model.upgradeScope(c.id,slot,'link')}>本链接</button><button className="ov-addon-apply-all" onClick={()=>model.upgradeScope(c.id,slot,'all')}>全局</button></>}
+   {!model.templateRow&&addonVisible&&hasAddon&&<><button onClick={()=>model.upgradeScope(c.id,slot,'link')}>本链接</button><button className="ov-addon-apply-all" onClick={()=>model.upgradeScope(c.id,slot,'all')}>全局</button></>}
    {auto&&<button type="button" className={forced?'ov-addon-auto-revert':'ov-addon-auto-btn'} onClick={()=>model.toggleAutoHiddenAddon(c.id,slot,!forced)}>
     {forced?'恢复自动隐藏':collapsed?'打开隐藏':'显示全部'}</button>}
    {!collapsed&&<button type="button" className="ov-addon-hide-btn" onClick={()=>{if(!hasAddon)setShowEmpty(v=>!v);else model.partField(c.id,slot,false,'overviewAddonHidden',addonVisible);}}>
@@ -240,7 +240,7 @@ function AddonAuditBar({c,model}:{c:Row;model:Row}){
  const {lossSlots,firstSlot,details}=alerts,hasLoss=lossSlots.length>0;
  return <div className="ov-addon-audit-bar" data-loss={hasLoss||undefined} role="status">
   <span><strong>⚠ 本配置加购提醒：</strong>{details}</span>
-  <button type="button" onClick={()=>model.editSpecialAddon(c.id,firstSlot)}>{hasLoss?`调整「${firstSlot}」独立价`:`补绑「${firstSlot}」`}</button>
+  {!model.templateRow&&<button type="button" onClick={()=>model.editSpecialAddon(c.id,firstSlot)}>{hasLoss?`调整「${firstSlot}」独立价`:`补绑「${firstSlot}」`}</button>}
  </div>;
 }
 
@@ -257,16 +257,16 @@ function HeadLine({c,model,draft,onDraft,actual,addons,view,mobile=false}:{c:Row
  const toggles=view&&<div className="ov-view-toggles">
   <label><input type="checkbox" checked={actual} onChange={e=>view.setActual(e.currentTarget.checked)}/>实际配件</label>
   <label><input type="checkbox" checked={!!addons} onChange={e=>view.setAddons(e.currentTarget.checked)}/>显示加购</label>
-  <label title={model.term===null?'当前链接分期设置不一致':'整链开启按 24 期、到手价 10% 计算'}><input type="checkbox" disabled={model.loading} checked={model.term>0} onChange={e=>model.installment(e.currentTarget.checked)}/>整链分期（10%）</label>
-  <label className="ov-price99"><input type="checkbox" disabled={model.loading} checked={model.price99On} onChange={e=>model.price99(e.currentTarget.checked)}/>整链取 99</label>
+  {!model.templateRow&&<><label title={model.term===null?'当前链接分期设置不一致':'整链开启按 24 期、到手价 10% 计算'}><input type="checkbox" disabled={model.loading} checked={model.term>0} onChange={e=>model.installment(e.currentTarget.checked)}/>整链分期（10%）</label>
+  <label className="ov-price99"><input type="checkbox" disabled={model.loading} checked={model.price99On} onChange={e=>model.price99(e.currentTarget.checked)}/>整链取 99</label></>}
  </div>;
  const controls=<div className="ov-controls">{showCosts&&<div><label>运营费率 <CommitInput value={c.totals.rate} label={c.name+'运营费率'} className="ov-rate" onCommit={value=>model.fee(c.id,value)} onDraft={value=>onDraft(value==null?null:{field:'rate',value})}/>%</label>
-  <button disabled={allSame||model.loading} onClick={()=>model.fee(c.id,c.totals.rate,true)}>应用全部</button>
+  {!model.templateRow&&<button disabled={allSame||model.loading} onClick={()=>model.fee(c.id,c.totals.rate,true)}>应用全部</button>}
   {/* 分期手续费跟在「应用全部」右边，开分期时表头不再多出一行。 */}
   {terms&&<small className="ov-interest">分期手续费 −{amount(current.interest)}</small>}</div>}
   {toggles}</div>;
  const titleBar=<div className="ov-title-bar">{!actual&&!mobile&&controls}
-    <div className="ov-config-badge"><label><input type="checkbox" aria-label={'选择'+c.name} checked={c.selected} onChange={e=>model.select(c.id,e.currentTarget.checked)}/>{c.name}</label>
+    <div className="ov-config-badge"><label>{!model.templateRow&&<input type="checkbox" aria-label={'选择'+c.name} checked={c.selected} onChange={e=>model.select(c.id,e.currentTarget.checked)}/>}{c.name}</label>
     <VersionCombo key={c.id} c={c} model={model}/></div><CommitInput value={c.shortName||c.name} label={c.name+'简称'} className="ov-short-name" fit readLatest={()=>model.readShortName(c.id)} onCommit={value=>model.field(c.id,'shortName',value)}/>
     {c.memoryHint&&<strong className="memory-hint" title={c.memoryHint}>⚠ {c.memoryHint}</strong>}
    </div>;
@@ -432,7 +432,7 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections,vi
  return <section className="ov-config" data-continuous-config={c.id} data-active={model.active===c.id||undefined}
   onFocusCapture={()=>model.activate(c.id)} onCopy={copy} onPaste={paste}>
   {/* 单套提醒和价格页使用相同明细，恢复也回到原业务检查点。 */}
-  {model.showCosts!==false&&c.taxOverrides?.length>0&&<div className="ov-tax-reminder"><strong>本套单独核算价：{c.taxOverrides.length} 项</strong>
+  {!model.templateRow&&model.showCosts!==false&&c.taxOverrides?.length>0&&<div className="ov-tax-reminder"><strong>本套单独核算价：{c.taxOverrides.length} 项</strong>
    <span>{c.taxOverrides.map((line:any)=>`${line.slot} ${line.value} / 共用 ${line.base??'待补基准'}`).join('；')}</span>
    <button type="button" onClick={()=>model.restoreTaxes(c.id)}>恢复本套共用价</button></div>}
   <AddonAuditBar c={c} model={model}/>
@@ -470,7 +470,7 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections,vi
     const qty=part?.qty??1,subtotal=qty>1,shownTax=taxDraft??part?.tax;
     // 单价和乘数分开排，含税单价复用原输入框和提交逻辑。
     const multiplier=<span>× {qty}</span>;
-    const taxUnit=part?.goodsId&&stock?.status!=='special'?<CommitInput className="ov-tax-input" value={part.tax} label={label+'含税单价'} numeric
+    const taxUnit=!model.templateRow&&part?.goodsId&&stock?.status!=='special'?<CommitInput className="ov-tax-input" value={part.tax} label={label+'含税单价'} numeric
        onCommit={value=>model.tax(c.id,row.slot,value)} onAdvance={direction=>advance(index,'.ov-tax-input',direction)} onDraft={value=>setDraft(value==null?null:{field:'tax',index,value})}/>:amount(part?.specialComponent?0:part?.tax);
     return <tr key={row.slot} className={[row.slot==='风扇'?'ov-divider':'',subtotal?'ov-multiple-qty':''].filter(Boolean).join(' ')}>
      {model.showCosts!==false&&<><td className="ov-number" data-metric="ERP 单价">{subtotal?<><span className="ov-line-total">{amount(typeof part?.erp==='number'?part.erp*qty:null)}</span><span className="ov-line-calc"><span>{amount(part?.erp)}</span>{multiplier}</span></>:amount(part?.erp)}</td>
@@ -478,7 +478,7 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections,vi
       {subtotal&&<span className="ov-line-total">{amount(typeof shownTax==='number'?shownTax*qty:null)}</span>}
       {subtotal?<span className="ov-line-calc"><span>{taxUnit}</span>{multiplier}</span>:<span>{taxUnit}</span>}
       {manualTax&&<span className="ov-manual-tax-tag">手动价 · 同步保留</span>}
-      {(taxDifferent||global)&&<div className="ov-tax-actions">{taxDifferent&&<><button className="ov-tax-global" onClick={()=>model.taxGlobal(c.id,row.slot)}>全局</button><button className="ov-tax-global ov-tax-reset" onClick={()=>model.taxReset(c.id,row.slot)}>恢复</button></>}{global&&<><span className="ov-tax-global-tag">全局</span><button className="ov-tax-global ov-tax-reset" onClick={()=>model.taxGlobalRestore(c.id,row.slot)}>全局恢复</button></>}</div>}
+      {!model.templateRow&&(taxDifferent||global)&&<div className="ov-tax-actions">{taxDifferent&&<><button className="ov-tax-global" onClick={()=>model.taxGlobal(c.id,row.slot)}>全局</button><button className="ov-tax-global ov-tax-reset" onClick={()=>model.taxReset(c.id,row.slot)}>恢复</button></>}{global&&<><span className="ov-tax-global-tag">全局</span><button className="ov-tax-global ov-tax-reset" onClick={()=>model.taxGlobalRestore(c.id,row.slot)}>全局恢复</button></>}</div>}
      </td></>}
      <td className="ov-number" data-metric="GoodID">{part?.goodsId||'—'}</td>
      <td className={'ov-number'+(stock?.status==='out'&&!stock.incomingLabel?' ov-stock-out':'')} data-metric="库存" title={stock?.detail}>{stock?.status==='special'?'—':stock?.value==null?(stock?'未知':'—'):amount(stock.value)}{stock?.incomingLabel&&<small className="ov-stock-incoming">{stock.incomingLabel}</small>}</td>
@@ -500,12 +500,12 @@ const ConfigTable=memo(function ConfigTable({c,model,actual,addons,selections,vi
   <div className="ov-row-tools">
    <button className="ov-add-row" aria-label={c.name+' 新增配件'} onClick={()=>model.addRow(c.id)}>＋ 增加配件</button>
    <button onClick={()=>model.removeLastRow(c.id)}>－ 减少配件</button>
-   <CountButton label="批量设定配件数" unit="行" prefix="每套配件" initial={c.rows.filter((row:Row)=>/^配件\d/.test(String(row.slot))).length} min={0} max={20} title="本链接每套配置的配件行都调成 N 行；减少时从最后一行起删" onApply={n=>model.setRowsAll(n)}/>
+   {!model.templateRow&&<CountButton label="批量设定配件数" unit="行" prefix="每套配件" initial={c.rows.filter((row:Row)=>/^配件\d/.test(String(row.slot))).length} min={0} max={20} title="本链接每套配置的配件行都调成 N 行；减少时从最后一行起删" onApply={n=>model.setRowsAll(n)}/>}
    <span className="ov-row-tools-gap"><ConfigNotices c={c}/></span>
-   <button onClick={()=>model.duplicate(c.id)}>复制当前配置</button>
+   {!model.templateRow&&<><button onClick={()=>model.duplicate(c.id)}>复制当前配置</button>
    <button onClick={()=>model.insertBlank(c.id)}>＋ 插入空白配置</button>
    <button className="ov-delete-config" onClick={()=>model.remove(c.id)}>删除当前配置</button>
-   <CountButton label="批量设定配置数" unit="套" prefix="本链接共" initial={model.configCount||1} min={1} max={60} title="不足的在链接末尾补空白配置；多出的从末尾起移入回收站" onApply={n=>model.setConfigCount(c.id,n)}/>
+   <CountButton label="批量设定配置数" unit="套" prefix="本链接共" initial={model.configCount||1} min={1} max={60} title="不足的在链接末尾补空白配置；多出的从末尾起移入回收站" onApply={n=>model.setConfigCount(c.id,n)}/></>}
   </div>
  </section>;
 });
@@ -594,7 +594,7 @@ export function ContinuousWorkbench({model}:{model:Row}){
  const view=useMemo<ViewToggles>(()=>({setActual,setAddons}),[]);
  // 搜索、撤销重做、快捷操作放到页签行（图片样式右边），不再单独占一行；找不到页签行时仍放在表格上方。
  const [tabsSlot,setTabsSlot]=useState<HTMLElement|null>(null);
- useLayoutEffect(()=>{setTabsSlot(sheet.current?.ownerDocument.getElementById('ov-tabs-tools')??null);},[]);
+ useLayoutEffect(()=>{setTabsSlot(model.toolsHost??sheet.current?.ownerDocument.getElementById('ov-tabs-tools')??null);},[model.toolsHost]);
  const list=useMemo(()=>{const text=query.trim().toLowerCase();return text?model.configs.filter((c:Row)=>(c.name+' '+(c.shortName||'')+' '+(c.version||'')+' '+JSON.stringify(c.rows||[])).toLowerCase().includes(text)):model.configs;},[model.configs,query]);
  const virtual=list.length>6,focusedIndex=list.findIndex((c:Row)=>c.id===focusedId);
  // 大链接按整套配置测高，保留焦点所在表格。
@@ -631,7 +631,7 @@ export function ContinuousWorkbench({model}:{model:Row}){
   model.viewer||c.receiptPending?<ViewerConfiguration config={c} showCosts={model.showCosts}/>:<ConfigTable c={c} model={model} actual={actual} addons={addons} selections={selections.current} view={view}/>;
  const toolbarContent=<>
   <div className="ov-toolbar">
-   <div className="ov-search"><input type="search" aria-label="筛选当前链接配置" placeholder="搜索当前链接配置 / 配件名称" value={query} onChange={e=>setQuery(e.currentTarget.value)}/></div>
+   <div className="ov-search"><input type="search" aria-label="筛选当前链接配置" placeholder={model.templateRow?'搜索当前模板配置 / 配件名称':'搜索当前链接配置 / 配件名称'} value={query} onChange={e=>setQuery(e.currentTarget.value)}/></div>
    {!model.viewer&&<><div className="ov-history" role="group" aria-label="配置总表编辑记录">
     <button type="button" title="撤销（Ctrl / ⌘ + Z）" aria-keyshortcuts="Control+Z Meta+Z" disabled={!model.canUndo} onClick={model.undo}>撤销</button>
     <button type="button" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" disabled={!model.canRedo} onClick={model.redo}>重做</button>
