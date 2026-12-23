@@ -403,6 +403,27 @@ test('手动写表按完整链接同步，跳过挂起项，销售补表及预�
  assert.deepEqual(calls.map(p=>p.product_id),['p','c','p']);
  assert.deepEqual(calls[2].members.map(m=>m.version),[2,1]);
 });
+test('119 条候选链接预检收到原生字符串错误时保留原因，未发起单件提交',async()=>{
+ const rows=Array.from({length:119},(_,i)=>config('c'+i,{productId:'p'+i,spu:String(1000+i),skuId:String(2000+i)}));
+ const {api,session,model}=fixture(rows);
+ const calls=[];
+ api.compareCompanyGroups=true;
+ api.publishSheetProduct=async(_,proof)=>{
+  calls.push(proof);
+  throw '公司商品批量查重未完成（合成错误），本组未提交';
+ };
+ await assert.rejects(session.pull(),/本机维护表已更新.*预检中断.*第 1–12 条链接.*本轮未提交公司商品.*119 条候选链接.*核对一致 0 条，未确认 119 条.*合成错误.*未自动重发/);
+ assert.equal(model.publications.length,1);
+ assert.deepEqual(calls.map(p=>p.length),[12]);
+ // 第二组中断时保留首组的跳过和一致数量，首组待写项也不提交。
+ api.publishSheetProduct=async(_,proof)=>{
+  calls.push(proof);
+  if(calls.length===2)return new Map([['p0',{skipped:'1000'}],['p1',{verified:'1001'}]]);
+  throw null;
+ };
+ await assert.rejects(session.pull(),/第 13–24 条链接.*无变化跳过 1 条，核对一致 1 条，未确认 117 条.*未返回错误详情/);
+ assert.deepEqual(calls.map(p=>p.length),[12,12,12]);
+});
 test('写表失败不发公司，商品回读异常不重发也不误报表格失败',async()=>{
  const {model,api,session}=fixture([config('a',{spu:'123',skuId:'456'})]);
  let n=0;api.publishSheetProduct=async()=>{n++;return {verified:'000'};};

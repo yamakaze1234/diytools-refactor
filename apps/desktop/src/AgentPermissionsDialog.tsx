@@ -4,7 +4,7 @@ import {invoke} from '@tauri-apps/api/core';
 import {Button} from '@/components/ui/button';
 import './AgentPermissionsDialog.css';
 
-const defaults={readConfigs:true,readSources:true,readInventoryActivity:true,writeDraftConfigs:false,writeConfigs:false,rematchErp:false,updateBoundErp:false,
+const defaults={readConfigs:true,readSources:true,readInventoryActivity:true,writeDraftConfigs:false,writeConfigs:false,writeLinkCategories:false,rematchErp:false,updateBoundErp:false,
  writeSources:false,writeSourcesShared:false,writeSourcesFollowConfigs:false,allowExport:false,allowSync:false};
 type Key=keyof typeof defaults;
 type Change=Partial<Record<Key|'enabled',boolean>>;
@@ -14,10 +14,11 @@ type View={available:true;enabled:boolean;scopeKey:string;permissions:typeof def
  shopSourceScopes?:Record<string,{shared:boolean;followConfigs:boolean}>};
 type Response=View|{available:false};
 const rows:Record<Key,[string,string,string]>={
- readConfigs:['配置清单与搜索','按链接、配置、SKU 或配件查找已保存的配置。','配置'],
+ readConfigs:['配置清单与搜索','查找已保存的配置，查询商品链接分类和本店可选分类。','配置'],
  readSources:['输出源维护资料','查询输出源、核算价、共用资料及单店差异。','输出源'],
  readInventoryActivity:['库存巡检与操作记录','根据实际配件检查服务端库存快照，查询店铺操作记录。','库存 / 记录'],
  writeDraftConfigs:['新建服务端草稿链接与配置','仅允许新建链接并保存到服务端草稿区（同工作区运营可见，禁止写入在售正式链接）。','服务端草稿区'],
+ writeLinkCategories:['修改商品链接分类','按店铺和链接 ID 预览并保存分类，不修改其他链接属性。','链接分类'],
  writeConfigs:['修改已有配置','预览并应用已有配置的换件、数量、售价或展示文案修改。','配置'],
  updateBoundErp:['仅更新已绑定 ERP 原套餐','按已保存实际配件直接更新原套餐，跳过未绑定或异常项，不新建、不改绑、不修复订单。','ERP'],
  rematchErp:['仅为已绑定 ERP 原套餐补件','只允许补齐预览指定的实际配件，跳过共用、未绑定或其他差异，不修复订单。','ERP'],
@@ -28,20 +29,20 @@ const rows:Record<Key,[string,string,string]>={
  allowSync:['刷新当前工作台','刷新当前店铺，保留本机配置草稿。','当前店铺']
 };
 const keys=Object.keys(rows) as Key[];
-const writes=['changes.apply','draft.apply','sources.apply','export.start','sync.run'];
+const writes=['categories.apply','changes.apply','draft.apply','sources.apply','export.start','sync.run'];
 function writableFlags(shops:View['shops']){
  const config=(shop:View['shops'][number])=>shop.configurationWrites&&shop.workspaceWrites;
  const canConfig=shops.some(config);
- return {writeDraftConfigs:canConfig,writeConfigs:canConfig,writeSources:shops.some(s=>s.catalogWrites),
+ return {writeDraftConfigs:canConfig,writeConfigs:canConfig,writeLinkCategories:canConfig,writeSources:shops.some(s=>s.catalogWrites),
   writeSourcesShared:shops.length===3&&shops.every(s=>s.catalogWrites&&s.sharedSources),
   writeSourcesFollowConfigs:shops.some(s=>s.catalogWrites&&config(s)),allowExport:shops.length>0,allowSync:shops.length>0};
 }
 function writeCount(view:View,optimistic:boolean){
  if(!view.enabled)return 0;
  if(!optimistic)return view.capabilities.filter(method=>writes.includes(method)).length;
- // 保存期间按当前账号可执行的五类写操作预显徽标，回执到达后采用宿主的实际能力。
+ // 保存期间按当前账号可执行的写操作预显徽标，回执到达后采用宿主的实际能力。
  const can=writableFlags(view.shops);
- return (['writeConfigs','writeDraftConfigs','writeSources','allowExport','allowSync'] as const)
+ return (['writeLinkCategories','writeConfigs','writeDraftConfigs','writeSources','allowExport','allowSync'] as const)
   .filter(key=>can[key]&&view.permissions[key]).length;
 }
 
@@ -122,7 +123,7 @@ function AgentPermissionsDialog({view,initialLoading,saving,badge,count,note,err
   if((key==='writeSourcesShared'||key==='writeSourcesFollowConfigs')&&!p.writeSources)return '请先开启单店输出源维护写入';
   if((key==='writeSourcesFollowConfigs'||key==='updateBoundErp'||key==='rematchErp')&&!p.writeConfigs)return '请先开启修改已有配置';
   if(key==='writeSourcesFollowConfigs'&&!can.writeSourcesFollowConfigs)return '需同一店铺具备目录和配置写权限';
-  if((key==='writeConfigs'||key==='updateBoundErp'||key==='rematchErp'||key==='writeDraftConfigs')&&!can.writeConfigs)return '当前账号没有配置写权限';
+  if((key==='writeLinkCategories'||key==='writeConfigs'||key==='updateBoundErp'||key==='rematchErp'||key==='writeDraftConfigs')&&!can.writeConfigs)return '当前账号没有配置写权限';
   if(key==='writeSources'&&!can.writeSources)return '当前账号没有目录写权限';
   if((key==='allowExport'||key==='allowSync')&&!can[key])return '当前账号没有可用店铺';
   return '';
@@ -146,7 +147,8 @@ function AgentPermissionsDialog({view,initialLoading,saving,badge,count,note,err
   command:data.cliPath,args:['mcp','--connection',data.connectionPath,'--follow-workbench']
  }}},null,2):'';
  function presetFlags(full:boolean){
-  return {...defaults,...(full?can:{}),enabled:true};
+  // 分类写入保持单独授权，已有完整维护预设不自动增加写入范围。
+  return {...defaults,...(full?can:{}),writeLinkCategories:false,enabled:true};
  }
  function presetButton(full:boolean){
   const flags=presetFlags(full);

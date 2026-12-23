@@ -60,6 +60,52 @@ CLI 准备或入口初始化失败时，工作台仍可使用；按应用提示�
 & $connection.cli --json --instance $connection.instance data export --shop-id all --format both --output-dir 'D:\验收导出' --operation-id '00000000-0000-4000-8000-000000000001' --include 'sources,configs' --wait-ms 2500
 ```
 
+### 查询与批量修改商品链接分类
+
+在「更多 → AI 接口权限」中开启「配置清单与搜索」可查已保存分类。预览和保存需要单独勾选「修改商品链接分类」(`writeLinkCategories`)，并具有目标店铺运营身份、配置写入和工作区写入权限。新旧账号默认关闭此开关，「完整维护」和「修改已有配置」均不授予它。分类授权本身不能改名、改 SPU、改价或修改其他配置字段。
+
+从本店 `configs find` 或 `configs get` 取得完整 `productId`。下例沿用上文的 `$connection`，用实际链接 ID 替换示例 ID。查询省略所有 `--product-id` 时只返回可选分类。
+
+```powershell
+$agentArgs = @('--json','--instance',$connection.instance,'--wait-ms','10000')
+& $connection.cli @agentArgs categories list --shop-id intel --product-id A --product-id B
+```
+
+查询结果的 `data.result.categories` 包含工作台默认分类与本店已保存的可用分类。按 `items[].productId` 核对 `currentCategory`，未分类统一返回空字符串。每批指定一个店铺与 1–64 个唯一链接 ID，`expectedCategory` 原样填写查询值，`category` 须从选项中精确选择。不能清空、新建分类或转入主机模板。禁止用名称、SPU 或 SKU 替代链接 ID。
+
+将下例保存为 UTF-8 文件 `categories.json`，按实际查询结果修改后预览。
+
+```json
+{"shopId":"intel","targets":[{"productId":"A","expectedCategory":"","category":"日常主推链接"},{"productId":"B","expectedCategory":"日常主推链接","category":"24期主机专区"}]}
+```
+
+```powershell
+$preview = & $connection.cli @agentArgs categories preview --input .\categories.json | ConvertFrom-Json
+$preview.data.result.summary.items
+```
+
+预览只生成计划。确认终态为 `succeeded` 并检查每项后，使用返回的 `planId` 保存。只有 `planned` 项会提交，即使同批有被拒绝的项也会保存通过校验的链接。保留首次生成的保存操作号。
+
+```powershell
+$operation = [guid]::NewGuid().ToString()
+& $connection.cli @agentArgs categories apply --plan-id $preview.data.result.planId --operation-id $operation
+& $connection.cli --json --instance $connection.instance jobs status --operation-id $operation
+```
+
+查询、预览、保存如仍为 `queued` 或 `running`，用 `jobs status --job-id <data.jobId>` 读取原任务至终态。预览等待期间可将回读结果重新赋给 `$preview`。协议的 `ok` 仅表示请求处理情况。保存须核对 `data.status`、`data.error` 和 `data.result.items`。
+
+| 逐项状态 | 含义 |
+| --- | --- |
+| `found` | 查询到本店链接及其当前分类 |
+| `planned` | 预览通过，已冻结链接成员和原版本 |
+| `unchanged` | 原值等于目标值，没有写入 |
+| `saved` | 整链保存回执有效，`verifiedCount` 套详情均已按版本回读，`currentCategory` 为核实值 |
+| `rejected` | 未找到本店 ID、分类不合法、原值或成员分类不一致、存在未保存草稿等，见 `code` |
+| `failed` | 保存或回读失败。若 `receiptConfirmed` 为真，已获正式回执，需核实读取结果 |
+| `skipped` | 前一步未确认，本项尚未执行 |
+
+每条链接独立提交，整链超过 100 套或 1 MiB 不拆分。预览后新增草稿、并发改版或成员变化会阻止该链接写入。拒绝、失败或跳过均使保存任务返回 `failed`，保留已完成项和步骤回执。混合结果中已有回读成功项时 `partialSuccess` 为真。结果不明先查原任务，不能换号重发。同一计划只接受原保存操作号恢复，已送出步骤只查原回执，已确认步骤只重新回读，后续未送出步骤仍会重新核权。
+
 ### 新建 NAS 草稿链接
 
 `draft preview --input` 接受新链接名称和 1–16 套配置。配件须来自当前店铺已保存的来源；预览同时核对展示与实际配件的主板、机箱板型。通过 `draft apply` 保存后，按回执中的链接及配置 ID 确认新草稿。草稿使用新链接 ID，正式 SPU 和 SKU 留空。

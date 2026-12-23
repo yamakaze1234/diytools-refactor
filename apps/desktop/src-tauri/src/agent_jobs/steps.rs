@@ -4,10 +4,10 @@ use super::*;
 mod tests;
 
 pub(crate) fn stepped(method: &str) -> bool {
-    matches!(method, "draft.apply" | "sources.apply")
+    matches!(method, "draft.apply" | "sources.apply" | "categories.apply")
 }
 pub(crate) fn preview(method: &str) -> bool {
-    matches!(method, "draft.preview" | "sources.preview")
+    matches!(method, "draft.preview" | "sources.preview" | "categories.preview")
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,6 +191,7 @@ pub(super) fn frozen<'a>(
     let expected = match method {
         "sources.apply" => "sources.preview",
         "draft.apply" => "draft.preview",
+        "categories.apply" => "categories.preview",
         _ => return Err(invalid()),
     };
     let record = journal
@@ -256,6 +257,9 @@ pub(super) fn validate_plan(job: &Job, plan: &Value) -> Result<()> {
     let steps = plan["steps"]
         .as_array()
         .ok_or_else(|| error("INVALID_PLAN", "缺少冻结的步骤列表"))?;
+    if job.method == "categories.preview" {
+        return categories::validate_plan(r, plan, steps);
+    }
     if job.method == "draft.preview" {
         if steps.len() != 1 {
             return Err(error("INVALID_PLAN", "草稿必须单步保存"));
@@ -331,8 +335,9 @@ pub(super) fn initial(method: &str, operation: &str, plan: &Value) -> Vec<Step> 
             let operation_id = if method == "draft.apply" {
                 operation.to_owned()
             } else {
+                let family = if method == "categories.apply" { "categories" } else { "sources" };
                 let digest =
-                    Sha256::digest(format!("diytools/sources-step/v1/{operation}/{index}"));
+                    Sha256::digest(format!("diytools/{family}-step/v1/{operation}/{index}"));
                 let mut bytes: [u8; 16] = digest[..16].try_into().unwrap();
                 bytes[6] = (bytes[6] & 0x0f) | 0x80;
                 bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -450,6 +455,9 @@ pub(super) fn public_result(job: &Job, value: &Value) -> Value {
         value,
         &["shopId", "localSave", "nasSave", "uiRefreshed", "productId"],
     );
+    if job.method == "categories.apply" {
+        result["items"] = value["items"].clone();
+    }
     if let Some(ids) = value["configIds"].as_array() {
         result["configIds"] = json!(ids.iter().filter_map(Value::as_str).collect::<Vec<_>>());
     }
@@ -605,6 +613,9 @@ impl AgentJobs {
             let job = &journal.jobs[pos];
             let plan = frozen(&journal, &job.method, &job.params, true)?;
             let expected = &plan["steps"][index];
+            if job.method == "categories.apply" {
+                categories::check_receipt(expected, receipt)?;
+            }
             let kind = expected["catalogKind"]
                 .as_str()
                 .or(expected["kind"].as_str());

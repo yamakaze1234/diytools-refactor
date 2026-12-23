@@ -148,6 +148,9 @@ impl NasAgent {
             let task = matches!(
                 method,
                 "jobs.status"
+                    | "categories.list"
+                    | "categories.preview"
+                    | "categories.apply"
                     | "draft.preview"
                     | "draft.apply"
                     | "sources.preview"

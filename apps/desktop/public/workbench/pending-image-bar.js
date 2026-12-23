@@ -30,8 +30,9 @@ export function batchSalesHold(changes,{source,batchLabel,summary=batchLabel,bat
  return {batchId,source,batchLabel:safeText(batchLabel,200),summary:safeText(summary,500),products:[...products.values()]};
 }
 
-export function salesHoldControl(id){
- return `<label class="sales-hold-control"><input id="${id}" type="checkbox" checked> <span>传图期间销售端暂保旧版</span></label>`;
+// 共用入口默认继续暂保，只有显式指定的弹窗改变新建初值，不参与已有任务回读。
+export function salesHoldControl(id,{checked=true}={}){
+ return `<label class="sales-hold-control"><input id="${id}" type="checkbox"${checked?' checked':''}> <span>传图期间销售端暂保旧版</span></label>`;
 }
 
 const selectable=row=>!row.done&&!row.inDraft&&!row.locked&&row.members?.length&&

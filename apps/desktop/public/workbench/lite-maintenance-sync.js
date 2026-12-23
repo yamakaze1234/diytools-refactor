@@ -337,12 +337,18 @@ export function createLiteSession(api, shop) {
    (!saved||rows.some(c=>saved.has(c.id))));
   // 公司阶段从本机表格完成后单独计时，包含 NAS 核验、公司提交与回读。
   const started=performance.now();
-  let done=0,skipped=0,pilot=false;
+  let done=0,skipped=0,pilot=false,checking=true,range='';
+  // 原生公司接口会直接拒绝字符串，NAS 则可能返回带错误码的异常。
+  const reason=error=>{
+   const message=typeof error==='string'?error:error?.code&&api.errorText?api.errorText(error):error?.message;
+   return typeof message==='string'&&message.trim()?message.trim():'未返回错误详情';
+  };
   try{
    // 先核对整组并计入成功及跳过件数，只有其余商品才进入写入队列。
    const pending=[];
    for(let i=0;i<links.length;i+=12){
     const part=links.slice(i,i+12);
+    range='第 '+(i+1)+'–'+(i+part.length)+' 条链接';
     api.companyProgress?.(done+skipped,links.length,((performance.now()-started)/1000).toFixed(1));
     const hits=api.compareCompanyGroups&&part.length>1?await api.publishSheetProduct(snapshot,
      part.map(([product_id,rows])=>({product_id,members:rows.map(c=>({id:c.id,version:c.nasVersion}))})),cache):new Map();
@@ -353,6 +359,8 @@ export function createLiteSession(api, shop) {
      else pending.push(link);
     }
    }
+   // 全部预检结束后才允许单件提交。预检中断时不能把候选数当成失败数。
+   checking=false;
    await runShipmentBatch(pending,cache,async ([product_id,rows])=>{
    const spu=rows.find(c=>c.spu?.trim())?.spu;
    try{
@@ -364,10 +372,12 @@ export function createLiteSession(api, shop) {
     pilot=receipt.pilot===true;
     done++;
    }catch(error){
-    throw Error('SPU '+spu+' '+(error?.message||String(error)));
+    throw Error('SPU '+spu+' '+reason(error));
    }
   });}catch(error){
-   throw Error('本机维护表已更新。无变化跳过 '+skipped+' 件，商品回读确认 '+done+'/'+links.length+'，'+error.message+' 未自动重发。');
+   const stage=checking?'公司商品预检中断（'+range+'），本轮未提交公司商品':'公司商品同步中断';
+   throw Error('本机维护表已更新。'+stage+'。共 '+links.length+' 条候选链接，无变化跳过 '+skipped+
+    ' 条，核对一致 '+done+' 条，未确认 '+(links.length-skipped-done)+' 条。'+reason(error)+' 未自动重发。');
   }
   if(skipped)state.message+=' · 无变化跳过 '+skipped+' 件';
   if(done||skipped)state.message+=' · '+(pilot?'试点本机模拟回读':'公司商品回读')+'一致 '+done+' 条链接，公司同步耗时 '+((performance.now()-started)/1000).toFixed(1)+' 秒。';

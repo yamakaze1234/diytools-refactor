@@ -33,6 +33,9 @@ pub struct Options {
     /// 开放新建 NAS 草稿链接的预览和保存
     #[arg(long)]
     allow_draft_writes: bool,
+    /// 开放商品链接分类的预览和保存
+    #[arg(long)]
+    allow_category_writes: bool,
     /// 开放 NAS 输出源维护的预览和保存
     #[arg(long)]
     allow_source_writes: bool,
@@ -47,6 +50,7 @@ impl Options {
         self.follow_workbench
             && match method {
                 "changes.preview" | "changes.apply" => !self.allow_writes,
+                "categories.preview" | "categories.apply" => !self.allow_category_writes,
                 "draft.preview" | "draft.apply" => !self.allow_draft_writes,
                 "sources.preview" | "sources.apply" => !self.allow_source_writes,
                 "export.start" | "data.export" => !self.allow_export,
@@ -185,7 +189,7 @@ fn catalog(options: &Options) -> Vec<Value> {
             ("workbench_changes_apply", "changes.apply", "应用成功预览的 planId；保存后查询任务终态并回读配置。保留原 operationId 重试。", schema(json!({"planId":string,"operationId":uuid}), &["planId","operationId"]), false),
         ]);
     }
-    // 三类保存配有独立工具开关，共享协议 envelope；业务正文保持各自字段契约。
+    // 各类保存配有独立工具开关，共享协议 envelope；业务正文保持各自字段契约。
     let apply_schema = schema(
         json!({"planId":string,"operationId":uuid}),
         &["planId", "operationId"],
@@ -196,6 +200,31 @@ fn catalog(options: &Options) -> Vec<Value> {
             &["request", "operationId"],
         )
     };
+    entries.push((
+        "workbench_categories_list",
+        "categories.list",
+        "查询本店可选分类及指定 productIds 的已保存分类，空字符串表示未分类。省略 ID 仅查分类选项。",
+        schema(json!({"shopId":string,"productIds":{"type":"array","maxItems":64,"items":string},"operationId":uuid}), &["shopId"]),
+        true,
+    ));
+    if options.allow_category_writes || options.follow_workbench {
+        let target = schema(
+            json!({"productId":string,"expectedCategory":{"type":"string"},"category":string}),
+            &["productId", "expectedCategory", "category"],
+        );
+        let body = schema(
+            json!({"shopId":string,"targets":{"type":"array","minItems":1,"maxItems":64,"items":target}}),
+            &["shopId", "targets"],
+        );
+        entries.extend([
+            ("workbench_categories_preview", "categories.preview",
+             "按店铺及精确链接 ID 预览分类变更，expectedCategory 须为查询原值，检查逐项结果。",
+             preview_schema(body), false),
+            ("workbench_categories_apply", "categories.apply",
+             "保存预览中可修改的整条链接，查询终态并核对每条链接的回读结果。",
+             apply_schema.clone(), false),
+        ]);
+    }
     if options.allow_draft_writes || options.follow_workbench {
         let part = schema(
             json!({"sourceId":{"type":"string","minLength":1,"maxLength":256},"slot":{"type":"string","minLength":1,"maxLength":256},"qty":{"type":"integer","minimum":1,"maximum":2147483647}}),
@@ -396,6 +425,9 @@ fn tool_request(entry: &Value, mut args: Value) -> Result<(Request, u64), AgentE
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     let method = entry["agentMethod"].as_str().unwrap();
+    if method == "categories.list" && args.get("operationId").is_none() {
+        args["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+    }
     if method == "configs.find" {
         if args["offset"].as_u64().unwrap_or(0) > 0 && args.get("revision").is_none() {
             return Err(invalid("翻页必须提供 revision"));
@@ -471,6 +503,7 @@ fn project_status(status: &mut Value, entries: &[Value], options: &Options) {
                 method.as_str(),
                 Some(
                     "changes.apply"
+                        | "categories.apply"
                         | "draft.apply"
                         | "sources.apply"
                         | "export.start"
@@ -746,7 +779,7 @@ mod tests {
         ]);
         let (responses, calls) = execute(messages, &Options::default());
         let tools = responses[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         assert!(tools.iter().all(|t| t.get("agentMethod").is_none()));
         assert_eq!(responses[2]["error"]["code"], -32602);
         assert_eq!(responses[3]["error"]["code"], -32602);
@@ -766,6 +799,13 @@ mod tests {
                     ..Default::default()
                 },
                 vec!["changes.preview", "changes.apply"],
+            ),
+            (
+                Options {
+                    allow_category_writes: true,
+                    ..Default::default()
+                },
+                vec!["categories.preview", "categories.apply"],
             ),
             (
                 Options {
@@ -789,6 +829,8 @@ mod tests {
                 vec![
                     "changes.preview",
                     "changes.apply",
+                    "categories.preview",
+                    "categories.apply",
                     "draft.preview",
                     "draft.apply",
                     "sources.preview",
@@ -797,13 +839,14 @@ mod tests {
             ),
         ] {
             let entries = catalog(&options);
-            for family in ["changes", "draft", "sources"] {
+            for family in ["changes", "draft", "sources", "categories"] {
                 for action in ["preview", "apply"] {
                     let method = format!("{family}.{action}");
                     let entry = entries.iter().find(|entry| entry["agentMethod"] == method);
                     assert_eq!(entry.is_some(), methods.contains(&method.as_str()));
                     let Some(tool) = entry else { continue };
                     let body = match family {
+                        "categories" => json!({"shopId":"intel","targets":[{"productId":"p","expectedCategory":"","category":"日常主推链接"}]}),
                         "draft" => draft.clone(),
                         "sources" => sources.clone(),
                         _ => json!({"shopId":"intel","targets":[{}],"action":{}}),
@@ -958,7 +1001,7 @@ mod tests {
         assert_eq!(envelope["data"]["status"], "queued");
         assert_eq!(calls[8].params["operationId"], id.to_lowercase());
         assert_eq!(calls[8].params["include"], json!(["sources"]));
-        assert_eq!(catalog(&options).len(), 14);
+        assert_eq!(catalog(&options).len(), 15);
     }
 
     #[test]

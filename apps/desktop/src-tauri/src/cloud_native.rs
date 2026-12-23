@@ -681,7 +681,20 @@ pub async fn nas_identity_request(
         match authenticate(){Ok(value)=>response(200,value),Err(message)=>response(400,json!({"error":message}))}
     }).await.map_err(|_| "服务端登录请求异常".into())
 }
-// 仅独立测试程序可读取随包公司库存视图。前端不接触令牌、证书或主机地址。
+
+// 定位用的货号必须与建源规则一致。游标沿用原分页协议，两种过滤不能混用。
+#[cfg(all(feature="company-shipment-sync",not(any(feature="company-nas-pilot",feature="ff07-company-trial",feature="dingtalk-project-test"))))]
+fn valid_formal_inventory_query(after: Option<&str>, goods_id: Option<&str>, full: bool) -> bool {
+    let digits = |id: &str| (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit());
+    match (after, goods_id) {
+        (None, None) => true,
+        (Some(cursor), None) => !full && digits(cursor),
+        (None, Some(id)) => !full && digits(id) && !id.starts_with('0'),
+        (Some(_), Some(_)) => false,
+    }
+}
+
+// 正式版仅开放授权店铺的 ERP 预览。前端不接触令牌、证书或主机地址。
 #[tauri::command]
 pub async fn cq360_inventory_page(
     runtime: tauri::State<'_, Arc<CloudRuntime>>, shop: String, after: Option<String>, goods_id: Option<String>, group: Option<String>, full: Option<bool>,
@@ -701,12 +714,12 @@ pub async fn cq360_inventory_page(
             response(status, body)
         }).await.map_err(|_| "库存请求未完成".into())
     }
-    // 正式工作台仅允许固定的 ERP 库存预览，测试模式、点查与任意项目组不共用入口。
+    // 正式工作台的货号点查沿用 ERP 预览投影和前后核权，不接受自选项目组或组合过滤。
     #[cfg(all(feature="company-shipment-sync",not(any(feature="company-nas-pilot",feature="ff07-company-trial",feature="dingtalk-project-test"))))]
     {
-        if erp_preview != Some(true) || group.is_some() || goods_id.is_some()
+        if erp_preview != Some(true) || group.is_some()
             || !matches!(shop.as_str(),"intel"|"gigabyte"|"jonsbo")
-            || after.as_deref().is_some_and(|id|full==Some(true)||id.is_empty()||id.len()>20||!id.bytes().all(|b|b.is_ascii_digit())) {
+            || !valid_formal_inventory_query(after.as_deref(), goods_id.as_deref(), full.unwrap_or(false)) {
             return Ok(response(400,json!({"error":"INVALID_INVENTORY_REQUEST"})));
         }
         let runtime=Arc::clone(runtime.inner());
@@ -714,7 +727,7 @@ pub async fn cq360_inventory_page(
             return Ok(response(403,json!({"error":"FORBIDDEN"})));
         }
         tauri::async_runtime::spawn_blocking(move || {
-            let filter=after.as_deref().map(|id|("gt",id));
+            let filter=goods_id.as_deref().map(|id|("eq",id)).or_else(||after.as_deref().map(|id|("gt",id)));
             let reply=runtime.transport.company_inventory_page(&shop,filter,None,full.unwrap_or(false),true);
             let (status,body)=reply.unwrap_or_else(|error|error.into_response());
             response(status,body)
@@ -1790,6 +1803,21 @@ fn dispatch_bound(
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[cfg(all(feature="company-shipment-sync",not(any(feature="company-nas-pilot",feature="ff07-company-trial",feature="dingtalk-project-test"))))]
+    #[test]
+    fn formal_inventory_query_separates_exact_id_from_paging() {
+        let id = Some("438496");
+        assert!(valid_formal_inventory_query(None, id, false));
+        assert!(valid_formal_inventory_query(id, None, false));
+        assert!(valid_formal_inventory_query(None, None, true));
+        assert!(!valid_formal_inventory_query(id, id, false));
+        assert!(!valid_formal_inventory_query(None, id, true));
+        assert!(!valid_formal_inventory_query(id, None, true));
+        for bad in ["", "0", "0438496", "438496 ", "438496,1", "1&limit=2", "123456789012345678901"] {
+            assert!(!valid_formal_inventory_query(None, Some(bad), false));
+        }
+    }
 
     #[test]
     fn nas_erp_matching_rejects_viewers_and_respects_shop_scope() {

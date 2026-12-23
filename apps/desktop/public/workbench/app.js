@@ -19,7 +19,7 @@ import {nasConfigConflictHtml} from './nas-conflict-view.js';
 import {buildNasOperationPlan,buildNasLinkPlan,nasPlanProgress} from './nas-operation-plan.js';
 import {prepareLegacyNasImport} from './nas-legacy-import.js';
 import {createSharedSourcePreview} from './nas-shared-source-preview.js';
-import {withCurrentSharedSource} from './shared-source-fields.js';
+import {sourceGoodsId,withCurrentSharedSource} from './shared-source-fields.js';
 import {visibleNasCosts} from './nas-cost-overlay.js';
 import {posterExtraRows,posterAddonCopyRows,editPosterExtra,addPosterExtra,removePosterAddonCopy,removePosterExtra,setPosterExtraVisible} from './config-extras.js';
 import {addonPackInputs,addonPackRows} from './link-addon-packs.js';
@@ -96,6 +96,7 @@ import {saveConflictHtml} from './save-conflict-view.js';
 import {createAgentWorkflow} from './agent-workflow.js';
 import {showTask} from './task-progress.js';
 import {createNasAgentWorkflow} from './nas-agent-workflow.js';
+import {linkCategoryDefaults} from './agent-categories.js';
 import {lockAgentEditor} from './agent-editor-lock.js';
 import {openWpsExport} from './wps-export.js';
 // 批量图片任务在弹窗之外保留进度与失败项。
@@ -200,7 +201,6 @@ function paintZones(){
 }
 // 侧边栏：点开链接时是否同时展开配置列表（本机记忆，默认不展开）。
 const expandOnOpen=()=>workbenchPreferences.getItem('diy-link-expand-on-open')==='1';
-const linkCategoryDefaults=['日常主推链接','24期主机专区','竖装主机专区','无卡主机专区'];
 const linkCategories=()=>[...new Set([...linkCategoryDefaults,...available().map(c=>c.productCategory).filter(Boolean)])];
 const categoryMatches=c=>!$('#link-category-filter').value||($('#link-category-filter').value==='none'?!c.productCategory:c.productCategory===$('#link-category-filter').value.slice(4));
 // 展示、导航和勾选共用当前店及分类内的匹配集合。
@@ -331,13 +331,15 @@ const currentCatalog=()=>sourcesFor(state,activeShopId);
 const upgradeCatalog=()=>catalog.filter(row=>!row.deletedAt);
 // 公司模式按目标店和当前登录人取完整目录，避免切店时沿用其他店铺候选。
 let erpCandidateCache,erpCandidateFlight;
-async function companySourceCatalog(shop,ids=[]){
+async function companySourceCatalog(shop,ids=[],{point=false}={}){
  const workspace=nasWorkspace,owner=JSON.stringify(workspace.agentActor()),start=activeShopId;
  if(!owner||owner==='null'||!workspace.shops().includes(shop))throw Error('请核对当前账号与店铺权限。');
- const snapshot=await companyInventory.query(shop,undefined,null,{erpPreview:true});
+ // 商品定位只按货号读一次。建源前 verifyCompanySourceItem 仍用完整目录核对编码唯一性和时效。
+ if(point&&(ids.length!==1||!sourceGoodsId(ids[0])||start!==shop))throw Error('请核对当前店铺和 ERP 货号。');
+ const snapshot=await companyInventory.query(shop,undefined,point?ids[0]:null,{erpPreview:true});
  if(workspace!==nasWorkspace||start!==activeShopId||owner!==JSON.stringify(workspace.agentActor()))
   throw Error('店铺或账号已变化，请重新查询。');
- return companyInventory.forSource(snapshot,ids);
+ return point?companyInventory.sourceProduct(snapshot,ids[0]):companyInventory.forSource(snapshot,ids);
 }
 async function findErpCandidates(query,existing=null,limit=20){
  // 工作表离线时沿用相同搜索口径，只从本机已经缓存的 ERP 配件读出候选。
@@ -4862,7 +4864,9 @@ async function openNasSources({storeOnly=false,focusSourceId=null,quickEdit=fals
   // 行内修改只写当前店的输出源字段，不改三店共用值。
   if(quickEdit&&sharedSources)sharedSources={...sharedSources,defaultScope:shop,scopes:[shop]};
   const lookupProduct=nasWorkspace.canPlan()&&!webLite?goodsId=>nasWorkspace.companyErp()
-   ?companySourceCatalog(shop,[goodsId]).then(result=>({row:result.rows[0]}))
+   ?(quickEdit
+     ?companySourceCatalog(shop,[goodsId]).then(result=>({row:result.rows[0]}))
+     :companySourceCatalog(shop,[goodsId],{point:true}))
    :nasWorkspace.projectTest()
    ?readCompanyErp(shop,[goodsId],{point:true}).then(result=>({row:result.rows[0]}))
    :lookupNasSourceProduct((kind,ids)=>{
@@ -4870,7 +4874,7 @@ async function openNasSources({storeOnly=false,focusSourceId=null,quickEdit=fals
    return nasWorkspace.readErp(kind,ids);
   },goodsId):undefined;
   let follow;
-  await openSourceMaintenance({nas:true,webLite,focusSourceId,quickEdit,canManage:nasWorkspace.canManage(),project:projectNasEdits,lookupProduct,sharedSources,companyInventory:nasWorkspace.projectTest(),
+  await openSourceMaintenance({nas:true,webLite,focusSourceId,quickEdit,canManage:nasWorkspace.canManage(),project:projectNasEdits,lookupProduct,sharedSources,companyInventory:nasWorkspace.projectTest(),exactCompanyLookup:nasWorkspace.companyErp(),
    readCompanyStock:nasWorkspace.companyLive()?query=>searchCompanySourceStock(shop,query):null,
    verifyErp:nasWorkspace.companyErp()||nasWorkspace.projectTest()?item=>verifyCompanySourceItem(shop,item):null,
    shopIds:storeOnly?[shop]:nasWorkspace.shops(),
@@ -6325,7 +6329,7 @@ try{
 // 浏览器只挂载人工工作台，Agent 任务仍由桌面宿主领取。
 if(nasMain&&!webLite){window.workbenchAgentActor=nasWorkspace.agentActor;window.workbenchAgentShop=nasWorkspace.shop;}
 if(!webLite)window.workbenchAgentExecute=nasMain?createNasAgentWorkflow({
- showTask,
+ showTask,flushConfigDrafts,
  access:nasWorkspace.agentAccess,indexes:nasWorkspace.agentIndexes,activeShop:()=>activeShopId,
  // 后台复用桌面登录，不弹出连接窗口，也不接管人工正在运行的匹配。
  erp:erpMatchingRequest,
@@ -6339,10 +6343,10 @@ if(!webLite)window.workbenchAgentExecute=nasMain?createNasAgentWorkflow({
   const release=lockAgentEditor(true);nasBusy=true;syncNasControls();
   return()=>{nasBusy=false;release();syncNasControls();};
  },
- refresh:async(shop,receipt,{sources=false}={})=>{
+ refresh:async(shop,receipt,{sources=false,receipts=receipt?[receipt]:[]}={})=>{
   if(shop!==activeShopId)return false;
   // 重载已确认配置；全店刷新时保留正在编辑的本机草稿。
-  await acceptNasPlan(receipt?{kind:'configurations',batches:[{status:'done',result:receipt}]}:{kind:'costs',batches:[]});
+  await acceptNasPlan(receipts.length?{kind:'configurations',batches:receipts.map(result=>({status:'done',result}))}:{kind:'costs',batches:[]});
    await refreshPendingImageBar();
   const sheet=window.workbenchSourceEditor;
   if(sources&&sheet?.sheet)return sheet.refreshSaved();

@@ -4,6 +4,8 @@
 
 通过 `agent-core` 连接指定的本机桌面实例。三店 NAS 工作台可查询 NAS 已保存配置、预览修改、正式保存、导出和刷新。启动后读取程序旁 `agent-connection.json` 的 `cli` 与 `instance`。
 
+商品链接分类使用 `categories list`、`categories preview`、`categories apply`，写入需要独立授权。详见[分类调用与逐条回读](../../docs/AGENT-TOOLS.md#查询与批量修改商品链接分类)。
+
 ## 构建与调用
 
 在仓库根目录执行：

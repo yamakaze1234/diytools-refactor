@@ -204,7 +204,9 @@ export function openLinkParts(api){
  }});
  const active=()=>dialog.open&&!controller.signal.aborted&&root.isConnected&&$('#link-part-status')===root;
  if(api.saveBatch){
-  $('#link-part-apply').closest('.link-part-preview-bar').insertAdjacentHTML('beforebegin',salesHoldControl('link-part-hold'));
+  // 链接内新建时由用户主动选择暂保。全店高级批量修改仍沿用勾选初值。
+  const hold=salesHoldControl('link-part-hold',{checked:api.allLinks===true});
+  $('#link-part-apply').closest('.link-part-preview-bar').insertAdjacentHTML('beforebegin',hold);
   $('#link-part-apply').insertAdjacentHTML('afterend','<button id="link-part-save" type="button" class="primary" disabled></button>');
   const label=()=>$('#link-part-save').textContent='应用并保存到服务端'+($('#link-part-hold').checked?' → 进入任务清单':'');
   $('#link-part-hold').onchange=label;label();

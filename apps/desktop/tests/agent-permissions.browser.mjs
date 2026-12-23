@@ -24,7 +24,7 @@ try{
   const {createRoot}=(await import('/node_modules/.vite/deps/react-dom_client.js')).default;
   const {createPortal}=(await import('/node_modules/.vite/deps/react-dom.js')).default;
   const {default:Menu}=await import('/src/AgentPermissionsDialog.tsx');
-  const permissions={readConfigs:true,readSources:true,readInventoryActivity:true,writeDraftConfigs:false,writeConfigs:false,rematchErp:false,updateBoundErp:false,writeSources:false,writeSourcesShared:false,writeSourcesFollowConfigs:false,allowExport:false,allowSync:false};
+  const permissions={readConfigs:true,readSources:true,readInventoryActivity:true,writeDraftConfigs:false,writeConfigs:false,writeLinkCategories:false,rematchErp:false,updateBoundErp:false,writeSources:false,writeSourcesShared:false,writeSourcesFollowConfigs:false,allowExport:false,allowSync:false};
   window.probe={scope:'member-a',writeFail:false,available:true,patches:[],attempts:[],gates:{},writing:0,maxWriting:0};
   const byAccount={'member-a':permissions,'member-b':{...permissions}};
   const view={available:true,enabled:true,scopeKey:'member-a',account:{uid:'a',name:'测试运营'},permissions,
@@ -33,7 +33,7 @@ try{
    if(!probe.available)return {available:false};
    const snapshot=()=>{
     const flags=byAccount[probe.scope],shops=probe.scope==='member-a'?view.shops:['intel','gigabyte','jonsbo'].map(id=>({...view.shops[0],id,name:id,sharedSources:true}));
-    const writes={writeDraftConfigs:'draft.apply',writeConfigs:'changes.apply',writeSources:'sources.apply',allowExport:'export.start',allowSync:'sync.run'};
+    const writes={writeLinkCategories:'categories.apply',writeDraftConfigs:'draft.apply',writeConfigs:'changes.apply',writeSources:'sources.apply',allowExport:'export.start',allowSync:'sync.run'};
     const methods=view.enabled?['status',...Object.entries(writes).filter(([key])=>flags[key]).map(([,method])=>method)]:[];
     return structuredClone({...view,permissions:flags,shops,scopeKey:probe.scope,capabilities:methods,shopCapabilities:Object.fromEntries(shops.map(s=>[s.id,methods]))});
    };
@@ -81,7 +81,7 @@ try{
  await entry.click();
  const dialog=page.getByRole('dialog'),get=name=>dialog.getByRole('checkbox',{name,exact:true});
  const button=name=>dialog.getByRole('button',{name,exact:true}),readonly=button('纯只读'),full=button('完整维护'),done=button('完成');
- const draft=get('新建 NAS 草稿链接与配置'),configs=get('修改已有配置'),sources=get('输出源维护写入（单店）');
+ const draft=get('新建服务端草稿链接与配置'),configs=get('修改已有配置'),sources=get('输出源维护写入（单店）');
  const master=dialog.getByRole('checkbox',{name:/启用本机/}),reset=button('恢复默认（仅只读）');
  const saved=dialog.getByText('已保存并生效',{exact:true}),badge=dialog.locator('.ap-status');
  assert.deepEqual(await dialog.getByRole('group',{name:'快捷预设'}).getByRole('button').allTextContents(),['纯只读','完整维护']);
@@ -115,6 +115,9 @@ try{
   assert.deepEqual(await draft.evaluate(el=>[getComputedStyle(el).backgroundColor,getComputedStyle(el).opacity]),['rgb(255, 250, 0)','1']);
  }
  // 完整维护不能顺带授权 ERP，关闭配置权限时立即联动撤销。
+ const categories=get('修改商品链接分类');
+ assert.equal(await categories.isChecked(),false);
+ await categories.check();assert.equal(await badge.textContent(),'含写入(6)');
  const rematch=get('仅为已绑定 ERP 原套餐补件');
  assert.equal(await rematch.isChecked(),false);
  const bound=get('仅更新已绑定 ERP 原套餐');
@@ -123,7 +126,7 @@ try{
  assert.equal(await bound.isChecked(),false);
  await bound.check();assert.equal(await bound.isChecked(),true);
  assert.equal(await rematch.isChecked(),true);
- await configs.uncheck();
+ await configs.uncheck();assert.equal(await categories.isChecked(),true);
  assert.equal(await bound.isDisabled(),true);assert.equal(await bound.isChecked(),false);
  assert.equal(await rematch.isDisabled(),true);assert.equal(await rematch.isChecked(),false);
  assert.equal(await follow.isChecked(),false);assert.equal(await follow.isDisabled(),true);

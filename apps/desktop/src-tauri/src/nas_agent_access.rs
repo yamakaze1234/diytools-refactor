@@ -9,6 +9,9 @@ pub(super) const METHODS: &[&str] = &[
     "jobs.status",
     "configs.find",
     "configs.get",
+    "categories.list",
+    "categories.preview",
+    "categories.apply",
     "sources.find",
     "sources.get",
     "inventory.check",
@@ -47,7 +50,8 @@ pub(super) fn operating_shops(me: &Value) -> Vec<(&'static str, &Value)> {
 }
 fn business_allows(cap: &Value, method: &str) -> bool {
     match method {
-        "changes.preview" | "changes.apply" | "draft.preview" | "draft.apply" => can_write(cap),
+        "changes.preview" | "changes.apply" | "draft.preview" | "draft.apply"
+        | "categories.preview" | "categories.apply" => can_write(cap),
         "sources.preview" | "sources.apply" => cap["catalog_writes"] == true,
         _ => true,
     }
@@ -143,7 +147,8 @@ pub(super) fn local_gate(enabled: bool, flags: &Flags, method: &str, claimed: bo
     }
     if !flags.permits(method) {
         let name = match method {
-            "configs.find" | "configs.get" => "配置查询",
+            "configs.find" | "configs.get" | "categories.list" => "配置查询",
+            "categories.preview" | "categories.apply" => "修改商品链接分类",
             "sources.find" | "sources.get" => "输出源查询",
             "activity.list" | "inventory.check" => "库存与操作记录",
             "changes.preview" | "changes.apply" => "修改配置",
@@ -234,7 +239,7 @@ impl NasAgent {
             json!({"account":{"workspaceId":actor.0,"uid":actor.1,"name":self.cloud.nas_agent_name(actor).unwrap_or_else(||actor.1.clone())},
             "updateBoundErp":enabled && flags.update_bound_erp && capabilities.contains(&"changes.apply"),
             "rematchErp":enabled && flags.rematch_erp && capabilities.contains(&"changes.apply"),
-            "shopCapabilities":by_shop,"shopSourceScopes":scopes,"readOnly":!capabilities.iter().any(|m|matches!(*m,"changes.apply"|"draft.apply"|"sources.apply"|"export.start"|"data.export"|"sync.run")),
+            "shopCapabilities":by_shop,"shopSourceScopes":scopes,"readOnly":!capabilities.iter().any(|m|matches!(*m,"changes.apply"|"categories.apply"|"draft.apply"|"sources.apply"|"export.start"|"data.export"|"sync.run")),
             "capabilities":capabilities,"agentPermissionVersion":1}),
         )
     }
@@ -345,6 +350,10 @@ impl NasAgent {
         Ok(())
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "agent_category_tests.rs"]
+mod category_tests;
 
 #[cfg(test)]
 mod tests {

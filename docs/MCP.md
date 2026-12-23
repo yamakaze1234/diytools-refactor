@@ -34,6 +34,8 @@
 | `workbench_sources_get` | `sources.get` | 默认，三店 NAS |
 | `workbench_inventory_check` | `inventory.check` | 默认，三店 NAS |
 | `workbench_activity_list` | `activity.list` | 默认，三店 NAS |
+| `workbench_categories_list` | `categories.list` | 配置清单与搜索，三店 NAS |
+| `workbench_categories_preview` / `workbench_categories_apply` | `categories.preview` / `categories.apply` | `--allow-category-writes`，单独开启修改商品链接分类 |
 | `workbench_changes_preview` | `changes.preview` | `--allow-writes` |
 | `workbench_changes_apply` | `changes.apply` | `--allow-writes` |
 | `workbench_draft_preview` / `workbench_draft_apply` | `draft.preview` / `draft.apply` | `--allow-draft-writes`，三店 NAS |
@@ -49,6 +51,24 @@
 工具 Schema 可从 `tools/list` 获取。查询的 SKU/SPU 保持字符串，翻页沿用相同的 `shopId` 和 `revision`。详情查询建议提供 `shopId`，因为各店可能有相同的配置 ID。预览参数为 `{ "request": { "shopId": "…", "targets": [], "action": {} }, "operationId": "UUID" }`，其中 targets 必须填入实际目标；业务正文及 `configFields` 价格/SKU 格式见 [CLI 说明](../packages/agent-cli/README.md)。MCP 直接接收 JSON 参数，无需创建输入文件。导出参数直接使用原 `export.start` 正文，必须含 `operationId`、`images`、`report`、`outputDir`。
 
 ## 回执与错误
+
+### 商品链接分类
+
+`--follow-workbench` 跟随当前账号的独立分类写入权限，`--allow-writes` 不开放分类写入。下面按查询、预览、保存顺序给出各工具的 arguments 示例。按查询结果替换示例链接 ID 和原值，每次新操作生成独立 UUID。
+
+```json
+{"shopId":"intel","productIds":["A","B"],"waitMs":2500}
+```
+
+```json
+{"request":{"shopId":"intel","targets":[{"productId":"A","expectedCategory":"","category":"日常主推链接"},{"productId":"B","expectedCategory":"日常主推链接","category":"24期主机专区"}]},"operationId":"00000000-0000-4000-8000-000000000001","waitMs":2500}
+```
+
+```json
+{"planId":"预览返回的计划ID","operationId":"00000000-0000-4000-8000-000000000002","waitMs":2500}
+```
+
+用 `workbench_jobs_status` 回读原任务，检查预览的 `summary.items` 后再保存。部分拒绝时可用项仍会写入，保存结果须逐项核对。详见[分类权限、空值和逐项结果](AGENT-TOOLS.md#查询与批量修改商品链接分类)。
 
 ### 新建草稿和维护来源
 

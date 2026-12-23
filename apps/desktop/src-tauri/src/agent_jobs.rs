@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 const MAX_JOBS: usize = 1000;
 pub(crate) const DATA_EXPORT_NAS_REQUIRED: &str = "全量数据导出需要三店工作台";
+mod categories;
 mod inventory;
 pub(crate) mod steps;
 // 批量配置计划包含完整前后快照及导图上下文，32MiB 无法容纳真实批次的完成回执。
@@ -184,10 +185,10 @@ impl AgentJobs {
         if self.store.is_some() && method == "data.export" {
             return Err(error("NAS_MODE_REQUIRED", DATA_EXPORT_NAS_REQUIRED));
         }
-        if self.store.is_some() && (steps::stepped(method) || steps::preview(method)) {
+        if self.store.is_some() && (method == "categories.list" || steps::stepped(method) || steps::preview(method)) {
             return Err(error(
                 "NAS_MODE_REQUIRED",
-                "草稿与输出源写入需要三店工作台",
+                "链接分类、草稿与输出源操作需要三店工作台",
             ));
         }
         validate(method, params)?;
@@ -292,6 +293,11 @@ impl AgentJobs {
                 job.method == "changes.apply" && job.params["planId"] == params["planId"]) {
                 return Err(error("OPERATION_CONFLICT", "请按原操作号查询或恢复 ERP 任务"));
             }
+        }
+        // 逐链保存可能已部分完成，同一计划只能以原操作号继续核对。
+        if method == "categories.apply" && existing.is_none() && runtime.journal.jobs.iter().any(|j|
+            j.method == method && j.params["planId"] == params["planId"]) {
+            return Err(error("OPERATION_CONFLICT", "请按原操作号查询或恢复链接分类任务"));
         }
         let initial_steps = if steps::stepped(method) {
             let recovering = existing.is_some_and(|i| steps::started(&runtime.journal.jobs[i].steps));
@@ -432,7 +438,8 @@ impl AgentJobs {
             let plan = steps::frozen(&runtime.journal, method, params, true)?;
             let recover = existing
                 .is_some_and(|j| j.params["planId"] == params["planId"] && steps::started(&j.steps));
-            return Ok((plan["shop"].as_str().map(str::to_owned), recover));
+            // 分类恢复含业务回读，撤权后只允许经 jobs.status 查看裁剪后的步骤状态。
+            return Ok((plan["shop"].as_str().map(str::to_owned), recover && method != "categories.apply"));
         }
         if method == "changes.apply" {
             let id = params["planId"]
@@ -723,6 +730,13 @@ impl AgentJobs {
             return Err(error("JOB_NOT_RUNNING", "任务尚未领取或已完成"));
         }
         let mut journal = runtime.journal.clone();
+        let category_result = match (&journal.jobs[index], &result) {
+            (job, Some(value)) if job.method == "categories.apply" => {
+                let plan = steps::frozen(&journal, &job.method, &job.params, true)?;
+                categories::check_result(plan, value)
+            }
+            _ => Ok(()),
+        };
         let job = &mut journal.jobs[index];
         job.completion_hash = Some(completion_hash(&result, &failure));
         // 界面生成了越界计划或漏记正式回执时应终结任务，否则桥接会永久重传同一份无效结果。
@@ -735,12 +749,12 @@ impl AgentJobs {
                     "尚有未确认的服务端步骤，不能标记任务成功",
                 ))
             } else {
-                Ok(())
+                category_result
             };
             if let Err(reason) = checked {
                 job.status = "failed".into();
                 job.error = Some(json!(reason));
-                job.result = None;
+                job.result = result.filter(|_| job.method == "categories.apply");
                 job.updated_at = now();
                 return self.commit(&mut runtime, journal);
             }
@@ -1082,6 +1096,11 @@ fn public(job: &Job) -> Value {
                 receipt[key] = value.clone();
             }
         }
+        if job.method == "categories.apply" && job.status == "failed" {
+            // 已有回执却回读失败时，只展示 confirmedSteps，不能把它算作已核实成功。
+            receipt["partialSuccess"] = json!(receipt["items"].as_array()
+                .is_some_and(|items| items.iter().any(|row| row["status"] == "saved")));
+        }
         result = Some(receipt);
     }
     json!({"jobId":job.id,"operationId":job.operation_id,"method":job.method,"status":job.status,"createdAt":job.created_at,"updatedAt":job.updated_at,"result":result,"error":job.error,"progress":job.progress})
@@ -1120,6 +1139,7 @@ fn text(value: &Value, key: &str) -> Result<()> {
 }
 fn validate(method: &str, params: &Value) -> Result<()> {
     match method {
+        "categories.list" | "categories.preview" => return categories::validate(method, params),
         "draft.preview" | "sources.preview" => return steps::validate_request(method, params),
         "inventory.check" => return inventory::validate_params(params),
         "jobs.status" => {
@@ -1327,7 +1347,7 @@ fn validate(method: &str, params: &Value) -> Result<()> {
                 _ => return Err(error("INVALID_PARAMS", "未知变更类型")),
             }
         }
-        "changes.apply" | "draft.apply" | "sources.apply" => {
+        "changes.apply" | "draft.apply" | "sources.apply" | "categories.apply" => {
             fields(
                 params,
                 &["planId", "operationId"],

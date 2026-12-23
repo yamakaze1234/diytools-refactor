@@ -173,7 +173,7 @@ fn follow_workbench_preserves_catalog_and_projects_live_capabilities() {
     let mut follow = Client::start(&["--instance", &instance, "mcp", "--follow-workbench"]);
     let original = follow.request(list.clone());
     let tools = original["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 21);
     assert!(tools
         .iter()
         .any(|tool| tool["name"] == "workbench_data_export"));

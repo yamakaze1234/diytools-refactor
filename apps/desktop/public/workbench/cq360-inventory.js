@@ -140,6 +140,20 @@ export function createCompanyInventory(readPage,now=Date.now,{preferFull=()=>fal
   if(!result.rows.length)throw Error('没有可用的库存和单价记录，请核对公司同步时间及权限。原数据已保留。');
   return {...result,companyErp:true};
  }
+ // 点查命中与能否建源分开判断。已过期的数量仍由 read 置空，绝不当作零库存或新鲜观察。
+ function sourceProduct(snapshot,id){
+  if(snapshot.error)throw Error(snapshot.error);
+  if(!snapshot.rows.has(id))return {row:null};
+  const item=read(snapshot,id);
+  const row={goodsId:id,name:item.name,sku:item.sku,erp:item.erp,erpCategory:item.category,
+   stockAvailable:item.available,stockIncomingAvailable:item.incoming,stockUpdatedAt:item.updatedAt};
+  let reason=item.reason;
+  if(excludedComponent(row))reason='商品名称含禁用标记';
+  else if(typeof row.name!=='string'||!row.name.trim()||typeof row.sku!=='string'||!row.sku.trim()||row.sku==='0')
+   reason='商品名称或编码不完整';
+  else if(!reason&&(row.erp==null||row.stockIncomingAvailable==null))reason='ERP 单价或待入可销数量未返回';
+  return {row,reason};
+ }
  // 新建来源只接受完整且编码唯一的非星号商品，分类只用于新记录。
  function forSource(snapshot,ids=[]){
   const result=forErp(snapshot,ids,{localApply:true});
@@ -149,7 +163,7 @@ export function createCompanyInventory(readPage,now=Date.now,{preferFull=()=>fal
   }
   return result;
  }
- return {query,read,forErp,forFormalErp,forSource,current,search};
+ return {query,read,forErp,forFormalErp,forSource,sourceProduct,current,search};
 }
 
 // 仅向显示及库存校验提供新数量。保留成本行及人工价格，并补齐有货号但缺少成本的配件。

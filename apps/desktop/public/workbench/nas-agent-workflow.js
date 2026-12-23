@@ -1,4 +1,5 @@
 /** NAS Agent 长任务只消费正式服务端文档；与人工前台共用权限和图片渲染。 */
+import {listCategories,previewCategories,applyCategories} from './agent-categories.js';
 import {agentProgress} from './task-progress.js';
 import {isProductDraft} from './product-drafts.js';
 import {previewActual,readActual,applyRematch,previewRemoval,readRemovals,previewBound,applyBound} from './agent-actual.js';
@@ -237,6 +238,7 @@ export function createNasAgentWorkflow(api){
  }
 
  return async job=>{
+  if(job.method==='categories.list')return listCategories(job.params,api);
   if(job.method==='inventory.check')return inventory(job.params);
   // 草稿与来源预览仅读取已保存快照。输出源工作表的人工修改可继续保留。
   if(job.method==='sources.preview')return sources.preview(job.params);
@@ -248,6 +250,12 @@ export function createNasAgentWorkflow(api){
    progress=agentProgress(job,api);
    const scoped=progress?{...api,receipt:progress.receipt,stage:progress.stage}:api;
    switch(job.method){
+    case 'categories.preview':
+    case 'categories.apply':
+     // 等待编辑器的本机暂存完成，随后通过 assertDrafts 检查当前店或后台店铺。
+     await api.flushConfigDrafts?.();
+     return await (job.method==='categories.preview'?previewCategories(job.params.request,api):
+      applyCategories(job,api,readDocuments,verifiedReceipt));
     case 'draft.apply':return await applyAgentDraft(job,api);
     case 'sources.apply':return await sources.apply(job);
     case 'changes.preview':return await preview(job.params,scoped);

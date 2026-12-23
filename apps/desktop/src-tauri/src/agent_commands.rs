@@ -137,7 +137,7 @@ pub async fn agent_ui(
                 "preflight" => checked(id, None).and_then(|(method, spec)| {
                     if !matches!(
                         method.as_str(),
-                        "changes.apply" | "draft.apply" | "sources.apply" | "sync.run"
+                        "changes.apply" | "draft.apply" | "sources.apply" | "categories.apply" | "sync.run"
                     ) {
                         return Err(diytools_agent_core::AgentError::new(
                             "INVALID_ACTION",

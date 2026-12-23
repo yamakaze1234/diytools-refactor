@@ -62,10 +62,11 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
  function closeResults(){
   choices=[];index=-1;results.hidden=true;results.replaceChildren();id.setAttribute('aria-expanded','false');id.removeAttribute('aria-activedescendant');
  }
- function resetMatch(goodsId){
+ function resetMatch(goodsId,keepSpecs=false){
   // 同一货号重查时保留人工值；改查或选中其他商品时由新商品重新带入。
   if(manualGoodsId&&manualGoodsId!==goodsId){manualName=false;manualTax=false;manualGoodsId='';}
-  defaultTax={tax:null};candidate=null;blocked=false;loading=false;miss=false;info='';preview.hidden=true;category.value='';currentCat='';
+  defaultTax={tax:null};candidate=null;blocked=false;loading=false;miss=false;info='';preview.hidden=true;
+  if(!keepSpecs){category.value='';currentCat='';}
   if(!manualName)name.value='';if(!manualTax)tax.value='';
  }
  function renderSpecs(cat){
@@ -149,7 +150,8 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
  }
  id.oninput=()=>{
   clearTimeout(timer);closeResults();const token=++revision;resetMatch(id.value.trim());update();
-  const query=id.value.trim();if(query.length<2||!api.erpSearch||duplicate())return;
+  // 输入纯数字时等待精确查询，避免在点击前由联想搜索同时拉取全店库存。
+  const query=id.value.trim();if(query.length<2||!api.erpSearch||duplicate()||(api.exactCompanyLookup&&/^\d+$/.test(query)))return;
   timer=setTimeout(async()=>{
    try{
     const rows=await api.erpSearch(query,new Set());
@@ -167,18 +169,39 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
   if(lookup.disabled)return;
   const goodsId=id.value.trim(),token=++revision;
   clearTimeout(timer);closeResults();
-  // 直接添加时表单可能已有人工规格，只有显式重查才重新初始化。
-  if(!adding)resetMatch(goodsId);
+  // 同一货号重新定位保留手填分类和同类规格。切换货号时由 input 清空旧商品资料。
+  if(!adding)resetMatch(goodsId,api.exactCompanyLookup);
   loading=true;info='正在查询 ERP…';update();
   try{
    const result=await api.lookupProduct(goodsId);if(!current(token))return;
    let row=result?.row;
+   if(api.exactCompanyLookup){
+    if(!result||!Object.hasOwn(result,'row')||(row!==null&&row?.goodsId!==goodsId))throw Error('返回货号不匹配，请重新查询。');
+    if(result.reason){
+     // 保留命中的商品身份，但过期或不完整的观察不进入建源草稿或默认核算价。
+     blocked=true;
+     if(row?.name&&!excludedComponent(row)){
+      renderPreview({...row,erpName:row.name});
+      if(!manualName)name.value=splitErpName(row.name).main;
+     }
+     info='已查到 ERP 商品 #'+goodsId+'，'+result.reason+'，暂不可加入输出源。';
+     return false;
+    }
+   }
    // 原生连接选择取消时仍可使用当前授权范围内的 ERP 缓存候选。
    if(!adding&&result?.cancelled&&api.erpSearch){const rows=await api.erpSearch(goodsId,new Set());if(!current(token))return;row=rows.find(r=>String(r.goodsId)===goodsId);}
    if(!row||String(row.goodsId)!==goodsId||row.erpMissing||!(row.erpName||row.name)){
-    miss=true;info=adoptOnly?'未查到 ERP 商品，单店建源需要有效候选。':'未查到 ERP 商品，可手动选择大类并填写展示名称。';
+    miss=true;info=api.exactCompanyLookup?'当前店铺可见的 ERP 库存中未查到此货号。':adoptOnly?'未查到 ERP 商品，单店建源需要有效候选。':'未查到 ERP 商品，可手动选择大类并填写展示名称。';
    }else await applyMatch(row,token);
-  }catch(e){if(current(token)){miss=!candidate;info=(candidate?'默认核算价读取失败：':'ERP 查询失败：')+e.message;}return false;}
+  }catch(e){
+   if(current(token)){
+    // 点查失败不能被当作空记录继续添加，保留手填值并允许原货号重试。
+    if(api.exactCompanyLookup)blocked=!candidate;
+    else miss=!candidate;
+    info=(candidate?'默认核算价读取失败：':'ERP 查询失败：')+(e.message||String(e));
+   }
+   return false;
+  }
   finally{if(current(token)){loading=false;update();}}
   return current(token)&&!blocked;
  }

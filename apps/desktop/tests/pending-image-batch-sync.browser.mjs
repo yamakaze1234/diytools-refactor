@@ -470,16 +470,30 @@ try{
   assert.ok(task?.frozenMeta.sources.includes(source),`${id} 应进入 ${source} 任务清单`);
   return task;
  }
- await locate(2);
- await clickWorkbenchControl(page,'#link-parts');await dialog.locator('#link-part-hold').waitFor();
- assert.ok(await dialog.locator('#link-part-hold').isChecked());
- await dialog.locator('#link-part-query').fill(next.name);
- await dialog.locator('#link-part-match').selectOption('id:'+next.goodsId);
- await dialog.locator('#link-part-new-query').fill(old.goodsId);
- await dialog.locator(`#link-part-new [data-product-id="${old.sourceId}"]`).click();
- await dialog.locator('#link-part-preview').click();await dialog.locator('#link-part-save').click();
- await waitText('#link-part-status','已保存到服务端');
- await expectHold(pid(2),'link_parts');await closeMain();
+ // 同一入口分别保留初值和主动勾选，核对实际请求、配置详情与待传图任务。
+ for(const [i,hold] of [[6,false],[2,true]]){
+  await locate(i);
+  await clickWorkbenchControl(page,'#link-parts');
+  const checkbox=dialog.locator('#link-part-hold'),save=dialog.locator('#link-part-save');
+  await checkbox.waitFor();
+  assert.equal(await checkbox.isChecked(),false);
+  if(hold)await checkbox.check();
+  assert.equal((await save.textContent()).includes('进入任务清单'),hold);
+  await dialog.locator('#link-part-query').fill(next.name);
+  await dialog.locator('#link-part-match').selectOption('id:'+next.goodsId);
+  await dialog.locator('#link-part-new-query').fill(old.goodsId);
+  await dialog.locator(`#link-part-new [data-product-id="${old.sourceId}"]`).click();
+  await dialog.locator('#link-part-preview').click();
+  const from=calls.length;
+  await save.click();await waitText('#link-part-status','已保存到服务端');
+  const writes=calls.slice(from).filter(c=>c.body?.changes&&c.route.includes('/workspace/configurations'));
+  assert.equal(writes.length,1);
+  assert.equal(Object.hasOwn(writes[0].body,'hold_sales_products'),hold);
+  assert.equal((await detail(cid(i))).document.parts[0].goodsId,old.goodsId);
+  if(hold)await expectHold(pid(i),'link_parts');
+  else assert.ok(!(await nas('workspace-catalog')).pendingImageFreezes.some(row=>row.productId===pid(i)));
+  await closeMain();
+ }
 
  await locate(3);
  await clickWorkbenchControl(page,'#link-upgrades');await dialog.locator('#upgrade-batch-query').waitFor();

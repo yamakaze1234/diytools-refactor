@@ -18,6 +18,9 @@ pub(crate) struct Flags {
     pub read_inventory_activity: bool,
     pub write_draft_configs: bool,
     pub write_configs: bool,
+    // 既有账号即使已开启配置维护，也不能自动获得链接分类写权限。
+    #[serde(default)]
+    pub write_link_categories: bool,
     // 老版本已开启配置写入的账号仍须单独授权 ERP。
     #[serde(default)]
     pub rematch_erp: bool,
@@ -39,6 +42,7 @@ impl Default for Flags {
             read_inventory_activity: true,
             write_draft_configs: false,
             write_configs: false,
+            write_link_categories: false,
             rematch_erp: false,
             update_bound_erp: false,
             write_sources: false,
@@ -54,7 +58,8 @@ impl Flags {
     pub fn permits(&self, method: &str) -> bool {
         match method {
             "status" | "shops.list" | "jobs.status" => true,
-            "configs.find" | "configs.get" => self.read_configs,
+            "configs.find" | "configs.get" | "categories.list" => self.read_configs,
+            "categories.preview" | "categories.apply" => self.write_link_categories,
             "sources.find" | "sources.get" => self.read_sources,
             "inventory.check" | "activity.list" => self.read_inventory_activity,
             "changes.preview" | "changes.apply" => self.write_configs,

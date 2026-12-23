@@ -43,6 +43,11 @@ enum Command {
         #[command(subcommand)]
         command: ConfigsCommand,
     },
+    /// 查询商品链接分类、预览和按整条链接保存
+    Categories {
+        #[command(subcommand)]
+        command: CategoriesCommand,
+    },
     /// 按店铺查询输出源、预览维护计划和保存
     Sources {
         #[command(subcommand)]
@@ -141,6 +146,19 @@ impl PlanCommand {
             } => request(apply, json!({"planId":plan_id,"operationId":operation_id})),
         })
     }
+}
+
+#[derive(Debug, Subcommand)]
+enum CategoriesCommand {
+    /// 不传 product-id 时仅列出本店可选分类，可重复传入精确 ID
+    List {
+        #[arg(long)]
+        shop_id: String,
+        #[arg(long = "product-id")]
+        product_ids: Vec<String>,
+    },
+    #[command(flatten)]
+    Plan(PlanCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -271,6 +289,13 @@ fn data_export_cli_accepts_selection_and_uses_background_method() {
 fn command_request(command: &Command) -> Result<Request, AgentError> {
     match command {
         Command::Mcp(_) => Err(AgentError::new("INVALID_ARGUMENT", "MCP 使用独立会话入口")),
+        Command::Categories { command } => match command {
+            CategoriesCommand::List { shop_id, product_ids } => Ok(request(
+                "categories.list",
+                json!({"shopId":shop_id,"productIds":product_ids,"operationId":uuid::Uuid::new_v4().to_string()}),
+            )),
+            CategoriesCommand::Plan(plan) => plan.request("categories.preview", "categories.apply"),
+        },
         Command::Changes { command } => command.request("changes.preview", "changes.apply"),
         Command::Draft { command } => command.request("draft.preview", "draft.apply"),
         Command::Export {
@@ -467,7 +492,7 @@ fn main() -> ExitCode {
             "status": response.data,
             "authorization": if nas { "currentWindowsUserAndWorkbenchLogin" } else { "currentWindowsUser" },
             "dataScope": "savedSnapshotOnly",
-            "writesSupported": supports("changes.apply") || supports("draft.apply") || supports("sources.apply"),
+            "writesSupported": supports("categories.apply") || supports("changes.apply") || supports("draft.apply") || supports("sources.apply"),
             "syncSupported": supports("sync.run"),
             "capabilities": capabilities
         }));
