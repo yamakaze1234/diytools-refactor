@@ -23,6 +23,45 @@ const invalidId=()=>({error:'库存货号无效、重复或顺序异常，请重
 
 import {excludedComponent} from './component-policy.js';
 
+// 公司无时区字段按北京时间解释。两行统一显示北京时间，不受电脑区域格式影响。
+function displayTime(ms){
+ const date=new Date(ms+8*3600000);
+ return Number.isFinite(ms)&&Number.isFinite(date.getTime())?date.toISOString().slice(0,19).replace('T',' '):'暂无记录';
+}
+
+export const formatStockTime=value=>displayTime(time(value));
+
+// 公司时间只存最近完整读取的源时间。工作台时间另从服务端的三店同步审计读取。
+export function createCompanySyncTimes(storage,scope,now=Date.now){
+ const key='diy-erp-sync:'+scope+':source';
+ let unsaved;
+ function save(value){
+  // 存储受限时仍展示本次会话的公司时间，不影响读取和同步结果。
+  try{storage.setItem(key,JSON.stringify(value));unsaved=undefined;}catch{unsaved=value;}
+ }
+ function load(){
+  if(unsaved!==undefined)return unsaved;
+  try{return JSON.parse(storage.getItem(key));}catch{return null;}
+ }
+ function recordSource(snapshot){
+  if(snapshot.error||!snapshot.rows?.size)return;
+  let first=Infinity,last=-Infinity;
+  for(const row of snapshot.rows.values()){
+   const stamp=time(row.updatedAt);
+   if(!Number.isFinite(stamp)||stamp>now()+5*60*1000){save(null);return;}
+   first=Math.min(first,stamp);last=Math.max(last,stamp);
+  }
+  save([first,last]);
+ }
+ function read(){
+  const range=load(),first=range?.[0],last=range?.[1];
+  const company=Number.isFinite(first)&&Number.isFinite(last)&&first<last?
+   displayTime(first)+' 至 '+displayTime(last):displayTime(first);
+  return {company};
+ }
+ return {recordSource,read};
+}
+
 export function createCompanyInventory(readPage,now=Date.now,{preferFull=()=>false}={}){
  async function fetchRows(shop,group,goodsId,full,erpPreview,progress){
   const rows=new Map();
@@ -86,16 +125,17 @@ export function createCompanyInventory(readPage,now=Date.now,{preferFull=()=>fal
   return first.retry?fetchRows(shop,group,goodsId,false,erpPreview):first;
  }
  const current=snapshot=>!!snapshot?.rows&&!snapshot.error&&now()-snapshot.checkedAt<=MAX_RESULT_AGE;
- function read(snapshot,goodsId){
+ function read(snapshot,goodsId,formalSync=false){
   if(!snapshot||snapshot.error)return {goodsId,reason:snapshot?.error??'尚未查询公司库存'};
   const row=snapshot.rows.get(goodsId);
   if(!row)return {goodsId,reason:snapshot.rows.size?'公司库存视图未找到此货号':'库存视图无可见记录'};
   const age=now()-time(row.updatedAt);
-  if(!Number.isFinite(age)||age>MAX_AGE||age< -5*60*1000)return {...row,available:null,incoming:null,reason:'库存同步时间异常或已过期'};
+  // 只有正式 ERP 整批同步允许使用超过一天的公司数据。查货、建源、未来时间及本次查询有效期不变。
+  if(!Number.isFinite(age)||(!formalSync&&age>MAX_AGE)||age< -5*60*1000)return {...row,available:null,incoming:null,reason:'库存同步时间异常或已过期'};
   if(!current(snapshot))return {...row,available:null,incoming:null,reason:'查询结果已过期，请重查'};
   return {...row,reason:row.available===null?'最终可销数量未返回':''};
  }
- function forErp(snapshot,ids,{strict=false,localApply=false,preserveCategory=false,existing=false}={}){
+ function forErp(snapshot,ids,{strict=false,localApply=false,preserveCategory=false,existing=false,formalSync=false}={}){
   if(snapshot.error)throw Error(snapshot.error);
   if(!snapshot.rows.size&&strict)throw Error('库存视图无可见记录，已保留原库存和成本。');
   const wanted=new Set(ids);
@@ -103,7 +143,7 @@ export function createCompanyInventory(readPage,now=Date.now,{preferFull=()=>fal
   // 只在本机应用前检查完整快照的编码歧义，任何歧义货号都留在原样。
   if(localApply)for(const record of snapshot.rows.values())if(record.sku)skuCounts.set(record.sku,(skuCounts.get(record.sku)??0)+1);
   for(const id of wanted.size?wanted:snapshot.rows.keys()){
-   const row=read(snapshot,id);
+   const row=read(snapshot,id,formalSync);
    const complete=typeof row.name==='string'&&row.name.trim()&&typeof row.sku==='string'&&row.sku.trim()&&
     row.sku!=='0'&&row.erp!=null&&row.available!=null&&row.incoming!=null&&(preserveCategory||localApply||typeof row.category==='string');
    // 同步已有货号时，星号只限制新增候选，不影响既有库存。
@@ -132,12 +172,12 @@ export function createCompanyInventory(readPage,now=Date.now,{preferFull=()=>fal
   }
   return results;
  }
- // 正式预览沿用完整性、编码唯一和时效校验。缺项保留旧值，不能把未知写成零。
+ // 正式预览沿用完整性和编码唯一校验。缺项保留旧值，不能把未知写成零。
  function forFormalErp(snapshot,ids){
   if(snapshot.error)throw Error(snapshot.error);
   if(!ids?.length||!snapshot.rows?.size)throw Error('没有可核对的公司库存，已保留原数据。');
-  const result=forErp(snapshot,ids,{localApply:true,preserveCategory:true,existing:true});
-  if(!result.rows.length)throw Error('没有可用的库存和单价记录，请核对公司同步时间及权限。原数据已保留。');
+  const result=forErp(snapshot,ids,{localApply:true,preserveCategory:true,existing:true,formalSync:true});
+  if(!result.rows.length)throw Error('没有可用的库存和单价记录，请核对货号、库存、单价及权限。原数据已保留。');
   return {...result,companyErp:true};
  }
  // 点查命中与能否建源分开判断。已过期的数量仍由 read 置空，绝不当作零库存或新鲜观察。

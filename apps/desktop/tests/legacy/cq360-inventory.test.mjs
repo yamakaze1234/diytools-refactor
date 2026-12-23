@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {companyStockRows,createCompanyInventory} from '../../public/workbench/cq360-inventory.js';
+import {companyStockRows,createCompanyInventory,createCompanySyncTimes} from '../../public/workbench/cq360-inventory.js';
 
 test('公司只读查货按完整货号区分前导零，关键词结果保留真实零和未知',async()=>{
  const now=Date.parse('2026-12-17T20:00:00+08:00');
@@ -171,15 +171,15 @@ test('ERP 紧凑响应截断后带同一授权组分页，跨页少货号不发�
 });
 
 // 走正式三店计划，只捕获内存中的变更，不写数据库。
-test('公司库存正式预览按货号同步零值并跳过缺项，三店原分类与人工核算价不变',async()=>{
+test('超过一天的公司库存可正式预览及确认，三店零值、原分类与人工核算价不变',async()=>{
  const {createNasErpUiAdapter}=await import('../../public/workbench/nas-erp-ui-adapter.js');
- const stamp=new Date().toISOString();
+ const stamp='2026-12-22 13:10:52',now=Date.parse('2026-12-23T16:58:00+08:00');
  const item={i:'00051',s:'P1',n:'配件*',a:0,q:3,c:0,k:'公司大类',t:stamp,o:888,v:777,核算成本:444};
  const records=[item,{...item,i:'52',s:'P2',q:null},{...item,i:'53',s:'P3'},{...item,i:'54',s:'P3'},{...item,i:'55',s:'P4'}];
  const inventory=createCompanyInventory(async input=>{
   assert.equal(input.erpPreview,true);assert.equal(input.full,true);
   return {status:200,body:JSON.stringify({rows:records,range:'0-4/5',companyLive:true,projection:'erp-preview'})};
- },Date.now,{preferFull:()=>true});
+ },()=>now,{preferFull:()=>true});
  const shops=['intel','gigabyte','jonsbo'];
  const stores=Object.fromEntries(shops.map(shop=>[shop,Object.fromEntries(['00051','52','53','54','55','99'].map(id=>[id,
   {version:'2',erp:22,tax:66,manual:true,name:'旧名',sku:'P1',erpCategory:id==='55'?shop:'旧分类'}]))]));
@@ -201,6 +201,38 @@ test('公司库存正式预览按货号同步零值并跳过缺项，三店原�
  }
  assert.throws(()=>inventory.forFormalErp({error:'无当前店铺库存权限'},['00051']),/无当前/);
  assert.throws(()=>inventory.forFormalErp({rows:new Map()},['00051']),/保留/);
+});
+
+test('仅放开正式同步的公司数据年龄，保留查询时限、时间异常和单价校验',()=>{
+ const now=Date.parse('2026-12-23T16:58:00+08:00');
+ const inventory=createCompanyInventory(()=>{},()=>now);
+ const row={name:'硬盘',sku:'A',erp:0,available:0,incoming:2,updatedAt:'2026-12-22 13:10:52'};
+ const rows=new Map([['1',row],['2',{...row,sku:'B',updatedAt:new Date(now).toISOString()}],
+  ['3',{...row,sku:'C',erp:null}],['4',{...row,sku:'D',updatedAt:null}],
+  ['5',{...row,sku:'E',updatedAt:new Date(now+300001).toISOString()}]]);
+ const snapshot={checkedAt:now,rows},ids=[...rows.keys()];
+ assert.deepEqual(inventory.forFormalErp(snapshot,ids).rows.map(r=>r.goodsId),['1','2']);
+ assert.equal(inventory.read(snapshot,'1').available,null);
+ assert.equal(inventory.sourceProduct(snapshot,'1').row.stockAvailable,null);
+ assert.deepEqual(inventory.forSource(snapshot).rows.map(r=>r.goodsId),['2']);
+ assert.throws(()=>inventory.forFormalErp({...snapshot,checkedAt:now-60001},ids),/原数据已保留/);
+});
+
+test('公司时间源自最近读取，独立于工作台时间，按账号持久化',()=>{
+ const db=new Map(),storage={getItem:key=>db.get(key),setItem:(key,value)=>db.set(key,value)};
+ let now=Date.parse('2026-12-23T16:58:00+08:00');
+ const open=(scope='one')=>createCompanySyncTimes(storage,scope,()=>now);
+ const times=open(),empty={company:'暂无记录'};
+ assert.deepEqual(times.read(),empty);
+ const snapshot=(...dates)=>({rows:new Map(dates.map((updatedAt,i)=>[i,{updatedAt}]))});
+ times.recordSource(snapshot('2026-12-22T05:10:52Z','2026-12-22 13:10:52'));
+ times.recordSource({error:'权限不足'});
+ assert.deepEqual(open().read(),{company:'2026-12-22 13:10:52'});
+ times.recordSource(snapshot('2026-12-23 16:00:00','2026-12-22 13:10:52'));
+ assert.deepEqual(open().read(),{company:'2026-12-22 13:10:52 至 2026-12-23 16:00:00'});
+ times.recordSource(snapshot(null));
+ assert.deepEqual(open().read(),{company:'暂无记录'});
+ assert.deepEqual(open('two').read(),empty);
 });
 
 test('正式建源按货号查名称、分类，拒绝歧义编码、过期库存与星号新品',()=>{

@@ -7,6 +7,33 @@ const known=new Set(['INVALID_REQUEST','INVALID_CONTENT_TYPE','PAYLOAD_TOO_LARGE
  'QUOTATION_NOT_AVAILABLE','QUOTATION_IDENTITY_MISMATCH','ERP_WORKER_OUTDATED']);
 const size=value=>new TextEncoder().encode(JSON.stringify(value)).length;
 const maxBody=1024*1024;
+const batchLimit=100;
+
+// 三店 ERP 同步逐批串行提交，上一批回执通过后才发送下一批。服务端在同一事务
+// 把操作号和时间记入三店审计。用自定义 UUIDv8 区分中间批与末批，保留其余随机位，
+// 不附加业务字段，也不重写已经入队的操作号。满 100 条的末批同样可以识别。
+function markErpBatch(id,last){
+ return id.slice(0,14)+(last?'8e1':'8e0')+id.slice(17);
+}
+
+// 旧版 UUIDv4 没有末批标志。合法 ERP 行的名称和编码各限 512 字，分类限 100 字，
+// 100 行仍小于 1 MiB，故旧版只有末批可能少于 100 条。旧满批无法判定，继续向前查。
+export async function lastSharedErpSync(readPage){
+ const pageSize=30;
+ for(let page=0;;page++){
+  const data=await readPage({kind:'costs',page,pageSize});
+  if(data?.page!==page||!Array.isArray(data.rows)||!data.rows.length)return null;
+  for(const row of data.rows){
+   if(row.kind!=='costs'||row.action!=='erp_sync'||row.batch!==true||row.skipped_count!==0||
+      !Number.isInteger(row.item_count)||row.item_count<1||row.item_count>batchLimit||row.updated_count!==row.item_count)continue;
+   const id=row.resource_id;
+   if(typeof id!=='string'||!/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(id))continue;
+   if(id.slice(14,17)!=='8e1'&&!(id[14]==='4'&&row.item_count<batchLimit))continue;
+   if(typeof row.created_at==='string'&&Number.isFinite(Date.parse(row.created_at)))return row.created_at;
+  }
+  if(!Number.isSafeInteger(data.total)||(page+1)*data.pageSize>=data.total||data.pageSize!==pageSize)return null;
+ }
+}
 // 完整文档自带链接身份；归档等轻量变更可以由调用方传入配置与链接的对应关系。
 function holdChanges(changes,{products=[]},group){
  const name=value=>typeof value==='string'?value.trim():'';
@@ -50,7 +77,7 @@ export function buildNasOperationPlan(kind,changes,{group=null,title='',holdSale
  let batches=[],operationId=uuid(),items=[],bytes=size(body([],operationId));
  for(const item of changes){
   const count=itemBytes.get(item);
-  if(items.length&&(items.length===100||bytes+count+1>maxBody)){
+  if(items.length&&(items.length===batchLimit||bytes+count+1>maxBody)){
    batches.push({status:'ready',body:body(items,operationId)});
    operationId=uuid();items=[];bytes=size(body([],operationId));
   }
@@ -58,6 +85,9 @@ export function buildNasOperationPlan(kind,changes,{group=null,title='',holdSale
   bytes+=count+(items.length?1:0);items.push(item);
  }
  batches.push({status:'ready',body:body(items,operationId)});
+ if(kind==='costs'&&changes.every(item=>item.action==='erp_sync')){
+  batches.forEach(({body},i)=>{body.operation_id=markErpBatch(body.operation_id,i===batches.length-1);});
+ }
  if(group&&batches.length!==1)throw new NasApiError('GROUP_PLAN_TOO_LARGE');
  const plan={id,kind,title,batches,total:changes.length};
  if(!hold)return plan;

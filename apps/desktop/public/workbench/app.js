@@ -16,7 +16,7 @@ import {createNasMainWorkspace,nasMainMode,nasErrorText,nasTimeStamp,projectNasE
 import {createNasUpdateHint,watchNasUpdates} from './nas-update-hint.js';
 import {applyNasRenumber} from './nas-renumber-receipt.js';
 import {nasConfigConflictHtml} from './nas-conflict-view.js';
-import {buildNasOperationPlan,buildNasLinkPlan,nasPlanProgress} from './nas-operation-plan.js';
+import {buildNasOperationPlan,buildNasLinkPlan,nasPlanProgress,lastSharedErpSync} from './nas-operation-plan.js';
 import {prepareLegacyNasImport} from './nas-legacy-import.js';
 import {createSharedSourcePreview} from './nas-shared-source-preview.js';
 import {sourceGoodsId,withCurrentSharedSource} from './shared-source-fields.js';
@@ -221,7 +221,7 @@ import {openGlobalBatch,openUpgradeDescriptionBatch,applyReplacement,validateRep
 import {batchSalesHold,createPendingImageSync,mountPendingImageBar,salesRecoveryStorageKey} from './pending-image-bar.js';
 import {companyPreviewMarkup,savedSkuPreviewMarkup,savedSkuAuditMarkup,savedSkuAuditReport} from './cq360-company-preview-ui.js';
 import {sourceSheetDefaultTax,sourceSheetCategory} from './source-sheet-model.js';
-import {createCompanyInventory,companyStockRows,exactStockId} from './cq360-inventory.js';
+import {createCompanyInventory,createCompanySyncTimes,companyStockRows,exactStockId} from './cq360-inventory.js';
 import {createLiteSession} from './lite-maintenance-sync.js';
 import {applyBatchContent} from './batch-content.js';
 import {openBatchAppearance} from './batch-appearance.js';
@@ -2723,6 +2723,8 @@ async function readCompanyErp(shop,goodsIds,{point=false,sync=false,group}={}){
   const snapshot=await companyInventory.query(shop,undefined,null,{erpPreview:true});
   if(!owner||owner==='null'||workspace!==nasWorkspace||activeShopId!==shop||owner!==JSON.stringify(workspace.agentActor()))
    throw Error('店铺或账号已变化，请重新读取公司库存。');
+  // 已完整读取的公司时间独立于工作台是否有可应用的差异。
+  companySyncTimes?.recordSource(snapshot);
   return companyInventory.forFormalErp(snapshot,goodsIds);
  }
  const snapshot=point?await companyInventory.query(shop,group,goodsIds[0]):
@@ -4035,7 +4037,7 @@ async function startNasPlan(kind,changes,{title,erpPreviewConfirmed=false,group=
 function snapshotNasCosts(){
  return new Map(state.costSource.filter(row=>/^\d{1,20}$/.test(row.goodsId||'')).map(row=>[row.goodsId,{version:nasWorkspace.costVersion(row.goodsId),document:clone(row)}]));
 }
-let nasErpUi;
+let nasErpUi,companySyncTimes;
 function nasCostContext(){
  // 大库差异按读取时的本店成本版本确认，页面草稿不参与此写计划。
  // 预览有效性只比较版本，无需反复深拷贝整份成本目录。
@@ -4069,6 +4071,7 @@ function nasErpPartTypes(){
 }
 function bindNasErp(){
  const formal=nasWorkspace.companyErp(),company=formal||nasWorkspace.projectTest(),local=nasWorkspace.companyLocalEdits();
+ companySyncTimes=formal?createCompanySyncTimes(localStorage,JSON.stringify([nasWorkspace.deploymentId(),nasWorkspace.agentActor()])):null;
  if(nasWorkspace.companyReadonly()||local&&(!nasWorkspace.canSync()||!nasWorkspace.canViewCost())){
   const workspace=nasWorkspace;
   async function preview(route,input){
@@ -4099,7 +4102,8 @@ function bindNasErp(){
    ?readCompanyErp(activeShopId,ids,{sync:true,group:args[0]?.group}):nasWorkspace.readErp(kind,ids,...args),snapshot:snapshotNasCosts,
   readSyncSnapshot:local?null:()=>nasWorkspace.costSyncSnapshot(),sharedTaxes:!local&&nasWorkspace.shops().length===3,shopId:activeShopId,context:nasCostContext,shopName:currentShop().shortName,
   apply:(changes,kind)=>startNasPlan('costs',changes,{erpPreviewConfirmed:kind==='erp',title:kind==='erp'?(local?'更新本机副本 ERP 库存和单价':'同步三店 ERP 库存和成本'):changes[0]?.action==='tax_sync'?'同步三店含税成本表':'同步本店含税成本表'})});
- nasErpUi=bindErpSync({nas:true,company,formal,companyLocalEdits:local,canViewPrices:()=>nasWorkspace.canViewCost(),
+ nasErpUi=bindErpSync({nas:true,company,formal,companySyncTimes,
+  readStockSyncTime:()=>lastSharedErpSync(query=>nasWorkspace.activityPage(query)),companyLocalEdits:local,canViewPrices:()=>nasWorkspace.canViewCost(),
   companyGroups:()=>nasWorkspace.companyGroups(),...adapter,openDialog,toast,flush:save,operator:()=>operator,
   context:nasCostContext,hasPending:()=>nasBusy||!!nasDraftFailure,receive:result=>result?.committed===true,
   errorText:error=>error.code==='VERSION_CONFLICT'?

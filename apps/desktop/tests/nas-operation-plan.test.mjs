@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createNasApiClient,NasApiError} from '../public/workbench/nas-api-client.js';
-import {buildNasOperationPlan,createNasOperationQueue,pendingCrossBatchProducts,verifyCrossBatchReceipt} from '../public/workbench/nas-operation-plan.js';
+import {lastSharedErpSync,buildNasOperationPlan,createNasOperationQueue,pendingCrossBatchProducts,verifyCrossBatchReceipt} from '../public/workbench/nas-operation-plan.js';
 import {nasErrorText} from '../public/workbench/nas-main-workspace.js';
 
 const maxBody=1024*1024;
@@ -220,4 +220,48 @@ test('未知计划和清理失败提示先查回执或原批次重试',()=>{
  for(const code of ['WORKSPACE_PLAN_PENDING','NAS_PLAN_CLEANUP_FAILED']){
   assert.match(nasErrorText({code,nasPlanProgress:{unknown:true,confirmed:0,total:1}}),/查询原回执.*重试原批次.*回执确认后.*结束计划/);
  }
+});
+
+// 直接构造服务端审计页和队列回执，不连接真实工作台。
+test('ERP 工作台时间只认已提交末批，三店不同账号均取同一服务器时间',async()=>{
+ const changes=Array.from({length:200},(_,i)=>({id:String(i+1),action:'erp_sync'}));
+ const plan=buildNasOperationPlan('costs',changes),[first,last]=plan.batches;
+ const audit=(batch,created_at)=>({kind:'costs',action:'erp_sync',batch:true,resource_id:batch.body.operation_id,
+  created_at,item_count:batch.body.changes.length,skipped_count:0,updated_count:batch.body.changes.length});
+ const stamp='2026-12-23T17:22:47.382466+08:00',earlier='2026-12-23T09:30:37+08:00';
+ const legacy={...audit(first,earlier),resource_id:crypto.randomUUID(),item_count:93,updated_count:93};
+ const load=rows=>lastSharedErpSync(async query=>{
+  assert.deepEqual(query,{kind:'costs',page:0,pageSize:30});
+  return {rows,page:0,pageSize:30,total:rows.length};
+ });
+ assert.equal(await load([]),null);
+ assert.equal(await load([audit(first,stamp)]),null);
+ assert.equal(await load([{...audit(first,stamp),resource_id:crypto.randomUUID()}]),null);
+ assert.equal(await load([{...audit(last,stamp),action:'tax_sync'},{...audit(last,stamp),action:'tax_edit'},
+  {...audit(last,stamp),action:'erp_snapshot'},{...audit(last,stamp),skipped_count:1},
+  {...audit(last,stamp),updated_count:99},audit(first,stamp),legacy]),earlier);
+ for(const shop_id of ['intel','gigabyte','jonsbo']){
+  // 两台客户端只拿到各自店铺的同事务审计，不依赖发起人的本机缓存。
+  for(const own_operation of [true,false]){
+   assert.equal(await load([{...audit(last,stamp),shop_id,own_operation},legacy]),stamp);
+  }
+ }
+ let saved;
+ const rows=[];
+ const queue=createNasOperationQueue({key:'offline',storage:{get:async()=>saved,put:async(_,v)=>{saved=v;}},
+  client:{workspaceWrite:async(kind,body)=>{
+   if(body.operation_id===last.body.operation_id)throw Error('第二批失败');
+   rows.unshift(audit(first,stamp));
+   return {kind,operation_id:body.operation_id,shop_id:'intel',changes:body.changes.map(({id})=>({id,version:'2'}))};
+  }}});
+ await queue.add(plan);
+ await assert.rejects(queue.submit(),/第二批失败/);
+ assert.equal(await load([...rows,legacy]),earlier);
+});
+test('三店 ERP 同步可翻页找到历史末批，普通改价和无时间记录不计',async()=>{
+ const row={kind:'costs',batch:true,resource_id:crypto.randomUUID(),action:'erp_sync',item_count:2,updated_count:2,skipped_count:0};
+ const stamp='2026-12-23T09:22:47Z';
+ const date=await lastSharedErpSync(async({page,pageSize})=>({page,pageSize,total:32,rows:page?
+  [row,{...row,created_at:stamp}]:Array(30).fill({...row,action:'tax_edit'})}));
+ assert.equal(date,stamp);
 });
