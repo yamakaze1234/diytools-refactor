@@ -59,6 +59,11 @@ pub fn guard_commands(
             invoke.resolver.reject("公司入口预览无本机业务权限");
             return true;
         }
+        // 员工预览的拒绝规则优先。浮窗不得借用主窗业务命令，其他子窗不得操纵浮窗。
+        if !crate::floating_tasks_window::allowed(invoke.message.webview().label(), invoke.message.command()) {
+            invoke.resolver.reject("当前窗口不支持此原生操作");
+            return true;
+        }
         // FF07 专用宿主只开放员工认证和单次试验；启动设置由原生入口单独校验。
         #[cfg(feature="ff07-company-trial")]
         if !matches!(invoke.message.command(), "company_employee_auth"|"nas_native_request") {
@@ -299,6 +304,15 @@ mod tests {
         confirmed["versions"] = serde_json::json!([{"configuration_id":"配置1","version":"9007199254740993"}]);
         let decoded: WorkbenchUpdate = serde_json::from_value(confirmed.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), confirmed);
+    }
+
+    #[test]
+    fn floating_child_is_separate_from_price_editor() {
+        use crate::floating_tasks_window::allowed;
+        assert!(!allowed(LABEL, "floating_tasks_sync"));
+        assert!(!allowed(LABEL, "floating_tasks_ready"));
+        assert!(!allowed("floating-tasks", "price_window_shop"));
+        assert!(allowed(LABEL, "price_window_shop"));
     }
 
     #[test]

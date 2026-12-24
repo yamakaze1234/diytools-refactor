@@ -19,6 +19,8 @@ versions.push(cargo.match(/\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1]);
 if (versions.some(version => version !== config.version)) throw Error('根包、桌面包、Cargo 和 Tauri 版本必须一致');
 const binary = readFileSync(args.exe), privateKey = createPrivateKey(readFileSync(args.key));
 if (readFileSync(resolve(root, 'apps/desktop/src-tauri/updater-public-key.txt'), 'utf8').trim() !== publicKeyBase64(privateKey)) throw Error('更新公私钥不匹配');
+// 旧 refactor 入口不支持详情版，防止漏装 reader 或签错更新通道。
+if (args.reader || binary.includes('DoudianLab.detail.user.js')) throw Error('请使用 prepare-workbench-update.mjs --reader');
 const notes = args.notes ? readFileSync(args.notes, 'utf8') : '独立仓库发行版；软件内支持签名校验和一键更新。';
 // 两份清单共用程序、版本和发布时间；旧客户端仍读取单 GitHub 地址格式，先升级再使用 Gitea。
 const publishedAt = new Date().toISOString();

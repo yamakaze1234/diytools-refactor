@@ -199,7 +199,7 @@ fn scan_existing_rows(
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     // 仅扫描实际用区，按批取数，避免远端格式或整列样式造成单次超大分配。
-    let batch = (200000 / (extra + 14)).clamp(1, 4096);
+    let batch = (200000 / (extra + end + 14)).clamp(1, 4096);
     for first in (3..=n).step_by(batch) {
         let last = n.min(first + batch - 1);
         let get = |a, b, property| {
@@ -212,6 +212,35 @@ fn scan_existing_rows(
         };
         let meta = get(end - 9, end, "Value2")?;
         let ids = get(4, 6, "Value2")?;
+        // 无配置键的受控区域只允许空行或模板分隔行，避免把手填内容当成空白覆盖。
+        // 连续空行一次读取，避免远端格式扩大 UsedRange 后逐行调用 Excel。
+        let unkeyed: Vec<_> = meta
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m[4].is_empty().then_some(first + i))
+            .collect();
+        for (top, bottom) in spans(&unkeyed) {
+            let lines = matrix(
+                &sheet.area(top, 1, bottom, end)?,
+                "Formula",
+                bottom - top + 1,
+                end,
+            )?;
+            for (offset, line) in lines.iter().enumerate() {
+                if line[1] != line[5]
+                    || line[1].starts_with('=')
+                    || line
+                        .iter()
+                        .enumerate()
+                        .any(|(j, v)| !matches!(j, 1 | 5) && !v.is_empty())
+                {
+                    return Err(format!(
+                        "第 {} 行缺少配置键且有人工内容，请先核对",
+                        top + offset
+                    ));
+                }
+            }
+        }
         let ext = if extra > 0 {
             get(end + 1, end + extra, "Formula")?
         } else {
@@ -289,7 +318,7 @@ fn protected_row(row: &ExistingRowInventory, end: usize, shop: &str) -> Result<R
     out[end - 2] = Str(base.to_string());
     Ok(out)
 }
-// 先生成目标顺序，再用原生整行操作落实。手排的在售行不参与重排。
+// 保留原表的链接块顺序，块内以工作台计划中的配置键顺序为准。
 fn reconcile_and_mutate_rows(
     sheet: &Object,
     old: &[ExistingRowInventory],
@@ -304,10 +333,14 @@ fn reconcile_and_mutate_rows(
             continue;
         }
         let key = row[end - 6].text();
+        if row[end - 5].text().is_empty() {
+            return Err("计划中链接键为空".into());
+        }
         if key.is_empty() || planned.insert(key, i).is_some() {
             return Err("计划中配置键为空或重复".into());
         }
     }
+    let rank = planned.clone();
     let mut live = Vec::new();
     let mut archived = Vec::new();
     let mut restored = HashMap::new();
@@ -357,6 +390,14 @@ fn reconcile_and_mutate_rows(
             report.deleted += 1
         }
     }
+    // 不跨分隔行或其他链接搬动配置。相同链接出现多个区段时无法唯一确定插入位置。
+    let mut blocks = HashSet::new();
+    for block in live.chunk_by(|a, b| a.link(end) == b.link(end)) {
+        let link = block[0].link(end);
+        if !link.is_empty() && !blocks.insert(link) {
+            return Err("同一链接分散在多个区域，请先核对分隔行和配置顺序".into());
+        }
+    }
     let mut additions = BTreeMap::new();
     let mut new_groups = Vec::<(&str, Vec<Target>)>::new();
     let positions: HashMap<_, _> = live
@@ -401,6 +442,17 @@ fn reconcile_and_mutate_rows(
     }
     for (_, rows) in new_groups {
         live.extend(rows);
+    }
+    // 计划已按店铺恢复 workspaceOrder。只移动整个 Target，让旧行号、扩展列和引用一起迁移。
+    for block in live.chunk_by_mut(|a, b| a.link(end) == b.link(end)) {
+        if block.len() < 2 || block[0].link(end).is_empty() {
+            continue;
+        }
+        let spu = block[0].cells[3].text();
+        if block.iter().any(|t| t.cells[3].text() != spu) {
+            return Err("同一链接包含不同 SPU，请先核对配置归属".into());
+        }
+        block.sort_by_key(|t| rank[t.cells[end - 6].text()]);
     }
     let last_live = live.len() + 2;
     if !archived.is_empty()
@@ -510,23 +562,48 @@ fn seed_data(
         Ok(())
     };
     for (a, b, fmt) in [
-        (4, 6, "@"),
-        (7, 10, "#,##0"),
+        (4, 5, "@"),
+        (7, 8, r"0_);[Red]\(0\)"),
+        (9, 10, r"0_ ;[Red]\-0\ "),
         (11, 11, "0.00%"),
-        (right, right + 2, "#,##0"),
+        (right, right + 2, r"0_ ;[Red]\-0\ "),
         (right + 3, right + 3, "0.00##%"),
         (right + 5, right + 5, "0.00##%"),
-        (right + 6, right + 6, "#,##0"),
+        (right + 6, right + 6, r"0_ ;[Red]\-0\ "),
         (right + 7, right + 7, "0.00%"),
-        (right + 8, right + 9, "#,##0"),
+        (right + 8, right + 8, r"0_);[Red]\(0\)"),
         (right + 12, end - 3, "@"),
-        (end - 2, end - 2, "#,##0.00"),
-        (end - 1, end, "@"),
+        (end - 2, end - 2, "#,##0.00;[Red]-#,##0.00"),
+        (end, end, "@"),
     ] {
         format(a, b, fmt)?;
     }
+    // 与首次导出的 dataStyle 一致。只格式化新增区域，避免复制相邻行的人工标记。
+    let style = |a: usize, b: usize, left_align: bool, color: Option<i32>| -> Result<()> {
+        if a > last_col || b < left {
+            return Ok(());
+        }
+        let cells = sheet.area(top, a.max(left), bottom, b.min(last_col))?;
+        if left_align {
+            cells.set("HorizontalAlignment", (-4131).into())?;
+        }
+        if let Some(rgb) = color {
+            let font = cells.prop("Font")?;
+            font.set("Bold", true.into())?;
+            font.set("Color", rgb.into())?;
+        }
+        Ok(())
+    };
+    for (a, b) in [(1, 1), (4, 5), (end - 5, end - 3), (end, end)] {
+        style(a, b, false, Some(0))?;
+    }
+    style(6, 6, true, Some(0xb5752f))?;
+    style(7, 7, false, Some(0x0000ff))?;
+    style(8, 8, false, Some(0x717175))?;
+    style(right + 12, right + 13, true, None)?;
     for c in (13..right).step_by(3) {
         format(c, c + 1, "@")?;
+        style(c, c + 1, true, None)?;
     }
     Ok(())
 }

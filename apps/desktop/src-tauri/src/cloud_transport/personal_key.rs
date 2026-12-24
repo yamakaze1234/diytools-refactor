@@ -56,6 +56,10 @@ pub(super) struct PersonalState {
 }
 
 impl PersonalState {
+    // 只作废短票，不改动本机保留的员工授权。
+    #[cfg(feature="company-nas-client")]
+    pub(super) fn expire_ticket(&mut self) { self.renew_at=None; }
+
     pub(super) fn blocked(&self) -> bool { self.blocked }
 
     pub(super) fn remembered(&self) -> bool {
@@ -81,6 +85,10 @@ enum Failure {
     Revoked,
     Expired,
     Temporary,
+    CompanyTimeout,
+    CompanyUnavailable,
+    NasUnavailable,
+    NasTimeout,
     Forbidden,
     Identity,
 }
@@ -91,6 +99,10 @@ impl Failure {
             Self::Revoked => SESSION_EXPIRED,
             Self::Identity => IDENTITY,
             Self::Forbidden => "当前员工没有这项操作权限",
+            Self::CompanyTimeout => "公司员工授权服务响应超时，请恢复连接后重新核验",
+            Self::CompanyUnavailable => "公司员工授权服务暂不可用，请恢复连接后重新核验",
+            Self::NasUnavailable => "NAS 员工准入核验暂不可用，请恢复连接后重新核验",
+            Self::NasTimeout => "等待 NAS 员工准入核验超时，请重新核验",
             Self::Temporary | Self::Expired => RECHECK,
         }
     }
@@ -166,7 +178,7 @@ impl CloudTransport {
                 if path==EXCHANGE { record(stage,"started",None); }
                 let reply=request.send().map_err(|error|{
                     network_error(stage,&error);
-                    Failure::Temporary
+                    if error.is_timeout(){Failure::CompanyTimeout}else{Failure::CompanyUnavailable}
                 })?;
                 let status=reply.status().as_u16();
                 if path==EXCHANGE || status!=200 { record(stage,"http",Some(status)); }
@@ -269,7 +281,8 @@ impl CloudTransport {
         let epoch = {
             let state=self.state().map_err(|_| Failure::Temporary)?;
             let p=&state.personal;
-            if !check_remote && !p.blocked && p.renew_at.is_some_and(|deadline|deadline>Instant::now()) {
+            if !check_remote && !p.blocked && p.renew_at.is_some_and(|deadline|deadline>Instant::now())
+                && state.session.as_ref().is_some_and(|s|s.tokens.expires>Instant::now()) {
                 return Ok(p.access.clone());
             }
             state.epoch
@@ -294,7 +307,7 @@ impl CloudTransport {
                 // 正式端临时失败冷却后，仅在下一次业务请求重新核权，不复用受阻权限，不重放上一次写入。
                 #[cfg(feature="company-nas-client")]
                 let recoverable = self.formal_company_nas.is_some() && p.access.is_some()
-                    && matches!(p.retry, Some((_, Failure::Temporary | Failure::Expired)));
+                    && matches!(p.retry, Some((_, Failure::Temporary | Failure::CompanyTimeout | Failure::CompanyUnavailable | Failure::NasUnavailable | Failure::NasTimeout | Failure::Expired)));
                 #[cfg(not(feature="company-nas-client"))]
                 let recoverable = false;
                 if !recoverable { return Err(Failure::Temporary); }
@@ -360,6 +373,14 @@ impl CloudTransport {
         // JWT 被服务端提前判为过期时只尝试一次换票，明确撤销及停用直接走清理。
         let mut checked = None;
         if let Some((jwt, key)) = current.as_ref() {
+            // 有效短票手动重核与新票共用 NAS 本人核验，不重复直连公司。旧 NAS 在内部回退。
+            #[cfg(feature="company-employee-auth")]
+            if self.formal_company_nas.is_some() {
+                let (mut access,mut member)=self.company_login_access(None,credential,jwt,key,None)?;
+                scrub_value(&mut access,&[&credential.personal_key,jwt,key]);
+                scrub_value(&mut member,&[&credential.personal_key,jwt,key]);
+                return Ok((None,access,member));
+            }
             match self.employee_http(ME, None, Some((jwt, key)), Some(&json!({}))) {
                 Ok(me) => checked = Some(me),
                 Err(Failure::Expired) => {},
@@ -421,6 +442,8 @@ impl CloudTransport {
         let fresh=false;
         self.verify_employee(fresh).map_err(|error| match error {
             Failure::Revoked=> (401,"UNAUTHENTICATED"),
+            Failure::Forbidden=> (403,"FORBIDDEN"),
+            Failure::Identity=> (403,"MEMBER_CHANGED"),
             _=> (503,"EMPLOYEE_PERMISSION_UNVERIFIED"),
         })?;
         let state=self.state().map_err(|_| (503,"EMPLOYEE_PERMISSION_UNVERIFIED"))?;

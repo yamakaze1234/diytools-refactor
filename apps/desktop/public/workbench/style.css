@@ -76,6 +76,7 @@ body:has(#dialog[open]){overflow:hidden}
  .sidebar .sidebar-note{margin-top:12px}
 }
 #toast[popover]{position:fixed;inset:auto auto 24px 50%;margin:0;transform:translateX(-50%);width:max-content;max-width:calc(100vw - 32px);border:0;white-space:normal;overflow-wrap:anywhere;text-align:center;line-height:1.6;pointer-events:none}
+#toast[data-tone="success"]{background:#166534;color:#ffffff}
 #toast::backdrop{background:transparent;pointer-events:none}
 .global-list{max-height:240px;overflow:auto;margin:10px 0;overscroll-behavior:contain}
 .global-list>button,.global-list>label{display:flex;gap:10px;width:100%;padding:12px;text-align:left;border-bottom:1px solid var(--line);white-space:normal;align-items:flex-start}

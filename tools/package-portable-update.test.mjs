@@ -4,6 +4,11 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import { makeEnvelope, publicKeyBase64 } from './package-portable-update.mjs';
 
+test('内嵌详情读取器禁止使用旧 refactor 通道', () => {
+  const pe=Buffer.concat([binary(),Buffer.from('DoudianLab.detail.user.js')]);
+  assert.throws(()=>makeEnvelope({binary:pe,version:'0.2.93'}),/工作台签名通道/);
+});
+
 // 只构造能被格式校验识别的 PE 头，绝不执行这段合成二进制。
 function binary() { const value = Buffer.alloc(160); value.write('MZ'); value.writeUInt32LE(80, 60); value.writeUInt32LE(0x4550, 80); value.writeUInt16LE(0x8664, 84); return value; }
 // 验证签名涵盖版本、新仓库地址、长度和哈希，改动一个字节就必须失败。

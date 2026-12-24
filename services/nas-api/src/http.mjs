@@ -1,3 +1,4 @@
+import {detailRoute,detailMaps} from './detail-maps.mjs';
 import {traceNasRequest,markNasResponse} from './request-timing.mjs';
 // HTTP 层统一验证身份、店铺范围及请求体；运行区与旧样本不会混读。
 import {createServer} from 'node:http';
@@ -66,6 +67,7 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
   try{
    const url=new URL(req.url,'http://localhost'),method=req.method;
    if(url.pathname==='/healthz'&&method==='GET')return send(200,{ok:true,checks:{process:true},...(deploymentId?{deployment_id:deploymentId}:{}),
+    ...(companyLogin&&formalAccess?{company_identity:'verified-name-v1'}:{}),
     ...(localAuth?{auth_mode:authMode}:{}),...(companyLogin?{company_login:'short-ticket-v1'}:{})});
    if(url.pathname.startsWith('/sales-snapshot/v1/')){
     requireValue(lanSalesSnapshot&&req.socket.encrypted,'NOT_FOUND',404);
@@ -106,7 +108,7 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
      requireValue(req.headers['x-workbench-deployment']===deploymentId,'NAS_DEPLOYMENT_MISMATCH',409);
      const shop=url.searchParams.get('shop_id');
      requireValue(url.searchParams.size===1&&shopStores?.has(shop),'FORBIDDEN',403);
-     return await scopedImage(await authenticate(req.headers.authorization,{headers:req.headersDistinct,fresh:true}),shop,image[1],image[2],req,res);
+     return await scopedImage(await authenticate(req.headers.authorization,{headers:req.headersDistinct,fresh:true,batchRead:true}),shop,image[1],image[2],req,res);
     }
     if(accessPolicy)await accessPolicy.image(await authenticate(req.headers.authorization),image[1],image[2]);
     return await serveImage(image[1],image[2],req,res);
@@ -163,10 +165,16 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    }
    const write=method==='POST'||method==='PUT';
    accessPolicy?.requireProjectKey?.(req.headers);
-   const member=await authenticate(req.headers.authorization,{fresh:live&&write,headers:req.headersDistinct});
+   // 登录建档和所有写操作独立验票，普通读取仍逐请求查询本地角色。
+   const batchRead=method==='GET'&&url.pathname!=='/api/v1/me';
+   const member=await authenticate(req.headers.authorization,{fresh:live&&write,headers:req.headersDistinct,batchRead,
+    loginRead:method==='GET'&&url.pathname==='/api/v1/me'});
    // 写请求额外在数据库事务内重新核对运营权限，读请求也不缓存本地授权。
    if(url.pathname==='/api/v1/me'){
     requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
+    // 声明的主体仅用于比对，不能替代公司核验。错号时禁止建档。
+    const expected=req.headers['x-workbench-company-uid'];
+    if(expected!==undefined)requireValue(formalAccess&&member.companyRights&&member.uid===expected,'MEMBER_CHANGED',403);
     // 原密码登录与普通业务请求不会触发公司成员建档。
     await formalAccess?.prepareMember?.(member);
     const shopCapabilities={};
@@ -179,6 +187,7 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
     }))).flat():await defaultStore.roles(member);
     requireValue(roles.length,'FORBIDDEN',403);
     return send(200,{ok:true,uid:member.uid,workspace_id:member.workspaceId,shops:roles,...(deploymentId?{deployment_id:deploymentId}:{}),
+     ...(expected!==undefined?{company_name:member.name}:{}),
      ...(accessPolicy&&member.sampleScope?{sample_scope:member.sampleScope}:{}),...(live?{
      workspace_views:1,...capabilities(shopStores?shopStores.get('intel'):defaultStore,roles.some(r=>r.shop_id==='intel'&&r.role==='operations'),'intel_live'),
      ...(shopStores?{shop_capabilities:shopCapabilities}:{})
@@ -233,6 +242,9 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
     requireValue(companyProductIds(ids));
     return send(200,{ok:true,data:await accessPolicy.companySync(member,shop,body,store)});
    }
+   // 详情定位沿用上方 fresh 身份、运营角色与本店权限。
+   const detail=live&&!sales&&detailRoute.exec(url.pathname);
+   if(detail)return send(200,{ok:true,data:await detailMaps(store,member,shop,detail,method,url.searchParams,()=>jsonBody(req,2*1024*1024))});
    const catalogRoute=live&&!sales&&/^\/api\/v1\/operations\/catalog\/(sources|addons|gallery|templates|assets|receipts|shared-sources)(?:\/([^/]+)(?:\/(archive|restore|copy|apply|purge))?)?$/.exec(url.pathname);
    const isUpload=catalogRoute?.[1]==='assets'&&!catalogRoute[2]&&method==='POST';
    const activityPage=live&&!sales&&url.pathname==='/api/v1/operations/workspace/activity';

@@ -29,6 +29,17 @@ impl Drop for SavedSession {
     }
 }
 pub(super) struct SessionVault { target: String }
+
+#[cfg(test)]
+#[test]
+fn employee_keys_are_scoped_by_install_and_environment() {
+    // 只比较存储位置，不读写 Windows 凭据。
+    let root=tempfile::tempdir().unwrap();
+    let key=|dir:&str,env:&str|SessionVault::named(&root.path().join(dir),env,"EmployeeAccessKey").target;
+    assert_ne!(key("formal","nas"),key("trial","nas"));
+    assert_ne!(key("trial","nas"),key("trial","other"));
+    assert_eq!(key("trial","nas"),key("trial","nas"));
+}
 impl SessionVault {
     pub fn new(data_dir: &Path, environment: &str) -> Self {
         Self::named(data_dir, environment, "CloudSession")

@@ -46,8 +46,15 @@ struct Server {
 // 公司认证测试复用本机回环服务，不读取本机配置和凭据。
 #[cfg(feature="company-nas-client")]
 pub(super) fn company_fixture(handler:impl Fn(&str,&str)->Value+Send+'static)->(String,impl Drop){
+    company_status_fixture(move |path,headers|(200,handler(path,headers)))
+}
+
+// 测试真实传输层收到拒权、短票拒绝和上游故障时的行为。
+#[cfg(feature="company-nas-client")]
+pub(super) fn company_status_fixture(handler:impl Fn(&str,&str)->(u16,Value)+Send+'static)->(String,impl Drop){
     let server=Server::new(move |wire|{
-        let mut reply=Reply::json(handler(&wire.path,&wire.headers.to_ascii_lowercase()));
+        let (status,body)=handler(&wire.path,&wire.headers.to_ascii_lowercase());
+        let mut reply=Reply::status(status,body);
         reply.extra_headers="x-workbench-deployment: test-nas\r\n".into();
         reply
     });

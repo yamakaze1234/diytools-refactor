@@ -19,6 +19,8 @@ pub(crate) mod access;
 mod gitea;
 pub(crate) mod component;
 mod recovery;
+#[cfg(any(test, all(feature="detail-lab",feature="formal-nas-client",not(feature="nas-acceptance"))))]
+mod reader;
 pub(crate) mod retention;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -1294,7 +1296,18 @@ pub(crate) fn acknowledge_startup() -> Result<(), String> {
         return Err("更新启动回执目录无效".into());
     }
     portable_marker(root)?;
-    let path = directory.join("startup-ready.json");
+    // 初始化完成后才补发，先恢复 reader 再让旧助手回退主程序。
+    #[cfg(all(feature="detail-lab",feature="formal-nas-client",not(feature="nas-acceptance")))]
+    {
+        let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/reader.rs"));
+        return reader::install(root, &directory, files, || write_receipt(&directory));
+    }
+    #[cfg(not(all(feature="detail-lab",feature="formal-nas-client",not(feature="nas-acceptance"))))]
+    write_receipt(&directory)
+}
+
+fn write_receipt(directory: &Path) -> Result<(), String> {
+    let path = directory.join("startup-ready.tmp");
     let mut file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -1305,7 +1318,9 @@ pub(crate) fn acknowledge_startup() -> Result<(), String> {
             .map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    fs::rename(path, directory.join("startup-ready.json")).map_err(|e| e.to_string())
 }
 
 // 忽略尚未完整写入或不属于本次进程的回执，继续等待实际初始化结果。

@@ -52,13 +52,28 @@ function WorkbenchNavigation({doc}:{doc:Document}) {
  // 摘要可能先于 React 挂载完成，首次读取和后续通知使用同一个快照。
  const readAlert=()=>({count:Number(doc.body.dataset.sourceDiffCount)||0,time:doc.body.dataset.sourceDiffTime||''});
  const [alert,setAlert]=useState(readAlert);
+ const readDetailPending=()=>import.meta.env.VITE_DETAIL_LAB==='1'?(Number(doc.body.dataset.detailLabPendingCount)||0):0;
+ const [detailPending,setDetailPending]=useState(readDetailPending);
+ const [,setToolsTick]=useState(0);
  useEffect(()=>{const update=()=>setAlert(readAlert());doc.addEventListener('source-diff-change',update);update();return()=>doc.removeEventListener('source-diff-change',update);},[doc]);
+ useEffect(()=>{
+  if(import.meta.env.VITE_DETAIL_LAB!=='1')return;
+  const update=()=>setDetailPending(readDetailPending());
+  doc.addEventListener('detail-lab-pending-change',update);update();
+  return()=>doc.removeEventListener('detail-lab-pending-change',update);
+ },[doc]);
+ useEffect(()=>{
+  const tools=doc.getElementById('workspace-tools');if(!tools)return;
+  const observer=new MutationObserver(()=>setToolsTick(n=>n+1));
+  observer.observe(tools,{childList:true,subtree:true,attributes:true,attributeFilter:['hidden','disabled']});
+  return()=>observer.disconnect();
+ },[doc]);
  const changeMenu=(next:string|null)=>{setOpen(next);if(next)setShown(next);};
  const nas=new URLSearchParams(doc.defaultView?.location.search).get('workspace')==='nas';
  const webLite=doc.body.classList.contains('web-lite-mode');
  const groups=[
   ...(!webLite?[{label:'图片',title:'配置与图片',Icon:Images,items:[['机箱图库','#case-gallery-open']]}]:[]),
-  {label:'维护',title:'批量维护',Icon:Boxes,items:[...(webLite?[['配置模板','[data-nav="templates"]']]:[]),[webLite?'批量修改配件 / 加购':'批量修改配件 / 加购 / 导图','#global-batch-open'],['加购包维护','#addon-pack-maintenance-open'],['输出源维护','[data-nav="source"]'],[nas?'当前店铺核算价':'三店共用成本价','[data-nav="cost-source"]']]},
+  {label:'维护',title:'批量维护',Icon:Boxes,items:[...(webLite?[['配置模板','[data-nav="templates"]']]:[]),[webLite?'批量修改配件 / 加购':'批量修改配件 / 加购 / 导图','#global-batch-open'],...(import.meta.env.VITE_DETAIL_LAB==='1'?[['详情图定位（全店·测试版）','#doudian-detail-map-sidebar-open'],['抖店自动换图任务（测试版）','#doudian-detail-replace-sidebar-open']]:[]),['加购包维护','#addon-pack-maintenance-open'],['输出源维护','[data-nav="source"]'],[nas?'当前店铺核算价':'三店共用成本价','[data-nav="cost-source"]']]},
   {label:'库存',title:'库存与核算',Icon:PackageSearch,items:[['检查商品库存','#inventory-check-open'],['检查价格变化','#price-changes-open'],['导出库存监控清单','#inventory-export-open']]},
  ];
  useEffect(()=>{const outside=(e:Event)=>{if(!nav.current?.contains(e.target as Node))setOpen(null);};const escape=(e:KeyboardEvent)=>{if(e.key==='Escape'){setOpen(null);nav.current?.querySelector<HTMLButtonElement>('[aria-expanded=true]')?.focus();}};doc.addEventListener('pointerdown',outside);doc.addEventListener('keydown',escape);return()=>{motion.current?.cancel();doc.removeEventListener('pointerdown',outside);doc.removeEventListener('keydown',escape);};},[doc]);
@@ -84,22 +99,25 @@ function WorkbenchNavigation({doc}:{doc:Document}) {
  },[open,shown,doc]);
  const run=(selector:string)=>{setOpen(null);doc.querySelector<HTMLButtonElement>(selector)?.click();};
  const group=groups.find(g=>g.label===shown);
+ const totalMaintBadge=alert.count+(import.meta.env.VITE_DETAIL_LAB==='1'?detailPending:0);
  return <div ref={nav} className="rail-navigation"><strong>D·</strong>
   <button className="rail-nav-button" title="返回当前配置" onClick={()=>run('[data-nav="configs"]')}><LayoutGrid/>配置</button>
   <button className="rail-nav-button" title="价格与利润" onClick={()=>run('#price-profit-open')}><ChartNoAxesCombined/>价格</button>
-  {groups.map(({label,Icon})=><button key={label} className="rail-nav-button" aria-label={label} aria-describedby={label==='维护'&&alert.count?'rail-source-count':undefined} aria-expanded={open===label} aria-controls="rail-tool-panel" onClick={()=>changeMenu(open===label?null:label)}>
-   <Icon/>{label}{label==='维护'&&alert.count>0&&<span id="rail-source-count" className="rail-alert-pill" aria-label={`待确认 ${alert.count}`}>{alert.count>99?'99+':alert.count}</span>}
+  {groups.map(({label,Icon})=><button key={label} className="rail-nav-button" aria-label={label} aria-describedby={label==='维护'&&totalMaintBadge?'rail-source-count':undefined} aria-expanded={open===label} aria-controls="rail-tool-panel" onClick={()=>changeMenu(open===label?null:label)}>
+   <Icon/>{label}{label==='维护'&&totalMaintBadge>0&&<span id="rail-source-count" className="rail-alert-pill" aria-label={`待确认 ${totalMaintBadge}`}>{totalMaintBadge>99?'99+':totalMaintBadge}</span>}
   </button>)}
   <button className="rail-nav-button" onClick={()=>run('#logs-open')}><History/>记录</button>
   {group&&<section ref={panel} id="rail-tool-panel" className="rail-tool-panel" aria-label={group.title} inert={!open} aria-hidden={!open||undefined}>
    <header><strong>{group.title}</strong><button aria-label="关闭工具分类" onClick={()=>setOpen(null)}><X/></button></header>
    {group.items.filter(([,selector])=>{
     // 维护入口按当前店铺与写权限动态创建，未挂载时不提供空操作。
-    if(selector!=='#addon-pack-maintenance-open')return true;
+    if(selector!=='#addon-pack-maintenance-open'&&!(import.meta.env.VITE_DETAIL_LAB==='1'&&(selector==='#doudian-detail-map-sidebar-open'||selector==='#doudian-detail-replace-sidebar-open')))return true;
     const target=doc.querySelector<HTMLButtonElement>(selector);
     return !!target&&!target.hidden&&!target.disabled;
    }).map(([label,selector])=><button key={selector} aria-label={label} onClick={()=>run(selector)}>{selector==='[data-nav="source"]'&&alert.count>0?
-    <span className="rail-source-alert"><span>{label}{alert.time&&<small data-source-menu-time>最近变动 {alert.time}</small>}</span><span data-source-menu-badge>待确认 {alert.count}</span></span>:label}</button>)}
+    <span className="rail-source-alert"><span>{label}{alert.time&&<small data-source-menu-time>最近变动 {alert.time}</small>}</span><span data-source-menu-badge>待确认 {alert.count}</span></span>:
+    import.meta.env.VITE_DETAIL_LAB==='1'&&selector==='#doudian-detail-map-sidebar-open'&&detailPending>0?
+    <span className="rail-detail-pending-item" style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:'8px',width:'100%',fontWeight:650}}><span>{label}</span><span className="rail-detail-pending-badge" data-detail-pending-badge aria-label={`脚本待核对 ${detailPending} 条`} style={{display:'inline-flex',alignItems:'center',justifyContent:'center',minWidth:'20px',height:'20px',padding:'0 6px',borderRadius:'999px',background:'#C81E1E',color:'#FFFFFF',font:"700 11px/1 'Segoe UI',sans-serif",fontVariantNumeric:'tabular-nums',flexShrink:0}}>{detailPending>99?'99+':detailPending}</span></span>:label}</button>)}
   </section>}
  </div>;
 }

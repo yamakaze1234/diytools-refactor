@@ -1,0 +1,382 @@
+// 规格区 SKU 图安全小并发覆盖替换执行器（每批 1..4 个独立规格行并行上传 + 统一非目标防误伤校验 + 双帧稳定收敛）。
+(async (batch) => {
+  const startedAt = Date.now();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const plain = v => typeof v === 'string' ? v.trim() : Number.isSafeInteger(v) ? String(v) : '';
+  const visible = el => !!el && el.isConnected && el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+  const getFiber = el => {
+    if (!el) return null;
+    const k = Object.getOwnPropertyNames(el).find(s => s.startsWith('__reactFiber$'));
+    return k ? el[k] : null;
+  };
+  const cleanUrl = src => {
+    let s = plain(src);
+    if (s.startsWith('//')) s = 'https:' + s;
+    if (!/^https:\/\//i.test(s)) return '';
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'https:' || u.username || u.password || u.port || u.pathname === '/') return '';
+      if (!/(^|\.)(ecombdimg|byteimg|douyinpic|bytedance)\.com$|^fixture\.invalid$/i.test(u.hostname)) return '';
+      return u.origin + u.pathname;
+    } catch { return ''; }
+  };
+  const keyOf = url => {
+    const uStr = cleanUrl(url);
+    if (!uStr) return '';
+    const u = new URL(uStr);
+    const host = u.hostname.toLowerCase();
+    if (!/(^|\.)ecombdimg\.com$/i.test(host)) return uStr;
+    const path = u.pathname.replace(/^\/obj\/ecom-shop-material\//, '/ecom-shop-material/');
+    if (!path.startsWith('/ecom-shop-material/')) return uStr;
+    const canonHost = /^p\d+-aio\.ecombdimg\.com$/i.test(host) ? 'ecombdimg.com' : host;
+    return 'https://' + canonHost + path.replace(/~tplv-[^/]+$/, '');
+  };
+  const extractNodeError = err => {
+    if (!err) return '';
+    if (typeof err === 'string') return err.trim();
+    if (Array.isArray(err)) return err.map(extractNodeError).filter(Boolean).join('; ');
+    if (typeof err === 'object') {
+      const st = plain(err.status || err.validateStatus || '').toLowerCase();
+      const help = Array.isArray(err.help)
+        ? err.help.map(h => typeof h === 'string' ? h.trim() : extractNodeError(h)).filter(Boolean)
+        : (typeof err.help === 'string' && err.help.trim() ? [err.help.trim()] : []);
+      const nestedErrors = Array.isArray(err.errors) ? err.errors.map(extractNodeError).filter(Boolean) : [];
+      const nestedErr = err.error && err.error !== err ? extractNodeError(err.error) : '';
+      const msg = [plain(err.message || err.msg || err.text || ''), nestedErr, ...nestedErrors].filter(Boolean).join('; ');
+      if (st === 'success' || st === 'valid' || st === 'validating' || st === 'normal' || st === 'warning') return '';
+      if (st) return [...help, msg].filter(Boolean).join('; ') || st;
+      if (help.length || msg) return [...help, msg].filter(Boolean).join('; ');
+    }
+    return '';
+  };
+
+  const trace = { batchSize: Array.isArray(batch?.ops) ? batch.ops.length : 0, items: {} };
+  const fail = (stage, error, extra = {}) => ({ ok: false, stage, error, trace: { ...trace, ...extra } });
+
+  const ops = Array.isArray(batch?.ops) ? batch.ops : [];
+  if (ops.length === 0 || ops.length > 6) {
+    return fail('args', 'SKU 批量替换指令数量无效（须为 1..6）');
+  }
+  const seenSkus = new Set();
+  const seenSpecIds = new Set();
+  for (const op of ops) {
+    if (!op || !op.skuId || !op.specValueId || !op.domGroupId || !op.specValueName || !op.base64 || !op.fileName) {
+      return fail('args', 'SKU 替换指令缺少必填参数');
+    }
+    if (!seenSkus.has(op.skuId)) seenSkus.add(op.skuId);
+    else return fail('args', `批次内存在重复 SKU ${op.skuId}`);
+    if (!seenSpecIds.has(op.specValueId)) seenSpecIds.add(op.specValueId);
+    else return fail('args', `批次内存在重复规格值 ${op.specValueId}`);
+  }
+
+  const totalBudgetMs = Math.min(Math.max(Number(batch.deadlineMs) || 26000, 4000), 30000);
+  const stableGapMs = Math.min(Math.max(Number(batch.stableGapMs) || 70, 35), 600);
+  const pollMs = 35;
+  const deadline = startedAt + totalBudgetMs;
+
+  const findEditor = () => {
+    for (const el of document.querySelectorAll('[id^="skuValue-"],[id^="skuValue-"] input[type=text]')) {
+      if (!el.isConnected || !el.getClientRects().length) continue;
+      let f = getFiber(el);
+      for (let i = 0; f && i < 150; i++, f = f.return) {
+        let h = f.memoizedState;
+        for (let j = 0; h && j < 150; j++, h = h.next) {
+          const cand = h.memoizedState?.[1]?.[1];
+          if (cand?.form?.nodeArray && cand.originData?.sku_detail) return cand;
+        }
+      }
+    }
+    return null;
+  };
+  const findImageOwner = el => {
+    for (let f = getFiber(el), d = 0; f && d < 55; f = f.return, d++) {
+      const p = f.memoizedProps;
+      if (typeof p?.url === 'string' && typeof p.onDelete === 'function' && Object.prototype.hasOwnProperty.call(p, 'imgList')) {
+        return { found: true, disabled: p.disabled === true };
+      }
+    }
+    return { found: false, disabled: true };
+  };
+  const readFormState = editor => {
+    const specs = Array.from(editor.form.nodeArray('spec_detail')?.state?.value || [])
+      .filter(g => !g.is_default && plain(g.name) !== '默认');
+    const skus = Array.from(editor.form.nodeArray('sku_detail')?.state?.value || []).map(r => ({
+      skuId: plain(r.sku_id ?? r.skuId),
+      specDetailIds: Array.from(r.spec_detail_ids || [], plain)
+    }));
+    const refMap = new Map();
+    skus.forEach((s, rowIdx) => {
+      const refToken = s.skuId || ('__row_' + rowIdx);
+      for (const vid of s.specDetailIds) {
+        if (!refMap.has(vid)) refMap.set(vid, []);
+        refMap.get(vid).push(refToken);
+      }
+    });
+    const valMap = new Map();
+    let duplicateSpecValueId = '';
+    for (const g of specs) {
+      for (const v of Array.from(g.spec_values || [])) {
+        const id = plain(v.id);
+        if (!id || valMap.has(id)) { duplicateSpecValueId = id || 'empty'; continue; }
+        const rawImg = plain(v.img_url).split(/[?#]/)[0];
+        valMap.set(id, {
+          groupName: plain(g.name),
+          name: plain(v.name),
+          imgUrl: cleanUrl(rawImg),
+          imgKey: keyOf(rawImg),
+          referencedSkuIds: refMap.get(id) || []
+        });
+      }
+    }
+    let readable = false;
+    let readError = '';
+    let errorFields = [];
+    try {
+      if (typeof editor.form.getAllChildren !== 'function') {
+        readError = 'form.getAllChildren 不可用';
+      } else {
+        const children = Array.from(editor.form.getAllChildren() || []);
+        errorFields = children
+          .map(n => ({ field: plain(n?.field || n?.address || 'unknown'), err: extractNodeError(n?.state?.error) }))
+          .filter(x => x.err)
+          .map(x => `${x.field}:${x.err.slice(0, 60)}`);
+        readable = true;
+      }
+    } catch (e) {
+      readable = false;
+      readError = String(e?.message || e);
+    }
+    return { readable, readError, duplicateSpecValueId, skus, valMap, errorFields };
+  };
+  const locateRow = op => {
+    const groups = [...document.querySelectorAll('[id]')].filter(el => el.id === op.domGroupId && visible(el));
+    if (groups.length !== 1) return { ok: false, error: `未找到唯一可见规格组容器 ${op.domGroupId}（命中 ${groups.length} 个）` };
+    const group = groups[0];
+    const rows = [...group.children].filter(r => r.querySelector('input[type="text"],input[type="file"]'));
+    const hits = rows.filter(r => plain(r.querySelector('input[type="text"]')?.value || '') === plain(op.specValueName));
+    if (hits.length !== 1) return { ok: false, error: `规格值「${op.specValueName}」匹配到 ${hits.length} 行（须严格唯一）` };
+    const row = hits[0];
+    const input = row.querySelector('input[type="file"]');
+    if (!input) return { ok: false, error: `规格「${op.specValueName}」上传控件缺失` };
+    const wrapper = row.querySelector('[class*="styles-module_imgWrapper"]');
+    const owner = wrapper ? findImageOwner(wrapper) : { found: false, disabled: true };
+    if (!owner.found) return { ok: false, error: `规格「${op.specValueName}」无法识别 React 图锁状态（fail-closed 阻断）` };
+    const img = row.querySelector('picture img') || row.querySelector('img');
+    const domUrl = cleanUrl(img?.currentSrc || img?.src || img?.getAttribute('src') || '');
+    const domKey = keyOf(domUrl);
+    return {
+      ok: true,
+      row,
+      input,
+      img,
+      domUrl,
+      domKey,
+      fileDisabled: !!input.disabled,
+      ownerDisabled: !!owner.disabled,
+      unlocked: !input.disabled && !owner.disabled
+    };
+  };
+
+  // 1. 全批零写入前统一预检 + 文件解码校验（任一异常 0 上传立即中止）
+  const editor0 = findEditor();
+  if (!editor0) return fail('locate', '未找到商品表单实例');
+  const beforeForm = readFormState(editor0);
+  if (!beforeForm.readable) return fail('preflight', '上传前无法读取表单校验状态：' + beforeForm.readError);
+  if (beforeForm.duplicateSpecValueId) return fail('preflight', '表单存在空或重复规格值 ID：' + beforeForm.duplicateSpecValueId);
+  if (beforeForm.errorFields.length > 0) return fail('preflight', '上传前表单已有校验错误：' + beforeForm.errorFields.join('、'));
+
+  const beforeNonBatchJson = JSON.stringify([...beforeForm.valMap.entries()]
+    .filter(([id]) => !seenSpecIds.has(id))
+    .map(([id, v]) => [id, v.groupName, v.name, v.imgKey]));
+  const beforeSkuSnapshot = JSON.stringify(beforeForm.skus);
+
+  const prepared = [];
+  for (const op of ops) {
+    const beforeVal = beforeForm.valMap.get(op.specValueId);
+    if (!beforeVal) return fail('locate', `表单未找到规格值 ${op.specValueId}`);
+    const skuRows = beforeForm.skus.filter(s => s.skuId === op.skuId);
+    if (skuRows.length !== 1 || !skuRows[0].specDetailIds.includes(op.specValueId)) {
+      return fail('locate', `SKU ${op.skuId} 未唯一关联规格值 ${op.specValueId}，已止损`);
+    }
+    const uniqueRefSkus = [...new Set(beforeVal.referencedSkuIds)];
+    if (uniqueRefSkus.length !== 1 || uniqueRefSkus[0] !== op.skuId) {
+      return fail('shared-spec', `规格值 ${op.specValueId} 被 ${uniqueRefSkus.length} 个 SKU 引用，已止损防误伤`);
+    }
+    if ('skuValue-' + beforeVal.groupName !== op.domGroupId || beforeVal.name !== plain(op.specValueName)) {
+      return fail('locate', '表单规格组/规格名与指令不一致，已止损');
+    }
+    const located = locateRow(op);
+    const itemTrace = {
+      skuId: op.skuId,
+      specValueId: op.specValueId,
+      specValueName: op.specValueName,
+      stages: {
+        before: {
+          atMs: Date.now() - startedAt,
+          locatedOk: located.ok,
+          domKey: located.domKey || '',
+          formKey: beforeVal.imgKey || '',
+          unlocked: !!located.unlocked
+        }
+      }
+    };
+    trace.items[op.specValueId] = itemTrace;
+    if (!located.ok) return fail('locate', located.error);
+    if (!located.unlocked) return fail('locate', `规格「${op.specValueName}」控件或规格图当前处于锁定/禁用状态`);
+    if (!located.domKey || !beforeVal.imgKey) return fail('drift', `规格「${op.specValueName}」原图素材键为空，禁止覆盖`);
+    if (located.domKey !== beforeVal.imgKey) return fail('drift', `规格「${op.specValueName}」DOM 与表单素材键不一致，已止损`);
+    const expectedOldKey = op.expectedOldImgKey ? (keyOf(op.expectedOldImgKey) || op.expectedOldImgKey) : '';
+    if (expectedOldKey && located.domKey !== expectedOldKey) {
+      return fail('drift', `规格「${op.specValueName}」与预检基线不一致，已止损`);
+    }
+    const bin = atob(op.base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (bytes.byteLength === 0 || bytes.byteLength >= 5 * 1024 * 1024) {
+      return fail('validate', `规格「${op.specValueName}」SKU 图体积为空或超过 5MB`);
+    }
+    const file = new File([bytes], op.fileName, { type: op.mime || 'image/png' });
+    try {
+      const bmp = await createImageBitmap(file);
+      const same = bmp.width > 0 && bmp.width === bmp.height;
+      bmp.close();
+      if (!same) return fail('validate', `规格「${op.specValueName}」SKU 图不是严格 1:1 方图`);
+    } catch {
+      return fail('validate', `规格「${op.specValueName}」SKU 图解码失败`);
+    }
+    prepared.push({ op, beforeDomKey: located.domKey, file, itemTrace, dispatchedInput: null });
+  }
+
+  // 2. 依次错峰 20ms 触发本批各独立行原生上传（每次触发前重取活节点，防止 React 重渲染导致旧 input 失联）
+  for (let i = 0; i < prepared.length; i++) {
+    const item = prepared[i];
+    const fresh = locateRow(item.op);
+    if (!fresh.ok || !fresh.unlocked) {
+      return fail('locate', `规格「${item.op.specValueName}」上传前状态失效：${fresh.error || '已锁定'}`);
+    }
+    const dt = new DataTransfer();
+    dt.items.add(item.file);
+    fresh.input.files = dt.files;
+    fresh.input.dispatchEvent(new Event('change', { bubbles: true }));
+    item.dispatchedInput = fresh.input;
+    if (i + 1 < prepared.length) await sleep(20);
+  }
+
+  // 3. 统一轮询直至本批全部行同时解锁、DOM/表单同步变化、无报错、全量 SKU 与非本批规格零偏移，且连续两帧稳定
+  let stableResult = null;
+  let lastDigest = '';
+  let lastStableAt = 0;
+  let lastObservedBySpec = {};
+  let lastErrorFields = [];
+  while (Date.now() < deadline) {
+    const curEditor = findEditor();
+    const curForm = curEditor ? readFormState(curEditor) : null;
+    const formHealthy = Boolean(curForm?.readable && !curForm.duplicateSpecValueId && curForm.errorFields.length === 0);
+    lastErrorFields = curForm?.errorFields || [];
+    let allReady = formHealthy;
+    const digestParts = [];
+    const curMap = new Map();
+
+    for (const item of prepared) {
+      const curLoc = locateRow(item.op);
+      const curVal = curForm?.valMap?.get(item.op.specValueId) || null;
+      const obs = {
+        atMs: Date.now() - startedAt,
+        locatedOk: curLoc.ok,
+        locateError: curLoc.error || '',
+        unlocked: !!curLoc.unlocked,
+        fileDisabled: !!curLoc.fileDisabled,
+        ownerDisabled: !!curLoc.ownerDisabled,
+        domKey: curLoc.domKey || '',
+        formKey: curVal?.imgKey || '',
+        formReadable: !!curForm?.readable
+      };
+      lastObservedBySpec[item.op.specValueId] = obs;
+      if (!item.itemTrace.stages.afterUploadFirst && curLoc.ok &&
+          ((curLoc.domKey && curLoc.domKey !== item.beforeDomKey) || (curVal?.imgKey && curVal.imgKey !== item.beforeDomKey))) {
+        item.itemTrace.stages.afterUploadFirst = { ...obs };
+      }
+      const itemOk = Boolean(
+        curLoc.ok && curLoc.unlocked && curLoc.domUrl && curLoc.domKey &&
+        curLoc.domKey !== item.beforeDomKey && curVal?.imgKey === curLoc.domKey
+      );
+      if (!itemOk) allReady = false;
+      else {
+        digestParts.push(`${item.op.specValueId}|${curLoc.domKey}|${curVal.imgKey}`);
+        curMap.set(item.op.specValueId, { curLoc, curVal });
+      }
+    }
+
+    if (allReady) {
+      const skuOk = JSON.stringify(curForm.skus) === beforeSkuSnapshot;
+      const nonBatchOk = JSON.stringify([...curForm.valMap.entries()]
+        .filter(([id]) => !seenSpecIds.has(id))
+        .map(([id, v]) => [id, v.groupName, v.name, v.imgKey])) === beforeNonBatchJson;
+      if (skuOk && nonBatchOk) {
+        const d = digestParts.join(';;');
+        const now = Date.now();
+        if (d === lastDigest && now - lastStableAt >= stableGapMs) {
+          stableResult = curMap;
+          break;
+        }
+        if (d !== lastDigest) { lastDigest = d; lastStableAt = now; }
+      } else {
+        lastDigest = '';
+      }
+    } else {
+      lastDigest = '';
+    }
+    await sleep(pollMs);
+  }
+
+  for (const item of prepared) {
+    const inp = item.dispatchedInput;
+    if (inp?.isConnected && inp.files?.length === 1 && inp.files[0] === item.file) inp.value = '';
+  }
+
+  if (!stableResult) {
+    trace.lastObservedBySpec = lastObservedBySpec;
+    if (lastErrorFields.length > 0) {
+      return fail('verify-error', '上传后表单出现校验错误：' + lastErrorFields.join('、'));
+    }
+    const stuckLocked = prepared.find(item => {
+      const o = lastObservedBySpec[item.op.specValueId];
+      return o && o.locatedOk && !o.unlocked;
+    });
+    if (stuckLocked) {
+      return fail('verify-locked', `规格「${stuckLocked.op.specValueName}」上传后长时间未解除禁用/锁态`);
+    }
+    const pendingNames = prepared
+      .filter(item => {
+        const o = lastObservedBySpec[item.op.specValueId];
+        return !o || !o.domKey || o.domKey === item.beforeDomKey || o.formKey !== o.domKey;
+      })
+      .map(item => item.op.specValueName)
+      .slice(0, 4);
+    return fail('upload-timeout', `规格「${pendingNames.join('、') || prepared[0].op.specValueName}」上传后未在预算内稳定一致（诊断快照已留档）`);
+  }
+
+  const results = prepared.map(item => {
+    const { curLoc, curVal } = stableResult.get(item.op.specValueId);
+    item.itemTrace.stages.afterStable = {
+      atMs: Date.now() - startedAt,
+      unlocked: true,
+      domKey: curLoc.domKey,
+      formKey: curVal.imgKey,
+      errorCount: 0
+    };
+    return {
+      ok: true,
+      skuId: item.op.skuId,
+      specValueId: item.op.specValueId,
+      specValueName: item.op.specValueName,
+      oldImgKey: item.beforeDomKey,
+      newImgUrl: curLoc.domUrl,
+      newImgKey: curLoc.domKey,
+      trace: item.itemTrace
+    };
+  });
+
+  return { ok: true, results };
+})

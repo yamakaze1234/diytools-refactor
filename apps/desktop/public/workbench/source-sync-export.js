@@ -17,12 +17,38 @@ export function readExportOptions(root){
  };
 }
 
-/** 单独导图只读当前配置。范围为全链接时先由工作区加载同链接全部配置。 */
+/** 单独导图只读当前配置。范围为全链接时先由工作区加载同链接全部配置；跨店变更按店铺拆分导出，严禁混店共用清单。 */
 export async function exportSourceImages(api,changes,shopId,{layouts,skuMode,scope},status){
  const configs=await api.prepareExport?.(changes,scope,shopId)??api.getConfigs();
- const entries=sourceExportEntries(configs,changes,shopId,scope,skuMode,layouts);
- if(api.memoryGuard&&!await api.memoryGuard.images(entries))throw Error('已取消导图，请核对内存规格。');
- const task=startImageExportTask({entries,name:`本店输出源更新图片_${Date.now()}`,title:'输出源配置导图',
-  renderImage:api.renderImage,saveFolder:api.saveFolder,download:api.download,status});
- return task.done;
+ const changeShops=[...new Set((changes||[]).map(ch=>ch?.before?.shopId||ch?.after?.shopId||ch?.shopId).filter(Boolean))];
+ const shopList=shopId?[shopId]:(changeShops.length?changeShops:['']);
+ const groups=shopList.map(sid=>({
+  shopId:sid,
+  entries:sourceExportEntries(configs,changes,sid,scope,skuMode,layouts)
+ })).filter(g=>g.entries.length>0);
+ const allEntries=groups.flatMap(g=>g.entries);
+ if(!allEntries.length)return null;
+ if(api.memoryGuard&&!await api.memoryGuard.images(allEntries))throw Error('已取消导图，请核对内存规格。');
+ let lastTask=null;
+ const stamp=Date.now();
+ for(const group of groups){
+  const suffix=groups.length>1&&group.shopId?`_${group.shopId}`:'';
+  const task=startImageExportTask({
+   entries:group.entries,
+   name:`本店输出源更新图片${suffix}_${stamp}`,
+   title:'输出源配置导图',
+   report:{
+    ...(group.shopId?{shopId:group.shopId}:{}),
+    source:'输出源同步导图',
+    kind:layouts.length>1?'both':(layouts[0]||'both'),
+    skuMode:skuMode||'saved'
+   },
+   renderImage:api.renderImage,
+   saveFolder:api.saveFolder,
+   download:api.download,
+   status
+  });
+  lastTask=await task.done;
+ }
+ return lastTask;
 }

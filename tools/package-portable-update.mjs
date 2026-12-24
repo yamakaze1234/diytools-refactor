@@ -4,6 +4,17 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// 旧版只下载主 EXE，逐字节确认首次包与签名载荷使用同一份 reader。
+export function readerRuntime(binary, directory) {
+  const names = readFileSync(new URL('./reader-runtime.txt', import.meta.url), 'utf8').trim().split(/\r?\n/);
+  return names.map(name => {
+    const bytes = readFileSync(resolve(directory, name));
+    if (!bytes.length || !binary.includes(bytes)) throw Error('主程序未内嵌同版 ' + name);
+    if (name === 'DoudianLab.dll' && !bytes.includes('DoudianLab.detail.user.js')) throw Error('缺少定位脚本');
+    return { name, bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+  });
+}
+
 // 产品契约与原生更新器一致；用户界面名称不因内部通道区分而改变。
 export const updateProfiles=Object.freeze({refactor:{appId:'io.diytools.refactor',channel:'refactor',tagPrefix:'refactor-v',artifactPrefix:'diytools-refactor',channelTag:'refactor-updates'},workbench:{appId:'io.diytools.nas-intel-production',channel:'workbench',tagPrefix:'workbench-v',artifactPrefix:'diytools-workbench',channelTag:'workbench-updates'}});
 export const manifestName = 'diytools-refactor-windows-x86_64.json';
@@ -21,6 +32,7 @@ export function makeEnvelope({ binary, version, notes = '', publishedAt = new Da
   // 只接受内置发行源，禁止将任意网址签入更新清单；默认保留旧客户端单 GitHub 地址格式。
   if (!Array.isArray(sources) || !sources.length || sources.length > 2 || new Set(sources).size !== sources.length || sources.some(source => !['gitea', 'github'].includes(source))) throw Error('更新来源只允许不重复的 gitea、github');
   if(!Object.hasOwn(updateProfiles,profile))throw Error('未知更新产品');
+  if (profile !== 'workbench' && binary.includes('DoudianLab.detail.user.js')) throw Error('详情版必须使用工作台签名通道');
   const contract=updateProfiles[profile];
   const name = `${contract.artifactPrefix}-${version}-windows-x86_64.exe`;
   const releaseRoots = { gitea: 'https://gitea.cq360.top/CoreStudio/diy-tools-refactor', github: 'https://github.com/yamakaze1234/diytools-refactor' };

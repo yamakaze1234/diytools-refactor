@@ -120,7 +120,12 @@ export function createErpMatchingUi(api){
  let supportsReviews=false,reviews=[],openedReview=null;
  let pollError='',panelError='',validationError=null,background=null,supportsDirect=false,supportsCreate=false,autoSubmitting=false,supportsSkip=false,supportsShopMatching=false;
 
- let confirmCancel=false,cancelling=null,clearing=null,noticeElement=null,noticeTimer=null;
+ let confirmCancel=false,cancelling=null,clearing=null,noticeElement=null,noticeTimer=null,doneNoticeSnapshot=null;
+ const floatHub=()=>globalThis.window?.workbenchBackgroundTasksHub??null;
+ const unregisterFloat=floatHub()?.registerSource?.('erp-matching',{
+  onOpen:()=>open(false),
+  onDismiss:()=>{doneNoticeSnapshot=null;dismiss();update();}
+ })??null;
  const clearedKey='diy-erp-matching-cleared-v1';
  let clearedId=null;
  const dismissalKey='diy-erp-matching-dismissed-v1';
@@ -177,6 +182,23 @@ export function createErpMatchingUi(api){
   element.classList.toggle('is-done-toast',!modal);
   element.innerHTML=`<strong>${esc(message)}</strong>${modal?'':`<span>${esc(summary)}</span>`}<small>自动收起</small><div class="erp-notice-bar"></div>`;
   noticeElement=element;element.hidden=false;
+  if(!reason){
+   doneNoticeSnapshot={
+    taskId:task.id||'erp-done',
+    kind:'done',
+    badge:'已完成',
+    title:total>0?`ERP 匹配 · ${total}/${total}`:'ERP 匹配已完成',
+    subtitle:task.orderRepairCount?`ERP 已受理 ${task.orderRepairCount} 个 SKU 的订单修复`:(summary||'全部匹配完成，点击可回到工作台查看详情'),
+    progress:100,
+    countText:total>0?`${total}/${total}`:'',
+    actionLabel:'看结果',
+    dismissible:true
+   };
+   floatHub()?.publish?.('erp-matching',doneNoticeSnapshot);
+  }else{
+   doneNoticeSnapshot=null;
+   floatHub()?.publish?.('erp-matching',null);
+  }
   noticeTimer=setTimeout(()=>{
    element.classList.add('is-closing');
    noticeTimer=setTimeout(hideNotice,350);
@@ -247,6 +269,44 @@ export function createErpMatchingUi(api){
  }
  // 在途只读调用可能尚未返回；先移除已取消的预览，后台继续等待读取线程退出。
  function visibleJob(){return cancelling?.phase==='previewing'?null:job;}
+ function publishFloatState(task,source){
+  const hub=floatHub();
+  if(!hub)return;
+  if(task&&!(dismissed&&dismissed.id===task.id)){
+   doneNoticeSnapshot=null;
+   const recovering=task.phase==='recovering';
+   const total=recovering?(task.recoveryProgress?.total??0):(task.total??task.items?.length??0);
+   const finished=recovering?(task.recoveryProgress?.finished??0):(task.finished??0);
+   const countText=total>0?`${finished}/${total}`:'';
+   const kind=task.active?'running':task.phase==='done'?'done':'attention';
+   const progress=kind==='done'?100:(total>0?Math.max(0,Math.min(100,Math.round((finished/total)*100))):null);
+   const badge=recovering?'核验中':task.phase==='previewing'?'预览中':task.active?'匹配中':
+    task.phase==='needs_review'?'待核验':task.phase==='preview'?'待确认':task.phase==='done'?'已完成':'需处理';
+   const title=task.active
+    ?(countText?`ERP 匹配 · ${countText}`:'ERP 匹配')
+    :task.phase==='needs_review'
+     ?(countText?`ERP 匹配待核验 · ${countText}`:'ERP 匹配待核验')
+     :task.phase==='done'
+      ?(countText?`ERP 匹配 · ${countText}`:'ERP 匹配已完成')
+      :(countText?`ERP 匹配需处理 · ${countText}`:'ERP 匹配需处理');
+   const subtitle=source
+    ?(source.label+(source.message?' · '+source.message:''))
+    :(task.message||(task.phase==='needs_review'?'存在待只读核验项，请确认原批次':task.active?'后台匹配进行中':(phases[task.phase]??'请查看任务状态')));
+   hub.publish('erp-matching',{
+    taskId:task.id||'erp-current',
+    kind,
+    badge,
+    title,
+    subtitle,
+    progress,
+    countText,
+    actionLabel:kind==='attention'?'立即处理':kind==='done'?'看结果':'查看任务',
+    dismissible:!task.active
+   });
+   return;
+  }
+  hub.publish('erp-matching',doneNoticeSnapshot);
+ }
  function update(){
   const task=visibleJob();
   // 已有任务的核验按任务编号进行，取消表格勾选后仍可从工具栏进入。
@@ -254,11 +314,12 @@ export function createErpMatchingUi(api){
   api.onLabel?.(task?.active?progressLabel(task):reviewOnly?'查看 ERP 匹配任务':`ERP 勾选匹配 (${selected})`,!task?.active&&selected===0&&!reviewOnly);
   if(job&&dismissed&&job.id!==dismissed.id)rememberDismissal(null);
   if(noticeElement===floating&&job)hideNotice();
+  const source=background&&(background.id===job?.id||!background.id)?background:null;
   if(noticeElement!==floating){
    floating.hidden=!task||Boolean(dismissed&&dismissed.id===job.id);
-   const source=background&&(background.id===job?.id||!background.id)?background:null;
    floating.innerHTML=task?`<strong>${esc(progressLabel(job))}</strong>${source?'<small>'+esc(source.label)+(source.message?' · '+esc(source.message):'')+'</small>':''}<button data-erp-task type="button">查看任务</button><button data-erp-dismiss aria-label="关闭匹配提示" type="button">×</button>`:'';
   }
+  publishFloatState(task,source);
   if(panel?.isConnected)renderJob();
  }
  floating.onclick=event=>{
@@ -620,6 +681,7 @@ export function createErpMatchingUi(api){
   return true;
  }
  async function open(fresh=true){
+  doneNoticeSnapshot=null;
   pickedReviews.clear();openedReview=null;
   if(fresh&&!busy()){
    // 重新打开同一批选择可沿用原预览。换勾选后须重新预览，执行前仍逐项核对冻结快照。
@@ -814,5 +876,5 @@ export function createErpMatchingUi(api){
  void refresh();
  return {open,startBackgroundRematch,stopForLeave,changeSession:sessionChange,selected(count){selected=count;update();},active:()=>busy()||autoSubmitting,
   async confirmClose(){await refresh();return !submitting&&!busy()||confirm('后台 ERP 匹配尚未结束，关闭将中断任务。重启后需重新预览核对。确认关闭？');},
-  dispose(){disposed=true;clearTimeout(timer);hideNotice();floating.remove();}};
+  dispose(){disposed=true;clearTimeout(timer);hideNotice();doneNoticeSnapshot=null;unregisterFloat?.();floating.remove();}};
 }

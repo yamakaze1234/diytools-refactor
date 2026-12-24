@@ -153,6 +153,50 @@ fn write_export(folder: &Path, name: &str, raw: &[u8], allow_suffix: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 使用真实导图任务组装清单，仅模拟画布和选择器。字节由正常原生导出会话落盘。
+    #[test]
+    #[cfg(feature="detail-lab")]
+    #[ignore="需本机 Node，单独运行合成导图清单联动"]
+    fn detail_lab_export_manifest_v2_roundtrip() {
+        let script=r#"
+          import {startImageExportTask} from './public/workbench/image-export-tasks.js';
+          const files=[];
+          const receipt=()=>({ok:true,files:files.map(f=>f.name)});
+          const session={append:async({name,bytes})=>{files.push({name,base64:Buffer.from(bytes).toString('base64')});return receipt()},finish:async()=>receipt()};
+          const report={shopId:'intel',shop:'英特尔官方旗舰店',revision:419,source:'已保存配置',kind:'long',skuMode:'',width:1};
+          const config={id:'config-419',name:'配置1',productId:'wb-419',product:'合成商品',spu:'000419',shopId:'intel',parts:[]};
+          const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+          const task=startImageExportTask({name:'合成导出',report,entries:[{name:'配置图/1.png',config}],openFolder:async()=>session,
+            renderImage:async()=>({canvas:{width:1,height:1,toBlob:cb=>cb(new Blob([png]))}})});
+          await task.done;
+          process.stdout.write(JSON.stringify(files));
+        "#;
+        let output=std::process::Command::new("node").args(["--input-type=module","-e",script])
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).output().unwrap();
+        assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+        let files:Vec<Value>=serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(files.len(),2);
+        let directory=tempfile::tempdir().unwrap();
+        let opened=begin(&json!({"name":"合成导出"}),directory.path()).unwrap();
+        let token=&opened["token"];
+        for file in &files {
+            assert_eq!(dispatch(&json!({"phase":"append","token":token,"files":[file]})).unwrap()["ok"],true);
+        }
+        assert_eq!(dispatch(&json!({"phase":"finish","token":token})).unwrap()["ok"],true);
+        let folder=Path::new(opened["directory"].as_str().unwrap());
+        let raw=fs::read(folder.join("导出清单.json")).unwrap();
+        assert_eq!(raw,STANDARD.decode(files[1]["base64"].as_str().unwrap()).unwrap());
+        let v:Value=serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["schemaVersion"],2);
+        assert_eq!(v["revision"],419);
+        assert_eq!(v["entries"].as_array().unwrap().len(),1);
+        let entry=&v["entries"][0];
+        assert_eq!(entry["configDigest"].as_str().unwrap().len(),64);
+        let bytes=fs::read(folder.join("配置图/1.png")).unwrap();
+        use sha2::Digest;
+        assert_eq!(entry["sha256"],format!("{:x}",sha2::Sha256::digest(bytes)));
+        eprintln!("schemaVersion=2 entries=1 revision=419 configDigest={} sha256={} byte_equal=true",entry["configDigest"],entry["sha256"]);
+    }
     #[test]
     fn chunks_share_folder_and_finish_invalidates_token() {
         let directory=tempfile::tempdir().unwrap();

@@ -1202,6 +1202,13 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
    });
   },
   // 后台 ERP 提交核对服务端最新版本和成本名称，读取期间不接续本机草稿。
+/* DETAIL_LAB_ONLY */  // 定位只使用已保存索引，不切换主表商品或加载、覆盖编辑草稿。
+  detailMapIndex:(target,options)=>{
+   // 直传只查询对应店铺。当前已载入的索引直接复用，不触发切店；仅在明确要求强制刷新时拉取远端最新索引。
+   if(target===shopId&&index?.summaries&&!options?.forceFresh)return index;
+   const reader=!target||target===shopId?client:createClient({nativeRequest,shopId:target});
+   return call(()=>reader.workspaceIndex());
+  },/* END_DETAIL_LAB_ONLY */
   async matchingBasis(){
    const [head,catalog]=await Promise.all([call(()=>client.workspaceIndex()),call(()=>client.workspaceCatalog())]);
    guard('INVALID_API_RESPONSE',Array.isArray(head?.summaries)&&catalog?.shopSettings?.[shopId]&&Array.isArray(catalog?.costSource));
@@ -1390,6 +1397,11 @@ export const nasErrorText=(error,configs=[],{draft=false,subject='',loading=fals
  ERP_WORKER_OUTDATED:'请将桌面工作台和 ERP 组件更新后，再重新读取 ERP 同步预览。',
  DRAFT_OTHER_WINDOW:'该配置正在另一窗口编辑，请先在原窗口保存，再刷新此窗口。',
  MEMBER_CHANGED:'当前操作使用的账号已切换，请使用对应账号重新登录。',UNAUTHENTICATED:'工作台的登录状态已失效，请重新登录后再操作。',
+ EMPLOYEE_PERMISSION_UNVERIFIED:'公司员工身份或权限暂时无法核验，请检查网络后刷新重试。',
+ COMPANY_SESSION_REJECTED:'公司登录凭据已失效，请重新登录工作台后再试。',
+ COMPANY_VERIFIER_UNAVAILABLE:'公司身份核验服务暂时不可用，请稍后重试。',
+ COMPANY_SESSION_REQUIRED:'当前尚未完成公司员工登录，请重新登录后再操作。',
+ COMPANY_IDENTITY_INVALID:'当前公司员工登录状态无效，请重新登录后再操作。',
  FORBIDDEN:'此账号没有执行当前工作台操作的权限。',NAS_NOT_CONFIGURED:'请检查服务端工作区的可信 HTTPS 地址。',
  NAS_FEATURE_UNAVAILABLE:'此功能暂未接入服务端工作区。',WRITES_DISABLED:'当前服务端接口只读。',
  SAVED_SKU_AUDIT_READ_ONLY:'三店核对实例只读，未发送写入请求。',

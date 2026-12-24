@@ -7,7 +7,7 @@ import WorkbenchThemeToggle from './WorkbenchThemeToggle';
 import './StartupLogin.css';
 
 type Employee={status:string;uid?:string;name?:string;shops?:Record<string,unknown>;companyScope?:{assigned_company_stores?:string[]|null}};
-type Stage='checking'|'idle'|'loading'|'loaded'|'ready'|'verifying'|'closing'|'cancelled'|'expired'|'failed'|'verified';
+type Stage='checking'|'recheck'|'revoked'|'idle'|'loading'|'loaded'|'ready'|'verifying'|'closing'|'cancelled'|'expired'|'failed'|'verified';
 type Scan={id:string;registered:Promise<Employee>;timer?:number;expiryStarted?:boolean;closing?:boolean};
 type Binding={name:string;corpId:string;userid:string;unionid:string};
 type Event={scanId:string;stage:string;error?:string;binding?:Binding};
@@ -35,7 +35,7 @@ const request=(action:string,scanId?:string,bounds?:number[],dark?:boolean)=>
   invoke<Employee>('company_employee_auth',{action,scanId,bounds,dark});
 const currentTheme=()=>document.documentElement.dataset.workbenchTheme==='dark';
 const labels:Record<Stage,string>={
-  checking:'正在核验授权',idle:'尚未登录',loading:'正在连接钉钉',loaded:'正在加载钉钉二维码',
+  checking:'正在核验已保留授权',recheck:'已保留授权核验失败',revoked:'员工授权已失效',idle:'尚未登录',loading:'正在连接公司扫码入口',loaded:'正在加载钉钉二维码',
   ready:'请在官方页面扫码确认',verifying:'正在核验授权',closing:'正在关闭扫码子页',
   cancelled:'已取消本次钉钉登录',expired:'登录二维码已过期',failed:'登录未完成',verified:'员工身份已核验',
 };
@@ -48,15 +48,19 @@ export default function CompanyEmployeeGate({onAuthorized,identityOnly=false}:{o
   const [available,setAvailable]=useState(false);
   const region=useRef<HTMLDivElement>(null);
   const mounted=useRef(false),active=useRef<Scan|null>(null),started=useRef(false);
+  const checking=useRef(false);
   const nativeScale=useRef(window.devicePixelRatio);
   const bounds=useCallback(()=>{
     const rect=region.current?.getBoundingClientRect(),ratio=window.devicePixelRatio/nativeScale.current;
     return rect?[Math.max(0,rect.left*ratio),Math.max(0,rect.top*ratio),rect.width*ratio,rect.height*ratio]:undefined;
   },[]);
-  const refresh=useCallback(async()=>{
+  const refresh=useCallback(async(verified?:Employee)=>{
+    // 关窗回执只来自当前扫码。手动核验仍走原生远端校验。
+    if(checking.current||active.current)return;
+    checking.current=true;
     setBinding(null);setStage('checking');setError('');
     try{
-      const value=await request('verify');
+      const value=verified?.uid?verified:await request('verify');
       if(!mounted.current)return;
       setEmployee(value.uid?value:null);
       if(value.uid&&(identityOnly||value.shops&&Object.keys(value.shops).length)){
@@ -64,20 +68,21 @@ export default function CompanyEmployeeGate({onAuthorized,identityOnly=false}:{o
         onAuthorized(value.uid,value.shops??{});
       }else if(value.uid){
         setStage('verified');setError('当前公司项目组没有获准的线上店铺。');
-      }else{setStage(value.status==='expired'?'expired':'idle');}
+      }else{setStage(value.status==='expired'?'revoked':'idle');}
     }catch(reason){
-      if(mounted.current){setError(String(reason));setStage('failed');}
-    }
+      if(mounted.current){setError(String(reason));setStage('recheck');}
+    }finally{checking.current=false;}
   },[onAuthorized,identityOnly]);
   const end=useCallback(async(scan:Scan,next:Stage,message='')=>{
     if(active.current!==scan||scan.closing)return false;
     scan.closing=true;window.clearTimeout(scan.timer);setStage('closing');
     try{
       await scan.registered.catch(()=>{});
-      await request('close',scan.id);
+      const result=await request('close',scan.id);
       if(active.current!==scan)return false;
       active.current=null;
-      if(mounted.current){setError(message);setStage(next);}
+      if(mounted.current&&next==='checking')void refresh(result);
+      else if(mounted.current){setError(message);setStage(next);}
       return true;
     }catch(reason){
       // 仍保留这代标识，只有收到闭窗确认后才允许开始下一轮。
@@ -85,9 +90,9 @@ export default function CompanyEmployeeGate({onAuthorized,identityOnly=false}:{o
       if(mounted.current){setStage('failed');setError(String(reason));}
       return false;
     }
-  },[]);
+  },[refresh]);
   async function start(){
-    if(active.current||!available)return;
+    if(active.current||checking.current||!available)return;
     setBinding(null);setError('');setStage('loading');
     const id=crypto.randomUUID(),scan:Scan={id,registered:request('begin',id)};
     active.current=scan;
@@ -115,7 +120,7 @@ export default function CompanyEmployeeGate({onAuthorized,identityOnly=false}:{o
           }
           setStage('ready');break;
         case 'verifying':window.clearTimeout(scan.timer);setStage('verifying');break;
-        case 'complete':void end(scan,'checking').then(closed=>{if(closed&&mounted.current)void refresh();});break;
+        case 'complete':void end(scan,'checking');break;
         case 'expired':void end(scan,'expired');break;
         case 'failed':
           setBinding(payload.binding??null);
@@ -170,10 +175,12 @@ export default function CompanyEmployeeGate({onAuthorized,identityOnly=false}:{o
   const busy=stage==='checking'||stage==='closing';
   const retry=stage==='failed'||stage==='expired'||stage==='cancelled';
   const logout=async()=>{
-    setBinding(null);
+    if(active.current||checking.current)return;
+    checking.current=true;setBinding(null);
     setStage('checking');setError('');
     try{await request('logout');if(mounted.current){setEmployee(null);setStage('idle');}}
     catch(reason){if(mounted.current){setError(String(reason));setStage('failed');}}
+    finally{checking.current=false;}
   };
   return <main className="company-login-shell" aria-label="公司员工身份验证">
     <section className="company-login-card">
@@ -193,7 +200,8 @@ export default function CompanyEmployeeGate({onAuthorized,identityOnly=false}:{o
             <p>已核验 {employee.name} 的公司员工身份。</p>
             {employee.companyScope?.assigned_company_stores&&<p>公司店铺范围 {employee.companyScope.assigned_company_stores.map(shop=>stores[shop]).filter(Boolean).join('、')||'无匹配线上店'}</p>}
           </>}
-          {!scan&&available&&!busy&&stage!=='verified'&&<Button className="company-login-primary" onClick={()=>void start()}>
+          {stage==='recheck'&&<Button className="company-login-primary" onClick={()=>void refresh()}>重试核验已保留授权</Button>}
+          {!scan&&available&&!busy&&stage!=='verified'&&stage!=='recheck'&&<Button className="company-login-primary" onClick={()=>void start()}>
             {binding?'重新扫码登录':retry?'重新打开公司扫码':'打开公司扫码'}
           </Button>}
         </div>}
@@ -204,7 +212,7 @@ export default function CompanyEmployeeGate({onAuthorized,identityOnly=false}:{o
           {stage==='ready'&&<button type="button" onClick={()=>void end(scan,'idle').then(closed=>{if(closed&&mounted.current)void start();})}>刷新二维码</button>}
           <button type="button" disabled={stage==='closing'} onClick={()=>void end(scan,'cancelled')}>取消扫码</button>
         </div>:!busy&&available&&<div>
-          <button type="button" onClick={()=>void refresh()}>核验已保留授权</button>
+          {stage!=='recheck'&&<button type="button" onClick={()=>void refresh()}>核验已保留授权</button>}
           <button type="button" onClick={()=>void logout()}>从本机退出公司账号</button>
         </div>}
       </footer>

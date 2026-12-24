@@ -405,9 +405,10 @@ impl CloudTransport {
         state.remember = false;
         state.restore_error = None;
         #[cfg(any(feature="dingtalk-project-test",feature="company-nas-client"))]
-        if let Some(vault)=&self.personal_vault {
+        {
+            // 即使未挂载凭据库，登出或撤销也必须同步清空内存里的员工会话。
             state.personal=Default::default();
-            return vault.clear();
+            if let Some(vault)=&self.personal_vault { return vault.clear(); }
         }
         self.vault.as_ref().map_or(Ok(()), SessionVault::clear)
     }
@@ -859,6 +860,20 @@ impl CloudTransport {
         Ok(bytes)
     }
 
+    // 断网时 nas_actor 隐藏受阻会话，先让原来的按需换票逻辑完成核验。
+    #[cfg(all(feature="company-nas-client",feature="detail-lab"))]
+    pub(crate) fn recover_detail_actor(&self) -> Result<(),String> {
+        if self.formal_company_nas.is_some() && self.state()?.personal.blocked() {
+            self.personal_access(None).map_err(|e|match e.code {
+                "FORBIDDEN" => "当前账号无工作台访问权限",
+                "MEMBER_CHANGED" => "公司身份不一致，请重新核验",
+                "UNAUTHENTICATED" => "登录已失效，请重新授权",
+                _ => "暂时无法核验公司授权，请稍后重试",
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn nas_actor(&self) -> Option<(String, String)> {
         let state = self.state().ok()?;
         #[cfg(any(feature="dingtalk-project-test",feature="company-nas-client"))]
@@ -900,8 +915,13 @@ impl CloudTransport {
             return Err((403,"READ_ONLY_INTEGRATION").into());
         }
         self.require_configured().map_err(|_| (401, "UNAUTHENTICATED"))?;
-        self.check_nas_deployment(&endpoint)?;
-        let (epoch, access, apikey) = self.nas_access(expected)?;
+        let combined=self.check_nas_identity_support(&endpoint)?;
+        // 换图核验与登录使用同一协商结果，账号来自原生会话，不能由网页指定。
+        let identity = if cfg!(feature="detail-lab") && combined && method==reqwest::Method::GET
+            && endpoint.path()=="/api/v1/me" {
+            expected.clone().or_else(||self.nas_actor())
+        } else {None};
+        let (epoch, access, apikey) = self.nas_access(expected.or_else(||identity.clone()))?;
         let limit=nas_response_limit(&method,endpoint.path());
         let mut request = self.nas_client.as_ref().unwrap_or(&self.client).request(method, endpoint)
             .header(AUTHORIZATION, secret_header(&format!("Bearer {access}"))
@@ -910,6 +930,9 @@ impl CloudTransport {
             .timeout(Duration::from_secs(14));
         if let Some(apikey)=apikey { request=request.header("apikey",secret_header(&apikey).ok_or((401,"UNAUTHENTICATED"))?); }
         if let Some(deployment)=&self.nas_deployment { request=request.header("x-workbench-deployment",deployment); }
+        if let Some((_,uid))=identity {
+            request=request.header("x-workbench-company-uid",secret_header(&uid).ok_or((401,"UNAUTHENTICATED"))?);
+        }
         if let Some((mime, body)) = body {
             request = request.header(reqwest::header::CONTENT_TYPE, mime).body(body);
         }
@@ -953,6 +976,14 @@ impl CloudTransport {
     fn finish_nas_response(
         &self, epoch: u64, access: &str, status: reqwest::StatusCode, mut output: Value,
     ) -> Result<(u16, Value), NasRequestError> {
+        #[cfg(feature="company-nas-client")]
+        if self.formal_company_nas.is_some() && status.as_u16()==401 && output["error"]=="COMPANY_SESSION_REJECTED" {
+            // 旧请求的迟到拒绝不能影响新票，业务读写不自动重放。
+            let mut state=self.state().map_err(|_|(503,"NETWORK_OR_RESPONSE_ERROR"))?;
+            if state.epoch==epoch && state.session.as_ref().is_some_and(|s|s.tokens.access==access) {
+                state.personal.expire_ticket();
+            }
+        }
         let state = self.state().map_err(|_| (503, "NETWORK_OR_RESPONSE_ERROR"))?;
         if state.epoch != epoch {
             return Err((503, "NETWORK_OR_RESPONSE_ERROR").into());

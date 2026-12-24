@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8">
+<title>隔离模拟商品</title>
+<h1>模拟详情</h1><section id="detail"></section>
+<script>
+// 前后各有非配置图，偶数链接包含两个版本，中间有固定图。
+const id = Number(location.pathname.slice(1)), second = id % 2 ? 0 : 3;
+const old = Array.from({length: 5 + (second ? second+1 : 0)}, (_,i) =>
+  'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800"><text y="30">${id}-${i}</text></svg>`));
+const urls = new Map();
+old.forEach((src,i)=>{
+  const img = new Image(), input = document.createElement('input');
+  img.src=src;
+  input.type='file';
+  input.onchange=()=>{
+    const file=input.files[0];
+    if(!file || file.type!=='image/png') return;
+    const url=URL.createObjectURL(file);
+    urls.set(i,url);
+    img.src=url;
+  };
+  detail.append(img,input);
+});
+function release(){
+  for(const url of urls.values()) URL.revokeObjectURL(url);
+  urls.clear();
+}
+</script>

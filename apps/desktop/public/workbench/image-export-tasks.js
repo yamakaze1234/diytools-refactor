@@ -1,6 +1,7 @@
 /** 图片任务独立于业务弹窗：固定输入快照，记录实际交付，失败重试不重复成功文件。 */
 import {renderPoster} from './poster.js';
 import {saveImageFolder,openImageFolderSession} from './folder-export.js';
+import {buildExportManifest,buildExportManifestMeta,sha256HexBytes} from './image-export-manifest.js';
 import {makeZip} from './zip.js';
 
 const tasks=new Map(),listeners=new Set();let serial=0;
@@ -67,6 +68,8 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
      if(result.overflow)throw Error('图片内容超出，请调整模块或字号');
      const blob=await new Promise(resolve=>result.canvas.toBlob(resolve,'image/png'));active();if(!blob)throw Error('图片生成失败');
      item.bytes=new Uint8Array(await blob.arrayBuffer());active();
+     const pngSha=await sha256HexBytes(item.bytes);active();
+     item.manifestMeta=buildExportManifestMeta(item,{report,sha256:pngSha,width:result.canvas?.width||0,height:result.canvas?.height||0,bytes:item.bytes.byteLength});
     }catch(error){active();item.state='failed';item.error=error.message;continue;}
     finally{
      // renderPoster 每次返回独立画布；PNG 编码结束即释放位图，不触碰预览或素材缓存。
@@ -82,7 +85,7 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
     emit();
    }
    active();task.phase='saving';
-   const manifest={...report,createdAt:new Date().toISOString(),success:selected.filter(delivered).map(item=>item.name),failures:task.items.filter(item=>item.state==='failed').map(item=>({name:item.name,error:item.error}))};
+   const manifest=buildExportManifest({report,deliveredItems:selected.filter(delivered),failedItems:task.items.filter(item=>item.state==='failed')});
    receipt=await session.append({name:manifestName,bytes:new TextEncoder().encode(JSON.stringify(manifest,null,2))});reconcile(receipt);
    if(!receipt?.ok)throw Error(receipt?.error||'导出清单未保存');
   }catch(error){failure=error;}
@@ -121,7 +124,10 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
      const result=await renderImage(copy(item.config),width);active();
      if(result.overflow)throw Error('图片内容超出，请调整模块或字号');
      const blob=await new Promise(resolve=>result.canvas.toBlob(resolve,'image/png'));active();if(!blob)throw Error('图片生成失败');
-     item.bytes=new Uint8Array(await blob.arrayBuffer());active();item.state='generated';
+     item.bytes=new Uint8Array(await blob.arrayBuffer());active();
+     const pngSha=await sha256HexBytes(item.bytes);active();
+     item.manifestMeta=buildExportManifestMeta(item,{report,sha256:pngSha,width:result.canvas?.width||0,height:result.canvas?.height||0,bytes:item.bytes.byteLength});
+     item.state='generated';
     }catch(error){active();item.state='failed';item.error=error.message;}
     emit();
    }
@@ -129,8 +135,9 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
    if(!ready.length)throw Error('全部图片生成失败：'+selected.map(item=>item.error).join('；'));
    const failures=task.items.filter(item=>item.state==='failed').map(item=>({name:item.name,error:item.error}));
    const files=ready.map(item=>({name:item.name,bytes:item.bytes}));
-   // 重试清单使用独立名称；已交付的图片不会再进入本次输出。
-   files.push({name:task.attempt===1?'导出清单.json':`导出清单_重试${task.attempt-1}.json`,bytes:new TextEncoder().encode(JSON.stringify({...report,createdAt:new Date().toISOString(),success:ready.map(item=>item.name),failures},null,2))});
+   // 重试清单使用独立名称；仅收录本次实际生成并交付的文件，已交付或失败项不混入。
+   const manifest=buildExportManifest({report,deliveredItems:ready,failedItems:failures});
+   files.push({name:task.attempt===1?'导出清单.json':`导出清单_重试${task.attempt-1}.json`,bytes:new TextEncoder().encode(JSON.stringify(manifest,null,2))});
    active();task.phase='saving';notify('正在选择图片导出位置…');
    let folder;
    try{folder=await saveFolder(files,name,{signal:task.controller.signal});}

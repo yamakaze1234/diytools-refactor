@@ -6,7 +6,9 @@ import {matchingSnapshots,erpMatchingRequest} from './erp-matching-model.js';
 import {shopErpExtras} from './erp-default-extras.js';
 import {isSearchGoodsId,matchSidebarSearch} from './sidebar-search.js';
 import {createErpMatchingUi} from './erp-matching-ui.js';
+import {installBackgroundTasksFloatHub} from './background-tasks-float-hub.js';
 let erpMatching=null;
+let backgroundTasksFloatHub=null;
 import {shopSettingsHtml,bindShopSettings} from './shop-settings-ui.js';
 import {mountPriceProfit,pricingRuleFields,readPricingRuleFields} from './price-profit-ui.js';
 import {liteConfigVersion,liteProductKey} from './lite-maintenance-workbook.js';
@@ -38,6 +40,7 @@ const webLite=nasMain&&new URLSearchParams(location.search).get('mode')==='web-l
 const independentPrice=nasMain&&!webLite&&new URLSearchParams(location.search).get('window')==='price-profit';
 if(webLite)document.body.classList.add('web-lite-mode');
 if(independentPrice)document.body.classList.add('price-window');
+if(!webLite&&!independentPrice)backgroundTasksFloatHub=installBackgroundTasksFloatHub(window);
 const configDraftStorage=globalThis.indexedDB?createNasDraftStorage({legacyStorage:localStorage}):null;
 const nasUpdateHint=nasMain?createNasUpdateHint():null;
 let stopNasUpdateWatch=null,nasPollDue=false;
@@ -163,7 +166,12 @@ import {localManualTax} from './source-sheet-model.js';
 import {overviewProfits} from "./part-transfer.js";
 let previewNavigation;
 import {openActivity} from './activity-ui.js';
+/* DETAIL_LAB_ONLY */// 定位弹窗在独立 ShadowRoot 内，主窗口、手动页和收起的队列共用退出保护。
+const detailPending=()=>Boolean(window.detailMapPending?.());
+const detailReplaceRunning=()=>Boolean(window.detailMapReplaceRunning?.());/* END_DETAIL_LAB_ONLY */
 window.workbenchBeforeQuit=async()=>{
+/* DETAIL_LAB_ONLY */ if(detailReplaceRunning())throw Error('后台抖店自动换图进行中，请先在右下角浮条打开任务暂停或等待完成后再关闭。');
+ if(detailPending())throw Error('请先返回详情图定位，处理队列或手动窗口并关闭定位。');/* END_DETAIL_LAB_ONLY */
  if(editingSavedTemplate())throw Error('请先保存或取消正在编辑的模板配置。');
  window.cancelWorkbenchStartup?.();
  // 等待维护表的保存、回读与原子替换结束，避免中途退出 Excel 转换。
@@ -253,7 +261,7 @@ const money=x=>moneyFormatter.format(Number(x||0));
 const financeMoney=n=>n==null?'—':'¥'+n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 let session,operator,state,catalog,baseCatalog,active,activeShopId='intel',tab='parts',selected=new Set(),dirty=false,savePromise=null,batchPromise=null,batchPending=null,ordinaryPending=null,timer,previewToken=0,previewResult,history=[],redoHistory=[],restoringHistory=false,conflict=false,copyKind='parts',pendingImages=new Set(),selectedModule='parts',changeCounter=0,posterEditor;
 const hasWorkspaceChanges=()=>Boolean(configDraftStorage?.hasPendingWrites())||(nasMain?Boolean(nasBusy||nasDraftFailure||addonPackDrafts?.hasFailure()||window.workbenchSourceEditor?.hasPending()):Boolean(dirty||savePromise||batchPromise||batchPending||ordinaryPending||window.workbenchSourceEditor?.hasPending()));
-window.workbenchHasPendingChanges=()=>hostTemplateHasDrafts()||hasWorkspaceChanges();
+window.workbenchHasPendingChanges=()=>detailPending()||hostTemplateHasDrafts()||hasWorkspaceChanges();
 window.workbenchGetSnapshot=async()=>(await recoverySnapshot()).state;
 // 缓存入口必须检查已经落盘的 NAS 草稿，退出前检查并不涵盖这些草稿。
 const cacheCleanup=createCacheCleanupBridge({
@@ -475,7 +483,7 @@ const hostTemplateDrafts=new Map();
 // 按内容高度调整配件文本框，保持长名称可见。
 function fitPartText(input){input.style.height='auto';input.style.height=Math.max(34,input.scrollHeight+2)+'px';}
 // 用短时状态提示反馈结果；复用同一节点和计时器，避免消息层堆积。
-function toast(message){const el=$('#toast');el.textContent=nasMain&&(message instanceof Error||/^[A-Z][A-Z0-9_]+$/.test(message))?nasErrorText(message):message;el.setAttribute('popover','manual');el.setAttribute('role','status');el.setAttribute('aria-live','polite');el.classList.remove('hidden');if(el.matches(':popover-open'))el.hidePopover();el.showPopover();clearTimeout(toast.timer);toast.timer=setTimeout(()=>{el.hidePopover();el.classList.add('hidden');},4500);}
+function toast(message,options){const el=$('#toast');el.textContent=nasMain&&(message instanceof Error||/^[A-Z][A-Z0-9_]+$/.test(message))?nasErrorText(message):message;if(options?.tone)el.dataset.tone=options.tone;else delete el.dataset.tone;el.setAttribute('popover','manual');el.setAttribute('role','status');el.setAttribute('aria-live','polite');el.classList.remove('hidden');if(el.matches(':popover-open'))el.hidePopover();el.showPopover();clearTimeout(toast.timer);toast.timer=setTimeout(()=>{el.hidePopover();el.classList.add('hidden');delete el.dataset.tone;},4500);}
 // 统一 JSON 请求、超时及登录失效通知；保留 HTTP 状态码供冲突恢复判断。
 async function request(url,options={}){if(nasMain)return nasWorkspace.request(url,options);if(options.method==='POST'&&typeof window!=='undefined')await window.workbenchMaintenancePromise;try{const r=await fetch(url,{signal:AbortSignal.timeout(options.method==='POST'&&['/api/state','/api/configs/batch','/api/configs/patch'].includes(url)?120000:45000),...options,headers:{'Content-Type':'application/json',...options.headers}}),j=await r.json();if(!r.ok){const e=Error(j.error||'请求失败');e.status=r.status;if(r.status===401)window.dispatchEvent(new CustomEvent('workspace-auth-error',{detail:e.message}));throw e;}return j;}catch(error){if(error?.name==='TimeoutError'&&options.method==='POST'&&['/api/state','/api/configs/batch','/api/configs/patch'].includes(url)){throw Object.assign(Error('本机保存等待超时，尚未确认是否写入。当前输入已保留，请勿关闭；可查看诊断文本。'),{name:'TimeoutError'});}throw error;}}
 const lazyWorkspace=createLazyWorkspace({request});
@@ -626,7 +634,7 @@ let compactionFlight=null;
 async function compactWorkspace(){
  if(nasMain)return;
  if(compactionFlight)return compactionFlight;
- const blocked=()=>window.workbenchAgentBusy||!fullWorkspace||workspaceLoad||fullActionBusy||inventoryView||globalThis.workbenchPriceProfitView?.visible()||window.workbenchSourceEditor?.sheet||dirty||savePromise||batchPromise||ordinaryPending||batchPending||conflict||$('#dialog').open||window.workbenchSourceEditor?.hasPending();
+ const blocked=()=>detailPending()||window.workbenchAgentBusy||!fullWorkspace||workspaceLoad||fullActionBusy||inventoryView||globalThis.workbenchPriceProfitView?.visible()||window.workbenchSourceEditor?.sheet||dirty||savePromise||batchPromise||ordinaryPending||batchPending||conflict||$('#dialog').open||window.workbenchSourceEditor?.hasPending();
  if(blocked())return;
  const beforeState=state,beforeBase=acceptedState,selectedId=active,generation=activationGeneration,stacks=[history.slice(),redoHistory.slice()];
  const compacted=compactConfigHistory(stacks,state);if(!compacted)return;
@@ -655,14 +663,14 @@ let compactRefresh=null;
 // 同步面板不暂存配置草稿，允许同步完成前回读；其他弹窗仍保护尚未提交的输入。
 // 单套模板退出前始终独占本页，即使焦点在按钮上，也不让定时保存、Agent 或价格窗接管原商品。
 const editingSavedTemplate=()=>Boolean(document.body?.classList?.contains('template-row-mode'));
-const hasDraftDialog=()=>editingSavedTemplate()||$('#dialog').open&&!$('#cloud-close');
+const hasDraftDialog=()=>detailPending()||editingSavedTemplate()||$('#dialog').open&&!$('#cloud-close');
 // 共享一次后台刷新；只在输入、保存和导航检查均通过后更新列表及安全详情。
 async function refreshCompactWorkspace(syncDialog=false){
  if(nasMain)return false;
  // 点击和同步通知共享刷新任务；保存回执/待重试请求仍独占自己的基线。
  if(compactRefresh)return compactRefresh;
  // 弹窗可能暂存尚未写入 dirty 的价格或配件输入，按钮获得焦点也不能解除此保护。
- const blocked=()=>window.workbenchAgentBusy||fullWorkspace||workspaceLoad||savePromise||batchPromise||ordinaryPending||batchPending||conflict||(hasDraftDialog()&&!(syncDialog&&$('#erp-inline-shell')))||window.workbenchSourceEditor?.hasPending();
+ const blocked=()=>detailPending()||window.workbenchAgentBusy||fullWorkspace||workspaceLoad||savePromise||batchPromise||ordinaryPending||batchPending||conflict||(hasDraftDialog()&&!(syncDialog&&$('#erp-inline-shell')))||window.workbenchSourceEditor?.hasPending();
  if(blocked())return false;
  compactRefresh=(async()=>{
   const beforeState=state,beforeBase=acceptedState,beforeIndex=lazyWorkspace.index(),revision=state.revision,ids=loadedIds().join('\0'),selectedId=active;
@@ -1032,6 +1040,10 @@ async function loadPartExportConfigs(ids){
  const configs=await loadNasBatchExportConfigs(ids);
  return configs.map(partExportConfig);
 }
+/* DETAIL_LAB_ONLY */function notifyDetailReplaceSaved(receipt){
+ if(!window.detailReplaceAutoLinkBatchTasks?.())return;
+ if(window.detailReplaceTasks?.recordSavedReceipt)window.detailReplaceTasks.recordSavedReceipt(receipt).catch(()=>{});
+}/* END_DETAIL_LAB_ONLY */
 // 直接保存使用预览前的整链副本补齐导图范围，确认写入后只取本次已保存内容。
 async function savePartBatch(plan,source,batchLabel,{holdSales,summary}={}){
  if(plan.linkScope?.draft)throw Error('商品草稿仅可应用到本机，请手动保存。');
@@ -1042,6 +1054,12 @@ async function savePartBatch(plan,source,batchLabel,{holdSales,summary}={}){
   before:nasWorkspace.documentFor(row.before),after:nasWorkspace.documentFor(row.after)}))},[],{onlyChanged:true})};
  const result=await applyBatchChanges(plan,`${batchLabel}：${plan.changes.length} 套配置`,null,{holdSales:hold,partHistory});
  if(nasApplied(result).length!==plan.changes.length)throw Error('换件仅部分确认，请先在「服务端批量操作」核对回执。');
+/* DETAIL_LAB_ONLY */ const formalPartChanges=plan.changes.filter(r=>!isProductDraft(r.after));
+ const formalPartPids=[...new Set(formalPartChanges.map(r=>r.after.productId))];
+ if(formalPartPids.length){
+  notifyDetailReplaceSaved({saved:true,shopId:activeShopId,source,operationId:result?.operationId||result?.id||'',salesFreezeId:hold?.batchId||'',
+   products:formalPartPids.map(pid=>({workbenchProductId:pid,configIds:formalPartChanges.filter(r=>r.after.productId===pid).map(r=>r.after.id)}))});
+ }/* END_DETAIL_LAB_ONLY */
  return {configs:configs.map(partExportConfig)};
 }
 const batchPriceFields=row=>({price:row.price,
@@ -2633,7 +2651,7 @@ async function exportConfiguredImages(configs,batch){
    // 单张导出完成或失败后释放高清画布，与批量导出保持一致。
    r.canvas.width=0;r.canvas.height=0;
   }return;}
-  const report={shopId,shop:shopName,revision:draft?null:revision,source:draft?'点击时的当前草稿':'已保存配置',kind,skuMode,width,entries:entries.map(e=>({file:e.name,config:e.config.name,id:e.config.id,shopId:e.config.shopId,product:e.config.product,theme:e.config.theme,layout:e.config.layout,skuMode:e.config.skuMode,width:width||defaultPosterWidth(e.config)}))};
+  const report={shopId,shop:shopName,revision:draft?null:revision,source:draft?'点击时的当前草稿':'已保存配置',kind,skuMode,width};
   const name=kind==='both'?imageArchiveName(configs,'long').replace('_配置图.zip','_配置图和SKU图.zip'):imageArchiveName(configs,kind);
   const task=startImageExportTask({entries,name,title:batch?'批量配置图片':'当前配置图片',width,report,download:downloadBlob,renderImage,
    runAttempt:(run,task)=>{prepare(task.items.filter(item=>item.config).map(item=>item.config),task.attempt>0);return run();}});
@@ -2839,8 +2857,17 @@ async function openStockCheckFull(product=null,shopId=activeShopId){
    try{
      const batchLabel='库存检查批量换件';
      const summary=plan.taskPlans.map(task=>`${task.issue.name||task.issue.goodsId} → ${task.replacement.name} · ${task.delta?`到手价 ${task.delta>0?'+':''}${task.delta/100} 元`:'不改价'}`).join('；');
-     await applyBatchChanges(plan,`库存检查批量替换展示与实际配件：${plan.changes.length} 套配置`,null,
-      {stockShopId:shopId,dependencySnapshot,holdSales:salesHoldFor(holdSales,plan.changes,'inventory_replace',batchLabel,summary)});
+     const invHold=salesHoldFor(holdSales,plan.changes,'inventory_replace',batchLabel,summary);
+     const invResult=await applyBatchChanges(plan,`库存检查批量替换展示与实际配件：${plan.changes.length} 套配置`,null,
+      {stockShopId:shopId,dependencySnapshot,holdSales:invHold});
+/* DETAIL_LAB_ONLY */     if(!nasMain||nasApplied(invResult).length===plan.changes.length){
+      const formalInvChanges=plan.changes.filter(r=>!isProductDraft(r.after));
+      const invPids=[...new Set(formalInvChanges.map(r=>r.after.productId))];
+      if(invPids.length){
+       notifyDetailReplaceSaved({saved:true,shopId,source:'inventory_replace',operationId:invResult?.operationId||invResult?.id||'',salesFreezeId:invHold?.batchId||'',
+        products:invPids.map(pid=>({workbenchProductId:pid,configIds:formalInvChanges.filter(r=>r.after.productId===pid).map(r=>r.after.id)}))});
+      }
+     }/* END_DETAIL_LAB_ONLY */
    }catch(error){
     // 仅重试本次原事务，避免网络回执丢失后生成新的批号。
     if(!nasMain&&batchPending){
@@ -4305,7 +4332,15 @@ async function renderAddonPage(config){
     const remote=metadata.shopSettings[shop]?.addonPacks?.find(pack=>pack.id===change.id)??null;
     if(!sameNasDocument(remote,base))
      throw Error('这份加购包已被更新。可放弃本机草稿并载入已保存版本。');
-    return saveNasSettings({addonPackChange:change},metadata.settingsVersion);
+    const saved=await saveNasSettings({addonPackChange:change},metadata.settingsVersion);
+/* DETAIL_LAB_ONLY */    const formalProduct=pid=>pid&&ordinaryAvailable().some(c=>c.shopId===shop&&c.productId===pid&&!isProductDraft(c));
+    const beforeIds=formalProduct(base?.productId)?[base.productId]:[];
+    const afterIds=formalProduct(change?.productId)?[change.productId]:[];
+    if(beforeIds.length||afterIds.length){
+     notifyDetailReplaceSaved({saved:true,shopId:shop,source:'addon_pack_change',
+      addonPackChange:{beforeProductIds:beforeIds,afterProductIds:afterIds}});
+    }/* END_DETAIL_LAB_ONLY */
+    return saved;
    },
    refresh:refreshAddonDrafts,errorText:nasErrorText});
  }catch(error){if(generation===addonPageGeneration)host.innerHTML=`<p class="pack-empty" role="status">${esc(nasErrorText(error))}</p>`;}
@@ -4976,9 +5011,16 @@ async function openNasSources({storeOnly=false,focusSourceId=null,quickEdit=fals
      const title=`输出源同步跟随 · ${fields.join('/')||'配置'}更新`;
      const rows=ids.map(id=>({id,action:'replace',document:byId.get(id),expected_version:preview.versions.get(id),
       observed:nasWorkspace.observeDependencies(preview.basis,[plan.changes.find(row=>row.id===id)?.before,byId.get(id)],{candidates:true})}));
+     const sfHold=salesHoldFor(holdSales,rows,'source_follow',title,[title,...names].join(' · '));
      const applied=await commitNasConfigs(rows,{title:sourceActionTitle(plan.action),sourceSync:true,dependencySnapshot:preview.basis,
-      holdSales:salesHoldFor(holdSales,rows,'source_follow',title,[title,...names].join(' · '))});
+      holdSales:sfHold});
      if(nasApplied(applied).length!==ids.length)throw Error('配置未全部确认保存，请先核对服务端批量操作。');
+/* DETAIL_LAB_ONLY */     const formalSfRows=rows.filter(r=>!isProductDraft(r.document));
+     const sfPids=[...new Set(formalSfRows.map(r=>r.document.productId))];
+     if(sfPids.length){
+      notifyDetailReplaceSaved({saved:true,shopId:activeShopId,source:'source_follow',operationId:applied?.operationId||applied?.id||'',salesFreezeId:sfHold?.batchId||'',
+       products:sfPids.map(pid=>({workbenchProductId:pid,configIds:formalSfRows.filter(r=>r.document.productId===pid).map(r=>r.id)}))});
+     }/* END_DETAIL_LAB_ONLY */
      await loadNasScope(ids);
     }
    },
@@ -5550,6 +5592,7 @@ function bindNasMain(){
  switchNasShop=async(next,locate=null,{showPrice=false}={})=>{
   picker.value=activeShopId;
   if(next===activeShopId||!allowed.includes(next))return;
+/* DETAIL_LAB_ONLY */  if(detailReplaceRunning())return toast('后台自动换图进行中，请先在右下角浮条打开任务暂停或等待完成后再切换店铺');/* END_DETAIL_LAB_ONLY */
   if(independentPrice){
    try{await window.workbenchPriceCloseCheck();}
    catch(error){showPriceWindowNotice(nasErrorText(error,listConfigs()));return;}
@@ -5568,6 +5611,7 @@ function bindNasMain(){
    if(actor)try{localStorage.setItem('diy-dingtalk-shop:'+actor[1],next);}catch{}
   }
   savedSkuRun?.abort();
+  backgroundTasksFloatHub?.clearAll();
   cancelPriceDetailLoad();stopNasUpdateChecks();nasAutosave?.dispose();nasWorkspace.close();reactWorkbench?.dispose?.();
   const nextUrl=new URL(location.href);nextUrl.searchParams.set('nas_shop',next);
   if(showPrice)nextUrl.searchParams.set('show_price','1');else nextUrl.searchParams.delete('show_price');
@@ -5593,6 +5637,8 @@ function bindNasMain(){
  retrySave.textContent='重试原提交';retrySave.hidden=true;retrySave.onclick=()=>retryNasConfiguration(current()?.id);recoveryAnchor.before(retrySave);
  $('#workspace-sync').textContent='刷新工作台';
  $('#workspace-sync').onclick=async()=>{
+/* DETAIL_LAB_ONLY */  if(detailReplaceRunning())return toast('后台抖店自动换图进行中，请先暂停或等待完成后再刷新工作台。');
+  if(detailPending())return toast('请先关闭详情图定位与后台队列。');/* END_DETAIL_LAB_ONLY */
   if(hostTemplateHasDrafts())return toast('请先保存主机模板或恢复到已保存版本。');
   if(window.workbenchSourceEditor?.hasPending())return toast('请先保存或放弃输出源的待保存修改。');
   if(addonPackDrafts?.hasFailure())return toast('有加购草稿未写入本机，请先保存加购包。');
@@ -5604,7 +5650,7 @@ function bindNasMain(){
     nasDraftFailure=nasStageFailures.values().next().value||null;
    }
    await flushConfigDrafts();
-   if(!nasBusy&&!pendingImageSync?.state.busy&&!nasDraftFailure){await nasWorkspace.refreshDependencies();location.reload();}
+   if(!detailPending()&&!nasBusy&&!pendingImageSync?.state.busy&&!nasDraftFailure){await nasWorkspace.refreshDependencies();if(!detailPending())location.reload();}
   }catch(error){toast(nasErrorText(error,listConfigs()));}
  };
  const serverStatus=document.createElement('div');serverStatus.id='nas-server-status';
@@ -5619,6 +5665,7 @@ function bindNasMain(){
  const leave=$('#operator-open');leave.textContent='退出账号';
  if(independentPrice||nasWorkspace.projectTest())leave.hidden=true;
  leave.onclick=async()=>{
+/* DETAIL_LAB_ONLY */  if(detailReplaceRunning())return toast('后台抖店自动换图进行中，请先在右下角浮条打开任务暂停或等待完成后再退出账号。');/* END_DETAIL_LAB_ONLY */
   if(hostTemplateHasDrafts())return toast('请先保存主机模板或恢复到已保存版本。');
   if(addonPackDrafts?.hasFailure())return toast('有加购草稿未写入本机，请先保存加购包。');
   if(nasBusy||nasDraftFailure||window.workbenchSourceEditor?.hasPending()||!confirm('退出服务端工作区？已保存在本机的草稿可在同一账号重新登录后继续。'))return;
@@ -5633,6 +5680,7 @@ function bindNasMain(){
    const result=await fetch('/api/native-nas-identity/logout',{method:'POST',headers,body:'{}'});
    if(!result.ok)throw Error((await result.json().catch(()=>null))?.error||'账号未退出，请重试');
    const logout=await result.json();
+   backgroundTasksFloatHub?.clearAll();
    stopNasUpdateChecks();nasAutosave?.dispose();nasWorkspace.close();
    window.parent.postMessage({type:'workbench-signed-out',nasLogoutUnconfirmed:logout.nas_session_revoked===false},location.origin);
   }catch(error){toast(nasErrorText(error));}
@@ -5654,6 +5702,242 @@ function bindNasMain(){
 }
 // 绑定工作台按钮、导航和退出保护，仅在启动初始化时调用。
 function bind(){
+ // DETAIL_LAB_BEGIN
+ if(nasMain&&!independentPrice&&window.detailLab&&!nasWorkspace.isViewer()){
+  // 只有隔离测试主窗安装该桥。弹窗的商品选择与工作台当前选择相互独立。
+  import('./detail-map-ui.js').then(({install})=>install({
+   product:()=>current()?.productId,shop:currentShop,account:()=>nasWorkspace.memberUid?.()||'',readIndex:(id,options)=>nasWorkspace.detailMapIndex(id,options),
+   readFullConfigs:()=>ordinaryAvailable(),
+   readDirtyDraftIds:()=>{
+    const addonPids=new Set([...(currentAddonDrafts?.()?.values?.()||[])]
+     .flatMap(r=>[r?.pack?.productId,r?.base?.productId]).filter(Boolean));
+    return [...new Set([
+     ...(nasWorkspace?.drafts?.()?.map?.(row=>row.id)||[]),
+     ...nasStageFailures.keys(),
+     ...(addonPids.size?ordinaryAvailable().filter(c=>addonPids.has(c.productId)).map(c=>c.id):[])
+    ])];
+   },
+   ensureLinkLoaded:async ids=>{
+    if(ids?.length)await loadNasScope(ids);
+   },
+   readAddonSnapshot:(shopId,productId)=>savedAddonPacks(shopId).filter(p=>p.productId===productId),
+   renderReplaceAssets:async({shopId,workbenchProductId,targets,skuMode=null})=>{
+    if(shopId!==activeShopId)throw Error('当前已切换店铺，请重新打开自动换图');
+    const allLinkConfigs=ordinaryAvailable().filter(c=>c.shopId===shopId&&c.productId===workbenchProductId&&!c.deletedAt);
+    if(!allLinkConfigs.length)throw Error('未找到目标链接的已保存配置');
+    if(allLinkConfigs.some(isProductDraft))throw Error('草稿链接禁止自动换图');
+    // 按整链加载完整已保存配置，保留隐藏模块与全链编号，并严格按已保存加购方案出图（排除草稿）。
+    await loadNasScope(allLinkConfigs.map(c=>c.id));
+    if(shopId!==activeShopId)throw Error('加载配置期间店铺已变化，请重试');
+    const addonPids=new Set([...(currentAddonDrafts?.()?.values?.()||[])]
+     .flatMap(r=>[r?.pack?.productId,r?.base?.productId]).filter(Boolean));
+    const liveDirty=new Set([
+     ...(nasWorkspace?.drafts?.()?.map?.(row=>row.id)||[]),
+     ...nasStageFailures.keys(),
+     ...(addonPids.has(workbenchProductId)?allLinkConfigs.map(c=>c.id):[])
+    ]);
+    if(allLinkConfigs.some(c=>liveDirty.has(c.id)))throw Error('该链接存在未保存配置或加购草稿，请先保存后再自动换图');
+    const latestById=new Map(ordinaryAvailable().filter(c=>c.shopId===shopId&&c.productId===workbenchProductId&&!c.deletedAt).map(c=>[c.id,c]));
+    const safeToken=s=>String(s||'').slice(-6).replace(/[^a-zA-Z0-9_-]/g,'_')||'cfg';
+    const toBase64=bytes=>{
+     let binary='';
+     for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+     return btoa(binary);
+    };
+    const sha256Hex=async buf=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',buf))].map(b=>b.toString(16).padStart(2,'0')).join('');
+    const renderOne=async(cfg,kind,fileName)=>{
+     const width=defaultPosterWidth(cfg);
+     const res=await imageRenderGate.run(({beforeDraw})=>drawPoster(cfg,width,{beforeDraw}));
+     try{
+      if(res.overflow)throw Error(`配置「${cfg.name||cfg.id}」${kind==='detail'?'配置图':'SKU图'}排版内容超出，请先调整排版`);
+      const w=res.canvas.width,h=res.canvas.height;
+      const blob=await toBlob(res.canvas);
+      const buf=await blob.arrayBuffer();
+      const bytes=new Uint8Array(buf);
+      return {kind,width:w,height:h,bytes:bytes.byteLength,mime:'image/png',sha256:await sha256Hex(buf),base64:toBase64(bytes),fileName};
+     }finally{
+      res.canvas.width=0;res.canvas.height=0;
+     }
+    };
+    const out=new Map();
+    for(const t of targets||[]){
+     const raw=latestById.get(t.configId);
+     if(!raw)throw Error(`未找到配置 ${t.configId} 的已保存数据`);
+     if(!hasBatchDetail(raw))throw Error(`配置「${raw.name||raw.id}」详情未完整载入，已停止出图，请重试`);
+     const savedProjected=withAddonPackText(clone(raw),false);
+     const hasVisibleParts=posterModules(savedProjected).some(m=>m.visible&&m.type==='parts')&&posterParts(savedProjected).some(p=>String(p.name||'').trim());
+     const hasCustomContent=posterModules(savedProjected).some(m=>m.visible&&m.type==='custom'&&String(m.text||'').trim());
+     if(!hasVisibleParts&&!hasCustomContent){
+      throw Error(`配置「${raw.name||raw.id}」当前没有可见配件内容，禁止生成空白图上传（请先在工作台补齐配件并保存）`);
+     }
+     if(t.wantDetail){
+      const cfg={...clone(savedProjected),layout:'long'};
+      out.set('detail:'+t.configId,await renderOne(cfg,'detail',`detail_slot${t.position}_${safeToken(t.configId)}.png`));
+     }
+     if(t.wantSku){
+      const cfg={...skuImageConfig(savedProjected,skuMode&&skuMode!=='saved'?skuMode:null),layout:'square'};
+      out.set('sku:'+t.configId,await renderOne(cfg,'sku',`sku_${t.skuId}_${safeToken(t.configId)}.png`));
+     }
+    }
+    return out;
+   },
+   exportManualReplaceImages:async({shopId,items,status=()=>{}})=>{
+    if(shopId!==activeShopId)throw Error('当前已切换店铺，请重新打开自动换图');
+    if(!Array.isArray(items)||!items.length)return {exportedLinks:0,exportedConfigs:0,cancelled:false,completedLinkIds:[],exportedLinkIds:[],partialLinkIds:[]};
+    const grouped=new Map();
+    const expectedByLink=new Map();
+    const validItems=[];
+    for(const item of items){
+     const pid=String(item?.workbenchProductId||'').trim();
+     if(!pid)continue;
+     const mode=['saved','dedicated','padded'].includes(item?.skuMode)?item.skuMode:'saved';
+     const rawSlices=Array.isArray(item?.exports)&&item.exports.length
+      ? item.exports
+      : [{configIds:item?.configIds||[],imageKind:item?.imageKind}];
+     const expectedKeys=new Set();
+     const allCids=new Set();
+     for(const slice of rawSlices){
+      const kind=['both','long','square'].includes(slice?.imageKind)?slice.imageKind:'both';
+      const cids=[...new Set((slice?.configIds||[]).filter(Boolean))];
+      if(!cids.length)continue;
+      const gKey=`${kind}::${mode}`;
+      if(!grouped.has(gKey))grouped.set(gKey,{imageKind:kind,skuMode:mode,productIds:[],configIds:[],expectedKeys:new Set()});
+      const g=grouped.get(gKey);
+      if(!g.productIds.includes(pid))g.productIds.push(pid);
+      for(const cid of cids){
+       if(!g.configIds.includes(cid))g.configIds.push(cid);
+       allCids.add(cid);
+       if(kind==='both'||kind==='long'){
+        const k=JSON.stringify([cid,'long']);
+        expectedKeys.add(k);g.expectedKeys.add(k);
+       }
+       if(kind==='both'||kind==='square'){
+        const k=JSON.stringify([cid,'square']);
+        expectedKeys.add(k);g.expectedKeys.add(k);
+       }
+      }
+     }
+     if(!expectedKeys.size)continue;
+     expectedByLink.set(pid,{expectedKeys,configCount:allCids.size});
+     validItems.push(item);
+    }
+    const groups=[...grouped.values()];
+    if(!groups.length)return {exportedLinks:0,exportedConfigs:0,cancelled:false,completedLinkIds:[],exportedLinkIds:[],partialLinkIds:[],directory:'',directoriesByLink:{}};
+    const {canOpenImageFolder,openImageFolderSession}=await import('./folder-export.js');
+    // 多组（不同图种/SKU模式）导出时先统一弹出一次原生系统文件夹选择器，让用户自选目标保存目录；取消即安静中止。
+    let sharedSession=null;
+    let primaryDirectory='';
+    if(canOpenImageFolder()&&groups.length>1){
+     status('正在选择人工替换图片保存位置…');
+     sharedSession=await openImageFolderSession(`人工替换图片_${Date.now()}`);
+     if(sharedSession?.cancelled){
+      return {exportedLinks:0,exportedConfigs:0,cancelled:true,completedLinkIds:[],exportedLinkIds:[],partialLinkIds:[],directory:'',directoriesByLink:{}};
+     }
+     if(sharedSession?.directory)primaryDirectory=String(sharedSession.directory);
+    }
+    const deliveredKeys=new Set();
+    const failedKeys=new Set();
+    const attemptedKeys=new Set();
+    const dirByKey=new Map();
+    let cancelled=false;
+    const exportApi={
+     draftFirst:false,
+     memoryGuard,
+     download:downloadBlob,
+     loadExportConfigs:nasMain?loadPartExportConfigs:null,
+     getConfigs:()=>ordinaryAvailable().filter(c=>c.shopId===shopId&&!c.deletedAt&&!isProductDraft(c)),
+     projectExportConfig:c=>withAddonPackText(c,false),
+     renderImage:(c,width)=>imageRenderGate.run(({beforeDraw})=>drawPoster(c,width,{beforeDraw}))
+    };
+    try{
+     for(let gi=0;gi<groups.length;gi++){
+      if(shopId!==activeShopId)throw Error('导出期间已切换店铺，已停止导出');
+      const g=groups[gi];
+      const prefix=groups.length>1?`[第 ${gi+1}/${groups.length} 组] `:'';
+      let taskRes=null;
+      const prepareImageTask=sharedSession
+       ? ()=>{
+          const groupPrefix=`第${gi+1}组/`;
+          return {
+           openFolder:async()=>({
+            directory:sharedSession.directory,
+            async append(file){
+             const prefixed=file.name.split('/').length<3?groupPrefix+file.name:file.name;
+             const r=await sharedSession.append({...file,name:prefixed});
+             if(Array.isArray(r?.files)){
+              return {...r,files:r.files.map(f=>f.startsWith(groupPrefix)?f.slice(groupPrefix.length):f)};
+             }
+             return r;
+            },
+            finish:async()=>({ok:true,directory:sharedSession.directory,files:[]})
+           })
+          };
+         }
+       : undefined;
+      try{
+       taskRes=await exportBatchImages(
+        exportApi,
+        g.productIds,
+        msg=>status(prefix+msg),
+        {imageKind:g.imageKind,skuMode:g.skuMode,configIds:g.configIds,allowMissingSpu:true,...(prepareImageTask?{prepareImageTask}:{})}
+       );
+      }catch(err){
+       if(err?.name==='AbortError'){cancelled=true;break;}
+       for(const k of g.expectedKeys){attemptedKeys.add(k);failedKeys.add(k);}
+       continue;
+      }
+      if(!primaryDirectory&&taskRes?.directory)primaryDirectory=String(taskRes.directory);
+      for(const k of g.expectedKeys)attemptedKeys.add(k);
+      for(const row of taskRes?.items||[]){
+       if(!row?.key)continue;
+       if(row.state==='saved'||row.state==='downloaded'){
+        deliveredKeys.add(row.key);
+        const rowDir=String(row.directory||taskRes?.directory||primaryDirectory||'').trim();
+        if(rowDir)dirByKey.set(row.key,rowDir);
+       }else if(row.state==='failed'){
+        failedKeys.add(row.key);
+       }
+      }
+      if(taskRes?.phase==='cancelled'){
+       cancelled=true;
+       break;
+      }
+     }
+    }finally{
+     if(sharedSession){
+      await sharedSession.finish().catch(()=>{});
+     }
+    }
+    const completedLinkIds=[];
+    const partialLinkIds=[];
+    const directoriesByLink={};
+    let exportedLinks=0,exportedConfigs=0;
+    for(const item of validItems){
+     const pid=String(item.workbenchProductId||'').trim();
+     const meta=expectedByLink.get(pid);
+     if(!meta)continue;
+     const keys=[...meta.expectedKeys];
+     const succeededFiles=keys.filter(k=>deliveredKeys.has(k)).length;
+     const failedFiles=keys.length-succeededFiles;
+     const firstDir=keys.map(k=>dirByKey.get(k)).find(Boolean)||primaryDirectory||'';
+     if(firstDir)directoriesByLink[pid]=firstDir;
+     if(succeededFiles===keys.length){
+      completedLinkIds.push(pid);
+      exportedLinks++;
+      exportedConfigs+=meta.configCount;
+     }else{
+      const touched=keys.some(k=>attemptedKeys.has(k)||deliveredKeys.has(k)||failedKeys.has(k));
+      if(touched&&(!cancelled||succeededFiles>0||keys.some(k=>failedKeys.has(k)))){
+       partialLinkIds.push({workbenchProductId:pid,succeededFiles,failedFiles});
+      }
+     }
+    }
+    return {exportedLinks,exportedConfigs,cancelled,completedLinkIds,exportedLinkIds:completedLinkIds,partialLinkIds,directory:primaryDirectory,directoriesByLink};
+   },
+   allowed:()=>!nasWorkspace.isViewer()&&nasWorkspace.canPlan(),invoke:window.detailLab,toast
+  })).catch(e=>toast('详情图定位未载入 '+e.message));
+ }
+ // DETAIL_LAB_END
  // 两个菜单共享收起规则，捕获阶段也能覆盖子操作阻止冒泡的情况。
  for(const menu of $$('.link-batch-menu,.ov-link-more')){
   menu.addEventListener('click',event=>{if(event.target.closest('button'))menu.open=false;},true);
@@ -5978,7 +6262,7 @@ function bind(){
  });
  if(!webLite){
   window.addEventListener('pagehide',cancelPriceDetailLoad);
-  window.addEventListener('unload',()=>erpMatching?.dispose(),{once:true});
+  window.addEventListener('unload',()=>{erpMatching?.dispose();backgroundTasksFloatHub?.dispose();},{once:true});
  }
  if(nasMain&&!webLite&&!independentPrice)window.workbenchLocatePrice=async target=>{
   if(!window.workbenchReady||!target||JSON.stringify(target.actor)!==JSON.stringify(nasWorkspace.agentActor())||
@@ -6017,7 +6301,7 @@ function bind(){
  };
  mountNameFormatEntry(openNameFormats);
  $('#operator-open').textContent='操作人：'+operator;$('#operator-open').onclick=()=>workspaceSyncUi?.open();$('#shop-settings').onclick=()=>openShopSettings();
- $('#shop-picker').onchange=async()=>{const next=$('#shop-picker').value;if(next===activeShopId)return;const previous=activeShopId;if(!leaveSourceSheet()){$('#shop-picker').value=previous;return;}try{await save();posterEditor?.clear();activeShopId=next;templateSectionOpen=false;localStorage.setItem('diy-active-shop',next);active=fullWorkspace?(ordinaryConfigs(available())[0]?.id||null):null;selected=new Set(active?[active]:[]);collapsedProducts.clear();if(!fullWorkspace)productGroups(available()).forEach(p=>collapsedProducts.add(p.id));listPinnedProduct=null;$('#search').value='';$('#link-category-filter').value='';renderAll();}catch(e){activeShopId=previous;$('#shop-picker').value=previous;toast(e.message);}};
+ $('#shop-picker').onchange=async()=>{const next=$('#shop-picker').value;if(next===activeShopId)return;const previous=activeShopId;/* DETAIL_LAB_ONLY */if(detailReplaceRunning()){$('#shop-picker').value=previous;return toast('后台自动换图进行中，请先在右下角浮条打开任务暂停或等待完成后再切换店铺');}/* END_DETAIL_LAB_ONLY */if(!leaveSourceSheet()){$('#shop-picker').value=previous;return;}try{await save();backgroundTasksFloatHub?.clearAll();posterEditor?.clear();activeShopId=next;templateSectionOpen=false;localStorage.setItem('diy-active-shop',next);active=fullWorkspace?(ordinaryConfigs(available())[0]?.id||null):null;selected=new Set(active?[active]:[]);collapsedProducts.clear();if(!fullWorkspace)productGroups(available()).forEach(p=>collapsedProducts.add(p.id));listPinnedProduct=null;$('#search').value='';$('#link-category-filter').value='';renderAll();}catch(e){activeShopId=previous;$('#shop-picker').value=previous;toast(e.message);}};
  if(!nasMain)bindErpSync({openDialog,toast,operator:()=>operator,flush:save,receive:result=>receiveErpForPrices(result,{syncDialog:true}),afterApply:checkPriceChanges,context:()=>JSON.stringify([state.revision,changeCounter,activeShopId,active,tab]),hasPending:()=>window.workbenchHasPendingChanges()||conflict});
  $$('[data-config]').forEach(input=>{input.onfocus=()=>checkpointConfig();input.oninput=()=>{current()[input.dataset.config]=input.value;if(input.dataset.config==='shortName'){current().shortNameAuto=false;updatePosterShortName(current());}changed('编辑配置基本信息');};});
  // 高级编辑复用既有业务事件；主界面继续保留总表、加购福利与图片样式三个页签。

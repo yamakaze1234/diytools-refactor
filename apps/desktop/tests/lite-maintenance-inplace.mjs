@@ -196,8 +196,37 @@ async function performanceScenarios(){
   console.log({count,details:count*10,readMs,elapsedMs});
  }
 }
+// 两组旧错序叠加中间连续与不连续缺行，SKU 和简称故意反向。
+async function orderScenarios(){
+ const {read,publish,expectedPath:file}=await session('jonsbo');
+ const data=fixture('jonsbo');
+ data.pending.clear();
+ const all=['3836356256927449205','3808881696594591985'].flatMap((spu,g)=>
+  Array.from({length:20},(_,i)=>({...data.configs[0],spu,productId:'p'+g,product:'样本'+g,
+   id:g+'-'+(i+1),workspaceOrder:i,name:'配置'+(i+1),shortName:'样本'+(99-i),
+   skuId:String(9000000000000000000n-BigInt(20*g+i)),addons:[]})));
+ const tail=new Set(['0-16','0-17','1-12','1-14']);
+ const missing=new Set(['0-5','0-6','1-3','1-9']);
+ data.configs=all.filter(c=>!missing.has(c.id)).map(c=>tail.has(c.id)?{...c,workspaceOrder:c.workspaceOrder+20}:c);
+ await publish(data);
+ probe(file,'markOrder');
+ data.configs=all;
+ for(const count of [4,0]){
+  const result=await publish(data,await read());
+  assert.equal(result.syncReport.inserted,count);
+  const saved=await read();
+  assert.deepEqual(saved.rows.map(r=>r.key),all.map(c=>c.id));
+  assert.deepEqual(liteSheetEdits(saved,'jonsbo'),[]);
+  probe(file,'checkOrder');
+ }
+ probe(file,'manualOrder');
+ const before=await read();
+ await assert.rejects(publish(data,before),/缺少配置键且有人工内容/);
+ assert.equal((await read()).fingerprint,before.fingerprint);
+}
 try{
- if(process.argv.includes('--refs-v2')||process.argv.includes('--triple'))await referenceScenarios(process.argv.includes('--triple'));
+ if(process.argv.includes('--order'))await orderScenarios();
+ else if(process.argv.includes('--refs-v2')||process.argv.includes('--triple'))await referenceScenarios(process.argv.includes('--triple'));
  else if(process.argv.includes('--perf'))await performanceScenarios();
  else if(process.argv.includes('--rows'))await rowScenarios();
  else for(const shopId of process.argv.includes('--smoke')?['intel']:['intel','gigabyte','jonsbo']){

@@ -19,7 +19,8 @@ pub fn run_embedded_asset_probe() -> Option<i32> {
         let output = args.next().ok_or("missing report path")?;
         if args.next().is_some() { return Err("unexpected probe argument".into()); }
         let context = context();
-        let required = ["index.html", "workbench/index.html", "workbench/app.js",
+        let required = ["workbench/background-tasks-float-hub.js",
+            "workbench/floating-tasks-view.js", "workbench/floating-tasks.css", "index.html", "workbench/index.html", "workbench/app.js",
             "workbench/cloud-worker.js", "workbench/cloud-engine.js", "workbench/workspace-sync-ui.js",
             "workbench/nas-detail-cache.js", "workbench/nas-main-workspace.js",
             "workbench/nas-draft-controller.js", "workbench/price-profit-ui.js",

@@ -19,7 +19,9 @@ export async function seedRealSamples(db,payload,{filtered=false}={}){
    TRUNCATE ${schema}.templates,${schema}.gallery,${schema}.assets CASCADE; TRUNCATE ${schema}.sources CASCADE;
    TRUNCATE ${schema}.costs; DELETE FROM ${schema}.intel_cost_overrides;`);
   if(!s)continue;
-  if(s.configurations.length>(complete?10_000:24)||s.configurations.some(c=>c.shopId!==shop||c.deletedAt))throw Error('样本范围或店铺不正确');
+  // 详情图隔离验收同时装入两条各 15 套的真实样本和 4 套模拟配置。
+  const maxConfigs=complete?10_000:(payload.detailMapLab===true&&shop==='intel'?34:24);
+  if(s.configurations.length>maxConfigs||s.configurations.some(c=>c.shopId!==shop||c.deletedAt))throw Error('样本范围或店铺不正确');
   await tx.query(`UPDATE ${schema}.shops SET profile=$1::jsonb,settings=$2::jsonb WHERE shop_id=$3`,[JSON.stringify(s.profile),JSON.stringify(s.settings),shop]);
   await tx.query(`INSERT INTO ${schema}.sources(source_id,owner_shop,shared,goodsid,name,attrs)
    SELECT p->>'sourceId',$2,false,coalesce(p->>'goodsId',''),coalesce(p->>'name',''),p-ARRAY['sourceId','goodsId','name'] FROM jsonb_array_elements($1::jsonb) p`,[JSON.stringify(s.sources),shop]);

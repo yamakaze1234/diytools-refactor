@@ -3,7 +3,7 @@ import test from 'node:test';
 import {blankConfig,importTemplateConfigs,totals} from '../../public/workbench/core.js';
 import {pricing,DEFAULT_PRICING_RULE} from '../../public/workbench/pricing.js';
 import {priceInventoryBadge} from '../../public/workbench/price-profit-ui.js';
-import {parseIdPaste,planIdEdit,planPriceBatch,priceProfitRow,flagsFor,priceTail99} from '../../public/workbench/price-profit-model.js';
+import {isNoSkuUpgradeRow,parseIdPaste,planIdEdit,planPriceBatch,planSkuPasteTargets,priceProfitRow,flagsFor,priceTail99,skuPasteTargets} from '../../public/workbench/price-profit-model.js';
 import {priceReportSheets} from '../../public/workbench/price-changes-export.js';
 import {applyWorkspace,projectWorkspace} from '../../public/workbench/cloud-projection.js';
 import {validateCloudRecord} from '../../public/workbench/cloud-protocol.js';
@@ -117,4 +117,55 @@ test('价格页角标按店铺和实际 BOM 去重，区分缺货、低库存与
  assert.deepEqual(badge(0),{status:'out',text:'缺1 · 低0 · 未知1'});
  assert.deepEqual(badge(5),{status:'low',text:'缺0 · 低1 · 未知1'});
  assert.deepEqual(badge(6),{status:'unknown',text:'库存未知 1'});
+});
+
+test('整链粘贴 SKU 自动跳过无 SKU 颜值/升级包行：兼容全量贴满、中间/末尾跳行、严格拦截错行数',()=>{
+ const mk=(id,name,skuId='',shortName='')=>({id,shopId:'intel',productId:'link-1',name,shortName,skuId});
+ // 13 套（12 常规 + 1 条位于中间的无 SKU 颜值升级包）
+ const rows=[
+  mk('c1','配置1'),mk('c2','配置2'),mk('c3','配置3'),mk('c4','配置4'),
+  mk('up-mid','颜值升级包',''),
+  mk('c5','配置5'),mk('c6','配置6'),mk('c7','配置7'),mk('c8','配置8'),
+  mk('c9','配置9'),mk('c10','配置10'),mk('c11','配置11'),mk('c12','配置12')
+ ];
+ const visible=rows.map(r=>r.id);
+ const focusSel=id=>new Map([[id,1<<2]]);
+
+ assert.equal(isNoSkuUpgradeRow(rows[4]),true);
+ assert.equal(isNoSkuUpgradeRow(mk('has-sku','颜值升级包','888')),false,'已有 SKU 的升级包行不得自动跳过');
+ assert.equal(isNoSkuUpgradeRow(mk('plain-blank','配置13','')),false,'普通空 SKU 配置不得自动跳过');
+ assert.equal(isNoSkuUpgradeRow(mk('short-up','加装选项','','海景房颜值套餐')),true,'简称命中颜值也应判定');
+
+ // 场景 1：粘贴 13 行 === 总行数 -> 沿用原逻辑全量填入
+ const full=planSkuPasteTargets(rows,visible,'c1',focusSel('c1'),13,false);
+ assert.equal(full.skippedUpgradeCount,0);
+ assert.deepEqual(full.ids,visible);
+
+ // 场景 2：粘贴 12 行 === 常规行数 -> 自动跳过中间的颜值升级包，按序精准落位不错行
+ const regular=planSkuPasteTargets(rows,visible,'c1',focusSel('c1'),12,false);
+ assert.equal(regular.skippedUpgradeCount,1);
+ assert.deepEqual(regular.ids,visible.filter(id=>id!=='up-mid'));
+ assert.deepEqual(skuPasteTargets(rows,visible,'c1',focusSel('c1'),12,false),regular.ids);
+
+ // 场景 2b：末尾与多条无 SKU 颜值/升级包同时跳过
+ const rowsEndAndMid=[
+  mk('a1','配置1'),mk('up1','展示项','','白海景颜值'),mk('a2','配置2'),mk('up2','尊享升级包')
+ ];
+ const vis2=rowsEndAndMid.map(r=>r.id);
+ const res2=planSkuPasteTargets(rowsEndAndMid,vis2,'a1',focusSel('a1'),2,false);
+ assert.equal(res2.skippedUpgradeCount,2);
+ assert.deepEqual(res2.ids,['a1','a2']);
+
+ // 场景 3：粘贴 10 行（既非 13 也非 12）-> 严格拦截并清晰说明总套数与常规配置应填行数
+ assert.throws(
+  ()=>planSkuPasteTargets(rows,visible,'c1',focusSel('c1'),10,false),
+  /该链接共 13 套（含 1 条颜值\/升级包），常规配置应填 12 行 SKU，实际粘贴 10 行。/
+ );
+
+ // 无升级包的普通链接仍沿用原报错文案
+ const plain=[mk('p1','配置1'),mk('p2','配置2'),mk('p3','配置3')];
+ assert.throws(
+  ()=>planSkuPasteTargets(plain,plain.map(r=>r.id),'p1',focusSel('p1'),2,false),
+  /该链接应填 3 行 SKU，实际粘贴 2 行。/
+ );
 });

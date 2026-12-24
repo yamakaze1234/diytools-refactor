@@ -5,6 +5,8 @@ mod nas_launch;
 pub use nas_launch::prepare_formal_launch;
 #[cfg(feature = "nas-acceptance")]
 pub mod nas_acceptance;
+#[cfg(feature = "detail-lab")]
+mod detail_lab;
 mod asset_protocol;
 mod cloud_transport;
 mod cloud_native;
@@ -19,6 +21,7 @@ mod updater;
 mod cache_cleanup;
 mod embedded_assets;
 mod price_window;
+mod floating_tasks_window;
 mod agent_commands;
 #[cfg(feature = "agent-tools")]
 mod agent_jobs;
@@ -96,6 +99,8 @@ async fn company_employee_auth(
             return Err("公司员工认证只能从本机主窗口进入".into());
         }
         let runtime=std::sync::Arc::clone(app.state::<std::sync::Arc<cloud_native::CloudRuntime>>().inner());
+        // 员工直登的退号不经过旧的身份命令。
+        if action == "logout" { floating_tasks_window::destroy(&app); }
         let id=||scan_id.ok_or("缺少本机扫码操作编号");
         match action.as_str(){
             "begin"=>{
@@ -118,9 +123,9 @@ async fn company_employee_auth(
             "close"=>{
                 let id=id()?;
                 // 先撤销该代请求和回调准入，再等待 WebView2 控制器实际关闭。
-                runtime.company_cancel(Some(id))?;
+                let verified=runtime.company_cancel(Some(id))?;
                 dingtalk_preview::close(&app,id).await?;
-                Ok(serde_json::json!({"status":"idle"}))
+                Ok(verified.unwrap_or_else(||serde_json::json!({"status":"idle"})))
             }
             _=>tauri::async_runtime::spawn_blocking(move||runtime.company_login_status(&action)).await
                 .map_err(|_|"公司身份核验异常")?,
@@ -150,6 +155,7 @@ async fn close_dingtalk_test_workbench(app: tauri::AppHandle) -> Result<(),Strin
 // 按便携标记或应用目录初始化独立本机库，再装配 IPC 和资源协议。
 pub fn run() {
     let builder = tauri::Builder::default()
+        .manage(floating_tasks_window::FloatingTasksState::default())
         .manage(price_window::PriceWindowState::default())
         .manage(updater::UpdaterState::default())
         .manage(erp_session::ErpSessionState::default())
@@ -189,15 +195,24 @@ pub fn run() {
             } else {
                 app.path().app_data_dir()?
             };
+            app.state::<floating_tasks_window::FloatingTasksState>().configure(&folder);
+            if let Some(main) = app.get_webview_window("main") {
+                floating_tasks_window::attach_main_window(&main, app.handle().clone());
+            }
             let cloud=std::sync::Arc::new(cloud_native::CloudRuntime::new(&folder).map_err(std::io::Error::other)?);
             let nas_main=cloud.nas_main();
             // 轻量表绑定只保存在本机，两种运行模式共用同一个原生命令入口。
             app.manage(lite_maintenance::Runtime::new(folder.clone()));
+            #[cfg(feature = "detail-lab")]
+            app.manage(detail_lab::DetailLabDataDir(folder.clone()));
             app.manage(cloud.clone());
             // 只向查询 worker 给出系统加密凭据位置；NAS 不打开任何本机业务库。
             app.state::<erp_session::ErpSessionState>().configure_vault(folder.join("sql-credentials.dpapi.json"))
                 .map_err(std::io::Error::other)?;
             if nas_main {
+                // 只随主工作台启动一次，不依赖定位弹窗的开关。
+                #[cfg(feature="detail-lab")]
+                detail_lab::bridge::start(app.handle().clone(),folder.clone(),cloud.clone());
                 #[cfg(all(windows, feature = "agent-tools"))]
                 if !cloud.saved_sku_audit_read_only() &&
                     agent_bootstrap::enabled(std::env::var_os("DIYTOOLS_AGENT_ENABLED").as_deref()) {
@@ -300,8 +315,26 @@ pub fn run() {
                     .header("Access-Control-Allow-Origin","*").header("X-Content-Type-Options","nosniff")
                     .header("Cache-Control","no-store").body(bytes).unwrap());
             });
-        })
+        });
+    #[cfg(feature = "detail-lab")]
+    let builder = builder.register_asynchronous_uri_scheme_protocol("detail-lab-img", |context, request, responder| {
+        // 仅允许工作台主窗口，员工与独立价格窗口均不得访问。
+        if context.webview_label() != "main" {
+            responder.respond(tauri::http::Response::builder().status(403).body(Vec::new()).unwrap());
+            return;
+        }
+        detail_lab::handle_thumbnail_protocol(request, responder);
+    });
+    let builder = builder
         .invoke_handler(price_window::guard_commands(tauri::generate_handler![
+            #[cfg(feature = "detail-lab")]
+            detail_lab::detail_lab,
+            floating_tasks_window::floating_tasks_sync,
+            floating_tasks_window::floating_tasks_ready,
+            floating_tasks_window::floating_tasks_set_mode,
+            floating_tasks_window::floating_tasks_focus_main,
+            floating_tasks_window::floating_tasks_dismiss,
+            floating_tasks_window::floating_tasks_save_position,
             price_window::open_price_profit_window,
             price_window::price_window_shop,
             price_window::close_price_profit_window,
@@ -367,6 +400,7 @@ pub fn run() {
         .expect("error while building tauri application");
     let on_event = |app: &tauri::AppHandle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
+            floating_tasks_window::destroy(app);
             #[cfg(feature = "dingtalk-project-test")]
             nas_acceptance::stop_test_process();
             #[cfg(feature = "agent-tools")]

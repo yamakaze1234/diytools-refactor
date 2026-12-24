@@ -48,6 +48,7 @@ fn diagnostic_port() -> Option<u16> {
 pub(crate) fn open_main(app: &App) -> Result<(),Box<dyn std::error::Error>> {
     let config=app.config().app.windows.iter().find(|window|window.label=="main").ok_or("主窗口配置缺失")?;
     let window=local_view(WebviewWindowBuilder::from_config(app,config)?)?.build()?;
+    crate::floating_tasks_window::attach_main_window(&window, app.handle().clone());
     let runtime=Arc::clone(app.state::<Arc<CloudRuntime>>().inner());
     window.on_window_event(move |event| {
         if matches!(event,tauri::WindowEvent::CloseRequested{..}|tauri::WindowEvent::Destroyed) {

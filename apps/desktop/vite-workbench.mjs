@@ -1,6 +1,6 @@
 /** 开发预览适配：默认只读访问隔离数据；仅显式开启审阅后端时才转发到独立 Rust 测试进程。 */
 // A read-only full-data browser preview. Desktop writes use the Rust command API.
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { cp, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,35 @@ const defaultAssetRoot = path.join(project, 'sandbox/workbench-assets');
 export function workbenchPreview() {
   return {
     name: 'workbench-readonly-preview',
+    // 默认构建排除隔离 UI 静态文件，避免仅禁用入口却仍把测试模块嵌进正式包。
+    config(_,env) {
+      if(env.command==='build'&&process.env.VITE_DETAIL_LAB!=='1')return {build:{copyPublicDir:false}};
+    },
+    // 只在独立测试产物允许抖店素材缩略图。正式工作台继续使用原有 CSP。
+    async writeBundle(options) {
+      if(process.env.VITE_DETAIL_LAB!=='1'){
+        const source=path.join(project,'apps/desktop/public');
+        await cp(source,options.dir,{recursive:true,filter:file=>
+          !/^workbench\/detail-(map|replace)[^/]*\.(js|css)$/.test(path.relative(source,file).split(path.sep).join('/'))});
+      }
+      // 正式包剔除加载入口、保存后的通知和退出检查。测试包只移除构建标记。
+      const lab=process.env.VITE_DETAIL_LAB==='1';
+      for(const name of ['app.js','nas-main-workspace.js','global-batch.js']){
+        const file=path.join(options.dir,'workbench',name);
+        const code=await readFile(file,'utf8');
+        const clean=lab?code.replace(/\/\* (?:END_)?DETAIL_LAB_ONLY \*\//g,''):code
+          .replace(/\/\* DETAIL_LAB_ONLY \*\/[\s\S]*?\/\* END_DETAIL_LAB_ONLY \*\//g,'')
+          .replace(/ *\/\/ DETAIL_LAB_BEGIN[\s\S]*?\/\/ DETAIL_LAB_END/,'')
+          .replaceAll('detailPending()','false');
+        if(!lab&&/DETAIL_LAB|detailLab|detailMap|detailReplace|notifyDetailReplaceSaved|详情图定位|openDoudianReplaceTasks|doudian-auto|抖店换图任务/.test(clean))
+          throw new Error(name+' 详情图测试入口未完整隔离');
+        await writeFile(file,clean);
+      }
+      if(!lab)return;
+      const file=path.resolve(options.dir,'workbench/index.html');
+      const html=await readFile(file,'utf8');
+      await writeFile(file,html.replace("img-src 'self'", "img-src 'self' http://detail-lab-img.localhost detail-lab-img:"));
+    },
     configureServer(server) {
       // Explicit opt-in uses a separate review database and the exact production Rust implementation.
       const reviewEnabled = process.env.DIYTOOLS_REVIEW_BACKEND === '1';

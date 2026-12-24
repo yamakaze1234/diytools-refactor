@@ -1,5 +1,6 @@
 // 正式内网准入只使用公司已核验权限和服务端批准的项目组规则，不采用商品写权限。
 import {AsyncLocalStorage} from 'node:async_hooks';
+import {createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {Fault,requireValue} from './config.mjs';
 import {createCompanyIdentity} from './company-identity.mjs';
@@ -63,8 +64,24 @@ export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy
  if(mapping?.projectAccess)requireValue(workspace===mapping.workspace&&deploymentId===mapping.deploymentId&&projectDb,
   'INVALID_COMPANY_ACCESS_MAPPING');
  const context=new AsyncLocalStorage();
- const resolve=async proof=>{
-  const verified=await verify(proof);
+ // 每个部署、工作区及公司映射实例独享队列。只合并尚未发出验票的读取，
+ // 确保公司核验发生在每个请求到达之后。队列键不保存明文凭证。
+ const pending=new Map();
+ const verifyRead=proof=>{
+  const key=createHash('sha256').update(JSON.stringify([proof.authorization,proof.apikey])).digest('hex');
+  if(pending.has(key))return pending.get(key);
+  if(pending.size>=256)return verify(proof,{read:true});
+  // 仅收集同一轮 I/O 就绪的请求，不给串行读取增加固定等待。
+  const batch=new Promise(done=>setImmediate(done)).then(()=>{
+   // 先封批再查询，后来的请求不能复用撤权前的在途结果或失败结果。
+   pending.delete(key);
+   return verify(proof,{read:true});
+  });
+  pending.set(key,batch);
+  return batch;
+ };
+ const resolve=async(proof,options={})=>{
+  const verified=await (options.batchRead?verifyRead(proof):verify(proof,{read:options.loginRead===true}));
   const {workspace:provider,groups,shops}=verified.formal??{};
   if(verified.issuer!=='cq360'||!(groups instanceof Set)||!(shops instanceof Set)||
      [...groups,...shops].some(name=>!normalized(name)))throw deny();
@@ -110,7 +127,7 @@ export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy
    }
    if(!mapping)throw new Fault('COMPANY_SESSION_REJECTED',401);
    const proof={authorization:incoming.authorization,apikey:incoming.apikey};
-   const member=await resolve(proof);
+   const member=await resolve(proof,options);
    Object.assign(context.getStore(),{proof,member});
    return member;
   },

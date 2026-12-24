@@ -1,5 +1,6 @@
 // 使用厂商公开的本人权限 RPC 核验短票；返回值只证明公司员工身份。
 import {Fault,requireValue} from './config.mjs';
+import {setTimeout as delay} from 'node:timers/promises';
 
 const meEndpoint='https://supabase.cq360.top:33333/rest/v1/rpc/me';
 const limit=64*1024;
@@ -55,17 +56,28 @@ async function readIdentity(response){
 }
 
 export function createCompanyIdentity({request=fetch, includeLocalPermissions=false, workspacePath=null,projectAccess=false}={}){
- return async headers=>{
+ return async (headers,{read=false}={})=>{
   const authorization=one(headers,'authorization'),apikey=one(headers,'apikey');
   requireValue(authorization&&authorization.length<=8200&&bearer.test(authorization)&&
    apikey&&publicKey.test(apikey),'COMPANY_SESSION_REQUIRED',401);
   let response;
-  try{
+  // 仅只读核验遇到快速瞬断时补一次。两次共用原超时，不重放登录建档或业务事务。
+  const signal=AbortSignal.timeout(8000),started=performance.now();
+  for(let attempt=0;;attempt++){
+   try{
    // 地址与 Schema 固定。禁止重定向，绝不转发长效密钥或请求体中的授权字段。
-   response=await request(meEndpoint,{method:'POST',redirect:'error',signal:AbortSignal.timeout(8000),
+   response=await request(meEndpoint,{method:'POST',redirect:'error',signal,
     headers:{authorization,apikey,'Content-Profile':'api','Content-Type':'application/json'},
     body:'{}'});
-  }catch{throw unavailable();}
+    if(![502,503,504].includes(response.status)||response.headers.has('retry-after'))break;
+    await response.body?.cancel().catch(()=>{});
+   }catch(error){
+    if(!['ECONNRESET','ECONNREFUSED','EAI_AGAIN','ETIMEDOUT','UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT']
+      .includes(error.cause?.code??error.code))throw unavailable();
+   }
+   if(!read||attempt||signal.aborted||performance.now()-started>1500)throw unavailable();
+   await delay(60+Math.random()*60);
+  }
   if(response.status===401||response.status===403){
    await response.body?.cancel().catch(()=>{});
    throw new Fault('COMPANY_SESSION_REJECTED',401);

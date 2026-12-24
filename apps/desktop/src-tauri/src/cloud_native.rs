@@ -71,6 +71,21 @@ fn check_company_project_membership() {
 }
 
 impl CloudRuntime {
+    // 仅用于本机回环核验，不加载任何现用启动配置。
+    #[cfg(all(test,feature="company-nas-client",feature="detail-lab"))]
+    pub(crate) fn detail_fixture(transport:CloudTransport,base:reqwest::Url)->Self {
+        Self {
+            transport:Arc::new(transport),startup_reads:Default::default(),nas:Some(base),
+            nas_deployment:Some("test-nas".into()),nas_main:true,
+            plan:Mutex::new(None),legacy:Mutex::new(None),identity_gate:RwLock::new(()),
+            assets_gate:Mutex::new(()),connect_gate:Mutex::new(()),epoch:AtomicU64::new(0),
+            asset_cancel_epoch:AtomicU64::new(0),cancelled_assets:Mutex::new(BTreeSet::new()),
+            #[cfg(any(feature="company-shipment-sync",feature="ff07-company-trial"))]
+            ff07:crate::cloud_transport::ff07::Trial::new(tempfile::tempdir().unwrap().path()).unwrap(),
+            #[cfg(all(feature="dingtalk-project-test",not(feature="company-inventory-test")))]
+            dingtalk_attempt:Mutex::new(None),
+        }
+    }
     // 创建共享传输会话及身份、原图、首次绑定的独立互斥门，避免任务相互覆盖。
     pub fn new(data_dir: &std::path::Path) -> Result<Self, String> {
         #[cfg(feature="nas-acceptance")]
@@ -157,6 +172,207 @@ impl CloudRuntime {
             #[cfg(all(feature="dingtalk-project-test",not(feature="company-inventory-test")))]
             dingtalk_attempt: Mutex::new(None),
         })
+    }
+}
+
+#[cfg(feature = "detail-lab")]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VerifiedNasOperator {
+    pub uid: String,
+    pub workspace_id: String,
+    pub display_name: String,
+    pub role: String,
+    pub active_shop_id: String,
+    pub active_shop_name: String,
+    pub writable_shops: Vec<String>,
+    pub deployment_id: Option<String>,
+}
+
+#[cfg(feature = "detail-lab")]
+fn nas_shop_display_name(shop: &str) -> &'static str {
+    match shop {
+        "intel" => "英特尔官方旗舰店",
+        "gigabyte" => "技嘉旗舰店",
+        "jonsbo" => "乔思伯旗舰店",
+        _ => "未知店铺",
+    }
+}
+
+impl CloudRuntime {
+    // 详情图定位与自动换图正式模式执行前，实时回查 /api/v1/me 确认登录有效且具备目标店铺写权限。
+    #[cfg(feature = "detail-lab")]
+    pub(crate) fn verify_nas_operator(
+        &self,
+        target_shop: Option<&str>,
+    ) -> Result<VerifiedNasOperator, String> {
+        let _gate = self.identity_gate.read().map_err(|_| "登录状态异常，请稍后重试")?;
+        if self.saved_sku_audit_read_only() {
+            return Err("当前为只读核对模式，禁止执行定位或换图操作".into());
+        }
+        let Some(base) = self.nas.as_ref().filter(|_| self.nas_main) else {
+            return Err("当前未连接正式工作台服务端".into());
+        };
+        #[cfg(feature="company-nas-client")]
+        self.transport.recover_detail_actor()?;
+        let actor = self
+            .transport
+            .nas_actor()
+            .ok_or_else(|| "请先登录工作台账号后再继续".to_owned())?;
+        let url = base
+            .join("/api/v1/me")
+            .map_err(|_| "服务端身份核验地址无效")?;
+        // 仅重查本人身份一次。拒权、账号变化和业务操作均不重试。
+        let query = || self
+            .transport
+            .nas_request(url.clone(), reqwest::Method::GET, None, Some(actor.clone()))
+            .inspect(|(status,_)| {
+                #[cfg(feature="company-nas-client")]
+                crate::company_login_diagnostics::record("detail_me","http",Some(*status));
+                let _=status;
+            })
+            .map_err(|error| -> String {
+                match error.code {
+                    "NAS_AUTH_REQUIRED" | "AUTH_REQUIRED" | "UNAUTHENTICATED" => "登录已过期，请重新登录工作台".to_owned(),
+                    "FORBIDDEN" => "当前账号无工作台访问权限".to_owned(),
+                    "MEMBER_CHANGED" => "公司身份不一致，请重新核验".to_owned(),
+                    "EMPLOYEE_PERMISSION_UNVERIFIED" => "暂时无法核验公司授权，请稍后重试".to_owned(),
+                    "NAS_DEPLOYMENT_MISMATCH" => {
+                        "服务端部署标识不匹配，请核对工作台连接配置".to_owned()
+                    }
+                    _ => "无法实时核验当前登录账号，请检查网络连接".to_owned(),
+                }
+            });
+        let (status, body) = match query()? {
+            (503,body) if body["error"]=="COMPANY_VERIFIER_UNAVAILABLE" => {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                query()?
+            }
+            #[cfg(feature="company-nas-client")]
+            (401,body) if body["error"]=="COMPANY_SESSION_REJECTED" => query()?,
+            reply => reply,
+        };
+        if status == 401 {
+            return Err("登录已过期，请重新登录工作台".into());
+        }
+        if status == 403 {
+            if body["error"]=="MEMBER_CHANGED" {return Err("公司身份不一致，请重新核验".into());}
+            return Err("当前账号无工作台访问权限".into());
+        }
+        if status>=500 || status==429 {
+            return Err(format!("身份服务暂不可用（HTTP {status}），请稍后重试"));
+        }
+        if status != 200 || body["ok"] != true {
+            return Err(format!("身份服务响应异常（HTTP {status}），请稍后重试"));
+        }
+        if self.nas_deployment.as_ref().is_some_and(|id|body["deployment_id"]!=*id) {
+            return Err("服务端部署标识不一致，请核对工作台连接配置".into());
+        }
+        let uid = body["uid"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("服务端未返回有效账号标识")?;
+        let workspace_id = body["workspace_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("服务端未返回有效工作区标识")?;
+        if uid != actor.1 || workspace_id != actor.0 {
+            return Err("当前登录账号已切换，请重新核验后再继续".into());
+        }
+        let shop_caps = body.get("shop_capabilities").and_then(Value::as_object);
+        let mut writable_shops: Vec<String> = Vec::new();
+        let mut role_by_shop: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if let Some(shops) = body["shops"].as_array() {
+            for row in shops {
+                let Some(sid) = row["shop_id"].as_str() else {
+                    continue;
+                };
+                if !matches!(sid, "intel" | "gigabyte" | "jonsbo") {
+                    continue;
+                }
+                let role = row["role"].as_str().unwrap_or("").trim().to_owned();
+                role_by_shop.insert(sid.to_owned(), role.clone());
+                let cap_blocks_write = shop_caps
+                    .and_then(|caps| caps.get(sid))
+                    .is_some_and(|cap| {
+                        cap["viewer"] == true || cap.get("operations") == Some(&Value::Bool(false))
+                            || cap.get("configuration_writes")==Some(&Value::Bool(false))
+                    });
+                if role == "operations"
+                    && !cap_blocks_write
+                    && !writable_shops.iter().any(|existing| existing == sid)
+                {
+                    writable_shops.push(sid.to_owned());
+                }
+            }
+        }
+        if writable_shops.is_empty() {
+            return Err("当前账号为只读访客或无运营写权限，无法使用详情图定位与自动换图".into());
+        }
+        let active_shop_id = if let Some(shop) = target_shop {
+            if !writable_shops.iter().any(|s| s == shop) {
+                return Err(format!(
+                    "当前账号对目标店铺（{}）无写入权限",
+                    nas_shop_display_name(shop)
+                ));
+            }
+            shop.to_owned()
+        } else {
+            writable_shops[0].clone()
+        };
+        let role = role_by_shop
+            .get(&active_shop_id)
+            .cloned()
+            .unwrap_or_else(|| "operations".into());
+        let display_name = self
+            .transport
+            .current_member()
+            .ok()
+            .flatten()
+            .and_then(|member| {
+                (member["uid"] == actor.1 && member["workspaceId"] == actor.0)
+                    .then(|| member["name"].as_str().map(str::trim).map(str::to_owned))
+                    .flatten()
+            })
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                body["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| uid.to_owned());
+        let deployment_id = body["deployment_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.nas_deployment.clone());
+        Ok(VerifiedNasOperator {
+            uid: uid.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            display_name,
+            role,
+            active_shop_name: nas_shop_display_name(&active_shop_id).to_owned(),
+            active_shop_id,
+            writable_shops,
+            deployment_id,
+        })
+    }
+
+    // 详情业务只传原生已核验的主体，切换账号后旧操作不能借用新票。
+    #[cfg(feature="detail-lab")]
+    pub(crate) fn detail_request(&self, actor:&VerifiedNasOperator, route:&str, body:Option<Value>) -> Result<(u16,Value),String> {
+        let _gate=self.identity_gate.read().map_err(|_|"登录状态异常")?;
+        let base=self.nas.as_ref().filter(|_|self.nas_main).ok_or("未连接工作台服务")?;
+        let (method,url)=nas_route(base,if body.is_some(){"PUT"}else{"GET"},route).ok_or("定位路径无效")?;
+        if self.saved_sku_audit_read_only() || !url.query_pairs().any(|(k,v)|k=="shop_id"&&v==actor.active_shop_id)
+            || !actor.writable_shops.contains(&actor.active_shop_id) {return Err("目标店铺不可操作".into())}
+        let body=body.map(|v|("application/json".into(),v.to_string().into_bytes()));
+        Ok(self.transport.nas_request(url,method,body,Some((actor.workspace_id.clone(),actor.uid.clone())))
+            .unwrap_or_else(|e|e.into_response()))
     }
 
     pub(crate) fn nas_main(&self) -> bool { self.nas_main }
@@ -352,7 +568,17 @@ pub(crate) fn nas_route(base: &reqwest::Url, method: &str, route: &str) -> Optio
     let path = url.path().strip_prefix("/api/v1/")?;
     let parts = path.split('/').collect::<Vec<_>>();
     // 页面只可使用试验业务入口，不能用这个原生命令发送任意同源请求。
-    let valid = matches!((method, parts.as_slice()),
+    // 详情开关关闭时不开放 IPC，限定店铺、内部键和方法。
+    let detail=cfg!(feature="detail-lab") && route.split('?').next()==Some(url.path()) &&
+        url.query_pairs().filter(|(k,_)|k=="shop_id").count()==1 &&
+        url.query_pairs().any(|(k,v)|k=="shop_id"&&matches!(v.as_ref(),"intel"|"gigabyte"|"jonsbo")) &&
+        match (method,parts.as_slice()){
+            ("GET",["operations","workspace","detail-maps"])=>true,
+            ("GET"|"PUT",["operations","workspace","detail-maps",id] | ["operations","workspace","detail-maps",id,"preset"])=>
+                id.len()<=128 && id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),
+            _=>false,
+        };
+    let valid = detail || matches!((method, parts.as_slice()),
         ("GET", ["me"]) |
         ("GET", ["operations", "workspace-index" | "workspace-catalog" | "workspace-source-refs" | "workspace-export-snapshot"]) |
         ("POST", ["operations", "workspace", "configurations" | "link-zone" | "sales-publish" | "import-preview" | "costs" | "settings" | "quotations" | "source-usage"]) |
@@ -397,6 +623,13 @@ fn nas_native_routes_only_allow_configured_https_business_methods() {
     let base = nas_base("https://nas.example:18443/").unwrap();
     let route = nas_route(&base, "PUT", "/api/v1/operations/configurations/id/design?shop_id=intel").unwrap();
     assert_eq!(route.1.origin(), base.origin());
+    let maps="/api/v1/operations/workspace/detail-maps";
+    for (suffix,method) in [("","GET"),("/a","GET"),("/a","PUT"),("/a/preset","GET"),("/a/preset","PUT")] {
+        assert_eq!(nas_route(&base,method,&format!("{maps}{suffix}?shop_id=intel")).is_some(),cfg!(feature="detail-lab"));
+    }
+    for (suffix,method) in [("","PUT"),("/a","POST"),("/a/preset/x","GET"),("/a/b","PUT"),("/a%2Fb","GET")] {
+        assert!(nas_route(&base,method,&format!("{maps}{suffix}?shop_id=intel")).is_none());
+    }
     assert!(nas_route(&base, "GET", "/api/v1/operations/workspace/costs/sync-preview?shop_id=intel").is_some());
     assert!(nas_route(&base, "POST", "/api/v1/operations/workspace/costs/sync-preview").is_none());
     // 只有整链写入口允许通过原生桥。
@@ -636,7 +869,12 @@ pub async fn nas_identity_request(
     runtime: tauri::State<'_, Arc<CloudRuntime>>,
 ) -> Result<ApiResponse, String> {
     let _price_window = if matches!(action.as_str(),"login"|"resume"|"logout"|"dingtalk.logout") {
-        Some(crate::price_window::prepare_close(&app).await?)
+        let guard = crate::price_window::prepare_close(&app).await?;
+        // 清除旧账号的任务和未执行的浮出请求。
+        if matches!(action.as_str(), "logout" | "dingtalk.logout" | "login") {
+            crate::floating_tasks_window::destroy(&app);
+        }
+        Some(guard)
     } else { None };
     let runtime = Arc::clone(runtime.inner());
     tauri::async_runtime::spawn_blocking(move || {
@@ -796,7 +1034,7 @@ impl CloudRuntime {
         self.check_nas_profile()?;
         self.transport.company_start(id)
     }
-    pub(crate) fn company_cancel(&self,id:Option<uuid::Uuid>)->Result<(),String>{
+    pub(crate) fn company_cancel(&self,id:Option<uuid::Uuid>)->Result<Option<Value>,String>{
         self.transport.company_cancel(id)
     }
     pub(crate) fn company_view_active(&self,id:uuid::Uuid)->bool{

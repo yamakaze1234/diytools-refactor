@@ -28,30 +28,52 @@ export function parseIdPaste(text,field){
  return lines.map(line=>parseId(line,field));
 }
 
-/** 清单原序按配置 ID 定位，多规格可重名，空 SKU 的普通新配置仍占一行。 */
-export function skuPasteTargets(rows,visible,focus,selection,count,sorted){
+/** 判定无 SKU 的颜值/升级包纯做图行（当前无 SKU 且名称或简称命中「颜值」「升级包」）。 */
+export function isNoSkuUpgradeRow(config){
+ if(!config||String(config.skuId??'').trim())return false;
+ return /颜值|升级包/.test((config.name||'')+' '+(config.shortName||''));
+}
+
+/** 清单原序按配置 ID 定位，多规格可重名，空 SKU 的普通新配置仍占一行；整链粘贴支持自动跳过无 SKU 颜值/升级包行。 */
+export function planSkuPasteTargets(rows,visible,focus,selection,count,sorted){
  const current=rows.find(c=>c.id===focus);
  if(!current)throw Error('当前配置已变化，请重新选择。');
  const key=linkKey(current),partial=selection.size>1;
  if(!selection.has(focus)||[...selection.values()].some(mask=>mask!==(1<<2)))
   throw Error('请仅连续框选 SKU 列。');
- if(!partial&&count===1)return [focus];
+ if(!partial&&count===1)return {ids:[focus],skippedUpgradeCount:0};
  if(sorted)throw Error('批量粘贴 SKU 前请取消排序，恢复链接原序。');
- const chain=rows.filter(c=>linkKey(c)===key&&(!isUpgradePage(c)||String(c.skuId??'').trim())).map(c=>c.id);
+ const chainRows=rows.filter(c=>linkKey(c)===key&&(!isUpgradePage(c)||String(c.skuId??'').trim()));
+ const chain=chainRows.map(c=>c.id);
  const members=new Set(chain),shown=visible.filter(id=>members.has(id));
  if(!members.has(focus))throw Error('无 SKU 展示页不能作为批量粘贴目标。');
  if(shown.length!==chain.length||shown.some((id,i)=>id!==chain[i]))throw Error('请清除筛选并按原序显示该链接全部 SKU 行。');
  if(!partial){
-  if(focus!==chain[0])throw Error('整链粘贴请从首个 SKU 行开始，局部修改请连续框选 SKU 列。');
-  if(count!==chain.length)throw Error('该链接应填 '+chain.length+' 行 SKU，实际粘贴 '+count+' 行。');
-  return chain;
+  const skippedUpgrades=chainRows.filter(isNoSkuUpgradeRow);
+  const regularChain=chainRows.filter(c=>!isNoSkuUpgradeRow(c)).map(c=>c.id);
+  const hasSkippable=skippedUpgrades.length>0&&regularChain.length>0;
+  // 整链粘贴允许从首行发起，或当首行为无 SKU 颜值/升级包且按常规行数粘贴时从首个常规行发起。
+  const validStart=focus===chain[0]||(hasSkippable&&count===regularChain.length&&focus===regularChain[0]);
+  if(!validStart)throw Error('整链粘贴请从首个 SKU 行开始，局部修改请连续框选 SKU 列。');
+  if(count===chain.length)return {ids:chain,skippedUpgradeCount:0};
+  if(hasSkippable&&count===regularChain.length){
+   return {ids:regularChain,skippedUpgradeCount:skippedUpgrades.length};
+  }
+  if(hasSkippable){
+   throw Error(`该链接共 ${chain.length} 套（含 ${skippedUpgrades.length} 条颜值/升级包），常规配置应填 ${regularChain.length} 行 SKU，实际粘贴 ${count} 行。`);
+  }
+  throw Error('该链接应填 '+chain.length+' 行 SKU，实际粘贴 '+count+' 行。');
  }
  // 从选区顶部写入，不能使用鼠标松开时的焦点，也不能跨越未选行。
  const ids=visible.filter(id=>selection.has(id)),start=visible.indexOf(ids[0]);
  if(ids.length!==selection.size||ids.some((id,i)=>!members.has(id)||visible[start+i]!==id))
   throw Error('请连续框选同店同链接的 SKU 行，不能跨链接或包含无 SKU 展示页。');
  if(count!==ids.length)throw Error('已框选 '+ids.length+' 行 SKU，实际粘贴 '+count+' 行。');
- return ids;
+ return {ids,skippedUpgradeCount:0};
+}
+
+export function skuPasteTargets(rows,visible,focus,selection,count,sorted){
+ return planSkuPasteTargets(rows,visible,focus,selection,count,sorted).ids;
 }
 
 /** 对照粘贴后的完整身份再应用，允许同批交换编号，任何无效目标都不产生修改。 */

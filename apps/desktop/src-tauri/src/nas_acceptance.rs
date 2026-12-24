@@ -40,6 +40,8 @@ pub struct LocalAcceptance {
 impl Drop for LocalAcceptance {
     fn drop(&mut self) {
         // 关闭管道让服务先完成持久化，之后才释放目录独占锁。
+        #[cfg(feature="detail-lab")]
+        crate::detail_lab::disconnect();
         self.child.stdin.take();
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline {
@@ -98,6 +100,9 @@ pub fn start() -> Result<LocalAcceptance,String> {
     let log = File::create(data.join("startup.log")).map_err(|_|"无法写入测试启动日志")?;
     let token=uuid::Uuid::new_v4().to_string();
     let mut command=Command::new(engine.join("node.exe"));
+    command.env_remove("DIYTOOLS_DETAIL_LAB");
+    #[cfg(feature="detail-lab")]
+    command.env("DIYTOOLS_DETAIL_LAB","1");
     let runner = if cfg!(feature="dingtalk-project-test") { "dingtalk-project-acceptance.mjs" } else { "shared-sources-acceptance.mjs" };
     command.arg(engine.join("services/nas-api/tools").join(runner)).arg(engine.join("fixture")).arg(&data)
         .current_dir(&engine).env_remove("NODE_OPTIONS").env_remove("NODE_PATH").env("DIYTOOLS_ACCEPTANCE_TOKEN",&token)
@@ -116,10 +121,17 @@ pub fn start() -> Result<LocalAcceptance,String> {
     let child=command.spawn().map_err(|_|"无法启动验收服务，请完整解压测试包")?;
     let mut process=LocalAcceptance{child,_guard:guard};
     let stdout=process.child.stdout.take().ok_or("验收服务启动输出不可用")?;
+    #[cfg(feature="detail-lab")]
+    let input=process.child.stdin.take().ok_or("缺少测试数据管道")?;
     let (tx,rx)=mpsc::channel();
     std::thread::spawn(move||{
         let mut result=String::new();
-        if BufReader::new(stdout).read_line(&mut result).is_ok(){ let _=tx.send(result); }
+        let mut output=BufReader::new(stdout);
+        if output.read_line(&mut result).is_ok(){
+            #[cfg(feature="detail-lab")]
+            crate::detail_lab::connect(input,output);
+            let _=tx.send(result);
+        }
     });
     let line=rx.recv_timeout(Duration::from_secs(40)).map_err(|_|"验收服务未就绪，请查看 acceptance-data/startup.log")?;
     let url=crate::cloud_native::nas_base(line.trim())

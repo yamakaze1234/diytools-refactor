@@ -168,7 +168,7 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
   });
  }
  const port = server.address().port;
- return {url:(tls?'https:':'http:')+'//127.0.0.1:'+port, db, stores, databases,
+ return {url:(tls?'https:':'http:')+'//127.0.0.1:'+port, db, stores, databases,underRole,
   async close() {
    await new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});
    await pending;
@@ -195,6 +195,14 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
  process.once('SIGTERM',stop);process.once('SIGINT',stop);
  // 启动端持有 stdin。工作台退出后让验收数据库正常关档。
  process.stdin.on('end',stop);
+ // 仅完整测试包通过父进程匿名管道访问定位表，不增加 HTTP 路由。
+ if(process.env.DIYTOOLS_DETAIL_LAB==='1'){
+  const {attach}=await import('./detail-map-acceptance.mjs');
+  // 仅从隔离包读取人工确认的关联，不采信网页提供的主备身份。
+  let relations=[];
+  try{relations=JSON.parse(await readFile(join(fixture,'detail-relations.json'),'utf8'));}catch(e){if(e.code!=='ENOENT')throw e;}
+  await attach({...acceptance,relations});
+ }
  process.stdin.resume();
  process.stdout.write(acceptance.url+'\n');
 }

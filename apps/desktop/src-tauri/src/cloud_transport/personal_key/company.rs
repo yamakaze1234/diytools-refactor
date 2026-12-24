@@ -261,6 +261,32 @@ fn validate_callback(url: &reqwest::Url, expected: &str) -> Result<bool, Callbac
     Ok(matching_aliases)
 }
 
+enum EntryFailure { Connect, Timeout, Request }
+
+// 只补一次快速建连失败，共用原预算。取消后丢弃迟到的结果，不重放扫码回调。
+fn open_entry<T>(active: impl Fn() -> Result<(),String>,
+                 mut send: impl FnMut(Duration) -> Result<T,EntryFailure>) -> Result<T,String> {
+    let started = Instant::now();
+    let mut retried = false;
+    loop {
+        active()?;
+        let remaining = Duration::from_secs(8).checked_sub(started.elapsed())
+            .ok_or("连接公司扫码入口超时，请重试。")?;
+        let result = send(remaining);
+        active()?;
+        match result {
+            Ok(reply) => return Ok(reply),
+            Err(EntryFailure::Connect) if !retried && started.elapsed() < Duration::from_millis(1500) => {
+                retried = true;
+                record("bootstrap", "retry", None);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(EntryFailure::Timeout) => return Err("连接公司扫码入口超时，请重试。".into()),
+            Err(_) => return Err("公司扫码入口连接失败，请检查网络后重试。".into()),
+        }
+    }
+}
+
 impl CompanyAuth {
     pub(super) fn employee_url(&self,path:&str)->String{
         #[cfg(test)]
@@ -441,9 +467,10 @@ impl CloudTransport {
     pub(super) fn company_login_access(&self, checked:Option<&Value>, credential:&PersonalCredential,
         jwt:&str, apikey:&str, attempt:Option<uuid::Uuid>)->Result<(Value,Value),Failure>{
         let base=self.formal_company_nas.as_ref();
-        let combined=base.map(|url|self.check_nas_identity_support(url)).transpose()
-            .map_err(|(status,_)|{record("nas","health_failed",Some(status));Failure::Temporary})?
-            .unwrap_or(false) && checked.is_none();
+        let supports_identity=base.map(|url|self.check_nas_identity_support(url)).transpose()
+            .map_err(|(status,_)|{record("nas","health_failed",Some(status));Failure::NasUnavailable})?
+            .unwrap_or(false);
+        let combined=supports_identity && checked.is_none();
         // 旧 NAS 和独立公司业务仍使用原本人接口。新版只接受同一部署核实的姓名和账号。
         let fetched;
         let checked=if !combined && checked.is_none(){
@@ -464,20 +491,30 @@ impl CloudTransport {
         let mut request=self.nas_client.as_ref().ok_or(Failure::Identity)?
             .get(base.join("/api/v1/me").map_err(|_|Failure::Identity)?)
             .header("x-workbench-deployment",deployment).header("apikey",secret_header(apikey).ok_or(Failure::Identity)?);
-        if combined {request=request.header("x-workbench-company-uid",&uid);}
+        // 保留授权重核时已有公司本人信息，仍要求支持该协议的 NAS 在建档前比对主体。
+        if supports_identity {request=request.header("x-workbench-company-uid",&uid);}
         let reply=request
-            .bearer_auth(jwt).timeout(Duration::from_secs(8)).send().map_err(|error|{
+            // NAS 上游核验可用满 8 秒，预留网络和本地权限查询时间。
+            .bearer_auth(jwt).timeout(Duration::from_secs(if cfg!(feature="detail-lab"){14}else{8})).send().map_err(|error|{
                 network_error("nas",&error);
-                Failure::Temporary
+                if error.is_timeout(){Failure::NasTimeout}else{Failure::NasUnavailable}
             })?;
         let status=reply.status().as_u16();
         record("nas","member",Some(status));
         if reply.headers().get("x-workbench-deployment").and_then(|value|value.to_str().ok())!=Some(deployment){
             return Err(Failure::Identity);
         }
-        if matches!(status,401|403){return Err(Failure::Forbidden);}
-        if status!=200{return Err(Failure::Temporary);}
-        let member=read_nas_json(reply,LIMIT).map_err(|_|Failure::Temporary)?;
+        // 拒绝本次准入，下一次显式重试才重新换票。项目权限拒绝不触发换票。
+        if status==401{return Err(Failure::Expired);}
+        if status==403{return Err(Failure::Forbidden);}
+        // 仅按本部署的固定错误码识别上游故障，不能把一般 503 判定为公司超时。
+        if status!=200 {
+            if status==503 && read_nas_json(reply,LIMIT).is_ok_and(|v|v["error"]=="COMPANY_VERIFIER_UNAVAILABLE"){
+                return Err(Failure::CompanyUnavailable);
+            }
+            return Err(Failure::NasUnavailable);
+        }
+        let member=read_nas_json(reply,LIMIT).map_err(|_|Failure::NasUnavailable)?;
         let workspace=member["workspace_id"].as_str().filter(|id|valid_field(id,128)).ok_or(Failure::Identity)?;
         if member["uid"]!=uid||member["deployment_id"]!=deployment||member["ok"]!=true{return Err(Failure::Identity);}
         let mut shops=serde_json::Map::new();
@@ -533,15 +570,16 @@ impl CloudTransport {
         self.check_epoch(epoch)?;
         company.starting(id)?;
         record("bootstrap", "started", None);
-        let start = company
-            .http
-            .get(format!("{ORIGIN}{START}"))
-            .timeout(Duration::from_secs(8))
-            .send()
-            .map_err(|error| {
-                network_error("bootstrap", &error);
-                "公司员工入口连接失败（入口阶段），请重试。"
-            })?;
+        let start = open_entry(
+            || { self.check_epoch(epoch)?; company.starting(id) },
+            |remaining| company.http.get(company.employee_url(START)).timeout(remaining).send()
+                .map_err(|error| {
+                    network_error("bootstrap", &error);
+                    if error.is_timeout() { EntryFailure::Timeout }
+                    else if error.is_connect() { EntryFailure::Connect }
+                    else { EntryFailure::Request }
+                }),
+        )?;
         record("bootstrap", "http", Some(start.status().as_u16()));
         if start.status().as_u16() != 303 {
             return Err("公司入口未返回普通员工授权跳转".into());
@@ -576,13 +614,21 @@ impl CloudTransport {
         Ok(url)
     }
 
-    pub(crate) fn company_cancel(&self, expected: Option<uuid::Uuid>) -> Result<(), String> {
+    pub(crate) fn company_cancel(&self, expected: Option<uuid::Uuid>) -> Result<Option<Value>, String> {
+        // 与回调按相同顺序加锁，仅本轮完成事件可取回一次核验结果。
+        let state = self.state()?;
         let mut flow = self.company.as_ref().ok_or("公司授权未配置")?.flow.lock().map_err(|_| "授权状态异常")?;
         if flow.id().is_some_and(|id| expected.is_none_or(|expected| expected == id)) {
+            let now = Instant::now();
+            let verified = matches!(*flow, Flow::Complete(id) if expected == Some(id))
+                && !state.personal.blocked
+                && state.personal.renew_at.is_some_and(|at| at > now)
+                && state.session.as_ref().is_some_and(|session| session.tokens.expires > now);
             *flow = Flow::Idle;
             record("attempt", "closed", None);
+            if verified { return Ok(state.personal.access.clone()); }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn company_complete(&self, id: uuid::Uuid, url: reqwest::Url) -> Result<Option<Value>, String> {
@@ -600,11 +646,13 @@ impl CloudTransport {
             .get(url)
             .header(COOKIE, attempt.cookie)
             .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(Duration::from_secs(12))
+            // 扫码授权码仅消费一次，给公司回调留出处理时间，失败后由新一轮扫码重新领取。
+            .timeout(Duration::from_secs(if cfg!(feature="detail-lab"){30}else{12}))
             .send()
             .map_err(|error| {
                 network_error("callback", &error);
-                "公司授权回调超时或连接失败，请重新扫码。"
+                if error.is_timeout() {"公司授权回调超时，请重新打开扫码。"}
+                else {"公司授权回调连接失败，请检查网络后重新扫码。"}
             })?;
         let status = result.status().as_u16();
         record("callback", "http", Some(status));
@@ -1002,6 +1050,102 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature="company-nas-client",feature="detail-lab"))]
+    #[test]
+    fn detail_me_recovers_once_and_denies_changed_identity_or_permissions(){
+        use std::sync::{Arc,Mutex};
+        // 回环服务只接受换票、健康检查、本人查询及明确指定的定位读写。
+        let replies=Arc::new(Mutex::new(vec![200,503,200,401,200,200,403,409,404,503,503].into_iter()));
+        let queue=replies.clone();
+        let (url,_server)=crate::cloud_transport::tests::company_status_fixture(move |path,headers|{
+            match path {
+                EXCHANGE=>(200,json!({"user":{"id":credential().subject},"permissions":{},
+                    "access_token":"a.b.c","apikey":"test-project","expires_in":300,
+                    "expires_at":chrono::Utc::now().timestamp()+300})),
+                "/healthz"=>(200,json!({"ok":true,"deployment_id":"test-nas","company_login":"short-ticket-v1",
+                    "company_identity":"verified-name-v1"})),
+                "/api/v1/me"=>{
+                    assert!(headers.contains("x-workbench-company-uid: cq360:"));
+                    match queue.lock().unwrap().next().unwrap(){
+                        401=>(401,json!({"error":"COMPANY_SESSION_REJECTED"})),
+                        503=>(503,json!({"error":"COMPANY_VERIFIER_UNAVAILABLE"})),
+                        403=>(403,json!({"error":"FORBIDDEN"})),
+                        scenario=>(200,json!({"ok":true,"uid":format!("cq360:{}",credential().subject),
+                            "workspace_id":if scenario==409{"changed"}else{"test"},
+                            "deployment_id":"test-nas","company_name":"验收员工",
+                            "shop_capabilities":{"intel":{"configuration_writes":scenario!=404}},
+                            "shops":[{"shop_id":"intel","role":"operations"}]}))
+                    }
+                }
+                "/api/v1/operations/workspace/detail-maps/a?shop_id=intel"=>{
+                    assert!(headers.contains("authorization: bearer a.b.c"));
+                    assert!(headers.contains("x-workbench-deployment: test-nas"));
+                    if headers.starts_with("put "){
+                        (409,json!({"ok":false,"error":"VERSION_CONFLICT","details":{"current":{"version":"9"}}}))
+                    }else{
+                        (503,json!({"ok":false,"error":"NAS_DETAIL_MAPS_NOT_INSTALLED"}))
+                    }
+                }
+                _=>panic!("非预期调用"),
+            }
+        });
+        let base=reqwest::Url::parse(&url).unwrap();
+        let client=Client::builder().no_proxy().build().unwrap();
+        let mut t=CloudTransport::unconfigured().unwrap();
+        t.nas_client=Some(client.clone());
+        t=t.with_nas_deployment("test-nas".into()).unwrap().with_formal_company(&base).unwrap();
+        t.base=url.clone();
+        let company=t.company.as_mut().unwrap();
+        company.http=client;
+        company.fixture_origin=Some(url);
+        t.state().unwrap().personal.credential=Some(PersonalCredential{environment:t.environment.clone(),
+            workspace:WORKSPACE.into(),subject:credential().subject.clone(),personal_key:"fixture".into()});
+        t.personal_verify().unwrap();
+        let runtime=crate::cloud_native::CloudRuntime::detail_fixture(t,base);
+        let verify=||runtime.verify_nas_operator(Some("intel"));
+        // 经过同一真实传输层，断言业务冲突及未安装不被登录补查吞掉。
+        let actor=verify().unwrap();
+        assert_eq!(actor.active_shop_id,"intel");
+        let path="/api/v1/operations/workspace/detail-maps/a?shop_id=intel";
+        let (status,body)=runtime.detail_request(&actor,path,None).unwrap();
+        assert_eq!(status,503);
+        assert_eq!(body["error"],"NAS_DETAIL_MAPS_NOT_INSTALLED");
+        let (status,body)=runtime.detail_request(&actor,path,Some(json!({"expected_version":"8"}))).unwrap();
+        assert_eq!(status,409);
+        assert_eq!(body["details"]["current"]["version"],"9");
+        assert_eq!(verify().unwrap().active_shop_id,"intel");
+        for reason in ["无工作台访问权限","已切换","无运营写权限","暂不可用"]{
+            assert!(verify().unwrap_err().contains(reason));
+        }
+        assert_eq!(replies.lock().unwrap().len(),0);
+    }
+
+    #[cfg(all(feature="company-nas-client",feature="detail-lab"))]
+    #[test]
+    fn detail_ticket_deadline_and_explicit_revocation(){
+        // 相对和绝对期限取较短者，只有明确撤销才丢弃合成凭据。
+        let mut ticket=json!({"user":{"id":credential().subject},"permissions":{},
+            "access_token":"a.b.c","apikey":"test-project","expires_in":300,
+            "expires_at":chrono::Utc::now().timestamp()-1});
+        assert!(matches!(Ticket::parse(&ticket,&credential().subject),Err(Failure::Expired)));
+        ticket["expires_at"]=json!(chrono::Utc::now().timestamp()+600);
+        ticket["expires_in"]=json!(0);
+        assert!(matches!(Ticket::parse(&ticket,&credential().subject),Err(Failure::Expired)));
+        for (code,revoked) in [("FORBIDDEN",false),("ACCESS_KEY_REVOKED",true)] {
+            let (url,_server)=crate::cloud_transport::tests::company_status_fixture(move |path,_|{
+                assert_eq!(path,EXCHANGE);
+                (403,json!({"error":code}))
+            });
+            let mut t=CloudTransport::unconfigured().unwrap().with_company_auth().unwrap();
+            t.company.as_mut().unwrap().fixture_origin=Some(url);
+            t.state().unwrap().personal.credential=Some(credential());
+            let result=t.personal_verify();
+            if revoked {assert_eq!(result.unwrap()["status"],"expired");}
+            else {assert!(result.is_err());}
+            assert_eq!(t.state().unwrap().personal.remembered(),!revoked);
+        }
+    }
+
     fn credential() -> PersonalCredential {
         PersonalCredential {
             environment: "fixture".into(),
@@ -1064,8 +1208,47 @@ mod tests {
             let expected=if combined {vec![EXCHANGE,"/healthz","/api/v1/me"]}
                 else {vec![EXCHANGE,"/healthz",ME,"/api/v1/me"]};
             assert_eq!(*calls.lock().unwrap(),expected);
+            #[cfg(feature="detail-lab")]
+            {
+                // 已保留授权随后进入换图，同一个原生主体必须通过新旧 NAS 两种核验。
+                t.base=t.formal_company_nas.as_ref().unwrap().to_string();
+                let endpoint=t.formal_company_nas.as_ref().unwrap().join("/api/v1/me").unwrap();
+                let actor=t.nas_actor().unwrap();
+                let (status,body)=t.nas_request(endpoint,reqwest::Method::GET,None,Some(actor.clone())).unwrap();
+                assert_eq!(status,200);
+                assert_eq!(body["uid"],actor.1);
+                assert_eq!(body["workspace_id"],actor.0);
+                // 临时失败仅冷却后可恢复，拒权和身份错误不能走自动恢复。
+                for reason in [Failure::Forbidden,Failure::Identity,Failure::Temporary] {
+                    let mut state=t.state().unwrap();
+                    state.personal.blocked=true;
+                    state.personal.retry=Some((Instant::now(),reason));
+                    drop(state);
+                    assert_eq!(t.recover_detail_actor().is_ok(),matches!(reason,Failure::Temporary));
+                }
+                assert_eq!(t.nas_actor(),Some(actor));
+            }
+            calls.lock().unwrap().clear();
+            assert_eq!(t.personal_verify().unwrap(),access);
+            assert_eq!(*calls.lock().unwrap(),expected[1..]);
+            calls.lock().unwrap().clear();
+            // 错代、重放、过期均不复用，正常关窗不新增请求。
+            let id=uuid::Uuid::new_v4();
+            let flow=&t.company.as_ref().unwrap().flow;
+            *flow.lock().unwrap()=Flow::Complete(id);
+            assert!(t.company_cancel(Some(uuid::Uuid::new_v4())).unwrap().is_none());
+            assert_eq!(t.company_cancel(Some(id)).unwrap(),Some(access));
+            assert!(t.company_cancel(Some(id)).unwrap().is_none());
+            assert!(calls.lock().unwrap().is_empty());
+            *flow.lock().unwrap()=Flow::Complete(id);
             // 本机到达换票点后，下一次业务必须重新兑换并核权。
-            t.state().unwrap().personal.renew_at=Some(Instant::now());
+            let epoch=t.state().unwrap().epoch;
+            let rejected=json!({"error":"COMPANY_SESSION_REJECTED"});
+            t.finish_nas_response(epoch,"older",reqwest::StatusCode::UNAUTHORIZED,rejected.clone()).unwrap();
+            assert!(t.state().unwrap().personal.renew_at.is_some());
+            t.finish_nas_response(epoch,"a.b.c",reqwest::StatusCode::UNAUTHORIZED,rejected).unwrap();
+            assert!(t.state().unwrap().personal.renew_at.is_none());
+            assert!(t.company_cancel(Some(id)).unwrap().is_none());
             calls.lock().unwrap().clear();
             assert!(t.personal_access(None).is_ok());
             assert_eq!(*calls.lock().unwrap(),expected);
@@ -1124,6 +1307,30 @@ mod tests {
         let bytes=transport.nas_image(base.join("/images/fixture.png?shop_id=intel").unwrap(),"image/png").unwrap();
         assert_eq!(&bytes[..8],b"\x89PNG\r\n\x1a\n");
         assert_eq!(transport.nas_image(base.join("/images/fixture.png?shop_id=jonsbo").unwrap(),"image/png"),Err(403));
+    }
+
+    #[test]
+    fn entry_connection_failure_recovers_once_and_cancel_stops_retry() {
+        let mut budgets=Vec::new();
+        let result=open_entry(||Ok(()),|budget|{
+            budgets.push(budget);
+            if budgets.len()==1 {Err(EntryFailure::Connect)} else {Ok(303)}
+        });
+        assert_eq!(result,Ok(303));
+        assert_eq!(budgets.len(),2);
+        assert!(budgets[1]<budgets[0] && budgets[0]<=Duration::from_secs(8));
+        let mut calls=0;
+        assert!(open_entry::<()>(||Ok(()),|_|{calls+=1;Err(EntryFailure::Timeout)}).unwrap_err().contains("超时"));
+        assert_eq!(calls,1);
+        let cancelled=std::cell::Cell::new(false);
+        let late=open_entry(||if cancelled.get(){Err("取消".into())}else{Ok(())},|_|{
+            cancelled.set(true);
+            Ok(303)
+        });
+        assert_eq!(late,Err("取消".into()));
+        calls=0;
+        assert!(open_entry::<()>(||Ok(()),|_|{calls+=1;Err(EntryFailure::Connect)}).is_err());
+        assert_eq!(calls,2);
     }
 
     #[test]
@@ -1212,6 +1419,18 @@ mod tests {
         assert!(claimed.1);
         assert!(matches!(*company.flow.lock().unwrap(), Flow::Completing(current) if current == id));
         assert_eq!(company.claim_callback(id, &url).err(), Some(NoActiveAttempt));
+        // 模拟回调发送超时后关闭子页，两端独立重入，迟到的关闭和回调不干扰新扫码。
+        let mut trial=CloudTransport::unconfigured().unwrap();
+        trial.company=Some(company);
+        let formal=CloudTransport::unconfigured().unwrap().with_company_auth().unwrap();
+        formal.company_begin(id).unwrap();
+        trial.company_cancel(Some(id)).unwrap();
+        let next=uuid::Uuid::new_v4();
+        trial.company_begin(next).unwrap();
+        trial.company_cancel(Some(id)).unwrap();
+        assert!(trial.company_current(next)&&formal.company_current(id));
+        assert!(trial.company_complete(id,url).is_err());
+        assert!(trial.company_current(next)&&formal.company_current(id));
     }
 
     #[test]

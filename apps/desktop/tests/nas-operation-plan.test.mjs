@@ -11,6 +11,43 @@ const change=(i,productId='link')=>({id:'cfg-'+i,action:'replace',expected_versi
 const readableReceipt=(operation_id,changes,shop_id='intel')=>({operation_id,shop_id,kind:'configurations',
  changes:changes.map(({id})=>({configuration_id:id,operation_id,shop_id,version:'2',archived:false}))});
 
+// 模拟原生层超时。重新打开计划后只能查询原号，明确缺失才可按原文重放。
+for(const mode of ['success','lost-response','not-found','unavailable','invalid-receipt']){
+ test('配置保存与原批重试 '+mode,async()=>{
+  let value;
+  const writes=[],reads=[];
+  const client=createNasApiClient({nativeRequest:async(path,options)=>{
+   if(options.method==='POST'){
+    writes.push(options.body);
+    if(mode!=='success'&&writes.length===1)return Response.json({error:'REQUEST_TIMEOUT'},{status:504});
+   }else{
+    reads.push(path);
+    if(mode==='not-found')return Response.json({error:'NOT_FOUND'},{status:404});
+    if(mode==='unavailable')return Response.json({error:'REQUEST_TIMEOUT'},{status:504});
+   }
+   const body=JSON.parse(writes[0]);
+   return Response.json({ok:true,data:readableReceipt(mode==='invalid-receipt'?'other':body.operation_id,body.changes)});
+  }});
+  const storage={get:()=>structuredClone(value),put:(_,row)=>{value=structuredClone(row);}};
+  const open=()=>createNasOperationQueue({client,storage,key:'isolated'});
+  const plan=buildNasOperationPlan('configurations',[change(1)]);
+  await open().add(plan);
+  const pending=['unavailable','invalid-receipt'].includes(mode);
+  if(mode==='success')await open().submit();
+  else{
+   await assert.rejects(open().submit(),{code:'SAVE_STATUS_UNKNOWN'});
+   assert.equal(value.batches[0].status,'unknown');
+   await assert.rejects(open().submit(),{code:'SAVE_STATUS_UNKNOWN'});
+   if(pending)await assert.rejects(open().retry(plan.id));
+   else await open().retry(plan.id);
+   assert.deepEqual(reads,['/api/v1/operations/workspace/receipts/'+plan.batches[0].body.operation_id+'?shop_id=intel']);
+  }
+  assert.equal(value.batches[0].status,pending?'unknown':'done');
+  assert.equal(writes.length,mode==='not-found'?2:1);
+  assert.ok(writes.every(body=>body===JSON.stringify(plan.batches[0].body)));
+ });
+}
+
 test('只在锁内清理同一计划持久化的零确认依赖冲突，部分成功和未知回执保留',async()=>{
  const rejected=new NasApiError('DEPENDENCY_CONFLICT',409,{field:'costs',resource_id:'009'});
  for(const scenario of ['first','later','unknown','lost-receipt','disk-error','retry','old-rejected','wrong-id']){

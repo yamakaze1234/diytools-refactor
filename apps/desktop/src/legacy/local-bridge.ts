@@ -1,6 +1,8 @@
 import { diagnostics, diagnosticText, exportDiagnostics, trackDiagnostic, cloudDiagnosticStage } from '../diagnostics.ts';
 /** 旧页面本机桥接：将受支持的 fetch 路由映射到 Tauri IPC，素材 URL 仅在渲染时转换。 */
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { listen as tauriListen } from '@tauri-apps/api/event';
+import { openUrl as tauriOpenUrl } from '@tauri-apps/plugin-opener';
 import {installAgentBridge} from './agent-bridge.ts';
 
 /** Adapter for the legacy renderer. Business state stays in the Rust local store. */
@@ -28,6 +30,10 @@ export type WorkbenchWindow = Window & {
     open(shop: string): Promise<void>;
     updated(update: PriceWindowUpdate): Promise<void>;
     locate(target: {shop: string; linkId: string; configurationId: string | null; actor: [string,string]}): Promise<void>;
+  };
+  workbenchFloatingTasks?: {
+    sync(snapshot: unknown): Promise<void>;
+    listenAction(handler: (payload: unknown) => void): Promise<() => void>;
   };
   workbenchLiteMaintenance?: WorkbenchInvoke;
   workbenchExportDiagnostics?: () => Promise<string>;
@@ -89,6 +95,33 @@ export function unavailableWorkbenchOperation(path: string, method: string): str
 
 function assetPath(path: string): boolean {
   return path.startsWith('/uploads/') || path.startsWith('/saved/');
+}
+
+/** 详情图定位外链白名单校验：仅放行抖店商品编辑页纯数字 product_id 链接。 */
+export function validateDoudianEditUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(String(rawUrl ?? '').trim());
+  } catch {
+    throw Error('仅允许打开受信任的抖店商品编辑页链接');
+  }
+  const keys = [...parsed.searchParams.keys()];
+  const productId = parsed.searchParams.get('product_id') ?? '';
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.hostname !== 'fxg.jinritemai.com' ||
+    parsed.port !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.pathname !== '/ffa/g/create' ||
+    parsed.hash !== '' ||
+    keys.length !== 1 ||
+    keys[0] !== 'product_id' ||
+    !/^\d{1,40}$/.test(productId)
+  ) {
+    throw Error('仅允许打开受信任的抖店商品编辑页链接');
+  }
+  return `https://fxg.jinritemai.com/ffa/g/create?product_id=${productId}`;
 }
 
 /** Resolve only renderer URLs, never mutate persisted caseImage/posterImages state. */
@@ -285,6 +318,45 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
   // Native batch export preserves the old file contract; a failed native command rejects visibly.
   // Browser preview has no pywebview bridge, so the existing browser ZIP download remains active.
   if (invoke) {
+    // 仅在启用详情图定位/自动换图测试版的主窗口安装窄接口，未启用特性时不暴露命令。
+    if (nasMain && !independentPrice && (import.meta as ImportMeta & {env:Record<string,string>}).env?.VITE_DETAIL_LAB === '1') {
+      const detailLabImgOrigin = /Windows|Android/.test(globalThis.navigator?.userAgent ?? '')
+        ? 'http://detail-lab-img.localhost' : 'detail-lab-img://localhost';
+      // 详情图由原生协议限定来源，跳过 NAS 图片哈希解析。
+      const resolve = targetWindow.resolveWorkbenchAsset;
+      targetWindow.resolveWorkbenchAsset = (url,shop) =>
+        url.startsWith(detailLabImgOrigin + '/thumb?') ? url : resolve(url,shop);
+      Object.assign(targetWindow,{
+        detailLab:(input:unknown)=>invoke('detail_lab',{input}),
+        // 工作台 iframe 内无全局 __TAURI__，仅通过窄桥转发换图实时进度事件。
+        detailLabListenProgress:(handler:(payload:unknown)=>void)=>tauriListen('detail-replace-progress',event=>handler(event.payload)),
+        // 正式主窗口 WebView2 网络隔离，抖店缩略图统一经受限原生协议代理拉取。
+        detailLabBridgeEvents:async(request:(v:unknown)=>void,result:(v:unknown)=>void)=>{
+          // 每次重载工作台 iframe 时注销旧处理器，避免跨店重复响应。
+          const cancel=await Promise.all([tauriListen('detail-bridge-request',e=>request(e.payload)),tauriListen('detail-bridge-result',e=>result(e.payload))]);
+          targetWindow.addEventListener('unload',()=>cancel.forEach(stop=>stop()),{once:true});
+        },
+        detailLabThumbUrl:(rawUrl:string)=>detailLabImgOrigin+'/thumb?url='+encodeURIComponent(rawUrl),
+        // 仅放行抖店商品编辑页白名单，通过系统默认浏览器打开，不放宽通用外链权限。
+        detailLabOpenDoudianEdit:async(rawUrl:string)=>{
+          const safeUrl=validateDoudianEditUrl(rawUrl);
+          if(options.invoke)await invoke('plugin:opener|open_url',{url:safeUrl});
+          else await tauriOpenUrl(safeUrl);
+          return {ok:true,url:safeUrl};
+        },
+      });
+    }
+    if (!independentPrice) {
+      // 主工作台通用桌面悬浮任务窗桥接，独立价格窗不覆盖主窗汇总状态。
+      targetWindow.workbenchFloatingTasks = {
+        sync: snapshot => invoke<void>('floating_tasks_sync', { snapshot }),
+        listenAction: async handler => {
+          const unlisten = await tauriListen('floating-tasks:action', event => handler(event.payload), { target: 'main' });
+          targetWindow.addEventListener('unload', () => unlisten(), { once: true });
+          return unlisten;
+        },
+      };
+    }
     // 只开放固定的公司商品命令，凭据和请求地址留在原生层。
     (targetWindow as Window & {workbenchCompanyProduct?: (input:Record<string,unknown>)=>Promise<unknown>}).workbenchCompanyProduct =
       input => invoke('company_saved_product',input);

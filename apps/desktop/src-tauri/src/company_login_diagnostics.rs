@@ -1,20 +1,20 @@
-#[cfg(any(feature="dingtalk-project-test",feature="company-nas-pilot"))]
+#[cfg(any(feature="dingtalk-project-test",feature="company-nas-client",feature="detail-lab"))]
 use std::{fs::OpenOptions, io::Write, sync::Mutex, time::SystemTime};
 
-#[cfg(any(feature="dingtalk-project-test",feature="company-nas-pilot"))]
+#[cfg(any(feature="dingtalk-project-test",feature="company-nas-client",feature="detail-lab"))]
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 /// 只接受固定阶段、固定事件和数字状态。认证地址、请求内容和身份都不写入。
 pub(crate) fn record(stage: &'static str, event: &'static str, status: Option<u16>) {
-    #[cfg(not(any(feature="dingtalk-project-test",feature="company-nas-pilot")))]
+    #[cfg(not(any(feature="dingtalk-project-test",feature="company-nas-client",feature="detail-lab")))]
     let _=(stage,event,status);
-    #[cfg(any(feature="dingtalk-project-test",feature="company-nas-pilot"))]
+    #[cfg(any(feature="dingtalk-project-test",feature="company-nas-client",feature="detail-lab"))]
     let _ = (|| -> Option<()> {
         let _guard = LOG_LOCK.lock().ok()?;
         let exe = std::env::current_exe().ok()?;
         #[cfg(feature="dingtalk-project-test")]
         let dir=crate::nas_acceptance::DATA_DIR;
-        // 独立内网试点只保留脱敏阶段，便于区分扫码、公司核验与本机建档失败。
+        // 正式版与内网试点只保留脱敏阶段，便于区分扫码、公司核验与本机建档失败。
         #[cfg(not(feature="dingtalk-project-test"))]
         let dir="data";
         let log = exe.parent()?.join(dir).join("login-diagnostics.jsonl");

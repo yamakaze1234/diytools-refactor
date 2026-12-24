@@ -314,6 +314,30 @@ export function openUpgradeDescriptionBatch(api){
   if(!api.render)$('#upgrade-batch-export').closest('label').lastChild.textContent=' 应用后按本次草稿导出图片';
   $('#upgrade-batch-retry').textContent='按本次草稿导出链接图片';
  }
+ // 关详情时只保留原有本地导图，入口、任务参数与回调一起剥离。
+ /* DETAIL_LAB_ONLY */
+ let savedReplaceIds=null,savedReplaceOptions=null,replaceAfterBtn=null,exportDestSelect=null;
+ if(typeof window.openDoudianReplaceTasks==='function'&&!bounds?.draft){
+  const exportLabel=$('#upgrade-batch-export')?.closest('label');
+  if(exportLabel&&!api.webLite){
+   if(exportLabel.lastChild?.nodeType===3)exportLabel.lastChild.textContent=' 保存后处理图片';
+   exportDestSelect=document.createElement('select');
+   exportDestSelect.id='upgrade-batch-export-dest';
+   exportDestSelect.setAttribute('aria-label','图片处理方式');
+   exportDestSelect.innerHTML='<option value="doudian-auto" selected>自动生成抖店换图任务（测试版，异常项再导图）</option><option value="local-export">直接导出全部图片到本地</option>';
+   exportLabel.after(exportDestSelect);
+   exportDestSelect.onchange=invalidate;
+  }
+  replaceAfterBtn=document.createElement('button');
+  replaceAfterBtn.type='button';
+  replaceAfterBtn.id='upgrade-batch-doudian-replace';
+  replaceAfterBtn.className='hidden';
+  replaceAfterBtn.textContent='去抖店自动换图（测试版）';
+  replaceAfterBtn.onclick=()=>{if(!busy&&savedReplaceIds?.length)window.openDoudianReplaceTasks(savedReplaceIds,savedReplaceOptions||null);};
+  $('#upgrade-batch-retry').after(replaceAfterBtn);
+ }
+ const useDoudianAuto=()=>typeof window.openDoudianReplaceTasks==='function'&&!bounds?.draft&&exportDestSelect?.value==='doudian-auto';
+ /* END_DETAIL_LAB_ONLY */
  // 重试失败时沿用上次成功应用的去向，避免把服务端回执误报为本机草稿。
  let appliedLabel='';
  $('#upgrade-batch-query').oninput=()=>listParts();
@@ -342,23 +366,72 @@ export function openUpgradeDescriptionBatch(api){
   $('#upgrade-batch-diff').textContent=plan.changes.map(change=>
    change.product+' / '+change.name+'\n'+batchTextDiff(change,isName?'displayName':'upgrade')).join('\n\n');
   enableApply(plan.changes.length);
-  const count=!api.webLite&&$('#upgrade-batch-export').checked?exportEntries(api.getConfigs(),changedLinks(plan),'both',exportOptions(plan.changes.map(c=>c.id))).length:0;
-  status(`${tasks.length} 条任务，将修改 ${plan.changes.length} 套配置${count?`，导出 ${changedLinks(plan).length} 个链接，共 ${count} 张图片`:''}`);
+ /* DETAIL_LAB_ONLY */
+  const autoDoudian=!api.webLite&&$('#upgrade-batch-export').checked&&useDoudianAuto();
+ /* END_DETAIL_LAB_ONLY */
+  const count=!api.webLite&&$('#upgrade-batch-export').checked/* DETAIL_LAB_ONLY */&&!autoDoudian/* END_DETAIL_LAB_ONLY */?exportEntries(api.getConfigs(),changedLinks(plan),'both',exportOptions(plan.changes.map(c=>c.id))).length:0;
+  status(/* DETAIL_LAB_ONLY */autoDoudian
+   ? `${tasks.length} 条任务，将修改 ${plan.changes.length} 套配置，保存后自动生成 ${changedLinks(plan).length} 条抖店换图任务（异常项可导出人工替换）`
+   :/* END_DETAIL_LAB_ONLY */ `${tasks.length} 条任务，将修改 ${plan.changes.length} 套配置${count?`，导出 ${changedLinks(plan).length} 个链接，共 ${count} 张图片`:''}`);
  }catch(e){if(root.isConnected){lock(false);invalidate();status(batchError(api,e));}}
  finally{if(busy)lock(false);}};
  async function execute(server){
   if(!plan||busy)return;
   const approved=plan,auto=!api.webLite&&$('#upgrade-batch-export').checked,holdSales=!!$('#upgrade-batch-hold')?.checked;
+ /* DETAIL_LAB_ONLY */
+  const autoDoudian=auto&&useDoudianAuto();
+ /* END_DETAIL_LAB_ONLY */
   const label=server?'已保存到服务端':api.draftFirst?'已应用到本机草稿':'已保存';let saved=false;
   try{
-   if(auto)exportEntries(api.getConfigs(),changedLinks(approved),'both',exportOptions(approved.changes.map(c=>c.id)));
+   if(auto/* DETAIL_LAB_ONLY */&&!autoDoudian/* END_DETAIL_LAB_ONLY */)exportEntries(api.getConfigs(),changedLinks(approved),'both',exportOptions(approved.changes.map(c=>c.id)));
    validateReplacement(approved,api.getConfigs());lock(true);
    status(`正在${api.draftFirst&&!server?'暂存':'保存'} ${approved.changes.length} 套配置…`);
-   const result=await (server?api.saveBatch(approved,{holdSales,summary:tasks.map(task=>`${task.names.join('、')} → ${task.description||'清空'}`).join('；')}):apply(approved));
+   const upgradeSummary=tasks.map(task=>`${task.names.join('、')} → ${task.description||'清空'}`).join('；');
+   const result=await (server?api.saveBatch(approved,{holdSales,summary:upgradeSummary}):apply(approved));
    saved=true;appliedLabel=label;draftSnapshots=api.draftFirst?result.configs:null;exportIds=changedLinks(approved);changedConfigIds=approved.changes.map(c=>c.id);
    undoRange=approved.checkRange;undoRecords=server?null:captureBatchRevert(approved,api.getConfigs());$('#upgrade-batch-undo').classList.toggle('hidden',!undoRecords);
    $('#upgrade-batch-undo').textContent='一键还原本次修改';plan=null;$('#upgrade-batch-retry').classList.remove('hidden');
-   if(auto){lock(false);await exportImages();}else status(`${label}${api.draftFirst?' ·':''} ${approved.changes.length} 套配置，可继续修改或导出图片。`);
+   /* DETAIL_LAB_ONLY */
+   const formalChanges=approved.changes.filter(c=>!c.after?.productDraft&&!c.after?.emptyLinkDraft);
+   const formalPids=[...new Set(formalChanges.map(c=>c.after.productId))];
+   const formalChangedConfigIds=formalChanges.map(c=>c.id);
+   const formalChangedConfigIdsByProduct={};
+   for(const c of formalChanges){
+    const pid=c.after.productId;
+    if(!formalChangedConfigIdsByProduct[pid])formalChangedConfigIdsByProduct[pid]=[];
+    if(!formalChangedConfigIdsByProduct[pid].includes(c.id))formalChangedConfigIdsByProduct[pid].push(c.id);
+   }
+   const committedSave=!bounds?.draft&&(!api.draftFirst||server)&&formalPids.length>0;
+   const upgradeTaskTitle=upgradeSummary
+    ? `${isName?'批量修改展示名称':'批量修改加购说明'}（${upgradeSummary}）`
+    : (isName?'批量修改展示名称':'批量修改加购说明');
+   const replaceLaunchOptions=committedSave?{
+    exportScope:$('#upgrade-batch-export-scope').value,
+    changedConfigIds:formalChangedConfigIds,
+    changedConfigIdsByProduct:formalChangedConfigIdsByProduct,
+    imageKind:'both',
+    skuMode:$('#upgrade-batch-sku-mode').value,
+    autoGenerated:true,
+    source:'batch-addons',
+    taskTitle:upgradeTaskTitle
+   }:null;
+   savedReplaceIds=committedSave?formalPids:null;
+   savedReplaceOptions=replaceLaunchOptions;
+   if(replaceAfterBtn){
+    replaceAfterBtn.classList.toggle('hidden',!savedReplaceIds);
+    if(savedReplaceIds)replaceAfterBtn.textContent=`去抖店自动换图（测试版，刚改的 ${savedReplaceIds.length} 条链接）`;
+   }
+   if(autoDoudian){
+    lock(false);
+    if(committedSave&&savedReplaceIds?.length){
+     status(`${label} ${approved.changes.length} 套配置，已自动生成 ${savedReplaceIds.length} 条抖店换图任务（异常项可在任务内导出人工替换图片）。`);
+     window.openDoudianReplaceTasks(savedReplaceIds,replaceLaunchOptions);
+    }else if(api.draftFirst&&!server){
+     status('已应用到本机草稿；正式保存到服务端后才会自动生成抖店换图任务（如需草稿导图，可点下方「按本次草稿导出链接图片」）。');
+    }else{
+     status(`${label}${api.draftFirst?' ·':''} ${approved.changes.length} 套配置，可继续修改或导出图片。`);
+    }
+   }else/* END_DETAIL_LAB_ONLY */ if(auto){lock(false);await exportImages();}else status(`${label}${api.draftFirst?' ·':''} ${approved.changes.length} 套配置，可继续修改或导出图片。`);
   }
   catch(e){status((saved?label+'，导出未完成：':'修改未完成：')+batchError(api,e));}
   finally{lock(false);if(root.isConnected){invalidate();$('#upgrade-batch-undo').disabled=!undoRecords;}}
@@ -369,7 +442,7 @@ export function openUpgradeDescriptionBatch(api){
   if(busy||!undoRecords)return;
   try{lock(true);const reversal=batchRevertPlan(undoRecords,api.getConfigs());
    if(reversal.changes.length)await apply({...reversal,linkScope:bounds,checkRange:undoRange});
-   undoRecords=null;status(api.draftFirst?'已还原到本机草稿。':'已还原本次批量修改并保存，可继续修改或导出图片。');$('#upgrade-batch-undo').textContent='本次修改已还原';}
+   undoRecords=null;/* DETAIL_LAB_ONLY */savedReplaceIds=null;savedReplaceOptions=null;if(replaceAfterBtn)replaceAfterBtn.classList.add('hidden');/* END_DETAIL_LAB_ONLY */status(api.draftFirst?'已还原到本机草稿。':'已还原本次批量修改并保存，可继续修改或导出图片。');$('#upgrade-batch-undo').textContent='本次修改已还原';}
   catch(error){status('还原未完成：'+batchError(api,error));}
   finally{lock(false);if(root.isConnected){invalidate();$('#upgrade-batch-undo').disabled=!undoRecords;}}
  };
@@ -402,7 +475,7 @@ export function replacementDiff(plan){
 }
 const safe=s=>String(s).replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').replace(/[. ]+$/g,'').slice(0,90)||'未命名';
 /** 根据图片种类和链接范围列出导出任务，并按需处理重复文件名。 */
-export function exportEntries(configs,productIds,imageKind='both',{configIds=null,skuMode=null,linkScope=null}={}){
+export function exportEntries(configs,productIds,imageKind='both',{configIds=null,skuMode=null,linkScope=null,allowMissingSpu=false}={}){
  // 先按完整链接编号再筛选，增量导图与全量导图使用同一个文件名。
  const selected=configIds===null?null:new Set(configIds);
  const layouts=imageKind==='both'?['long','square']:['long','square'].includes(imageKind)?[imageKind]:null;
@@ -410,7 +483,7 @@ export function exportEntries(configs,productIds,imageKind='both',{configIds=nul
  const groups=productGroups(configs.filter(c=>!c.deletedAt)).filter(g=>productIds.includes(g.id)),entries=[],folders=new Set(),paths=new Set();
  for(const g of groups){// 无 SPU 草稿只按本链快照和原序号导图，不改变正式链接的校验。
  if(linkScope?.draft&&g.configs.some(c=>!linkScope.allowed(c)))throw Error('草稿导图范围已变化，请重新应用');
- if(!linkScope?.draft&&g.configs.some(c=>(!selected||selected.has(c.id))&&!/^\d+$/.test(c.spu||'')))throw Error(`“${g.name}”缺少有效 SPU，请先补齐，或取消自动导出`);// 同名链接保留独立目录，比较时忽略大小写以符合 Windows 文件系统。
+ if(!linkScope?.draft&&!allowMissingSpu&&g.configs.some(c=>(!selected||selected.has(c.id))&&!/^\d+$/.test(c.spu||'')))throw Error(`“${g.name}”缺少有效 SPU，请先补齐，或取消自动导出`);// 同名链接保留独立目录，比较时忽略大小写以符合 Windows 文件系统。
  let folder=safe(g.name).slice(0,80),base=folder,n=1;while(folders.has(folder.toLowerCase()))folder=`${base}_${++n}`;folders.add(folder.toLowerCase());
   g.configs.forEach((c,i)=>{if(selected&&!selected.has(c.id))return;for(const layout of layouts){const base=`${imageFolderName(folder,layout)}/${imageConfigFilename(c,i).slice(0,-4)}`;let name=base+'.png',duplicate=1;while(paths.has(name))name=base+'_'+(++duplicate)+'.png';paths.add(name);entries.push({name,config:{...(layout==='square'?skuImageConfig(c,skuMode):clone(c)),layout}});}});
  }return entries;
@@ -480,6 +553,34 @@ export function openGlobalBatch(api){
  const $=selector=>document.querySelector(selector),root=$('#global-status'),dialog=root.closest('dialog');
  dialog.classList.add('global-batch-dialog','gb-redesign');
  const records=mountRecords(api,$('.gb-intro'),row=>replacementDiff({changes:[row]}));
+ /* DETAIL_LAB_ONLY */
+ let replaceAfterBtn=null,savedReplaceIds=null,savedReplaceOptions=null,exportDestSelect=null;
+ if(typeof window.openDoudianReplaceTasks==='function'){
+  const openReplaceBtn=document.createElement('button');
+  openReplaceBtn.type='button';
+  openReplaceBtn.id='global-open-doudian-replace';
+  openReplaceBtn.textContent='抖店自动换图任务（测试版）';
+  openReplaceBtn.onclick=()=>{if(!busy)window.openDoudianReplaceTasks(savedReplaceIds||[],savedReplaceOptions||null);};
+  $('.gb-intro').append(openReplaceBtn);
+  replaceAfterBtn=document.createElement('button');
+  replaceAfterBtn.type='button';
+  replaceAfterBtn.id='global-doudian-replace';
+  replaceAfterBtn.className='hidden';
+  replaceAfterBtn.textContent='去抖店自动换图（测试版）';
+  replaceAfterBtn.onclick=()=>{if(!busy)window.openDoudianReplaceTasks(savedReplaceIds||[],savedReplaceOptions||null);};
+  $('#global-retry').after(replaceAfterBtn);
+  const exportLabel=$('#global-export')?.closest('label');
+  if(exportLabel&&!api.webLite){
+   if(exportLabel.lastChild?.nodeType===3)exportLabel.lastChild.textContent=' 保存后处理图片';
+   exportDestSelect=document.createElement('select');
+   exportDestSelect.id='global-export-dest';
+   exportDestSelect.setAttribute('aria-label','图片处理方式');
+   exportDestSelect.innerHTML='<option value="doudian-auto" selected>自动生成抖店换图任务（测试版，异常项再导图）</option><option value="local-export">直接导出全部图片到本地</option>';
+   exportLabel.after(exportDestSelect);
+  }
+ }
+ const useDoudianAuto=()=>typeof window.openDoudianReplaceTasks==='function'&&exportDestSelect?.value==='doudian-auto';
+ /* END_DETAIL_LAB_ONLY */
  if(records&&api.advanced){
   const advanced=document.createElement('button');advanced.type='button';advanced.textContent='新增 / 删除 / 分开展示与实际配件';
   advanced.onclick=()=>{if(!tasks.snapshot().some(t=>t.original||t.replacement)||window.confirm('切换到增删换件将清空当前未保存的任务，继续？'))api.advanced();};$('.gb-intro').append(advanced);
@@ -631,6 +732,9 @@ export function openGlobalBatch(api){
  $('#global-hold')?.addEventListener('change',summary);
  for(const el of dialog.querySelectorAll('[data-global-price]'))el.onclick=()=>{priceMode=el.dataset.globalPrice;invalidate();updateRight();};
  for(const id of ['global-image-kind','global-export','global-export-scope','global-sku-mode'])$('#'+id).onchange=invalidate;
+ /* DETAIL_LAB_ONLY */
+ if(exportDestSelect)exportDestSelect.onchange=invalidate;
+ /* END_DETAIL_LAB_ONLY */
  const byLink=approved=>{
   const links=new Map();
   for(const change of approved.changes){
@@ -663,12 +767,18 @@ export function openGlobalBatch(api){
   })),mode);
   if(api.capturePreview)plan.nasPreview=api.capturePreview(plan.changes.map(row=>row.before));
   if(mode!=='upgrade'&&api.memoryGuard&&!await api.memoryGuard.preview(plan)){invalidate();status('已取消预览，请核对内存规格。');return;}
-  const images=$('#global-export').checked?exportEntries(configs,plan.productIds,$('#global-image-kind').value,exportOptions(plan.changes.map(c=>c.id))).length:0;
+ /* DETAIL_LAB_ONLY */
+  const autoDoudian=$('#global-export').checked&&useDoudianAuto();
+ /* END_DETAIL_LAB_ONLY */
+  const images=$('#global-export').checked/* DETAIL_LAB_ONLY */&&!autoDoudian/* END_DETAIL_LAB_ONLY */?exportEntries(configs,plan.productIds,$('#global-image-kind').value,exportOptions(plan.changes.map(c=>c.id))).length:0;
   $('#global-diff').innerHTML=byLink(plan)||'配置已是所选内容。';previewButtons(plan.changes.length);
   // 在右栏定位明细，保留左侧筛选和底部应用按钮。
   preview.hidden=false;
   preview.scrollIntoView({block:'start'});
-  summary();status(`${plan.taskCount} 条任务，将修改 ${plan.changes.length} 套配置${images?`，导出 ${images} 张图片`:''}。请核对明细后应用。`);
+  summary();
+  status(/* DETAIL_LAB_ONLY */autoDoudian
+   ? `${plan.taskCount} 条任务，将修改 ${plan.changes.length} 套配置，保存后自动生成 ${plan.productIds.length} 条抖店换图任务（异常项可导出人工替换）。请核对明细后应用。`
+   :/* END_DETAIL_LAB_ONLY */ `${plan.taskCount} 条任务，将修改 ${plan.changes.length} 套配置${images?`，导出 ${images} 张图片`:''}。请核对明细后应用。`);
  }catch(error){invalidate();status(batchError(api,error));}};
  const exportImages=()=>{
   const options=exportOptions(changedConfigIds);
@@ -684,22 +794,64 @@ export function openGlobalBatch(api){
  async function execute(server){
   if(busy||!plan)return;
   const approved=plan,auto=$('#global-export').checked,keep=hold();let saved=false;
+ /* DETAIL_LAB_ONLY */
+  const autoDoudian=auto&&useDoudianAuto();
+ /* END_DETAIL_LAB_ONLY */
   try{
    for(const row of approved.replacements??[])if(JSON.stringify(getCatalog().find(r=>r.sourceId===row.sourceId))!==JSON.stringify(row))throw Error('新配件资料已变化，请重新预览');
-   if(auto)exportEntries(getConfigs(),approved.productIds,$('#global-image-kind').value,exportOptions(approved.changes.map(c=>c.id)));
+   if(auto/* DETAIL_LAB_ONLY */&&!autoDoudian/* END_DETAIL_LAB_ONLY */)exportEntries(getConfigs(),approved.productIds,$('#global-image-kind').value,exportOptions(approved.changes.map(c=>c.id)));
    validateReplacement(approved,getConfigs());lock(true);
    status(`正在${api.draftFirst&&!server?'暂存':'保存'} ${approved.changes.length} 套配置…`);
-   const result=await (server?api.saveBatch(approved,{holdSales:keep,mode,summary:tasks.snapshot().map(task=>
+   const batchSummary=tasks.snapshot().map(task=>
     mode==='replace'?`${task.original.name} → ${task.replacement.name} · ${priceModes[task.pricing.mode]}${task.pricing.mode==='fixed'?` ${task.pricing.amount} 元`:''}`:
-     `${task.original.name} → ${task.texts[mode]||'清空'}`).join('；')}):apply(approved));
+     `${task.original.name} → ${task.texts[mode]||'清空'}`).join('；');
+   const result=await (server?api.saveBatch(approved,{holdSales:keep,mode,summary:batchSummary}):apply(approved));
    saved=true;draftSnapshots=api.draftFirst?result.configs:null;exportIds=approved.productIds;changedConfigIds=approved.changes.map(c=>c.id);
    record=server&&mode==='replace'?await records?.save(approved,result.configs??getConfigs(),exportOptions(changedConfigIds)):null;
    undoRecords=server?null:captureBatchRevert(approved,getConfigs());
    $('#global-undo').classList.toggle('hidden',!undoRecords);$('#global-undo').textContent='一键还原本次修改';$('#global-retry').classList.remove('hidden');
    $('#global-retry').textContent=api.draftFirst&&!server?'按本次草稿导出链接图片':'导出刚修改的链接图片';
+ /* DETAIL_LAB_ONLY */
+   const formalChanges=approved.changes.filter(c=>!c.after?.productDraft&&!c.after?.emptyLinkDraft);
+   const formalPids=[...new Set(formalChanges.map(c=>c.after.productId))];
+   const formalChangedConfigIds=formalChanges.map(c=>c.id);
+   const formalChangedConfigIdsByProduct={};
+   for(const c of formalChanges){
+    const pid=c.after.productId;
+    if(!formalChangedConfigIdsByProduct[pid])formalChangedConfigIdsByProduct[pid]=[];
+    if(!formalChangedConfigIdsByProduct[pid].includes(c.id))formalChangedConfigIdsByProduct[pid].push(c.id);
+   }
+   const committedSave=(!api.draftFirst||server)&&formalPids.length>0;
+   const replaceLaunchOptions=committedSave?{
+    exportScope:$('#global-export-scope').value,
+    changedConfigIds:formalChangedConfigIds,
+    changedConfigIdsByProduct:formalChangedConfigIdsByProduct,
+    imageKind:$('#global-image-kind').value,
+    skuMode:$('#global-sku-mode').value,
+    autoGenerated:true,
+    source:mode==='replace'?'batch-parts':'batch-addons',
+    taskTitle:batchSummary||'批量修改配件换图'
+   }:null;
+   savedReplaceIds=committedSave?formalPids:null;
+   savedReplaceOptions=replaceLaunchOptions;
+   if(replaceAfterBtn){
+    replaceAfterBtn.classList.toggle('hidden',!savedReplaceIds);
+    if(savedReplaceIds)replaceAfterBtn.textContent=`去抖店自动换图（测试版，刚改的 ${savedReplaceIds.length} 条链接）`;
+   }
+ /* END_DETAIL_LAB_ONLY */
    appliedLabel=server?'已保存到服务端':api.draftFirst?'已应用到本机草稿':'已统一修改并保存';
    lock(false);tasks.reset();
-   if(auto){lock(true);await exportImages();}
+   /* DETAIL_LAB_ONLY */
+   if(autoDoudian){
+    if(committedSave&&savedReplaceIds?.length){
+     status(`${appliedLabel} ${approved.changes.length} 套配置，已自动生成 ${savedReplaceIds.length} 条抖店换图任务（异常项可在任务内导出人工替换图片）。`);
+     window.openDoudianReplaceTasks(savedReplaceIds,replaceLaunchOptions);
+    }else if(api.draftFirst&&!server){
+     status('已应用到本机草稿；正式保存到服务端后才会自动生成抖店换图任务（如需草稿导图，可点下方「按本次草稿导出链接图片」）。');
+    }else{
+     status(`${appliedLabel} ${approved.changes.length} 套配置${server&&keep?' · 待同步任务可在顶部清单处理':''}。`);
+    }
+   }else/* END_DETAIL_LAB_ONLY */ if(auto){lock(true);await exportImages();}
    else status(`${appliedLabel} ${approved.changes.length} 套配置${server&&keep?' · 待同步任务可在顶部清单处理':''}。`);
   }catch(error){const message=batchError(api,error);status((saved?appliedLabel+'，导出未完成：':'修改未完成：')+message);toast?.(message);}
   finally{lock(false);if(root.isConnected){plan=null;previewButtons(false);$('#global-undo').disabled=!undoRecords;}}
@@ -710,7 +862,7 @@ export function openGlobalBatch(api){
   if(busy||!undoRecords)return;
   try{
    lock(true);const reversal=batchRevertPlan(undoRecords,getConfigs());if(reversal.changes.length)await apply(reversal);
-   undoRecords=null;invalidate();status(api.draftFirst?'已还原到本机草稿。':'已还原本次批量修改并保存。');
+   undoRecords=null;/* DETAIL_LAB_ONLY */savedReplaceIds=null;savedReplaceOptions=null;if(replaceAfterBtn)replaceAfterBtn.classList.add('hidden');/* END_DETAIL_LAB_ONLY */invalidate();status(api.draftFirst?'已还原到本机草稿。':'已还原本次批量修改并保存。');
    $('#global-undo').textContent='本次修改已还原';
   }catch(error){status('还原未完成：'+batchError(api,error));}
   finally{lock(false);if(root.isConnected){$('#global-undo').disabled=!undoRecords;previewButtons(false);}}
@@ -770,7 +922,7 @@ export async function exportBatchImages(api,exportIds,status=()=>{},options={}){
  // 重试保留业务快照，但固定样式采用本次点击时的已保存选择。
  if(!api.draftFirst&&options.snapshots&&api.getSkuModes){const modes=api.getSkuModes();for(const c of snapshots){if(modes.has(c.id))c.skuExportMode=modes.get(c.id);}}
  if(!options.snapshots)await api.save?.();active();
- const entries=exportEntries(snapshots,exportIds,options.imageKind||'both',{configIds:options.configIds??null,skuMode:options.skuMode,linkScope:options.linkScope});
+ const entries=exportEntries(snapshots,exportIds,options.imageKind||'both',{configIds:options.configIds??null,skuMode:options.skuMode,linkScope:options.linkScope,allowMissingSpu:Boolean(options.allowMissingSpu)});
  // 导图任务只捕获本次点击时的链接文案，后续编辑不改变队列。
  if(api.projectExportConfig)for(const entry of entries)entry.config=api.projectExportConfig(entry.config);
  if(!entries.length)throw Error('本次没有可导出的链接配置');
@@ -781,5 +933,12 @@ export async function exportBatchImages(api,exportIds,status=()=>{},options={}){
  const directories=[...new Set(entries.map(entry=>entry.name.split('/')[0]))];
  const name=directories.length===1?directories[0]:`批量导出图片_${Date.now()}`;
  if(directories.length===1)for(const entry of entries)entry.name=entry.name.slice(name.length+1);
- return launch({name,entries:entries.map(entry=>({...entry,key:JSON.stringify([entry.config.id,entry.config.layout])}))});
+ const exportShopIds=[...new Set(entries.map(entry=>entry.config?.shopId).filter(Boolean))];
+ const report={
+  ...(exportShopIds.length===1?{shopId:exportShopIds[0]}:{}),
+  source:api.draftFirst?'本机草稿':'已保存配置',
+  kind:options.imageKind||'both',
+  skuMode:options.skuMode||'saved'
+ };
+ return launch({name,report,entries:entries.map(entry=>({...entry,key:JSON.stringify([entry.config.id,entry.config.layout])}))});
 }

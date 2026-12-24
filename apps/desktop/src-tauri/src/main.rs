@@ -1,6 +1,6 @@
 // 桌面可执行文件入口；辅助命令先行处理，普通启动才创建 Tauri 工作台。
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(any(not(debug_assertions), feature="detail-lab"), windows_subsystem = "windows")]
 
 #[cfg(not(debug_assertions))]
 const _: () = assert!(!tauri::is_dev(), "Release desktop must embed frontend assets: use pnpm build:desktop --no-bundle or --features custom-protocol");

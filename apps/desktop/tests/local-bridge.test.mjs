@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { installWorkbenchBridge, resolveWorkbenchAsset, unavailableWorkbenchOperation, LOCAL_WORKBENCH_ROUTES } from '../src/legacy/local-bridge.ts';
+import { installWorkbenchBridge, resolveWorkbenchAsset, unavailableWorkbenchOperation, validateDoudianEditUrl, LOCAL_WORKBENCH_ROUTES } from '../src/legacy/local-bridge.ts';
 
 // 桌面目录来自本机私有文件，不能误退回内置税价数据；浏览器继续使用空的公开目录。
 test('native catalog is read through the local store without fetching bundled business data', async () => {
@@ -27,6 +27,12 @@ test('NAS 桥接不转发本地业务、云同步、ERP、写入或本机原图'
  const id='a'.repeat(64);
  assert.match(target.resolveWorkbenchAsset('/uploads/'+id+'.png'),new RegExp('/images/'+id+'\\.png$'));
  assert.equal(target.resolveWorkbenchAsset('/saved/local.png'),'/workbench/nas-asset-unavailable');
+ assert.equal(target.detailLabThumbUrl,undefined);
+ assert.equal(target.detailLabOpenDoudianEdit,undefined);
+ assert.equal(
+  target.resolveWorkbenchAsset('http://detail-lab-img.localhost/thumb?url=https%3A%2F%2Fp3-aio.ecombdimg.com%2Fa.png'),
+  '/workbench/nas-asset-unavailable'
+ );
  await target.fetch('/api/native-nas/api/v1/operations/workspace-index');
  assert.equal(calls[0].command,'nas_native_request');
 });
@@ -362,4 +368,26 @@ test('轻量维护表发布和 ERP 写入或同步超时只下发一次原生命
  await assert.rejects(target.workbenchLiteMaintenance('lite_maintenance_publish',{}),/REQUEST_TIMEOUT/);
  for(const action of ['match_execute','query_goods'])await assert.rejects(target.workbenchErpRequest({action}),/REQUEST_TIMEOUT/);
  assert.deepEqual(calls,[['lite_maintenance_publish',undefined],['erp_session_request','match_execute'],['erp_session_request','query_goods']]);
+});
+
+test('详情图定位外链白名单仅放行固定抖店商品编辑页纯数字 product_id',()=>{
+ assert.equal(
+  validateDoudianEditUrl('https://fxg.jinritemai.com/ffa/g/create?product_id=3836915120076881935'),
+  'https://fxg.jinritemai.com/ffa/g/create?product_id=3836915120076881935'
+ );
+ for(const bad of [
+  '',
+  'http://fxg.jinritemai.com/ffa/g/create?product_id=123',
+  'https://fxg.jinritemai.com/ffa/g/create?product_id=abc',
+  'https://fxg.jinritemai.com/ffa/g/create?product_id=123&extra=1',
+  'https://fxg.jinritemai.com/ffa/g/list?product_id=123',
+  'https://evil.example/ffa/g/create?product_id=123',
+  'https://user@fxg.jinritemai.com/ffa/g/create?product_id=123',
+  'https://fxg.jinritemai.com:8443/ffa/g/create?product_id=123',
+  'https://fxg.jinritemai.com/ffa/g/create?product_id=123#frag',
+  'javascript:alert(1)',
+  'file:///C:/Windows/System32/cmd.exe'
+ ]){
+  assert.throws(()=>validateDoudianEditUrl(bad),/受信任的抖店商品编辑页/,bad);
+ }
 });

@@ -2,7 +2,8 @@ param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Mode)
 # 只允许本测试宿主的合成目录。绝不自动连接或关闭现有窗口。
 $base=(Resolve-Path -LiteralPath "$PSScriptRoot/../../../../sandbox").Path
 $Path=(Resolve-Path -LiteralPath $Path).Path
-if (!$Path.StartsWith("$base\lite-1b-") -or $Path -notmatch '\\workbooks\\英特尔官方旗舰店--轻量维护表\.xlsb$'){ throw '非法验收路径' }
+$store=if($Mode -in 'markOrder','checkOrder','manualOrder'){'乔思伯'}else{'英特尔'}
+if (!$Path.StartsWith("$base\lite-1b-") -or $Path -notmatch ("\\workbooks\\"+$store+'官方旗舰店--轻量维护表\.xlsb$')){ throw '非法验收路径' }
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 if($Mode -eq 'lock'){
@@ -26,11 +27,36 @@ try{
  $excel.EnableEvents=$false
  $excel.AutomationSecurity=3
  $book=$excel.Workbooks.Open($Path,0,$false)
- $sheet=$book.Worksheets.Item('综合表')
+ $sheet=$book.Worksheets.Item($(if($store -eq '乔思伯'){'抖音 综合表'}else{'综合表'}))
  if($Mode -eq 'excel'){
    [Console]::WriteLine("locked")
    [void][Console]::ReadLine()
    if(!$book.Saved -or $excel.Workbooks.Count -ne 1){throw '占用检测干扰陪测 Excel'}
+ }elseif($Mode -eq 'manualOrder'){
+   # 模拟夹入的无键人工行，拒绝同步后文件必须原样保留。
+   [void]$sheet.Rows.Item(10).Insert(-4121)
+   $sheet.Range('B10').Value2='手动记录'
+   $book.Save()
+ }elseif($Mode -eq 'markOrder'){
+   # 在错位配置旁放入扩展值、公式和独立填色，检查剪切后仍和配置绑定。
+   $c=$sheet.Rows.Item(2).Find('_归档SPU').Column+1
+   $sheet.Cells.Item(2,$c).Value2='备注'
+   $sheet.Cells.Item(2,$c+1).Value2='公式'
+   $sheet.Cells.Item(19,$c).Value2='配置16'
+   $sheet.Cells.Item(19,$c+1).Formula='=H19'
+   $sheet.Range('F19').Interior.Color=123456
+   $book.Save()
+ }elseif($Mode -eq 'checkOrder'){
+   $c=$sheet.Rows.Item(2).Find('_归档SPU').Column+1
+   if($sheet.Cells.Item(18,$c).Value2 -ne '配置16' -or $sheet.Cells.Item(18,$c+1).Formula -ne '=H18' -or $sheet.Range('F18').Interior.Color -ne 123456){throw '整行关联丢失'}
+   if($sheet.Range('F23').Value2 -ne '样本1' -or $sheet.Range('E18').Value2 -cne '8999999999999999985'){throw '分隔或长编号错误'}
+   foreach($col in 1,4,5,6,7,8,9,13,14){
+     $a=$sheet.Cells.Item(4,$col)
+     foreach($row in 7,8,26,32){
+       $b=$sheet.Cells.Item($row,$col)
+       if($a.HorizontalAlignment -ne $b.HorizontalAlignment -or $a.Font.Bold -ne $b.Font.Bold -or $a.Font.Name -ne $b.Font.Name -or $a.Font.Color -ne $b.Font.Color -or $a.NumberFormat -ne $b.NumberFormat){throw "样式不一致 $row/$col $($a.NumberFormat) $($b.NumberFormat)"}
+     }
+   }
  }elseif($Mode -eq 'extras'){
    $analysis=$book.Worksheets.Add()
    $analysis.Name='分析页'

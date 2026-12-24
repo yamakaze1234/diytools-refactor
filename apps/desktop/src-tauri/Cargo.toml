@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "0.2.92"
+version = "0.2.93"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -22,6 +22,8 @@ ff07-company-trial = ["company-nas-client"]
 company-employee-auth = ["tauri/unstable"]
 # 使用独立目录、合成账号和真实 API 的本机验收包。
 nas-acceptance = ["formal-nas-client"]
+# 详情定位与自动换图测试版特性，独立于本机验收服务，可在正式工作台按需启用。
+detail-lab = []
 # 钉钉测试版用本机模拟服务，另设受限的公司员工入口预览。
 dingtalk-project-test = ["nas-acceptance", "tauri/unstable"]
 company-inventory-test = ["dingtalk-project-test", "company-employee-auth"]
