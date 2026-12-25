@@ -383,7 +383,7 @@ fn shop_display_name(shop: &str) -> &'static str {
     match shop {
         "intel" => "英特尔官方旗舰店",
         "gigabyte" => "技嘉旗舰店",
-        "jonsbo" => "乔思伯旗舰店",
+        "jonsbo" => "乔思伯官方旗舰店",
         _ => "未知店铺",
     }
 }
@@ -4329,6 +4329,75 @@ mod tests {
             .unwrap();
         let json_body: Value = serde_json::from_str(body).unwrap();
         (status, json_body)
+    }
+
+    #[test]
+    fn jonsbo_bridge_checks_full_name_on_lookup_and_ingest() {
+        let name = "乔思伯官方旗舰店";
+        assert_eq!(shop_display_name("jonsbo"), name);
+        // 固定乔思伯账号，避免模拟账号随请求切店而掩盖跨店错误。
+        let provider: OperatorProvider = Arc::new(|_| Ok(acceptance_operator(Some("jonsbo"))));
+        let dir = tempfile::tempdir().unwrap();
+        let (server, socket) = bridge::bind(
+            dir.path().to_owned(),
+            provider.clone(),
+            Arc::new(|v, _| {
+                assert_eq!(v["shopId"], "jonsbo");
+                Ok(if v["lookup"] == true {
+                    json!({"status":"unmatched"})
+                } else {
+                    json!({"status":"pending_review"})
+                })
+            }),
+        ).unwrap();
+        let pair = server.code(false).unwrap();
+        let (port, token) = pair.split_once(':').unwrap();
+        let port = port.parse::<u16>().unwrap();
+        bridge::serve(socket, server, Arc::new(|_| {}));
+        let mut data = json!({
+            "protocolVersion":2, "scriptId":"doudian.detail-map", "scriptName":"隔离测试",
+            "scriptVersion":"0.3.7", "confirmedAccountUid":"acceptance-operator",
+            "confirmedWorkbenchVersion":WORKBENCH_APP_VERSION, "minWorkbenchVersion":"0.2.90",
+            "schema":"doudian.detail-map.v1",
+            "payload":{"schema":"doudian.detail-map.v1","productId":"294445"}
+        });
+        for (shop, expected) in [(name, 200), ("乔思伯旗舰店", 403), ("英特尔官方旗舰店", 409)] {
+            data["payload"]["shop"] = json!(shop);
+            let result = validate_bridge_ingest(&data, "formal-local-beta", "jonsbo", &provider);
+            if shop == name {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result.err().unwrap().1, "SHOP_MISMATCH");
+            }
+            // 查询在正文中携带配对码，提交使用路径。旧名在路由阶段即被拒绝。
+            for lookup in [true, false] {
+                let mut body = data.clone();
+                let path = if lookup {
+                    body["token"] = json!(token);
+                    "/bridge/lookup".to_owned()
+                } else {
+                    format!("/bridge/ingest/{token}")
+                };
+                let body = body.to_string();
+                let req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let (status, reply) = raw_http_exchange(port, &req);
+                assert_eq!(status, expected, "{reply}");
+                assert_eq!(reply["ok"], expected == 200);
+                match status {
+                    403 => assert_eq!(reply["errorCode"], "DENIED"),
+                    409 => assert_eq!(reply["errorCode"], "SHOP_MISMATCH"),
+                    _ if lookup => assert_eq!(reply["status"], "unmatched"),
+                    _ => {
+                        assert_eq!(reply["shopName"], name);
+                        assert_eq!(reply["status"], "pending_review");
+                        bridge::clear_review("acceptance-operator", &json!("jonsbo"), &data["payload"]["productId"]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

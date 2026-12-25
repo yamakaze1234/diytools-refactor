@@ -194,9 +194,15 @@ fn nas_shop_display_name(shop: &str) -> &'static str {
     match shop {
         "intel" => "英特尔官方旗舰店",
         "gigabyte" => "技嘉旗舰店",
-        "jonsbo" => "乔思伯旗舰店",
+        "jonsbo" => "乔思伯官方旗舰店",
         _ => "未知店铺",
     }
+}
+
+#[cfg(all(test, feature = "detail-lab"))]
+#[test]
+fn jonsbo_nas_operator_uses_official_shop_name() {
+    assert_eq!(nas_shop_display_name("jonsbo"), "乔思伯官方旗舰店");
 }
 
 impl CloudRuntime {
