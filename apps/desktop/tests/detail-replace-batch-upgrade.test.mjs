@@ -459,13 +459,15 @@ test('实机 Playwright · 需求 1：独立异常批量重新定位区、全选
    while(ctrl.isRunning()||bmd.open)await new Promise(r=>setTimeout(r,20));
    await new Promise(r=>setTimeout(r,60));
    const job=ctrl.getCurrentJob();
+   const storedList=await store.listJobs('intel');
    return {
     mbAfterTune,
     savedMeta:[...savedMeta],
     retriedPids:[...retriedPids],
     statuses:Object.fromEntries(job.links.map(l=>[l.workbenchProductId,l.status])),
     builtinRenderCalls:getBuiltinRenderCalls(),
-    storedHistory:(await store.listJobs('intel')).map(t=>t.jobId)
+    storedHistory:storedList.map(t=>t.jobId),
+    latestSource:storedList[0]?.source||''
    };
   });
 
@@ -481,7 +483,8 @@ test('实机 Playwright · 需求 1：独立异常批量重新定位区、全选
   assert.equal(batchFinish.statuses['wb-mb'],'committed');
   assert.equal(batchFinish.statuses['wb-locked'],'unknown_outcome','锁死项绝不得被误动');
   assert.equal(batchFinish.builtinRenderCalls,0,'外部导出文件夹批量重定位重试严禁调用内置出图');
-  assert.deepEqual(batchFinish.storedHistory,['hist-task-3','hist-task-2','hist-task-1'],'严禁污染最近 3 次内置历史任务');
+  assert.equal(batchFinish.latestSource,'external-folder','外部文件夹任务应自动记录到本店换图历史');
+  assert.deepEqual(batchFinish.storedHistory.slice(1),['hist-task-3','hist-task-2','hist-task-1'],'原有 3 条内置历史任务须完整保留');
  }finally{
   await browser.close();
  }

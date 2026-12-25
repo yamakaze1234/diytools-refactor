@@ -1985,6 +1985,11 @@ sealed class WorkbenchReader : Form
             editorSession = root.GetProperty("editorSession").GetString(),
             originDescKeys = root.GetProperty("originDescKeys"),
             hasNormalView = root.GetProperty("hasNormalView").GetBoolean(),
+            hasMultiNormalViews = root.TryGetProperty("hasMultiNormalViews", out var hmn) && hmn.ValueKind == JsonValueKind.True,
+            hasAdvancedView = root.TryGetProperty("hasAdvancedView", out var hav) && hav.ValueKind == JsonValueKind.True,
+            detailDisabled = root.TryGetProperty("detailDisabled", out var dd) && dd.ValueKind == JsonValueKind.True,
+            hasDetailFileInput = root.TryGetProperty("hasDetailFileInput", out var hfi) && hfi.ValueKind == JsonValueKind.True,
+            detailFileDisabled = root.TryGetProperty("detailFileDisabled", out var dfd) && dfd.ValueKind == JsonValueKind.True,
             detailSourceConflict = root.TryGetProperty("detailSourceConflict", out var dsc) && dsc.ValueKind == JsonValueKind.True,
             liveDescReadable = root.TryGetProperty("liveDescReadable", out var ldr) && ldr.ValueKind == JsonValueKind.True,
             liveDetailFormSource,
@@ -2057,10 +2062,49 @@ sealed class WorkbenchReader : Form
         return JsonSerializer.Serialize(norm);
     }
 
-    async Task<JsonDocument> WaitReplacePreflight(CoreWebView2 page, string stage, int timeoutMs = 22000)
+    // 纯只读滚动推进脚本：将底部「商品详情」区域或表单滚动容器滚入视口以触发懒加载，绝不点击任何按钮、不修改表单值。
+    const string DetailLazyLoadNudgeScript = """
+        (() => {
+          const selectors = [
+            '[class*="styles_previewInstanceImgSortableList__"]',
+            '[attr-field-id="商品详情"]',
+            '[attr-field-id="详情描述"]',
+            '[data-field="description"]',
+            '[data-detail-images]'
+          ];
+          for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (el && el.isConnected) {
+              try { el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); } catch {}
+              return sel;
+            }
+          }
+          const scrollables = [
+            document.scrollingElement || document.documentElement,
+            ...document.querySelectorAll('main,[class*="content"],[class*="scroll"],[class*="form"],[class*="layout"]')
+          ].filter(el => el && el.isConnected && el.scrollHeight > el.clientHeight + 80);
+          let moved = false;
+          for (const box of scrollables.slice(0, 6)) {
+            const targetTop = Math.max(0, box.scrollHeight - box.clientHeight);
+            if (Math.abs((box.scrollTop || 0) - targetTop) > 16) {
+              try { box.scrollTop = targetTop; moved = true; } catch {}
+            }
+          }
+          try { window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }); } catch {}
+          return moved ? 'scroll-container' : 'window-scroll';
+        })()
+        """;
+
+    async Task<JsonDocument> WaitReplacePreflight(
+        CoreWebView2 page,
+        string stage,
+        int timeoutMs = 22000,
+        int lazyLoadGraceMs = ReplacementGuard.DetailLazyLoadGraceMs)
     {
         var expr = $"(\n{ReplacePreflightScript}\n)({JsonSerializer.Serialize(stage)})";
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        DateTime? firstReadyAt = null;
+        DateTime? lastScrollNudgeAt = null;
         while (DateTime.UtcNow < deadline && !releasing && !IsDisposed)
         {
             if (await SessionBlock(fast: true) is { } fastBlock) throw new SessionBlocked(fastBlock);
@@ -2072,6 +2116,19 @@ sealed class WorkbenchReader : Form
                 if (root.TryGetProperty("ready", out var r) && r.ValueKind == JsonValueKind.True &&
                     root.TryGetProperty("routeId", out var rid) && rid.GetString() == id)
                 {
+                    firstReadyAt ??= DateTime.UtcNow;
+                    var elapsedReadyMs = (DateTime.UtcNow - firstReadyAt.Value).TotalMilliseconds;
+                    // 若规格区已先挂载但底部详情区仍在懒加载中，在宽限窗口内做纯只读滚屏推进并继续轮询，防止抢跑返回 0 张。
+                    if (ReplacementGuard.ShouldContinueDetailLazyLoadWait(root, stage, elapsedReadyMs, lazyLoadGraceMs))
+                    {
+                        if (lastScrollNudgeAt == null || (DateTime.UtcNow - lastScrollNudgeAt.Value).TotalMilliseconds >= 800)
+                        {
+                            try { await page.ExecuteScriptAsync(DetailLazyLoadNudgeScript); } catch { }
+                            lastScrollNudgeAt = DateTime.UtcNow;
+                        }
+                        await Task.Delay(200);
+                        continue;
+                    }
                     var d1 = PreflightSnapshotDigest(root);
                     await Task.Delay(200);
                     if (await SessionBlock(fast: false) is { } fullBlock) throw new SessionBlocked(fullBlock);
@@ -2251,21 +2308,13 @@ sealed class WorkbenchReader : Form
             var liveShop = probe.TryGetProperty("shop", out var sh) ? sh.GetString() ?? "" : "";
             var liveRouteId = probe.TryGetProperty("routeId", out var rid) ? rid.GetString() ?? "" : "";
             var liveOriginId = probe.TryGetProperty("originProductId", out var oid) ? oid.GetString() ?? "" : "";
+            // 核心身份核对严格以链接商品 ID（liveRouteId / liveOriginId）与店铺为准；
+            // 页面「上市时间」（liveSpu）可能为空或旧值，仅留作终审防误改基线，不作为预检硬阻断。
             var liveSpu = probe.TryGetProperty("spu", out var spuEl) ? spuEl.GetString() ?? "" : "";
             var initAudit = probe.TryGetProperty("auditStatus", out var auEl) ? auEl.GetString() ?? "unknown" : "unknown";
             if (liveShop != expectedShop) AddHardBlocker($"店铺不符：预期「{expectedShop}」，页面为「{liveShop}」");
             if (liveRouteId != id || liveOriginId != id) AddHardBlocker("页面商品 ID 与目标链不符");
             if (initAudit != "normal") AddHardBlocker($"当前商品审核状态为 {initAudit}，禁止叠加自动换图");
-            if (!string.IsNullOrEmpty(linkedOriginalSpu))
-            {
-                if (string.IsNullOrEmpty(liveSpu) || liveSpu != linkedOriginalSpu)
-                    AddHardBlocker($"主备链上市时间 SPU 不符或缺失：预期原链 {linkedOriginalSpu}，页面为 {(string.IsNullOrEmpty(liveSpu) ? "空" : liveSpu)}");
-            }
-            else if (!string.IsNullOrEmpty(expectedSpu))
-            {
-                if (string.IsNullOrEmpty(liveSpu) || liveSpu != expectedSpu)
-                    AddHardBlocker($"上市时间 SPU 不符或缺失：预期 {expectedSpu}，页面为 {(string.IsNullOrEmpty(liveSpu) ? "空" : liveSpu)}");
-            }
 
             // 初始整表干净度与 origin vs form 值级比对（formCleanliness.readable 不可读按 fail-closed 阻断）
             if (!probe.GetProperty("liveDescEqualsOrigin").GetBoolean())
@@ -2698,9 +2747,9 @@ sealed class WorkbenchReader : Form
             { FailVerify("换图终审失败：页面店铺或商品 ID 发生变化，已停止弹出发布"); return; }
             if (editAudit != "normal")
             { FailVerify($"换图终审失败：商品审核状态变为 {editAudit}，已停止弹出发布"); return; }
-            var reqSpu = !string.IsNullOrEmpty(linkedOriginalSpu) ? linkedOriginalSpu : expectedSpu;
-            if (!string.IsNullOrEmpty(reqSpu) && editSpu != reqSpu)
-            { FailVerify($"换图终审失败：页面 SPU 异常变为 {editSpu}（预期 {reqSpu}），已停止弹出发布"); return; }
+            // 换图终审不要求上市时间等于工作台 SPU（原值本就可能为空或旧值），仅严查换图期间未被误改动。
+            if (!ReplacementGuard.SpuUnchanged(liveSpu, editSpu))
+            { FailVerify($"换图终审失败：页面上市时间异常变为 {(string.IsNullOrEmpty(editSpu) ? "空" : editSpu)}（换图前为 {(string.IsNullOrEmpty(liveSpu) ? "空" : liveSpu)}），已停止弹出发布"); return; }
             // 缺失、重复回执不能当成零操作或全同。
             if (!ReplacementGuard.Complete(detailOps.Count, alreadySameDetailCount, takeoverDetailReplaced.Count) ||
                 !ReplacementGuard.Complete(skuOps.Count, alreadySameSkuCount, takeoverSkuReplaced.Count) ||

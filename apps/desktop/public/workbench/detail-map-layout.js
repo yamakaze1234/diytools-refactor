@@ -33,17 +33,13 @@ export const layout=`<dialog id="doudian-detail-dialog" aria-labelledby="dd-dial
       <span id="dd-mini"></span>
       <div class="dd-config-controls" id="dd-maint-config">
        <div class="dd-param-bar" id="dd-params">
-        <div class="dd-num-group">
-          <label for="dd-v1-count">一版</label>
-          <input id="dd-v1-count" type="number" min="1" value="1" class="mono" aria-describedby="dd-config-note">
-          <span>张</span>
+        <div class="dd-num-group dd-total-group">
+         <label for="dd-total-count">配置图</label>
+         <input id="dd-total-count" type="number" min="1" class="mono" aria-describedby="dd-config-note">
+         <span>张</span>
         </div>
-        <div class="dd-num-group">
-          <label for="dd-v2-count">二版</label>
-          <input id="dd-v2-count" type="number" min="0" value="0" class="mono" aria-describedby="dd-config-note">
-          <span>张</span>
-        </div>
-        <small id="dd-gap-hint" hidden>中间留 1 张原图</small>
+        <span id="dd-gap-hint" class="dd-gap-pill" hidden></span>
+        <button id="dd-clear-gaps" type="button" class="dd-clear-gaps-btn" hidden>清除间隔</button>
        </div>
        <button id="dd-skip-toggle" type="button" aria-controls="dd-skip-list" aria-expanded="false">跳过配置</button>
       </div>
@@ -80,7 +76,6 @@ export const layout=`<dialog id="doudian-detail-dialog" aria-labelledby="dd-dial
       <div id="dd-skip-list" hidden></div>
       <div id="dd-config-guidance" hidden>
         <span id="dd-config-note" role="status"></span>
-        <button id="dd-single-segment" type="button" hidden>改为单段定位</button>
       </div>
     </section>
     </div>
@@ -194,17 +189,21 @@ export const layout=`<dialog id="doudian-detail-dialog" aria-labelledby="dd-dial
           <div>
             <strong id="dd-grid-origin">尚未读取</strong>
             <span id="dd-grid-hint">点击任意缩略图设为首张配置图</span>
+            <button id="dd-gap-mark-toggle" type="button" class="dd-bind-mode-btn" aria-pressed="false" hidden>标间隔图</button>
             <button id="dd-manual-bind-toggle" type="button" class="dd-bind-mode-btn" aria-pressed="false" hidden>手工绑定</button>
           </div>
-        <div class="dd-legend" aria-label="高亮色板图例">
-          <span><i class="dd-swatch v1"></i>一版配置图</span>
-          <span id="dd-legend-gap" hidden><i class="dd-swatch gap"></i>固定保留 1 张</span>
-          <span id="dd-legend-v2" hidden><i class="dd-swatch v2"></i>二版接续编号</span>
-          <span id="dd-legend-manual" hidden><i class="dd-swatch manual"></i>手工绑定</span>
+        <div class="dd-legend" id="dd-legend" aria-label="高亮色板图例">
+          <span><i class="dd-swatch seg-0"></i>配置图</span>
+          <span><i class="dd-swatch gap"></i>间隔原图</span>
           <span id="dd-legend-protect" hidden><i class="dd-swatch protect"></i>固定保护</span>
+          <span id="dd-legend-manual" hidden><i class="dd-swatch manual"></i>手工绑定</span>
           <span><i class="dd-swatch orig"></i>原图不替换</span>
         </div>
           <span id="dd-range-badge" class="mono" hidden></span>
+        </div>
+        <div id="dd-gap-mark-bar" class="dd-gap-mark-bar" hidden>
+          <span id="dd-gap-mark-summary">标间隔图模式：点击首图之后的缩略图跳过为间隔原图（再点取消），后续配置自动顺移</span>
+          <button id="dd-gap-mark-done" type="button">完成标间隔</button>
         </div>
         <div id="dd-manual-bind-bar" class="dd-manual-bind-bar" hidden>
           <span id="dd-manual-bind-summary"></span>
@@ -223,7 +222,7 @@ export const layout=`<dialog id="doudian-detail-dialog" aria-labelledby="dd-dial
         </div>
         <div id="dd-spu-editor" hidden>
           <label for="manual-spu">人工核对 / 填入 SPU</label>
-          <div>抖店上市时间原值 <span id="spu-detected" class="mono"></span></div>
+          <div>链接商品 ID <span id="spu-link-id" class="mono"></span> · 上市时间（参考） <span id="spu-detected" class="mono"></span></div>
           <div>工作台当前 SPU <span id="spu-workbench" class="mono"></span></div>
           <input id="manual-spu" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="spu-error">
           <div id="spu-error" role="alert"></div>
@@ -275,7 +274,7 @@ export const layout=`<dialog id="doudian-detail-dialog" aria-labelledby="dd-dial
       <div class="dd-identity-bar">
         <div class="dd-field">
           <label>
-            <span>工作台商品 · 商品 ID</span>
+            <span>工作台商品 · 链接 SPU / 商品 ID</span>
             <span id="dd-detected-pid-tag" class="mono" style="font-size:10px;">待核对</span>
           </label>
           <div class="val-row">
@@ -294,11 +293,11 @@ export const layout=`<dialog id="doudian-detail-dialog" aria-labelledby="dd-dial
         </div>
         <div class="dd-field">
           <label>
-            <span>SPU（直读上市时间 · 保留前导零）</span>
-            <span id="dd-spu-diff-tag" class="dd-spu-diff" hidden>与工作台不同</span>
+            <span>上市时间（仅参考提示，核对以链接商品 ID 为准）</span>
+            <span id="dd-spu-diff-tag" class="dd-spu-diff" hidden>仅参考提示</span>
           </label>
           <div class="val-row">
-            <input id="dd-spu-input" type="text" class="mono" aria-label="SPU（来自上市时间）" placeholder="上市时间为空（不以商品ID替代）">
+            <input id="dd-spu-input" type="text" class="mono" aria-label="SPU（来自上市时间）" placeholder="上市时间为空（仅参考，按链接 ID 核对）">
           </div>
         </div>
       </div>

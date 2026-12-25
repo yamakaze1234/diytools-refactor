@@ -13,14 +13,19 @@ import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {
  analyzeLocalImportScan,
+ bridgeDecision,
+ bridgeLookup,
  buildDoudianEditUrl,
  createPendingReviewStore,
  extractNasVersion,
  formatDetailLabError,
+ gapOffsetsFromLayoutBands,
+ layoutBandsFromGapOffsets,
  parseDetailLabError,
  plan,
  products,
- stripNasMeta
+ stripNasMeta,
+ validate
 } from '../public/workbench/detail-map-model.js';
 import {canonicalJson} from '../public/workbench/detail-map-ui.js';
 import {AUTO_LINK_BATCH_EDIT_TASKS} from '../public/workbench/detail-replace-model.js';
@@ -1504,4 +1509,371 @@ test('实机 Playwright ⑤ · PG jsonb 键序重排下 confirmMap 保存回读�
  assert.equal(result.tamperOrder.footPill,'已拦截');
  assert.equal(result.tamperStored.alerts,'部门 NAS 共享库回读与预览不一致');
  assert.equal(result.tamperStored.footPill,'已拦截');
+});
+
+test('事项 #450 · 真实 NAS services/nas-api/src/detail-maps.mjs 零改服务端契约验收（1/2/3/4 版、0 间隔、多间隔、纯手工绑定全通过）',async t=>{
+ const {PGlite}=await import('../../../services/nas-api/node_modules/@electric-sql/pglite/dist/index.js');
+ const {detailMaps,detailRoute}=await import('../../../services/nas-api/src/detail-maps.mjs');
+ const {applyManualBindings,validate}=await import('../public/workbench/detail-map-model.js');
+ const db=new PGlite();
+ t.after(()=>db.close());
+ await db.exec(`
+  CREATE SCHEMA intel_live;
+  CREATE TABLE intel_live.detail_maps(
+   shop_id text NOT NULL,internal_id text NOT NULL,external_id text NOT NULL,spu text NOT NULL DEFAULT '',
+   record_version text NOT NULL DEFAULT '',detail_count int NOT NULL DEFAULT 0,start_pos int NOT NULL DEFAULT 0,
+   counts jsonb NOT NULL DEFAULT '[1,0]',image_keys jsonb NOT NULL DEFAULT '[]',anchor_keys jsonb NOT NULL DEFAULT '{}',
+   source_kind text NOT NULL DEFAULT 'manual_ui',version bigint NOT NULL DEFAULT 1,
+   updated_by_uid text NOT NULL DEFAULT '',updated_by_name text NOT NULL DEFAULT '',
+   body jsonb NOT NULL DEFAULT '{}',previous_snapshot jsonb,
+   created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),
+   PRIMARY KEY(shop_id,internal_id)
+  );
+  CREATE TABLE intel_live.detail_map_presets(
+   shop_id text NOT NULL,internal_id text NOT NULL,version bigint NOT NULL DEFAULT 1,
+   updated_by_uid text NOT NULL DEFAULT '',updated_by_name text NOT NULL DEFAULT '',
+   body jsonb NOT NULL DEFAULT '{}',
+   created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),
+   PRIMARY KEY(shop_id,internal_id)
+  );
+ `);
+ const store={
+  shopId:'intel',
+  workspaceWritable:true,
+  catalog:{bind:async()=>{}},
+  tx:async(_w,fn)=>fn({query:(sql,args)=>db.query(sql,args)})
+ };
+ const member={uid:'op-450',name:'联调测试员'};
+ const putAndGet=async(internalId,body,sourceKind='manual_ui')=>{
+  const match=detailRoute.exec(`/api/v1/operations/workspace/detail-maps/${internalId}`);
+  const params=new URLSearchParams({shop_id:'intel'});
+  const putRes=await detailMaps(store,member,'intel',match,'PUT',params,async()=>({
+   expected_version:null,
+   record_version:'v1',
+   source_kind:sourceKind,
+   body
+  }));
+  const getRes=await detailMaps(store,member,'intel',match,'GET',params,async()=>null);
+  return {putRes,getRes};
+ };
+
+ const scenarios=[
+  {id:'wb-1v',spu:'3890000001',spec:[['标准版',4]],bands:[{count:4,gapAfter:0}],start:2,detailLen:10},
+  {id:'wb-2v-cont',spu:'3890000002',spec:[['高级版',6],['豪华版',5]],bands:[{count:11,gapAfter:0}],start:3,detailLen:18},
+  {id:'wb-3v-gaps',spu:'3890000003',spec:[['基础版',4],['高级版',5],['豪华版',3]],bands:[{count:4,gapAfter:1},{count:5,gapAfter:1},{count:3,gapAfter:0}],start:3,detailLen:20},
+  {id:'wb-4v-mix',spu:'3890000004',spec:[['入门版',2],['进阶版',3],['豪华版',2],['旗舰版',2]],bands:[{count:2,gapAfter:1},{count:5,gapAfter:1},{count:2,gapAfter:0}],start:2,detailLen:16}
+ ];
+
+ for(const sc of scenarios){
+  const rows=[];
+  let n=0;
+  for(const [ver,cnt] of sc.spec){
+   for(let k=0;k<cnt;k++){
+    n++;
+    rows.push({
+     id:`${sc.id}-c${n}`,shopId:'intel',productId:sc.id,product:sc.id,spu:sc.spu,
+     skuId:`${sc.spu.slice(-6)}${String(n).padStart(2,'0')}`,name:`配置${n}`,version:ver
+    });
+   }
+  }
+  const [prod]=products(rows,SHOP_INTEL);
+  const raw=makeDetail(sc.detailLen,sc.id);
+  const slotted=plan(raw,sc.bands?sc.start:1,sc.bands).map(s=>({...s,configId:s.number!==null?rows[s.number-1].id:null}));
+  const validMap=validate(prod,{
+   schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,shopId:'intel',workbenchProductId:sc.id,
+   productId:sc.spu,doudianProductId:sc.spu,spu:sc.spu,actualSpu:sc.spu,
+   detected:{shop:SHOP_INTEL.name,productId:sc.spu,spu:sc.spu},
+   specs:[],shared:[],warnings:[],source:'表单',loaded:sc.detailLen,pending:false,
+   skus:rows.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+   start:sc.start,counts:[n,0],layoutBands:sc.bands,detail:slotted,confirmedAt:'2026-12-25T03:00:00Z'
+  });
+  const {putRes,getRes}=await putAndGet(sc.id,validMap);
+  assert.equal(putRes.external_id,sc.spu,`${sc.id} 应通过真实 NAS detailMaps PUT 校验`);
+  assert.deepEqual(getRes.counts,[n,0]);
+  assert.deepEqual(getRes.body.layoutBands,sc.bands);
+  assert.ok(getRes.body.detail.filter(r=>r.number!==null).every(r=>r.role==='v1'&&r.configId));
+ }
+
+ // 纯手工绑定（start === 0）：counts 存 [mappedCount, 0]，必须通过真实 NAS detailMaps projection
+ const manRows=[1,2,3].map(n=>({id:`man-c${n}`,shopId:'intel',productId:'wb-man',product:'纯手工商品',spu:'3890000005',skuId:`900050${n}`,name:`配置${n}`,version:n===1?'A版':n===2?'B版':'C版'}));
+ const [manProd]=products(manRows,SHOP_INTEL);
+ const manRaw=makeDetail(8,'wb-man');
+ const applied=applyManualBindings(manProd,manRaw,0,[1,0],[],[
+  {position:2,mode:'config',configId:'man-c1'},
+  {position:5,mode:'protect'},
+  {position:7,mode:'config',configId:'man-c3'}
+ ]);
+ const validManual=validate(manProd,{
+  schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,shopId:'intel',workbenchProductId:'wb-man',
+  productId:'3890000005',doudianProductId:'3890000005',spu:'3890000005',actualSpu:'3890000005',
+  detected:{shop:SHOP_INTEL.name,productId:'3890000005',spu:'3890000005'},
+  specs:[],shared:[],warnings:[],source:'表单',loaded:8,pending:false,
+  skus:manRows.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+  start:0,counts:[2,0],detail:applied.detail,manualBindings:applied.manualBindings,confirmedAt:'2026-12-25T03:00:00Z'
+ });
+ const {putRes:manPut}=await putAndGet('wb-man',validManual);
+ assert.equal(manPut.external_id,'3890000005','纯手工绑定 start=0 + counts=[2,0] 应通过真实 NAS detailMaps 校验');
+ assert.deepEqual(manPut.counts,[2,0]);
+});
+
+test('事项 #450 P2 回归 · v0.3.7 回传 11 套无间隔新版定位补齐 layoutBands 与 11/11 configId 并过真实 NAS PGlite 落库，三/四版带间隔旧回传转 pending_review，v0.3.8 三例全保留',async t=>{
+ const {PGlite}=await import('../../../services/nas-api/node_modules/@electric-sql/pglite/dist/index.js');
+ const {detailMaps,detailRoute}=await import('../../../services/nas-api/src/detail-maps.mjs');
+ const {validate}=await import('../public/workbench/detail-map-model.js');
+ const db=new PGlite();
+ t.after(()=>db.close());
+ await db.exec(`
+  CREATE SCHEMA intel_live;
+  CREATE TABLE intel_live.detail_maps(
+   shop_id text NOT NULL,internal_id text NOT NULL,external_id text NOT NULL,spu text NOT NULL DEFAULT '',
+   record_version text NOT NULL DEFAULT '',detail_count int NOT NULL DEFAULT 0,start_pos int NOT NULL DEFAULT 0,
+   counts jsonb NOT NULL DEFAULT '[1,0]',image_keys jsonb NOT NULL DEFAULT '[]',anchor_keys jsonb NOT NULL DEFAULT '{}',
+   source_kind text NOT NULL DEFAULT 'manual_ui',version bigint NOT NULL DEFAULT 1,
+   updated_by_uid text NOT NULL DEFAULT '',updated_by_name text NOT NULL DEFAULT '',
+   body jsonb NOT NULL DEFAULT '{}',previous_snapshot jsonb,
+   created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),
+   PRIMARY KEY(shop_id,internal_id)
+  );
+  CREATE TABLE intel_live.detail_map_presets(
+   shop_id text NOT NULL,internal_id text NOT NULL,version bigint NOT NULL DEFAULT 1,
+   updated_by_uid text NOT NULL DEFAULT '',updated_by_name text NOT NULL DEFAULT '',
+   body jsonb NOT NULL DEFAULT '{}',
+   created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),
+   PRIMARY KEY(shop_id,internal_id)
+  );
+ `);
+ const store={
+  shopId:'intel',
+  workspaceWritable:true,
+  catalog:{bind:async()=>{}},
+  tx:async(_w,fn)=>fn({query:(sql,args)=>db.query(sql,args)})
+ };
+ const member={uid:'op-450-p2',name:'桥接验收员'};
+ const putAndGet=async(internalId,body,expectedVersion=null,sourceKind='script_bridge')=>{
+  const match=detailRoute.exec(`/api/v1/operations/workspace/detail-maps/${internalId}`);
+  const params=new URLSearchParams({shop_id:'intel'});
+  const putRes=await detailMaps(store,member,'intel',match,'PUT',params,async()=>({
+   expected_version:expectedVersion,
+   record_version:'v1',
+   source_kind:sourceKind,
+   body
+  }));
+  const getRes=await detailMaps(store,member,'intel',match,'GET',params,async()=>null);
+  return {putRes,getRes};
+ };
+ const mkRows=(wbId,spu,spec)=>{
+  const rows=[];
+  let n=0;
+  for(const [ver,cnt] of spec){
+   for(let k=0;k<cnt;k++){
+    n++;
+    rows.push({
+     id:`${wbId}-c${n}`,shopId:'intel',productId:wbId,product:wbId,spu,
+     productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${spu}`,
+     skuId:`${spu.slice(-6)}${String(n).padStart(2,'0')}`,name:`配置${n}`,version:ver
+    });
+   }
+  }
+  return rows;
+ };
+
+ // 1) v0.3.7 查到已存的 11 套无间隔新版定位并原样回传（无 layoutBands、无 configId）
+ // -> 必须返回 saved 且补齐 layoutBands=[{count:11,gapAfter:0}]、counts=[11,0]、11/11 configId、role='v1'，并可过真实 NAS PGlite 落库
+ const rows11=mkRows('wb-cr680','3891000011',[['高级版',6],['豪华版',5]]);
+ const [prod11]=products(rows11,SHOP_INTEL);
+ const raw11=makeDetail(18,'cr680');
+ const bands11=[{count:11,gapAfter:0}];
+ const slotted11=plan(raw11,3,bands11).map(s=>({...s,configId:s.number!==null?rows11[s.number-1].id:null}));
+ const savedV0295=validate(prod11,{
+  schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,shopId:'intel',workbenchProductId:'wb-cr680',
+  productId:'3891000011',doudianProductId:'3891000011',spu:'3891000011',actualSpu:'3891000011',
+  detected:{shop:SHOP_INTEL.name,productId:'3891000011',spu:'3891000011'},
+  specs:[],shared:[],warnings:[],source:'表单',loaded:18,pending:false,
+  skus:rows11.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+  start:3,counts:[11,0],layoutBands:bands11,detail:slotted11,confirmedAt:'2026-12-25T03:00:00Z'
+ });
+ const {putRes:initPut}=await putAndGet('wb-cr680',savedV0295,null,'manual_ui');
+ const lookup11=bridgeLookup({shopId:'intel',payload:{shop:SHOP_INTEL.name,productId:'3891000011',spu:'3891000011'},records:{'wb-cr680':savedV0295}},rows11);
+ assert.equal(lookup11.status,'unique');
+ assert.deepEqual(lookup11.savedMap.counts,[11,0]);
+ assert.deepEqual(lookup11.savedMap.layoutBands,bands11);
+
+ // 模拟旧脚本 v0.3.7 原样回传（无 layoutBands、detail 无 configId）
+ const legacyPayload11={
+  schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,productId:'3891000011',spu:'3891000011',
+  detected:{shop:SHOP_INTEL.name,productId:'3891000011',spu:'3891000011'},
+  specs:[],shared:[],warnings:[],
+  skus:rows11.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+  start:3,counts:[11,0],detail:plan(raw11,3,[11,0])
+ };
+ const decLegacy11=bridgeDecision({shopId:'intel',payload:legacyPayload11,records:{'wb-cr680':savedV0295}},rows11);
+ assert.equal(decLegacy11.status,'saved',decLegacy11.reason);
+ assert.deepEqual(decLegacy11.map.counts,[11,0]);
+ assert.deepEqual(decLegacy11.map.layoutBands,bands11,'旧脚本 v0.3.7 回传 11 套无间隔定位必须补齐 layoutBands');
+ const legacyMappedSlots=decLegacy11.map.detail.filter(s=>s.number!==null);
+ assert.equal(legacyMappedSlots.length,11);
+ assert.equal(legacyMappedSlots.filter(s=>s.configId).length,11,'旧脚本 v0.3.7 回传必须完整保留 11/11 configId');
+ assert.deepEqual(legacyMappedSlots.map(s=>s.configId),rows11.map(r=>r.id));
+ assert.ok(legacyMappedSlots.every(s=>s.role==='v1'));
+ const {getRes:afterLegacyPut}=await putAndGet('wb-cr680',decLegacy11.map,String(initPut.version),'script_bridge');
+ assert.deepEqual(afterLegacyPut.counts,[11,0]);
+ assert.deepEqual(afterLegacyPut.body.layoutBands,bands11);
+ assert.equal(afterLegacyPut.body.detail.filter(s=>s.number!==null&&s.configId).length,11);
+
+ // 2) 旧脚本 v0.3.7 双版带间隔 [6, 5] 回传（含 v1/gap/v2，无 layoutBands/configId）-> 同样规范化为版本无关 + 11/11 configId
+ const rows2Gap=mkRows('wb-2gap','3891000012',[['高级版',6],['豪华版',5]]);
+ const raw2Gap=makeDetail(18,'2gap');
+ const decLegacy2Gap=bridgeDecision({
+  shopId:'intel',
+  payload:{
+   schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,productId:'3891000012',spu:'3891000012',
+   detected:{shop:SHOP_INTEL.name,productId:'3891000012',spu:'3891000012'},
+   specs:[],shared:[],warnings:[],
+   skus:rows2Gap.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+   start:2,counts:[6,5],detail:plan(raw2Gap,2,[6,5])
+  },
+  records:{}
+ },rows2Gap);
+ assert.equal(decLegacy2Gap.status,'saved',decLegacy2Gap.reason);
+ assert.deepEqual(decLegacy2Gap.map.counts,[11,0]);
+ assert.deepEqual(decLegacy2Gap.map.layoutBands,[{count:6,gapAfter:1},{count:5,gapAfter:0}]);
+ assert.equal(decLegacy2Gap.map.detail.filter(s=>s.number!==null&&s.configId).length,11);
+ assert.ok(decLegacy2Gap.map.detail.filter(s=>s.number!==null).every(s=>s.role==='v1'));
+ const {getRes:after2GapPut}=await putAndGet('wb-2gap',decLegacy2Gap.map,null,'script_bridge');
+ assert.deepEqual(after2GapPut.body.layoutBands,[{count:6,gapAfter:1},{count:5,gapAfter:0}]);
+
+ // 3) 三版/四版带间隔旧定位被 v0.3.7 无间隔回传 -> 必须保持转 pending_review，绝不静默覆盖
+ for(const [wbId,spu,spec,savedBands] of [
+  ['wb-3v-guard','3891000013',[['基础版',4],['高级版',5],['豪华版',3]],[{count:4,gapAfter:1},{count:5,gapAfter:1},{count:3,gapAfter:0}]],
+  ['wb-4v-guard','3891000014',[['一版',2],['二版',2],['三版',2],['四版',2]],[{count:2,gapAfter:1},{count:2,gapAfter:1},{count:2,gapAfter:1},{count:2,gapAfter:0}]]
+ ]){
+  const rows=mkRows(wbId,spu,spec);
+  const [prod]=products(rows,SHOP_INTEL);
+  const raw=makeDetail(22,wbId);
+  const savedMulti=validate(prod,{
+   schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,shopId:'intel',workbenchProductId:wbId,
+   productId:spu,doudianProductId:spu,spu,actualSpu:spu,
+   detected:{shop:SHOP_INTEL.name,productId:spu,spu},
+   specs:[],shared:[],warnings:[],source:'表单',loaded:22,pending:false,
+   skus:rows.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+   start:2,counts:[rows.length,0],layoutBands:savedBands,
+   detail:plan(raw,2,savedBands).map(s=>({...s,configId:s.number!==null?rows[s.number-1].id:null})),
+   confirmedAt:'2026-12-25T03:00:00Z'
+  });
+  const legacyMismatch=bridgeDecision({
+   shopId:'intel',
+   payload:{
+    schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,productId:spu,spu,
+    detected:{shop:SHOP_INTEL.name,productId:spu,spu},
+    specs:[],shared:[],warnings:[],
+    skus:rows.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+    start:2,counts:[rows.length,0],detail:plan(raw,2,[rows.length,0])
+   },
+   records:{[wbId]:savedMulti}
+  },rows);
+  assert.equal(legacyMismatch.status,'pending_review',`${wbId} 带间隔旧定位被 v0.3.7 无间隔回传必须转 pending_review`);
+ }
+
+ // 4) v0.3.8 三例（1 段连续、2 段带间隔、3 段带间隔）全部返回 saved 且完整保留全部 configId 与 layoutBands 并过真实 NAS 落库
+ const v038Cases=[
+  ['wb-v038-1','3891000021',[['高级版',6],['豪华版',5]],[{count:11,gapAfter:0}]],
+  ['wb-v038-2','3891000022',[['高级版',6],['豪华版',5]],[{count:6,gapAfter:1},{count:5,gapAfter:0}]],
+  ['wb-v038-3','3891000023',[['基础版',4],['高级版',5],['豪华版',3]],[{count:4,gapAfter:1},{count:5,gapAfter:1},{count:3,gapAfter:0}]]
+ ];
+ for(const [wbId,spu,spec,bands] of v038Cases){
+  const rows=mkRows(wbId,spu,spec);
+  const raw=makeDetail(22,wbId);
+  const dec=bridgeDecision({
+   shopId:'intel',
+   payload:{
+    schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,productId:spu,spu,
+    detected:{shop:SHOP_INTEL.name,productId:spu,spu},
+    specs:[],shared:[],warnings:[],
+    skus:rows.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+    start:3,counts:[rows.length,0],layoutBands:bands,detail:plan(raw,3,bands)
+   },
+   records:{}
+  },rows);
+  assert.equal(dec.status,'saved',`${wbId}: ${dec.reason}`);
+  assert.deepEqual(dec.map.layoutBands,bands);
+  assert.deepEqual(dec.map.counts,[rows.length,0]);
+  assert.deepEqual(dec.map.detail.filter(s=>s.number!==null).map(s=>s.configId),rows.map(r=>r.id));
+  const {getRes}=await putAndGet(wbId,dec.map,null,'script_bridge');
+  assert.deepEqual(getRes.body.layoutBands,bands);
+  assert.equal(getRes.body.detail.filter(s=>s.number!==null&&s.configId).length,rows.length);
+ }
+
+ // 5) A冲榜新（3851140657267737075）穿插版本（配置1..8标准版 + 配置9标准版主播推荐 + 配置10..22标准版 + 配置23进阶版主播推荐）
+ //    + 旧上市时间（3842052044802359563）或空上市时间 + 中间点选间隔图自动顺移，全链路通过真实 NAS detail-maps.mjs PGlite 落盘！
+ const aSpu='3851140657267737075';
+ const oldListingSpu='3842052044802359563';
+ const acbRows=Array.from({length:23},(_,i)=>{
+  const n=i+1;
+  const version=n===9?'标准版主播推荐':n===23?'进阶版主播推荐':'标准版';
+  return {
+   id:`acb-c${n}`,shopId:'intel',productId:'wb-acb-nas',product:`A冲榜新 ${aSpu} A`,spu:aSpu,
+   productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${aSpu}`,
+   skuId:`38511400000${String(n).padStart(2,'0')}`,name:`配置${n}`,version,
+   shortName:`配置${n}（${version}）`,nasVersion:1,workspaceOrder:n
+  };
+ });
+ // 同店另有一条旧链接 SPU 恰好等于 A冲榜新页面上的旧「上市时间」，验证 bridgeLookup/bridgeDecision 优先按链接 ID 精确命中不冲突！
+ const oldRows=mkRows('wb-old-link',oldListingSpu,[['标准版',2]]);
+ const allShopRows=[...acbRows,...oldRows];
+ const lookupAcb=bridgeLookup({shopId:'intel',payload:{shop:SHOP_INTEL.name,productId:aSpu,spu:oldListingSpu},records:{}},allShopRows);
+ assert.equal(lookupAcb.status,'unique','链接 ID 唯一命中 A冲榜新，绝不受同店旧链接上市时间串扰');
+ assert.equal(lookupAcb.productName,`A冲榜新 ${aSpu} A`);
+ assert.equal(lookupAcb.configs[8].id,'acb-c9','bridgeLookup configs[8] 必须保持工作台原顺序为配置9（标准版主播推荐）');
+ assert.equal(lookupAcb.configs[8].version,'标准版主播推荐');
+ assert.deepEqual(lookupAcb.versionRuns,[
+  {name:'标准版',count:8},{name:'标准版主播推荐',count:1},{name:'标准版',count:13},{name:'进阶版主播推荐',count:1}
+ ]);
+
+ const rawAcb=makeDetail(28,'acb');
+ const decAcb=bridgeDecision({
+  shopId:'intel',
+  payload:{
+   schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,productId:aSpu,spu:oldListingSpu,
+   detected:{shop:SHOP_INTEL.name,productId:aSpu,spu:oldListingSpu},
+   specs:[],shared:[],warnings:[],
+   skus:acbRows.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+   start:3,counts:[23,0],layoutBands:[{count:23,gapAfter:0}],detail:plan(rawAcb,3,[{count:23,gapAfter:0}])
+  },
+  records:{}
+ },allShopRows);
+ assert.equal(decAcb.status,'saved',decAcb.reason);
+ assert.equal(decAcb.map.spu,aSpu);
+ assert.equal(decAcb.map.detected.spu,oldListingSpu);
+ assert.deepEqual(decAcb.map.differences,[]);
+ assert.equal(decAcb.map.detail[9].configId,'acb-c8','#10 = 配置8');
+ assert.equal(decAcb.map.detail[10].configId,'acb-c9','#11 = 配置9（标准版主播推荐）');
+ assert.equal(decAcb.map.detail[11].configId,'acb-c10','#12 = 配置10');
+ assert.equal(decAcb.map.detail[23].configId,'acb-c22','#24 = 配置22');
+ assert.equal(decAcb.map.detail[24].configId,'acb-c23','#25 = 配置23（进阶版主播推荐）');
+ const {putRes:acbPut1,getRes:acbGet1}=await putAndGet('wb-acb-nas',decAcb.map,null,'script_bridge');
+ assert.equal(acbGet1.spu,aSpu);
+ assert.equal(acbGet1.body.detail[10].configId,'acb-c9');
+
+ // 点选第 #11 张（相对首图 #3 偏移 8）跳过设为间隔原图 -> 自动顺移生成 [{count:8,gapAfter:1},{count:15,gapAfter:0}] 并落真实 NAS 库
+ const gapBands=layoutBandsFromGapOffsets(23,[8]);
+ assert.deepEqual(gapBands,[{count:8,gapAfter:1},{count:15,gapAfter:0}]);
+ assert.deepEqual(gapOffsetsFromLayoutBands(gapBands),[8]);
+ const [acbProd]=products(acbRows,SHOP_INTEL);
+ const gapSlotted=plan(rawAcb,3,gapBands).map(s=>({...s,configId:s.number!==null?acbRows[s.number-1].id:null}));
+ const gapValidated=validate(acbProd,{
+  schema:'doudian.detail-map.v1',shop:SHOP_INTEL.name,shopId:'intel',workbenchProductId:'wb-acb-nas',
+  productId:aSpu,doudianProductId:aSpu,spu:'',
+  detected:{shop:SHOP_INTEL.name,productId:aSpu,spu:''},
+  specs:[],shared:[],warnings:[],source:'表单',loaded:28,pending:false,
+  skus:acbRows.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+  start:3,counts:[23,0],layoutBands:gapBands,detail:gapSlotted,confirmedAt:'2026-12-25T07:30:00Z'
+ });
+ assert.deepEqual(gapValidated.differences,[]);
+ assert.equal(gapValidated.detail[10].role,'gap','#11 为间隔原图');
+ assert.equal(gapValidated.detail[11].configId,'acb-c9','#12 自动顺移为配置9（标准版主播推荐）');
+ assert.equal(gapValidated.detail[25].configId,'acb-c23','#26 自动顺移为配置23（进阶版主播推荐）');
+ const {getRes:acbGet2}=await putAndGet('wb-acb-nas',gapValidated,String(acbPut1.version),'manual_ui');
+ assert.deepEqual(acbGet2.body.layoutBands,gapBands);
+ assert.equal(acbGet2.body.detail[10].role,'gap');
+ assert.equal(acbGet2.body.detail[11].configId,'acb-c9');
 });

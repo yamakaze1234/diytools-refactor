@@ -1,5 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {once} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {fileURLToPath} from 'node:url';
@@ -9,9 +11,9 @@ import {attach as attachAcceptance} from '../../../services/nas-api/tools/detail
 import {products,plan as planDetail,validate as validateDetailMap} from '../public/workbench/detail-map-model.js';
 import {
  buildFrozenLinkPlan,classifyDetailBaselineDrift,classifyLinkException,collectManualExportTargets,collectReplaceCandidates,computeRecordVersion,createReplaceJob,diffRenderedTargets,
- EXCEPTION_CATEGORIES,formatTaskTime,hasLockedUnknownLink,isLiveBatchAllowed,isPhase2GrayscaleAllowed,LINK_STATES,matchExternalExportFolder,MAX_RECENT_TASKS,mergeLinkCandidates,
+ EXCEPTION_CATEGORIES,formatTaskTime,hasLockedUnknownLink,isLiveBatchAllowed,isPhase2GrayscaleAllowed,LINK_STATES,matchExternalExportFolder,MAX_HISTORY_TASKS,MAX_RECENT_TASKS,mergeLinkCandidates,
  normalizeStoredTask,planCasDetailMapUpdate,preflightDoudianPage,pruneRecentTasks,
- reconcileUnknownOutcome,recordCommitIntent,replaceImageKey,stableDigest,summarizeLinkExceptions,summarizeTaskCard,TASK_SOURCES,transitionLinkState,validateRenderedAsset,
+ reconcileUnknownOutcome,recordCommitIntent,replaceImageKey,stableDigest,summarizeHistoryTask,summarizeLinkExceptions,summarizeTaskCard,TASK_SOURCES,transitionLinkState,validateRenderedAsset,
  verifyFrozenLinkPlan
 } from '../public/workbench/detail-replace-model.js';
 import {createMemoryReplaceStore} from '../public/workbench/detail-replace-store.js';
@@ -349,8 +351,13 @@ test('P0/P1 深度回归：值级 origin/form 差异、状态白名单、翻新�
  assert.equal(preflightDoudianPage(plan,{...makeHealthyProbe(savedRecord),detailFileDisabled:true},{detailOps,skuOps}).ok,false);
  assert.equal(preflightDoudianPage(plan,{...makeHealthyProbe(savedRecord),hasMultiNormalViews:true},{detailOps,skuOps}).ok,false);
 
- // P1-5：页面 SPU 为空必须 fail-closed 阻断；链接翻新改 productUrl 与旧定位不符必须阻断
- assert.equal(preflightDoudianPage(plan,{...makeHealthyProbe(savedRecord),spu:''},{detailOps,skuOps}).ok,false);
+ // P1-5：页面上市时间为空仅温和提示不阻断（核对以链接商品 ID 为准），但链接商品 ID 不符或链接翻新改 productUrl 与旧定位不符必须严格阻断
+ const emptySpuRes=preflightDoudianPage(plan,{...makeHealthyProbe(savedRecord),spu:''},{detailOps,skuOps});
+ assert.equal(emptySpuRes.ok,true);
+ assert.ok(emptySpuRes.warnings.some(w=>w.includes('上市时间')));
+ const wrongRouteRes=preflightDoudianPage(plan,{...makeHealthyProbe(savedRecord),routeId:'9999999999999999999'},{detailOps,skuOps});
+ assert.equal(wrongRouteRes.ok,false);
+ assert.ok(wrongRouteRes.blockers.some(b=>b.includes('抖店商品 ID 不符')));
  const renovatedRows=rows.map(r=>({...r,productUrl:'https://fxg.jinritemai.com/ffa/g/create?product_id=9999999999999999999'}));
  const renovatedP=products(renovatedRows,shop)[0];
  const renPlan=buildFrozenLinkPlan({product:renovatedP,fullConfigs:renovatedRows,savedRecord,candidate:{shopId:shop.id,workbenchProductId:'wb-1',configIds:['c1']}});
@@ -640,7 +647,7 @@ test('Phase 3 人工原地换图漂移分类（classifyDetailBaselineDrift）全
  assert.equal(gapRes.kind,'shifted_or_count_changed');
  assert.equal(gapRes.canInPlaceRefresh,false);
  assert.deepEqual(gapRes.changedAnchorPositions,[5]);
- assert.match(gapRes.reason,/一二版间隔图/);
+ assert.match(gapRes.reason,/间隔图/);
 
  // 6. 尾图变（第 8 张）→ 禁止一键刷新
  const tailLive=makeLive();
@@ -4543,8 +4550,9 @@ test('方案 2 左右双栏大窗真实浏览器压测：40 链选品搜索不�
  }
 });
 
-test('最近 3 次换图任务存储：旧单任务平滑迁移、第 4 次保 3 淘汰最旧、保护 unknown_outcome 锁定与跨店隔离',async()=>{
+test('换图记录存储（MAX_HISTORY_TASKS=50 / 顶部快捷条 MAX_RECENT_TASKS=3）：旧单任务平滑迁移、超限淘汰最旧、保护 unknown_outcome 锁定与跨店隔离',async()=>{
  assert.equal(MAX_RECENT_TASKS,3);
+ assert.equal(MAX_HISTORY_TASKS,50);
  const store=createMemoryReplaceStore('intel');
 
  // 1. 旧版单任务记录（无 id/title/source/wantDetail/wantSku/createdAt）平滑迁移
@@ -4564,8 +4572,8 @@ test('最近 3 次换图任务存储：旧单任务平滑迁移、第 4 次保 3
  assert.equal(legacySaved.wantSku,false);
  assert.deepEqual(legacySaved.selectedProductIds,['wb-legacy']);
 
- // 2. 连续写入第 2、3、4 次普通任务 -> 严格保留最近 3 次，最旧的旧任务被淘汰
- const mkTask=(id,ts,title,status=LINK_STATES.committed,shopId='intel')=>({
+ // 2. 指定 maxTasks=3 时第 4 次淘汰最旧；默认保留 50 条并在第 51 条时淘汰最旧（同时支持外部文件夹换图落盘）
+ const mkTask=(id,ts,title,status=LINK_STATES.committed,shopId='intel',extra={})=>({
   jobId:id,id,shopId,shop:shopId==='intel'?'英特尔官方旗舰店':'技嘉官方旗舰店',
   createdAt:ts,updatedAt:ts,source:TASK_SOURCES.batchParts,title,
   wantDetail:true,wantSku:true,selectedProductIds:['wb-1'],
@@ -4573,31 +4581,56 @@ test('最近 3 次换图任务存储：旧单任务平滑迁移、第 4 次保 3
    workbenchProductId:'wb-1',productName:'示例商品',doudianProductId:'3800000000000000002',
    wantDetail:true,wantSku:true,status,targets:[{configId:'c1'}],
    ...(status===LINK_STATES.unknownOutcome?{commitIntent:{operationId:'op-1'}}:{})
-  }]
+  }],
+  ...extra
  });
- await store.saveJob(mkTask('task-2',1700000200000,'任务 2'));
- await store.saveJob(mkTask('task-3',1700000300000,'任务 3'));
- await store.saveJob(mkTask('task-4',1700000400000,'任务 4'));
- const keptNormal=await store.listJobs('intel');
- assert.deepEqual(keptNormal.map(t=>t.jobId),['task-4','task-3','task-2'],'普通第 4 次任务应按时间倒序保留最新 3 条并淘汰最早记录');
+ await store.saveJob(mkTask('task-2',1700000200000,'任务 2'),{maxTasks:MAX_RECENT_TASKS});
+ await store.saveJob(mkTask('task-3',1700000300000,'任务 3'),{maxTasks:MAX_RECENT_TASKS});
+ await store.saveJob(mkTask('task-4',1700000400000,'任务 4'),{maxTasks:MAX_RECENT_TASKS});
+ const keptNormal=await store.listJobs('intel',{maxTasks:MAX_RECENT_TASKS});
+ assert.deepEqual(keptNormal.map(t=>t.jobId),['task-4','task-3','task-2'],'显式 maxTasks=3 时应保留最新 3 条并淘汰最早记录');
 
- // 3. 最早任务含 unknown_outcome 锁定时，新增第 4 次任务必须跳过它、优先淘汰次旧无锁定任务
+ // 2b. 默认 50 条上限：写入 51 条（最旧含 unknown_outcome 锁定 + 第 51 条为外部文件夹换图）-> 保留 50 条且永久保护最旧锁定记录
+ const histStore=createMemoryReplaceStore('intel');
+ await histStore.saveJob(mkTask('locked-1',1700000000000,'最旧锁定任务',LINK_STATES.unknownOutcome));
+ for(let i=2;i<=50;i++){
+  await histStore.saveJob(mkTask(`hist-${i}`,1700000000000+i*1000,`普通任务 ${i}`));
+ }
+ await histStore.saveJob(mkTask('ext-51',1700000060000,'',LINK_STATES.committed,'intel',{
+  source:TASK_SOURCES.externalFolder,folderName:'技嘉1225导出',folderPath:'D:/exports/giga-1225'
+ }));
+ const histKept=await histStore.listJobs('intel');
+ assert.equal(histKept.length,50,'单店默认应保留 50 条历史记录');
+ assert.equal(histKept[0].jobId,'ext-51');
+ assert.equal(histKept[0].title,'文件夹 · 技嘉1225导出');
+ assert.equal(histKept[0].folderPath,'D:/exports/giga-1225');
+ assert.ok(histKept.some(t=>t.jobId==='locked-1'),'超 50 条淘汰时必须永久保护含 unknown_outcome 锁定的最旧任务');
+ assert.ok(!histKept.some(t=>t.jobId==='hist-2'),'应淘汰次旧无锁定的普通任务 hist-2');
+
+ // 3. 最早任务含 unknown_outcome 锁定时，显式 maxTasks=3 同样优先淘汰次旧无锁定任务
  const lockStore=createMemoryReplaceStore('intel');
- await lockStore.saveJob(mkTask('locked-oldest',1700000100000,'含待确认锁定（最旧）',LINK_STATES.unknownOutcome));
- await lockStore.saveJob(mkTask('normal-mid',1700000200000,'普通任务（次旧）',LINK_STATES.committed));
- await lockStore.saveJob(mkTask('normal-recent',1700000300000,'普通任务（较新）',LINK_STATES.committed));
- await lockStore.saveJob(mkTask('normal-newest',1700000400000,'最新任务',LINK_STATES.queued));
- const keptProtected=await lockStore.listJobs('intel');
+ await lockStore.saveJob(mkTask('locked-oldest',1700000100000,'含待确认锁定（最旧）',LINK_STATES.unknownOutcome),{maxTasks:MAX_RECENT_TASKS});
+ await lockStore.saveJob(mkTask('normal-mid',1700000200000,'普通任务（次旧）',LINK_STATES.committed),{maxTasks:MAX_RECENT_TASKS});
+ await lockStore.saveJob(mkTask('normal-recent',1700000300000,'普通任务（较新）',LINK_STATES.committed),{maxTasks:MAX_RECENT_TASKS});
+ await lockStore.saveJob(mkTask('normal-newest',1700000400000,'最新任务',LINK_STATES.queued),{maxTasks:MAX_RECENT_TASKS});
+ const keptProtected=await lockStore.listJobs('intel',{maxTasks:MAX_RECENT_TASKS});
  assert.deepEqual(keptProtected.map(t=>t.jobId),['normal-newest','normal-recent','locked-oldest'],'淘汰最旧任务时严禁丢弃含 unknown_outcome 锁定的记录');
  assert.equal(hasLockedUnknownLink(keptProtected[2]),true);
 
- // 4. 跨店隔离 + 任务卡摘要与时间格式
+ // 4. 跨店隔离 + 任务卡/极简历史摘要与时间格式
  await lockStore.saveJob(mkTask('giga-1',1700000500000,'技嘉换件',LINK_STATES.committed,'gigabyte'));
  assert.equal((await lockStore.listJobs('intel')).length,3);
  assert.deepEqual((await lockStore.listJobs('gigabyte')).map(t=>t.jobId),['giga-1']);
  const cardDone=summarizeTaskCard(mkTask('c-done',1700000500000,'已完成',LINK_STATES.committed));
  assert.equal(cardDone.badge.label,'全部完成');
  assert.match(cardDone.summaryText,/已发布 1\/1/);
+ const histSum=summarizeHistoryTask({
+  ...mkTask('h-1',1700000500000,'文件夹 · 1225',LINK_STATES.committed,'intel',{wantDetail:true,wantSku:false}),
+  links:[{workbenchProductId:'wb-1',status:LINK_STATES.committed,receipt:{alreadySameDetailCount:3,alreadySameSkuCount:1},targets:[{configId:'c1'}]}]
+ });
+ assert.equal(histSum.badge.label,'已完成');
+ assert.equal(histSum.scopeLabel,'仅配置图');
+ assert.equal(histSum.skippedSameTotal,4);
  const cardUnk=summarizeTaskCard(mkTask('c-unk',1700000500000,'待确认',LINK_STATES.unknownOutcome));
  assert.equal(cardUnk.badge.label,'待确认');
  const nowMs=new Date(2026,11,22,15,0).getTime();
@@ -4962,4 +4995,410 @@ test('格式 A 顶部最近 3 次任务切换卡真实浏览器 E2E：自动载�
  }finally{
   await browser.close();
  }
+});
+
+test('事项 #450 · 3+ 版本多间隔与 0 间隔连续定位的自动换图冻结规划、漂移检测与 CAS 写回保槽',async()=>{
+ const {plan,products,validate}=await import('../public/workbench/detail-map-model.js');
+ const shop={id:'gigabyte',name:'技嘉旗舰店'};
+ const spu='3888111122223333444';
+ const spec=[['基础版',4],['高级版',5],['豪华版',3]];
+ const rows=[];
+ let idx=0;
+ for(const [ver,cnt] of spec){
+  for(let k=0;k<cnt;k++){
+   idx++;
+   rows.push({
+    id:`g3-c${idx}`,shopId:shop.id,productId:'wb-g3',product:'HAFII500 白',spu,
+    productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${spu}`,
+    skuId:`660000000${String(idx).padStart(2,'0')}`,name:`配置${idx}`,version:ver,
+    shortName:`配置${idx}：${ver}`,nasVersion:'2',skuExportMode:'dedicated',hiddenModules:[]
+   });
+  }
+ }
+ const [prod]=products(rows,shop);
+ const rawDetail=Array.from({length:20},(_,i)=>({
+  position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/g3_${i+1}.png`,pending:false
+ }));
+ const bands=[{count:4,gapAfter:1},{count:5,gapAfter:1},{count:3,gapAfter:0}];
+ const slotted=plan(rawDetail,3,bands).map(s=>({...s,configId:s.number!==null?rows[s.number-1].id:null}));
+ const savedRecord=validate(prod,{
+  schema:'doudian.detail-map.v1',shop:shop.name,productId:spu,spu,
+  detected:{shop:shop.name,productId:spu,spu},specs:[],shared:[],warnings:[],
+  skus:rows.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+  start:3,counts:[12,0],layoutBands:bands,detail:slotted,confirmedAt:'2026-12-25T03:00:00Z'
+ });
+
+ // 1. 自动换图冻结规划：12 套配置全部精准定位，跳过第 7 张与第 13 张间隔图
+ const frozen=buildFrozenLinkPlan({
+  product:prod,fullConfigs:rows,savedRecord,
+  candidate:{shopId:shop.id,workbenchProductId:'wb-g3',allConfigs:true,configIds:[]},
+  wantDetail:true,wantSku:true
+ });
+ assert.deepEqual(frozen.blockedReasons,[]);
+ assert.equal(frozen.targets.length,12);
+ assert.deepEqual(frozen.targets.map(t=>t.position),[3,4,5,6,8,9,10,11,12,14,15,16]);
+
+ // 2. 漂移检测：第 2 个间隔图（#13）变动必须作为锚点硬拦；第 10 套配置（#14）单改允许原地同步
+ const liveGap2=rawDetail.map((d,i)=>i===12?{...d,url:'https://p6-aio.ecombdimg.com/ecom-shop-material/gap2_changed.png'}:d);
+ const driftGap2=classifyDetailBaselineDrift(savedRecord,liveGap2,[14]);
+ assert.equal(driftGap2.canInPlaceRefresh,false);
+ assert.deepEqual(driftGap2.changedAnchorPositions,[13]);
+ const liveCfg10=rawDetail.map((d,i)=>i===13?{...d,url:'https://p6-aio.ecombdimg.com/ecom-shop-material/cfg10_changed.png'}:d);
+ const driftCfg10=classifyDetailBaselineDrift(savedRecord,liveCfg10,[14]);
+ assert.equal(driftCfg10.kind,'in_place_config_only');
+ assert.equal(driftCfg10.canInPlaceRefresh,true);
+
+ // 3. CAS 回写（非手工绑定记录）必须完整保留全部 configId、多段 gap 与 layoutBands
+ const cas=planCasDetailMapUpdate(savedRecord,liveCfg10,computeRecordVersion(savedRecord));
+ assert.equal(cas.ok,true);
+ assert.deepEqual(cas.nextRecord.layoutBands,bands);
+ assert.equal(cas.nextRecord.detail[6].role,'gap');
+ assert.equal(cas.nextRecord.detail[12].role,'gap');
+ assert.equal(cas.nextRecord.detail[13].configId,'g3-c10');
+ assert.equal(cas.nextRecord.detail[15].configId,'g3-c12');
+});
+
+test('事项 #450 Task 1 实机 Playwright · 极简「换图记录」（双页签、文件夹自动落盘、筛选搜索、明细三列表、补跑异常引导防盲用与 760~1440px 双主题对比度>=4.5）',async t=>{
+ const browser=await chromium.launch({channel:'msedge',headless:true});
+ t.after(()=>browser.close());
+ const context=await browser.newContext({viewport:{width:1280,height:820}});
+ const page=await context.newPage();
+ const rootDir=fileURLToPath(new URL('../public/workbench/',import.meta.url));
+ await page.route('https://test.invalid/**',async route=>{
+  const u=new URL(route.request().url());
+  if(u.pathname==='/'){
+   await route.fulfill({status:200,contentType:'text/html; charset=utf-8',body:'<!doctype html><html data-workbench-theme="light"><body></body></html>'});
+   return;
+  }
+  const rel=u.pathname.replace(/^\/(workbench\/)?/,'');
+  const file=path.join(rootDir,rel);
+  const ct=rel.endsWith('.css')?'text/css; charset=utf-8':'application/javascript; charset=utf-8';
+  await route.fulfill({status:200,contentType:ct,body:await fs.promises.readFile(file)});
+ });
+ await page.goto('https://test.invalid/');
+
+ await page.evaluate(async()=>{
+  const {createReplaceTaskController}=await import('https://test.invalid/detail-replace-ui.js');
+  const {createMemoryReplaceStore}=await import('https://test.invalid/detail-replace-store.js');
+  const {products,plan}=await import('https://test.invalid/detail-map-model.js');
+  const {LINK_STATES,TASK_SOURCES}=await import('https://test.invalid/detail-replace-model.js');
+  const {buildExportManifest,buildExportManifestMeta}=await import('https://test.invalid/image-export-manifest.js');
+  const cssText=await (await fetch('https://test.invalid/detail-map.css')).text();
+  const host=document.createElement('div');
+  host.dataset.workbenchTheme='light';
+  const root=host.attachShadow({mode:'open'});
+  const style=document.createElement('style');
+  style.textContent=cssText;
+  root.append(style);
+  document.body.append(host);
+
+  const shop={id:'gigabyte',name:'技嘉旗舰店'};
+  const mkProd=(wbId,name,spu)=>{
+   const cfgs=[1,2].map(n=>({
+    id:`${wbId}-c${n}`,shopId:shop.id,productId:wbId,product:name,spu,
+    skuId:`${spu.slice(-6)}0${n}`,name:`配置${n}`,version:'标准版',price:4999+n*100,nasVersion:1,workspaceOrder:n,
+    parts:[{slot:'CPU',name:`i5-${n}`,qty:1,goodsId:`g${n}`}]
+   }));
+   const [p]=products(cfgs,shop);
+   const raw=Array.from({length:6},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/${wbId}_${i+1}.png`}));
+   p.record={
+    schema:'doudian.detail-map.v1',shop:shop.name,shopId:shop.id,workbenchProductId:wbId,
+    productId:spu,doudianProductId:spu,spu,actualSpu:spu,start:2,counts:[2,0],
+    layoutBands:[{count:2,gapAfter:0}],
+    detail:plan(raw,2,[{count:2,gapAfter:0}]).map(s=>({...s,configId:s.number!==null?cfgs[s.number-1].id:null})),
+    skus:cfgs.map(c=>({skuId:c.skuId,names:[c.name],images:[]})),specs:[],shared:[],warnings:[]
+   };
+   return {p,cfgs};
+  };
+  const a=mkProd('wb-g300','G300白','388811110001');
+  const b=mkProd('wb-bo400','BO400CG七彩虹','388811110002');
+  const allProducts=[a.p,b.p];
+  const allConfigs=[...a.cfgs,...b.cfgs];
+  const store=createMemoryReplaceStore(shop.id);
+  const toasts=[];
+
+  // 预置 2 条历史记录：1 条已完成内置任务 + 1 条含异常的外部文件夹换图任务（未载入内存目录）
+  await store.saveJob({
+   jobId:'hist-manual-done',id:'hist-manual-done',shopId:shop.id,shop:shop.name,
+   source:TASK_SOURCES.manual,title:'自选商品换图',wantDetail:true,wantSku:true,
+   createdAt:Date.now()-3600000,updatedAt:Date.now()-3500000,
+   selectedProductIds:['wb-g300'],
+   links:[{
+    shopId:shop.id,workbenchProductId:'wb-g300',productName:'G300白',doudianProductId:'388811110001',expectedSpu:'388811110001',
+    wantDetail:true,wantSku:true,status:LINK_STATES.committed,
+    targets:[{configId:'wb-g300-c1',wantDetail:true,wantSku:true},{configId:'wb-g300-c2',wantDetail:true,wantSku:true}],
+    receipt:{alreadySameDetailCount:1,alreadySameSkuCount:1,replacedDetailCount:1,replacedSkuCount:1,casUpdated:true},
+    blockers:[],warnings:[]
+   }]
+  });
+  await store.saveJob({
+   jobId:'hist-folder-exc',id:'hist-folder-exc',shopId:shop.id,shop:shop.name,
+   source:TASK_SOURCES.externalFolder,title:'文件夹 · 技嘉1225双链导出',folderName:'技嘉1225双链导出',folderPath:'D:/exports/giga-1225',
+   wantDetail:true,wantSku:false,
+   createdAt:Date.now()-1800000,updatedAt:Date.now()-1700000,
+   selectedProductIds:['wb-g300','wb-bo400'],
+   links:[
+    {
+     shopId:shop.id,workbenchProductId:'wb-g300',productName:'G300白',doudianProductId:'388811110001',expectedSpu:'388811110001',
+     wantDetail:true,wantSku:false,status:LINK_STATES.committed,
+     targets:[{configId:'wb-g300-c1',wantDetail:true,wantSku:false},{configId:'wb-g300-c2',wantDetail:true,wantSku:false}],
+     receipt:{alreadySameDetailCount:2,alreadySameSkuCount:0,replacedDetailCount:0,replacedSkuCount:0,alreadyUpToDate:true,casUpdated:false},
+     blockers:[],warnings:[]
+    },
+    {
+     shopId:shop.id,workbenchProductId:'wb-bo400',productName:'BO400CG七彩虹',doudianProductId:'388811110002',expectedSpu:'388811110002',
+     wantDetail:true,wantSku:false,status:LINK_STATES.failed,
+     targets:[{configId:'wb-bo400-c1',wantDetail:true,wantSku:false},{configId:'wb-bo400-c2',wantDetail:true,wantSku:false}],
+     blockers:['底部详情图预检失败'],lastError:'底部详情图预检失败',warnings:[]
+    }
+   ]
+  });
+
+  const shaOf=idx=>String(idx).repeat(64).slice(0,64);
+  const deliveredItems=[
+   ...a.cfgs.map((c,i)=>({
+    name:`${a.p.name}_配置图/${i+1}_${c.name}.png`,
+    manifestMeta:buildExportManifestMeta({name:`${a.p.name}_配置图/${i+1}_${c.name}.png`,config:{...c,layout:'long'}},{sha256:shaOf(i+1)})
+   })),
+   ...b.cfgs.map((c,i)=>({
+    name:`${b.p.name}_配置图/${i+1}_${c.name}.png`,
+    manifestMeta:buildExportManifestMeta({name:`${b.p.name}_配置图/${i+1}_${c.name}.png`,config:{...c,layout:'long'}},{sha256:shaOf(i+5)})
+   }))
+  ];
+  const repickManifest=buildExportManifest({report:{shopId:shop.id,shop:shop.name},deliveredItems});
+  const repickImages=deliveredItems.map((it,idx)=>({
+   assetId:`ast-repick-${idx+1}`,
+   relPath:it.name,
+   width:1400,height:1912,bytes:120000,
+   sha256:it.manifestMeta.sha256
+  }));
+
+  const ctrl=createReplaceTaskController({
+   shop:()=>shop,
+   mountRoot:root,
+   readFullConfigs:()=>allConfigs,
+   renderReplaceAssets:async()=>({detail:[],sku:[]}),
+   invoke:async req=>{
+    if(req.action==='replace-pick-external-folder'){
+     return {
+      cancelled:false,selectionId:'sel-repick-1',folderToken:'sel-repick-1',
+      folderName:'技嘉1225双链导出',folderPath:'D:/exports/giga-1225',
+      manifests:[{relPath:'manifest.json',raw:JSON.stringify(repickManifest)}],
+      images:repickImages
+     };
+    }
+    return {};
+   },
+   storeFactory:()=>store,
+   toast:m=>toasts.push(String(m))
+  });
+
+  await ctrl.openDialog({productsList:allProducts,fullConfigs:allConfigs});
+  const dlg=root.getElementById('dd-replace-dialog');
+  window.__histTest={host,root,dlg,ctrl,store,toasts};
+ });
+
+ // 1) 顶部双页签、无多余 KPI/导出/复制按钮、筛选搜索与行内三列表格展开
+ const uiCheck=await page.evaluate(async()=>{
+  const {dlg,toasts}=window.__histTest;
+  const tabCur=dlg.querySelector('#ddr-tab-current');
+  const tabHist=dlg.querySelector('#ddr-tab-history');
+  const stripFirstTitle=dlg.querySelector('#ddr-task-strip .dd-replace-task-title')?.textContent||'';
+  tabHist.click();
+  await new Promise(r=>setTimeout(r,30));
+  const histView=dlg.querySelector('#ddr-history-view');
+  const histText=histView.textContent||'';
+  const allCount=dlg.querySelectorAll('#ddr-history-list .dd-hist-item').length;
+  dlg.querySelector('#ddr-hist-filter-done').click();
+  const doneCount=dlg.querySelectorAll('#ddr-history-list .dd-hist-item').length;
+  dlg.querySelector('#ddr-hist-filter-exc').click();
+  const excCount=dlg.querySelectorAll('#ddr-history-list .dd-hist-item').length;
+  dlg.querySelector('#ddr-hist-filter-all').click();
+  const search=dlg.querySelector('#ddr-hist-search');
+  search.value='388811110002';
+  search.dispatchEvent(new Event('input'));
+  const searchSpuCount=dlg.querySelectorAll('#ddr-history-list .dd-hist-item').length;
+  search.value='';
+  search.dispatchEvent(new Event('input'));
+  const items=[...dlg.querySelectorAll('#ddr-history-list .dd-hist-item')];
+  items[0].querySelector('.dd-hist-toggle-btn').click();
+  items[1].querySelector('.dd-hist-toggle-btn').click();
+  const tableHeaders=[...dlg.querySelectorAll('#ddr-history-list .dd-hist-table')[0].querySelectorAll('th')].map(th=>th.textContent);
+  const firstErrText=dlg.querySelector('#ddr-history-list .dd-hist-reason-err')?.textContent||'';
+  const casBadgeText=dlg.querySelector('#ddr-history-list .dd-hist-cas-tag')?.textContent||'';
+  const rerunBtns=[...dlg.querySelectorAll('#ddr-history-list .dd-hist-rerun-btn')].map(b=>b.textContent);
+  return {
+   tabCurText:tabCur.textContent,
+   tabHistText:tabHist.textContent,
+   stripFirstTitle,
+   hasForbiddenButtons:/导出记录摘要|复制 SPU|KPI|总览看板/.test(histText),
+   allCount,doneCount,excCount,searchSpuCount,
+   tableHeaders,firstErrText,casBadgeText,rerunBtns,
+   toastCount:toasts.length
+  };
+ });
+
+ assert.equal(uiCheck.tabCurText,'当前任务');
+ assert.equal(uiCheck.tabHistText,'换图记录 (2)');
+ assert.match(uiCheck.stripFirstTitle,/文件夹 · 技嘉1225双链导出/,'顶部快捷条必须显示外部文件夹换图记录');
+ assert.equal(uiCheck.hasForbiddenButtons,false,'极简换图记录严禁包含 KPI 看板、导出摘要或复制 SPU 按钮');
+ assert.equal(uiCheck.allCount,2);
+ assert.equal(uiCheck.doneCount,1);
+ assert.equal(uiCheck.excCount,1);
+ assert.equal(uiCheck.searchSpuCount,1);
+ assert.deepEqual(uiCheck.tableHeaders,['状态','商品链接','结果 / 原因']);
+ assert.match(uiCheck.firstErrText,/底部详情图预检失败/);
+ assert.equal(uiCheck.casBadgeText,'已更新定位');
+ assert.deepEqual(uiCheck.rerunBtns,['补跑异常 (1)']);
+
+ // 2) 覆盖 760 / 1024 / 1280 / 1440 px × 浅/深双主题：换图记录页 0 横向溢出 & 对比度 >= 4.5
+ for(const width of [760,1024,1280,1440]){
+  await page.setViewportSize({width,height:820});
+  for(const theme of ['light','dark']){
+   const m=await page.evaluate(async th=>{
+    const {host,dlg}=window.__histTest;
+    document.documentElement.dataset.workbenchTheme=th;
+    host.dataset.workbenchTheme=th;
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const parse=str=>{
+     const mm=/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/.exec(str||'');
+     return mm?[Number(mm[1]),Number(mm[2]),Number(mm[3]),mm[4]==null?1:Number(mm[4])]:null;
+    };
+    const blend=(fg,bg)=>[fg[0]*fg[3]+bg[0]*(1-fg[3]),fg[1]*fg[3]+bg[1]*(1-fg[3]),fg[2]*fg[3]+bg[2]*(1-fg[3]),1];
+    const effectiveBg=el=>{
+     const chain=[];let cur=el;
+     while(cur&&cur.nodeType===1){chain.push(cur);cur=cur.parentElement||cur.getRootNode()?.host||null;}
+     let bg=th==='dark'?[25,25,25,1]:[244,244,242,1];
+     for(let i=chain.length-1;i>=0;i--){const c=parse(getComputedStyle(chain[i]).backgroundColor);if(c&&c[3]>0)bg=blend(c,bg);}
+     return bg;
+    };
+    const lum=rgb=>rgb.slice(0,3).map(v=>v/255).map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4).reduce((s,v,i)=>s+v*[0.2126,0.7152,0.0722][i],0);
+    const ratioOf=el=>{
+     const bg=effectiveBg(el),fg=parse(getComputedStyle(el).color);
+     const l1=lum(blend(fg,bg)),l2=lum(bg);
+     return (Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05);
+    };
+    const targets=[
+     {name:'tab-cur',el:dlg.querySelector('#ddr-tab-current')},
+     {name:'tab-hist',el:dlg.querySelector('#ddr-tab-history')},
+     {name:'filter-all',el:dlg.querySelector('#ddr-hist-filter-all')},
+     {name:'filter-done',el:dlg.querySelector('#ddr-hist-filter-done')},
+     {name:'title',el:dlg.querySelector('.dd-hist-title')},
+     {name:'toggle',el:dlg.querySelector('.dd-hist-toggle-btn')},
+     {name:'rerun',el:dlg.querySelector('.dd-hist-rerun-btn')},
+     {name:'err',el:dlg.querySelector('.dd-hist-reason-err')}
+    ].filter(x=>x.el&&!x.el.hidden);
+    const worst=targets.map(x=>({name:x.name,ratio:ratioOf(x.el)})).reduce((a,b)=>a.ratio<=b.ratio?a:b);
+    const hv=dlg.querySelector('#ddr-history-view');
+    return {
+     dlgOverflow:Math.max(0,dlg.scrollWidth-dlg.clientWidth),
+     hvOverflow:Math.max(0,hv.scrollWidth-hv.clientWidth),
+     worst
+    };
+   },theme);
+   assert.equal(m.dlgOverflow,0,`history@${width}px@${theme} dialog 溢出 ${m.dlgOverflow}px`);
+   assert.equal(m.hvOverflow,0,`history@${width}px@${theme} history-view 溢出 ${m.hvOverflow}px`);
+   assert.ok(m.worst.ratio>=4.5,`history@${width}px@${theme} 对比度不足：${m.worst.name}=${m.worst.ratio.toFixed(2)}`);
+  }
+ }
+
+ // 3) 点击过往文件夹记录的「补跑异常 (1)」-> 引导重选原文件夹，绝不盲用旧缓存；重选后仅载入异常链 wb-bo400（排除已发布 wb-g300）
+ await page.setViewportSize({width:1280,height:820});
+ const rerunCheck=await page.evaluate(async()=>{
+  const {dlg,ctrl}=window.__histTest;
+  dlg.querySelector('#ddr-history-list .dd-hist-rerun-btn').click();
+  await new Promise(r=>setTimeout(r,40));
+  const guideText=dlg.querySelector('#ddr-external-bar')?.textContent||'';
+  const repickBtn=dlg.querySelector('#ddr-retry-pick-folder');
+  const hasRepickBtn=Boolean(repickBtn);
+  repickBtn.click();
+  await new Promise(r=>setTimeout(r,80));
+  const loadedPids=(ctrl.getCurrentJob()?.links||[]).map(l=>l.workbenchProductId);
+  dlg.querySelector('#ddr-mode-demo').click();
+  await new Promise(r=>setTimeout(r,40));
+  const tabsHiddenInDemo=dlg.querySelector('#ddr-view-tabs')?.hidden===true;
+  return {guideText,hasRepickBtn,loadedPids,tabsHiddenInDemo};
+ });
+ assert.match(rerunCheck.guideText,/技嘉1225双链导出.*待补跑 1 条异常链接.*已排除已发布 1 条/);
+ assert.equal(rerunCheck.hasRepickBtn,true);
+ assert.deepEqual(rerunCheck.loadedPids,['wb-bo400'],'重选文件夹后必须仅载入原任务异常链接，严禁重复载入已发布链接');
+ assert.equal(rerunCheck.tabsHiddenInDemo,true,'模拟演示模式下必须隐藏双页签');
+});
+
+test('事项 #450 试用反馈回归 · A冲榜新穿插版本零重排错位 + 上市时间旧值/空值预检仅提示不拦截',()=>{
+ const aSpu='3851140657267737075';
+ const oldListingSpu='3842052044802359563';
+ // 严格复现 A冲榜新 23 套：配置1..8 标准版 + 配置9 标准版主播推荐 + 配置10..22 标准版 + 配置23 进阶版主播推荐
+ const rows23=Array.from({length:23},(_,i)=>{
+  const n=i+1;
+  const version=n===9?'标准版主播推荐':n===23?'进阶版主播推荐':'标准版';
+  return {
+   id:`acb-${n}`,productId:'wb-acb',shopId:shop.id,product:`A冲榜新 ${aSpu} A`,
+   skuId:`3851140000000${String(n).padStart(2,'0')}`,spu:aSpu,
+   productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${aSpu}`,
+   version,name:`配置${n}`,shortName:`配置${n}（${version}）`,nasVersion:'1',workspaceOrder:n,
+   skuExportMode:'dedicated',hiddenModules:[]
+  };
+ });
+ const [prod]=products(rows23,shop);
+ const rawDetail=Array.from({length:28},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/acb_${i+1}.png`}));
+ const bands=[{count:23,gapAfter:0}];
+ const slotted=planDetail(rawDetail,3,bands).map(s=>({...s,configId:s.number!==null?rows23[s.number-1].id:null}));
+ const validated=validateDetailMap(prod,{
+  schema:'doudian.detail-map.v1',shop:shop.name,shopId:shop.id,workbenchProductId:'wb-acb',
+  productId:aSpu,doudianProductId:aSpu,spu:oldListingSpu,
+  detected:{shop:shop.name,productId:aSpu,spu:oldListingSpu},
+  specs:[],shared:[],warnings:[],
+  skus:rows23.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+  start:3,counts:[23,0],layoutBands:bands,detail:slotted,skippedConfigIds:[]
+ });
+ assert.deepEqual(validated.differences,[],'上市时间不同但链接商品 ID 一致时不得报错');
+ assert.equal(validated.spu,aSpu);
+ assert.equal(validated.detected.spu,oldListingSpu);
+ assert.ok(validated.warnings.some(w=>w.includes(oldListingSpu)));
+
+ const frozen=buildFrozenLinkPlan({
+  product:prod,fullConfigs:rows23,savedRecord:validated,
+  candidate:{shopId:shop.id,workbenchProductId:'wb-acb',allConfigs:true,configIds:[]},
+  wantDetail:true,wantSku:true
+ });
+ assert.equal(frozen.eligible,true,frozen.blockedReasons.join('；'));
+ assert.equal(frozen.targets.length,23);
+ const posOf=cid=>frozen.targets.find(t=>t.configId===cid)?.position;
+ assert.equal(posOf('acb-8'),10,'#10 必须严格对应配置8（标准版）');
+ assert.equal(posOf('acb-9'),11,'#11 必须严格对应配置9（标准版主播推荐），严禁甩到 #24');
+ assert.equal(posOf('acb-10'),12,'#12 必须严格对应配置10（标准版）');
+ assert.equal(posOf('acb-22'),24,'#24 必须严格对应配置22（标准版）');
+ assert.equal(posOf('acb-23'),25,'#25 必须严格对应配置23（进阶版主播推荐）');
+
+ // 预检：页面上市时间为旧值或空时仅提示不拦截，链接商品 ID 错误则严格拦截
+ const vals=rows23.map((r,i)=>({
+  id:`v_${i+1}`,name:r.name,hasImg:true,
+  imgUrl:`https://p3-aio.ecombdimg.com/ecom-shop-material/acb_sku_${i+1}.png`,
+  imgKey:`https://p3-aio.ecombdimg.com/ecom-shop-material/acb_sku_${i+1}.png`,
+  referencedSkuIds:[r.skuId],referencedSkuCount:1
+ }));
+ const skus=rows23.map((r,i)=>({skuId:r.skuId,specDetailIds:[`v_${i+1}`]}));
+ const baseProbe={
+  ready:true,stage:'initial',routeId:aSpu,originProductId:aSpu,shop:shop.name,spu:oldListingSpu,
+  hasNormalView:true,hasAdvancedView:false,detailDisabled:false,hasComplexTag:false,liveDescEqualsOrigin:true,maxUploadCount:22,
+  detailItems:validated.detail.map((r,i)=>({index:i,instanceId:`$instance-id$acb-${i+1}`,url:r.url,key:replaceImageKey(r.url),sourceConflict:false})),
+  liveDescReadable:true,originDescKeys:validated.detail.map(r=>replaceImageKey(r.url)),liveDescKeys:validated.detail.map(r=>replaceImageKey(r.url)),
+  originSpecGroups:[{id:'g1',name:'配置',isDefault:false,values:vals}],
+  formSpecGroups:[{id:'g1',name:'配置',isDefault:false,values:vals}],
+  originSkus:skus,formSkus:skus,auditStatus:'normal',
+  formCleanliness:{readable:true,error:'',modifiedFields:[],errorFields:[]},
+  domSpecGroups:[{domId:'skuValue-配置',visible:true,rows:vals.map((v,i)=>({index:i,name:v.name,textDisabled:true,hasFileInput:true,fileDisabled:false,imgKey:v.imgKey,imageOwner:{found:true,disabled:false}}))}]
+ };
+ const dOps=[{configId:'acb-9',name:'配置9',position:11,expectedOldDetailKey:validated.detail[10].url}];
+ const sOps=[{configId:'acb-9',name:'配置9',skuId:rows23[8].skuId}];
+ for(const listingSpu of [oldListingSpu,'']){
+  const pf=preflightDoudianPage(frozen,{...baseProbe,spu:listingSpu},{detailOps:dOps,skuOps:sOps});
+  assert.equal(pf.ok,true,pf.blockers.join('；'));
+  assert.deepEqual(pf.blockers,[]);
+  assert.ok(pf.warnings.some(w=>w.includes('上市时间')));
+ }
+ const badLinkPf=preflightDoudianPage(frozen,{...baseProbe,routeId:oldListingSpu,originProductId:oldListingSpu},{detailOps:dOps,skuOps:sOps});
+ assert.equal(badLinkPf.ok,false);
+ assert.ok(badLinkPf.blockers.some(b=>b.includes('抖店商品 ID 不符')));
 });

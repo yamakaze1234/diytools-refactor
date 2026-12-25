@@ -1,6 +1,8 @@
 // 仅使用虚构编号，覆盖字符串身份、版本和图序的跨入口契约。
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {once} from 'node:events';
 import {spawn} from 'node:child_process';
@@ -10,10 +12,10 @@ import {chromium} from 'playwright';
 import {PGlite} from '../../../services/nas-api/node_modules/@electric-sql/pglite/dist/index.js';
 import {attach} from '../../../services/nas-api/tools/detail-map-acceptance.mjs';
 import {clampBatchSize,missing,queueState,selectBatch,skipJob} from '../public/workbench/detail-map-ui.js';
-import {targetId,detailChanged,requiresReview,ownerOf,editorLink,externalId,products,plan,applyManualBindings,normalizeManualBindings,retainManualBindings,validate,imageKey} from '../public/workbench/detail-map-model.js';
+import {targetId,detailChanged,requiresReview,ownerOf,editorLink,externalId,products,plan,applyManualBindings,normalizeManualBindings,retainManualBindings,validate,validatePreset,imageKey,bridgeLookup,bridgeDecision,isMapEquivalentToNas,layoutBandsOf} from '../public/workbench/detail-map-model.js';
 
 const shop={id:'intel',name:'测试店'};
-const id='9000000000000000001',spu='00012345678901234567890';
+const id='00012345678901234567890',spu='00012345678901234567890',backupId='9000000000000000001';
 const url='https://fxg.jinritemai.com/ffa/g/create?product_id='+id;
 const rows=Array.from({length:4},(_,i)=>({
  id:'c'+i,productId:'wb-A',shopId:shop.id,skuId:'900000000000001'+i,spu,productUrl:url,version:i<2?'标准':'进阶'
@@ -56,20 +58,31 @@ test('仅后台 URL 产生可导航 ID，买家页和空地址允许人工首绑
  assert.throws(()=>validate(products(rows.map((r,i)=>i?r:{...r,productUrl:url+'1'}),shop)[0],data));
  assert.throws(()=>validate(products(rows.map(r=>({...r,productUrl:url+'&product_id='+id})),shop)[0],data));
 });
-test('缺项、错店、零交集与主备关系分开核对',()=>{
- for(const patch of [{spu:''},{spu:'00023'},{skus:[]},{skus:data.skus.slice(1)}])
+test('缺项、错店、零交集与主备关系分开核对，上市时间差异仅提示不阻断',()=>{
+ // 上市时间为空或旧值时，只要链接商品 ID 与工作台 SPU 一致，绝不写入 differences（仅写入温和 warnings）。
+ for(const listingSpu of ['','00023']){
+  const res=validate(p,{...data,spu:listingSpu,detected:{...data.detected,spu:listingSpu}});
+  assert.deepEqual(res.differences,[]);
+  assert.equal(res.spu,spu);
+  assert.equal(res.detected.spu,listingSpu);
+  assert.ok(res.warnings.some(w=>w.includes('上市时间')));
+ }
+ // 链接商品 ID 与工作台 SPU 不符、手填不同 SPU、或 SKU 缺项仍写入 differences。
+ assert.ok(validate({...p,doudianProductId:''},{...data,productId:backupId,detected:{...data.detected,productId:backupId}}).differences.some(d=>d.includes('链接商品 ID 与工作台 SPU 不同')));
+ for(const patch of [{spu:'00023'},{skus:[]},{skus:data.skus.slice(1)}])
   assert.ok(validate(p,{...data,...patch}).differences.length);
  const blank={...data,shop:'',detected:{...data.detected,shop:''}};
  assert.throws(()=>validate(p,blank));assert.ok(validate(p,{...blank,shop:p.shop}).differences.length);
  const foreign={...data,skus:data.skus.map(x=>({...x,skuId:'8'+x.skuId}))};
  assert.throws(()=>validate(p,foreign));assert.equal(validate(p,foreign,null,false,true).associationConflict,true);
- const both=[...rows.map(r=>({...r,productUrl:''})),...rows.map(r=>({...r,productId:'wb-B',spu:id,productUrl:''}))];
- const relation={shopId:shop.id,productId:id,originalSpu:spu,originalKey:'wb-A',backupKey:'wb-B'};
+ const both=[...rows.map(r=>({...r,productUrl:''})),...rows.map(r=>({...r,productId:'wb-B',spu:backupId,productUrl:''}))];
+ const relation={shopId:shop.id,productId:backupId,originalSpu:spu,originalKey:'wb-A',backupKey:'wb-B'};
+ const backupData={...data,productId:backupId,detected:{...data.detected,productId:backupId}};
  const plain=products(both,shop)[1],backup=products(both,shop,[relation])[1];
- assert.equal(validate(plain,data).linkedOriginalSpu,null);
- assert.equal(validate(backup,data).linkedOriginalSpu,spu);
- assert.equal(validate(backup,data).actualSpu,id);assert.deepEqual(validate(backup,data).differences,[]);
- assert.equal(validate(backup,{...data,skus:data.skus.slice(1)}).linkedOriginalSpu,null);
+ assert.equal(validate(plain,backupData).linkedOriginalSpu,null);
+ assert.equal(validate(backup,backupData).linkedOriginalSpu,spu);
+ assert.equal(validate(backup,backupData).actualSpu,backupId);assert.deepEqual(validate(backup,backupData).differences,[]);
+ assert.equal(validate(backup,{...backupData,skus:data.skus.slice(1)}).linkedOriginalSpu,null);
  assert.throws(()=>validate(backup,foreign));
 });
 
@@ -146,7 +159,7 @@ async function acceptancePipe(t,skuIds,relations=[]){
 
 test('真实隔离库管道原子补空并分列回执',async t=>{
  const wbShop={id:'intel',name:'英特尔官方旗舰店'},manualSpu='0000000000000000042';
- const relation={shopId:'intel',backupKey:'wb-A',originalKey:'wb-B',productId:id,originalSpu:spu};
+ const relation={shopId:'intel',backupKey:'wb-A',originalKey:'wb-B',productId:backupId,originalSpu:spu};
  const {db,request,underRole}=await acceptancePipe(t,full,[relation]);
  const table='intel_live.configurations';
  const getRows=async()=>(await db.query(`SELECT configuration_id AS id,shop_id AS "shopId",product_id AS "productId",
@@ -237,11 +250,11 @@ test('真实隔离库管道原子补空并分列回执',async t=>{
   }
   await reset();
   await addRow('wb-B',spu);
-  await db.query(`UPDATE ${table} SET spu=$1 WHERE product_id='wb-A'`,[id]);
-  const {stored,backfill}=await save(await preview({spu,detected:{productId:id,shop:wbShop.name,spu}}));
+  await db.query(`UPDATE ${table} SET spu=$1 WHERE product_id='wb-A'`,[backupId]);
+  const {stored,backfill}=await save(await preview({productId:backupId,spu,detected:{productId:backupId,shop:wbShop.name,spu}}));
   assert.equal(stored.linkedOriginalSpu,spu);
   assert.equal(backfill.spuSkipped,'already-set');
-  assert.ok((await active()).every(r=>r.productUrl===url&&r.spu===id));
+  assert.ok((await active()).every(r=>r.productUrl==='https://fxg.jinritemai.com/ffa/g/create?product_id='+backupId&&r.spu===backupId));
  });
  await t.test('提交时触发迟发约束，完整回滚定位、链接、SPU 和行版本',async()=>{
   await reset();
@@ -324,7 +337,7 @@ test('真实 PGlite 子进程仅在确认后保存纯数字人工 SPU，保留�
    assert.match((await request('save',{...map,reviewedDifferences})).error,/核对双方差异/);
    assert.deepEqual(await request('read'),saved);
   }
-  for(const bad of ['',42,'00042a']){
+  for(const bad of [42,'00042a']){
    assert.match((await request('save',{...map,spu:bad,reviewedDifferences:true})).error,/SPU/);
    assert.deepEqual(await request('read'),saved);
   }
@@ -605,7 +618,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
      progress:el('partial-text').textContent,thumbs:el('dd-grid').querySelectorAll('.dd-thumb').length,
      risk:el('risk').textContent,review:!el('dd-confirm-label').hidden,
      save:el('btn-save-db').disabled,
-     counts:[el('dd-v1-count').disabled,el('dd-v2-count').disabled],
+     counts:[...el('dd-params').querySelectorAll('input[type="number"]')].map(i=>i.disabled),
      sent:calls.filter(call=>call.action==='save').map(call=>call.map.reviewedDifferences)
     };
    }),
@@ -663,7 +676,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   await page.locator('#refresh').click();
   await waitHeld(page,'refresh');
   // 取消前的确认以草稿代次为准，旧请求即使先结束也不能替换新草稿。
-  await page.evaluate(()=>window.detailTest.el('dd-v1-count').dispatchEvent(new Event('input')));
+  await page.evaluate(()=>window.detailTest.el('dd-total-count').dispatchEvent(new Event('input')));
   await page.locator('#tab-publish').click();
   await waitText(page,'dd-guard-text','定位草稿尚未保存');
   assert.ok(!(await actions(page)).includes('cancel-reader'));
@@ -754,19 +767,22 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
    await respond(page,{'manual-publish':[value]});
    await page.getByRole('button',{name:'打开抖店商品管理去新建/发布',exact:true}).click();
    await waitText(page,'dd-grid-origin','已核验 15 张');
+   // 核对以链接商品 ID 为准，即使上市时间为空也不弹红条，点击「修改」仍可手工核对/覆盖 SPU。
+   assert.equal(await page.locator('#dd-alerts').textContent(),'');
+   assert.match(await page.locator('#dd-spu-match-text').textContent(),/链接 SPU 已一致/);
+   await page.locator('#dd-edit-spu').click();
    assert.equal(await page.locator('#spu-detected').textContent(),detectedSpu||'空');
    assert.equal(await page.locator('#spu-workbench').textContent(),'111');
    const input=page.getByRole('textbox',{name:'人工核对 / 填入 SPU'});
-   if(detectedSpu==='111')await page.locator('#dd-edit-spu').click();
-   assert.equal(await input.inputValue(),detectedSpu||'');
+   assert.equal(await input.inputValue(),'111');
    await pick();
    await input.fill('12x');
    await waitText(page,'spu-error','请填入纯数字 SPU');
    assert.equal(await page.locator('#btn-save-db').isDisabled(),true);
    await input.fill('000987');
-   await waitText(page,'dd-warn-list','采集 000987');
+   await waitText(page,'dd-warn-list','手填 000987');
    assert.deepEqual(await previewMeta(page),[
-    ['商品 ID','111'],['图序范围','#1–#15'],['上市时间',detectedSpu||'空'],['拟补 SPU','000987']
+    ['链接 SPU / 商品 ID','111'],['图序范围','#1–#15'],['上市时间（参考）',detectedSpu?'111':'空（仅参考）'],['拟补 SPU','000987']
    ]);
    assert.equal(await page.locator('#btn-save-db').isDisabled(),true);
    // 实测两种窗口尺寸及两套主题，关键按钮始终在可用视口内。
@@ -864,7 +880,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
  const saveReplies=(page,...values)=>page.evaluate(values=>{window.detailTest.saves=values;},values);
  const saveRequests=page=>page.evaluate(()=>window.detailTest.calls.filter(call=>call.action==='save'));
  const receipt=(overrides={})=>({urlUpdated:false,spuUpdated:false,urlSkipped:null,spuSkipped:'not-selected',...overrides});
- const versionCounts=page=>page.evaluate(()=>['dd-v1-count','dd-v2-count'].map(id=>window.detailTest.el(id).valueAsNumber));
+ const versionCounts=page=>page.evaluate(()=>[...window.detailTest.el('dd-params').querySelectorAll('input[type="number"]')].map(i=>i.valueAsNumber));
  const skipToggle=page=>page.locator('#dd-skip-toggle');
  const skipInputs=page=>page.locator('#dd-skip-list input');
  const skipInput=(page,id)=>skipInputs(page).and(page.locator(`input[value="${id}"]`));
@@ -885,8 +901,8 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
  };
  await t.test('维护主条、单版画廊、核对栏与更多菜单按需展开',async t=>{
   const spu='3838000000000007992';
-  const raw={...makeMap('111',extended),spu,detected:{...saved.detected,spu}};
-  const {page}=await setup(t,null,{live:true,first:raw,selectedFields:{spu,productUrl:editor('111')}});
+  const raw={...makeMap(spu,extended),spu,detected:{...saved.detected,productId:spu,spu}};
+  const {page}=await setup(t,null,{live:true,first:raw,selectedFields:{spu,productUrl:editor(spu)}});
   await waitText(page,'dd-grid-origin','已核验 16 张');
   for(const id of ['dd-preset','dd-config-settings','dd-skip-bar','dd-gap-hint','batch-size','dd-range-badge','manual-spu'])
    assert.equal(await page.locator('#'+id).isVisible(),false,id);
@@ -895,19 +911,19 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   assert.ok(await page.locator('#dd-skip-list').isVisible());
   await skipToggle(page).click();
   assert.equal(await page.locator('#dd-config-settings').isVisible(),false);
-  assert.deepEqual(await page.locator('.dd-legend span:visible').allTextContents(),['一版配置图','原图不替换']);
+  assert.deepEqual(await page.locator('.dd-legend span:visible').allTextContents(),['配置图','间隔原图','原图不替换']);
   assert.equal(await page.locator('#dd-preview-badge').textContent(),'待选首图');
   assert.ok(await page.locator('#dd-grid-hint').isVisible());
   await page.locator('.dd-thumb').nth(1).click();
   assert.equal(await page.locator('#dd-grid-hint').isVisible(),false);
   assert.equal(await page.locator('#dd-range-badge').textContent(),'#2–#16 · 共 15 张');
   assert.equal(await page.locator('#dd-preview-badge').textContent(),'已框选 #2–#16');
-  assert.deepEqual(await previewMeta(page),[['商品 ID','111'],['图序范围','#2–#16'],['上市时间',spu]]);
+  assert.deepEqual(await previewMeta(page),[['链接 SPU / 商品 ID',spu],['图序范围','#2–#16'],['上市时间（参考）',spu]]);
   assert.equal(await page.locator('#risk').textContent(),'确认以上编号无误');
   assert.ok(await page.locator('#btn-save-db').isDisabled());
   assert.equal(await page.locator('#dd-backfill-notes').isVisible(),false);
   assert.equal(await page.locator('#dd-spu-backfill-label').isVisible(),false);
-  assert.equal(await page.locator('#dd-spu-match-text').textContent(),'✓ SPU 已一致 · 3838…7992');
+  assert.equal(await page.locator('#dd-spu-match-text').textContent(),'✓ 链接 SPU 已一致 · 3838…7992');
   // 一致标识在两档窗口和两套主题仍保持对比度，并可直接点击修改。
   for(const [width,height] of [[980,680],[1440,900]]){
    await page.setViewportSize({width,height});
@@ -949,27 +965,25 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   assert.equal(await page.locator('#extra').evaluate(d=>d.open),false,'身份、SKU 与共用图明细弹窗应正常关闭');
  });
  for(const n of [10,15,17]){
-  await t.test(`${n}+1 默认收起并跳过升级包、预设持久化与两版精确编号`,async t=>{
+  await t.test(`${n}+1 默认收起并跳过升级包、预设持久化与工作台原顺序精确编号`,async t=>{
    const fixtureShop={...shop,name:'英特尔官方旗舰店'},selectedRows=selectedRowsFor(n);
    const {db,request}=await acceptancePipe(t,[]);
    for(const [i,row] of selectedRows.entries())await db.query(
     'INSERT INTO intel_live.configurations VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,1,$8)',
     [row.id,row.shopId,row.productId,row.skuId,row.spu,JSON.stringify({product:row.product,version:row.version}),i,row.name]);
    const {page,act,pick}=await setup(t,null,{selectedRows,fixtureShop,database:request});
-   const initial=[Math.ceil(n/2)+1,Math.floor(n/2)];
-   const expected=[initial[0]-1,initial[1]];
-   assert.deepEqual(await versionCounts(page),expected);
+   assert.deepEqual(await versionCounts(page),[n]);
    assert.equal(await skipSummary(page),skippedText(n));
    assert.equal(await page.locator('#dd-skip-list').isVisible(),false);
    assert.doesNotMatch(await page.locator('#dd-config-settings').textContent(),/独立位/);
    assert.equal(await skipToggle(page).textContent(),'调整');
    await act('tab-publish');
-   assert.deepEqual(await versionCounts(page),expected);
+   assert.deepEqual(await versionCounts(page),[n]);
    assert.ok(await page.locator('#dd-preset').isVisible());
    assert.match(await page.locator('#dd-preset').textContent(),/① 配置范围/);
    assert.equal(await page.locator('#dd-active-count').textContent(),'参与 '+n+' 套');
    assert.equal(await page.locator('#guide-title').textContent(),'② 抓图定位');
-   assert.ok(await page.locator('#dd-gap-hint').isVisible());
+   assert.equal(await page.locator('#dd-gap-hint').isVisible(),false);
    if(n===17){
     for(const [width,height] of [[980,680],[1440,900]]){
      await page.setViewportSize({width,height});
@@ -986,19 +1000,22 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
    assert.equal(await upgrade.inputValue(),'upgrade');
    assert.ok(await upgrade.isChecked());
    await upgrade.uncheck();
-   assert.deepEqual(await versionCounts(page),initial);
+   assert.deepEqual(await versionCounts(page),[n+1]);
    assert.equal(await skipSummary(page),'检测到 旗舰颜值升级包（无 SKU）');
    await waitText(page,'dd-preset-state','已自动记住');
-   assert.deepEqual(await request('read-preset'),{ok:true,value:{counts:initial,skippedConfigIds:[]}});
+   assert.deepEqual(await request('read-preset'),{ok:true,value:{
+    counts:[n+1,0],
+    layoutBands:[{count:n+1,gapAfter:0}],
+    skippedConfigIds:[]
+   }});
    await upgrade.check();
    await skipToggle(page).click();
    assert.equal(await page.locator('#dd-skip-list').isVisible(),false);
-   // 预设张数允许手调，采图后仍必须保留这组合法值。
-   const preset={counts:n===15?[expected[0]-1,expected[1]+1]:expected,skippedConfigIds:['upgrade']};
-   if(n===15){
-    await page.locator('#dd-v1-count').fill(String(preset.counts[0]));
-    await page.locator('#dd-v2-count').fill(String(preset.counts[1]));
-   }
+   const preset={
+    counts:[n,0],
+    layoutBands:[{count:n,gapAfter:0}],
+    skippedConfigIds:['upgrade']
+   };
    await waitText(page,'dd-preset-state','已自动记住');
    assert.equal(await page.locator('#dd-save-preset').isVisible(),false);
    assert.deepEqual(await request('read-preset'),{ok:true,value:preset});
@@ -1006,7 +1023,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
    await act('dd-close-x');
    await act('doudian-detail-map-open');
    await act('tab-publish');
-   assert.deepEqual(await versionCounts(page),preset.counts);
+   assert.deepEqual(await versionCounts(page),[n]);
    await skipToggle(page).click();
    assert.ok(await skipInput(page,'upgrade').isChecked());
    const raw=rawFor(selectedRows,fixtureShop);
@@ -1018,18 +1035,24 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
     await page.getByRole('button',{name:'打开抖店商品管理去新建/发布',exact:true}).click();
    }
    await waitText(page,'dd-grid-origin','已核验 '+raw.loaded+' 张');
-   assert.deepEqual(await versionCounts(page),preset.counts);
+   assert.deepEqual(await versionCounts(page),[n]);
    await pick();
-   const mapping=selectedRows.filter(c=>c.id!=='upgrade'&&c.version==='标准')
-    .concat(selectedRows.filter(c=>c.id!=='upgrade'&&c.version==='进阶'));
-   const positions=mapping.map((_,i)=>i+1+(i>=preset.counts[0]?1:0));
+   // 严格按工作台原顺序配图（绝不按版本重排！）；当 n===15 时点选第 8 张设为间隔图验证顺移落盘。
+   const mapping=selectedRows.filter(c=>c.id!=='upgrade');
+   let expectedBands=[{count:n,gapAfter:0}];
+   let positions=mapping.map((_,i)=>i+1);
+   if(n===15){
+    await page.locator('.dd-gap-chip[data-gap-pos="8"]').click();
+    expectedBands=[{count:7,gapAfter:1},{count:8,gapAfter:0}];
+    positions=mapping.map((_,i)=>i+1+(i>=7?1:0));
+   }
    const rows=page.locator('#dd-preview-list li');
    const expectedLabels=mapping.map((c,i)=>`#${positions[i]} · 配置 ${i+1}${c.name}`);
-   expectedLabels.splice(preset.counts[0],0,`#${preset.counts[0]+1}固定原图保留`);
+   if(n===15)expectedLabels.splice(7,0,'#8间隔原图（跳过不换）');
    assert.deepEqual(await rows.allTextContents(),expectedLabels);
    assert.deepEqual((await previewMeta(page)).at(-1),['已跳过','旗舰颜值升级包']);
    assert.deepEqual(await page.locator('.dd-legend span:visible').allTextContents(),
-    ['一版配置图','固定保留 1 张','二版接续编号','原图不替换']);
+    ['配置图','间隔原图','原图不替换']);
    assert.equal(await skipSummary(page),skippedText(n));
    assert.doesNotMatch(await page.locator('#dd-warn-list').textContent(),/SKU 缺项/);
    if(n===17){
@@ -1054,12 +1077,14 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
    assert.match((await page.locator('#dd-foot-msg').textContent())+' '+(await page.locator('#dd-alerts').textContent()),/保存成功/);
    const stored=(await request('read')).value;
    assert.deepEqual(stored.skippedConfigIds,['upgrade']);
+   assert.deepEqual(stored.counts,[n,0]);
+   assert.deepEqual(stored.layoutBands,expectedBands);
    assert.deepEqual(stored.mappedConfigs.map(c=>[c.position,c.id,c.skuId]),mapping.map((c,i)=>[positions[i],c.id,c.skuId]));
    // 与已存的定位相反的旧预设也不能覆盖已绑定图序。
-   assert.equal((await request('save-preset',null,{preset:{counts:initial,skippedConfigIds:[]}})).ok,true);
+   assert.equal((await request('save-preset',null,{preset:{counts:[n+1,0],skippedConfigIds:[]}})).ok,true);
    await act('dd-close-x');
    await act('doudian-detail-map-open');
-   assert.deepEqual(await versionCounts(page),preset.counts);
+   assert.deepEqual(await versionCounts(page),[n]);
    assert.deepEqual(await rows.allTextContents(),expectedLabels);
    await skipToggle(page).click();
    assert.ok(await skipInput(page,'upgrade').isChecked());
@@ -1104,7 +1129,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   });
   assert.equal(layout.count,17);
   assert.equal(layout.firstIsSuggested,true);
-  assert.equal(layout.firstTitle,'旗舰颜值升级包（建议跳过）');
+  assert.equal(layout.firstTitle,'旗舰颜值升级包 · 标准（建议跳过）');
   assert.equal(layout.allHaveTitle,true);
   assert.ok(layout.secondTitle.length>0&&!layout.secondTitle.includes('建议跳过'));
   assert.ok(layout.firstRowCount>=4,`expected >=4 chips on row 1, got ${layout.firstRowCount}`);
@@ -1162,7 +1187,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   const selectedRows=selectedRowsFor(10).map(row=>({...row,spu:'555',version:'标准'}));
   const raw=rawFor(selectedRows,shop);
   const {page,pick}=await setup(t,null,{selectedRows,first:raw});
-  assert.deepEqual(await versionCounts(page),[10,0]);
+  assert.deepEqual(await versionCounts(page),[10]);
   assert.equal(await skipSummary(page),skippedText(10));
   assert.equal(await page.locator('#dd-alerts').textContent(),'');
   await skipToggle(page).click();
@@ -1180,7 +1205,8 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
    const record=withSaved?{...raw,start:1,counts:initial,detail:plan(raw.detail,1,initial)}:null;
    const preset={counts:withSaved?[5,5]:initial,skippedConfigIds:withSaved?['upgrade']:[]};
    const {page}=await setup(t,record,{selectedRows,first:raw,replies:{'read-preset':[preset]}});
-   assert.deepEqual(await versionCounts(page),initial);
+   assert.deepEqual(await versionCounts(page),[11]);
+   assert.equal(await page.locator('#dd-gap-hint').textContent(),'含 1 张间隔图');
    assert.equal(await skipSummary(page),'检测到 旗舰颜值升级包（无 SKU）');
    assert.match(await page.locator('#dd-alerts').textContent(),/SKU 缺项 · 工作台 10\/11/);
    assert.equal(await page.locator('#dd-skip-list').isVisible(),false);
@@ -1188,28 +1214,19 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
    assert.equal(await skipInput(page,'upgrade').isChecked(),false);
   });
  }
- await t.test('逐条跳过保留至少一套，首版清空后按单段定位核对',async t=>{
+ await t.test('逐条跳过保留至少一套，首版清空后自动单段无间隔定位',async t=>{
   const selectedRows=selectedRowsFor(3);
   const {page,act,pick}=await setup(t,null,{selectedRows});
   await act('tab-publish');
   await skipToggle(page).click();
   for(const id of ['cfg-0','cfg-2'])await skipInput(page,id).check();
-  assert.deepEqual(await versionCounts(page),[0,1]);
+  assert.deepEqual(await versionCounts(page),[1]);
   assert.equal(await skipInput(page,'cfg-1').isDisabled(),true);
   // 尝试绕过禁用复选框时，事件处理仍拒绝排除最后一套。
   await skipInput(page,'cfg-1').evaluate(input=>{input.checked=true;input.dispatchEvent(new Event('change'));});
   assert.equal(await skipInput(page,'cfg-1').isChecked(),false);
   assert.match(await page.locator('#dd-alerts').textContent(),/至少保留一套/);
-  assert.match(await page.locator('#dd-config-note').textContent(),/一版已全部跳过/);
-  assert.equal((await actions(page)).filter(action=>action==='save-preset').length,1);
-  await page.locator('#dd-single-segment').click();
-  assert.deepEqual(await versionCounts(page),[1,0]);
   await waitText(page,'dd-preset-state','已自动记住');
-  // 也可手工填写同样的单段版数，再采集并按差异确认。
-  await skipInput(page,'cfg-0').uncheck();
-  await skipInput(page,'cfg-0').check();
-  await page.locator('#dd-v1-count').fill('1');
-  await page.locator('#dd-v2-count').fill('0');
   await respond(page,{'manual-publish':[rawFor(selectedRows,shop)]});
   await act('guide-go');
   await pick();
@@ -1220,6 +1237,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   await act('btn-save-db');
   const [sent]=await saveRequests(page);
   assert.deepEqual(sent.map.counts,[1,0]);
+  assert.deepEqual(sent.map.layoutBands,[{count:1,gapAfter:0}]);
   assert.deepEqual(sent.map.skippedConfigIds,['cfg-0','upgrade','cfg-2']);
   assert.equal(sent.map.reviewedDifferences,true);
  });
@@ -1229,7 +1247,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   const {page,act}=await setup(t,null,{selectedRows:[...selectedRows,...other],
    replies:{'read-preset':[{reject:'跳过配置不属于当前商品'}]}});
   assert.match(await page.locator('#dd-preset-state').textContent(),/预设读取失败.*重新核对/);
-  assert.deepEqual(await versionCounts(page),[5,5]);
+  assert.deepEqual(await versionCounts(page),[10]);
   assert.equal(await page.locator('#dd-preset').isVisible(),false);
   await respond(page,{'read-preset':[{hold:'preset-a'},{counts:[4,6],skippedConfigIds:['other-upgrade']}]});
   await page.locator('#tab-publish').click();
@@ -1238,16 +1256,17 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   await rail.selectOption('wb-B');
   await waitText(page,'dd-preset-state','预设已应用');
   await settle(page,'preset-a',{counts:[9,1],skippedConfigIds:['upgrade']});
-  assert.deepEqual(await versionCounts(page),[4,6]);
+  assert.deepEqual(await versionCounts(page),[10]);
+  assert.equal(await page.locator('#dd-gap-hint').textContent(),'含 1 张间隔图');
   await respond(page,{'read-preset':[{hold:'preset-edit'}]});
   await rail.selectOption('wb-A');
   await waitHeld(page,'preset-edit');
-  assert.deepEqual(await versionCounts(page),[5,5]);
+  assert.deepEqual(await versionCounts(page),[10]);
   assert.equal(await skipSummary(page),skippedText(10));
   await skipToggle(page).click();
   await skipInput(page,'upgrade').uncheck();
   await settle(page,'preset-edit',{counts:[1,10],skippedConfigIds:[]});
-  assert.deepEqual(await versionCounts(page),[6,5]);
+  assert.deepEqual(await versionCounts(page),[11]);
   assert.equal(await skipSummary(page),'检测到 旗舰颜值升级包（无 SKU）');
   await waitText(page,'dd-preset-state','已自动记住');
   assert.deepEqual(await page.evaluate(()=>window.detailTest.calls.filter(call=>call.action==='read-preset')
@@ -1262,17 +1281,17 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   await waitHeld(page,'save-first');
   await skipInput(page,'upgrade').check();
   assert.equal((await actions(page)).filter(action=>action==='save-preset').length,1);
-  await settle(page,'save-first',{counts:[6,5],skippedConfigIds:[]});
+  await settle(page,'save-first',{counts:[11,0],layoutBands:[{count:11,gapAfter:0}],skippedConfigIds:[]});
   await waitText(page,'dd-preset-state','自动记住失败，可继续定位或重试');
-  assert.deepEqual(await versionCounts(page),[5,5]);
+  assert.deepEqual(await versionCounts(page),[10]);
   assert.ok(await page.locator('#dd-publish-id').isEnabled());
   await page.locator('#dd-save-preset').click();
   await waitText(page,'dd-preset-state','已自动记住');
   assert.deepEqual(await page.evaluate(()=>window.detailTest.calls.filter(call=>call.action==='save-preset')
    .map(({shopId,workbenchProductId,preset})=>[shopId,workbenchProductId,preset])),[
-   ['intel','wb-A',{counts:[6,5],skippedConfigIds:[]}],
-   ['intel','wb-A',{counts:[5,5],skippedConfigIds:['upgrade']}],
-   ['intel','wb-A',{counts:[5,5],skippedConfigIds:['upgrade']}]
+   ['intel','wb-A',{counts:[11,0],layoutBands:[{count:11,gapAfter:0}],skippedConfigIds:[]}],
+   ['intel','wb-A',{counts:[10,0],layoutBands:[{count:10,gapAfter:0}],skippedConfigIds:['upgrade']}],
+   ['intel','wb-A',{counts:[10,0],layoutBands:[{count:10,gapAfter:0}],skippedConfigIds:['upgrade']}]
   ]);
  });
  await t.test('后台图集先返回时等待当前上新预设，再进入预览',async t=>{
@@ -1285,7 +1304,8 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   await waitText(page,'dd-foot-msg','正在后台读取');
   await settle(page,'preset-publish',{counts:[3,7],skippedConfigIds:['upgrade']});
   await waitText(page,'dd-grid-origin','已核验 '+raw.loaded+' 张');
-  assert.deepEqual(await versionCounts(page),[3,7]);
+  assert.deepEqual(await versionCounts(page),[10]);
+  assert.equal(await page.locator('#dd-gap-hint').textContent(),'含 1 张间隔图');
   await pick();
   assert.equal(await skipSummary(page),skippedText(10));
  });
@@ -1376,7 +1396,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
    await act('btn-save-db');
    await waitText(page,'dd-foot-msg',expected);
    assert.equal(await page.locator('#dd-foot-pill').textContent(),'已保存');
-   assert.equal(await page.locator('#dd-spu-backfill-label').isVisible(),!concurrent.spu);
+   assert.equal(await page.locator('#dd-spu-backfill-label').isVisible(),false);
   });
  }
  for(const rejected of [{reject:'测试库写入失败'},{readMismatch:true}]){
@@ -1941,7 +1961,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
    }
    await act('btn-save-db');
    assert.deepEqual((await view()).sent,[changed]);
-   assert.deepEqual((await view()).counts,[false,false]);
+   assert.deepEqual((await view()).counts,[false]);
    assert.match(await page.locator('#dd-foot-msg').textContent(),/保存成功/);
   });
  }
@@ -2075,4 +2095,625 @@ test('手工指定绑定：改绑自动清除旧顺位、重复配置硬拦截�
  assert.deepEqual(retained.bindings.map(b=>[b.position,b.mode,b.configId??null]),[
   [3,'protect',null],[4,'unassigned',null],[18,'config',cfg1.id]
  ]);
+});
+
+test('事项 #450 · 多版本（1/2/3/4 版）纯几何 layoutBands、bridgeLookup/bridgeDecision 兼容与 p.basis 收敛',()=>{
+ const gigaShop={id:'gigabyte',name:'技嘉旗舰店'};
+ const spu='3888000000000001234';
+ const mkMultiRows=(spec)=>{
+  const list=[];
+  let idx=0;
+  for(const [ver,cnt] of spec){
+   for(let k=0;k<cnt;k++){
+    idx++;
+    list.push({
+     id:`mv-${idx}`,shopId:gigaShop.id,productId:'wb-haf500',product:'HAFII500 白',
+     spu,productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${spu}`,
+     skuId:`50000000000${String(idx).padStart(2,'0')}`,name:`配置${idx}`,version:ver,
+     shortName:`配置${idx}（${ver}）`,nasVersion:1,workspaceOrder:idx
+    });
+   }
+  }
+  return list;
+ };
+
+ // 1. 3 版本（基础版 4 + 高级版 5 + 豪华版 3）与 4 版本均解除两版限制
+ const rows3=mkMultiRows([['基础版',4],['高级版',5],['豪华版',3]]);
+ const [p3]=products(rows3,gigaShop);
+ assert.deepEqual(p3.versions,['基础版','高级版','豪华版']);
+ assert.deepEqual(p3.versionCounts,[4,5,3]);
+ assert.deepEqual(p3.counts,[12,0]);
+
+ const detail20=Array.from({length:20},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/haf_${i+1}.png`}));
+ const bands3=[{count:4,gapAfter:1},{count:5,gapAfter:1},{count:3,gapAfter:0}];
+ const slotted3=plan(detail20,3,bands3).map(s=>({...s,configId:s.number!==null?rows3[s.number-1].id:null}));
+ assert.ok(slotted3.filter(s=>s.number!==null).every(s=>s.role==='v1'&&typeof s.configId==='string'),'保存不区分版本：所有配置位统一 role=v1 并写 configId');
+ assert.equal(slotted3[6].role,'gap');
+ assert.equal(slotted3[12].role,'gap');
+ const v3=validate(p3,{
+  schema:'doudian.detail-map.v1',shop:gigaShop.name,productId:spu,spu,
+  detected:{shop:gigaShop.name,productId:spu,spu},specs:[],shared:[],warnings:[],
+  skus:rows3.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+  start:3,counts:[12,0],layoutBands:bands3,detail:slotted3
+ });
+ assert.deepEqual(v3.counts,[12,0]);
+ assert.deepEqual(v3.layoutBands,bands3);
+
+ // 2. bridgeLookup 3+ 版本返回 versions + versionCounts + 兼容 counts + savedMap.layoutBands
+ const lookup3=bridgeLookup({shopId:gigaShop.id,payload:{shop:gigaShop.name,productId:spu,spu},records:{'wb-haf500':v3}},rows3);
+ assert.equal(lookup3.status,'unique');
+ assert.deepEqual(lookup3.versions,['基础版','高级版','豪华版']);
+ assert.deepEqual(lookup3.versionCounts,[4,5,3]);
+ assert.deepEqual(lookup3.counts,[12,0]);
+ assert.deepEqual(lookup3.savedMap.layoutBands,bands3);
+
+ // 3. bridgeDecision 同时兼容 v0.3.8（带 layoutBands）与 v0.3.7（旧 counts=[12,0] 无 layoutBands）
+ const decV038=bridgeDecision({
+  shopId:gigaShop.id,
+  payload:{
+   schema:'doudian.detail-map.v1',shop:gigaShop.name,productId:spu,spu,
+   detected:{shop:gigaShop.name,productId:spu,spu},specs:[],shared:[],warnings:[],
+   skus:rows3.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+   start:3,counts:[12,0],layoutBands:bands3,detail:plan(detail20,3,bands3)
+  },
+  records:{}
+ },rows3);
+ assert.equal(decV038.status,'saved',decV038.reason);
+ assert.deepEqual(decV038.map.counts,[12,0]);
+ assert.deepEqual(decV038.map.layoutBands,bands3);
+ assert.equal(decV038.map.detail[2].configId,'mv-1');
+
+ const decV037=bridgeDecision({
+  shopId:gigaShop.id,
+  payload:{
+   schema:'doudian.detail-map.v1',shop:gigaShop.name,productId:spu,spu,
+   detected:{shop:gigaShop.name,productId:spu,spu},specs:[],shared:[],warnings:[],
+   skus:rows3.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+   start:3,counts:[12,0],detail:plan(detail20,3,[12,0])
+  },
+  records:{}
+ },rows3);
+ assert.equal(decV037.status,'saved',decV037.reason);
+
+ // 4. isMapEquivalentToNas 区分不同 layoutBands（即使 counts 均为 [12, 0]）
+ assert.equal(isMapEquivalentToNas(decV038.map,v3,p3),true);
+ assert.equal(isMapEquivalentToNas(decV037.map,v3,p3),false,'不同段间隔布局必须判为不同');
+
+ // 5. p.basis 仅比较 [id, skuId, spu, productUrl]，改价（nasVersion）与改版本名不触发变更
+ const rowsEditedPrice=rows3.map(r=>({...r,nasVersion:99,version:'改名后的版本',skuId:` ${r.skuId} `,spu:` ${r.spu} `}));
+ const [p3AfterPrice]=products(rowsEditedPrice,gigaShop);
+ assert.deepEqual(p3AfterPrice.basis,p3.basis,'改价/改备注/改版本名/空白差异不得触发 basis 变化');
+ const rowsEditedSku=rows3.map((r,i)=>i===0?{...r,skuId:'5000000000999'}:r);
+ const [p3AfterSku]=products(rowsEditedSku,gigaShop);
+ assert.notDeepEqual(p3AfterSku.basis,p3.basis,'真实 SKU 变更必须被 basis 检测到');
+});
+
+test('事项 #450 实机 Playwright · 3/4 版本动态展示与段间切换、CR680反连续无间隔保存、配置变更「刷新最新配置」恢复闭环与双主题对比度>=4.5',async t=>{
+ const browser=await chromium.launch({channel:'msedge',headless:true});
+ t.after(()=>browser.close());
+ const context=await browser.newContext({viewport:{width:1440,height:880}});
+ const page=await context.newPage();
+ const rootDir=fileURLToPath(new URL('../public/workbench/',import.meta.url));
+ const TINY_PNG=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=','base64');
+ await page.route('https://test.invalid/**',async route=>{
+  const u=new URL(route.request().url());
+  if(u.pathname==='/'){
+   await route.fulfill({
+    status:200,contentType:'text/html; charset=utf-8',
+    body:`<!doctype html><html data-workbench-theme="light"><body style="margin:0;background:#F4F4F2">
+     <div class="product-heading"></div>
+     <div id="workspace-tools"><div class="nav"><button id="global-batch-open"></button></div></div>
+     <button id="edit-product">编辑</button>
+    </body></html>`
+   });
+   return;
+  }
+  const rel=u.pathname.replace(/^\/(workbench\/)?/,'');
+  const file=path.join(rootDir,rel);
+  const ct=rel.endsWith('.css')?'text/css; charset=utf-8':'application/javascript; charset=utf-8';
+  await route.fulfill({status:200,contentType:ct,body:await fs.promises.readFile(file)});
+ });
+ await page.route('https://p3-aio.ecombdimg.com/**',r=>r.fulfill({status:200,contentType:'image/png',body:TINY_PNG}));
+ await page.goto('https://test.invalid/');
+
+ const res=await page.evaluate(async()=>{
+  const {install}=await import('https://test.invalid/detail-map-ui.js');
+  const shop={id:'gigabyte',name:'技嘉旗舰店'};
+  const spuHaf='3888000000000001001';
+  const spuCr='3888000000000001002';
+  const spuFour='3888000000000001003';
+  const mk=(wbId,prodName,spu,spec)=>{
+   const out=[];
+   let n=0;
+   for(const [ver,cnt] of spec){
+    for(let k=0;k<cnt;k++){
+     n++;
+     out.push({
+      id:`${wbId}-c${n}`,shopId:shop.id,productId:wbId,product:prodName,spu,
+      productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${spu}`,
+      skuId:`${spu.slice(-7)}${String(n).padStart(2,'0')}`,name:`配置${n}`,version:ver,
+      shortName:`配置${n}：${ver}`,nasVersion:1,workspaceOrder:n
+     });
+    }
+   }
+   return out;
+  };
+  let remoteSummaries=[
+   ...mk('wb-haf','HAFII500 白',spuHaf,[['基础版',4],['高级版',5],['豪华版',3]]),
+   ...mk('wb-cr','CR680反',spuCr,[['高级版',6],['豪华版',5]]),
+   ...mk('wb-four','四版旗舰主机',spuFour,[['入门版',2],['进阶版',2],['豪华版',2],['超长限定水冷旗舰典藏版',2]])
+  ];
+  const savedDb=new Map();
+  let selectedWb='wb-haf';
+  const readIndexCalls=[];
+  const makeCapture=(spu,count,skus)=>({
+   schema:'doudian.detail-map.v1',productId:spu,shop:shop.name,spu,actualSpu:spu,
+   detected:{productId:spu,shop:shop.name,spu},source:'表单',
+   skus:skus.map(s=>({skuId:s,names:['配置'],images:[]})),specs:[],shared:[],warnings:[],
+   loaded:count,pending:false,
+   detail:Array.from({length:count},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/${spu}_${i+1}.png`,pending:false}))
+  });
+
+  install({
+   allowed:()=>true,shop:()=>shop,product:()=>selectedWb,account:()=>'op-giga',
+   readIndex:async(target,options)=>{
+    readIndexCalls.push({target:target??null,forceFresh:Boolean(options?.forceFresh)});
+    return {summaries:structuredClone(remoteSummaries)};
+   },
+   invoke:async req=>{
+    if(req.action==='runtime-info')return {mode:'formal-local-beta',storage:'nas',acceptance:false,appVersion:'0.2.95'};
+    if(req.action==='relations')return [];
+    if(req.action==='probe-login')return {logged:true,hasProfile:true,shop:shop.name};
+    if(req.action==='read-many'){
+     const records={};
+     for(const k of req.workbenchProductIds)if(savedDb.has(k))records[k]=structuredClone(savedDb.get(k));
+     return {records};
+    }
+    if(req.action==='read')return savedDb.has(req.workbenchProductId)?structuredClone(savedDb.get(req.workbenchProductId)):null;
+    if(req.action==='read-preset')return null;
+    if(req.action==='save'){
+     const stored={...structuredClone(req.map),nasVersion:'1',version:'1',updatedByName:'技嘉运营',updatedAt:'2026-12-25T03:00:00Z'};
+     savedDb.set(req.workbenchProductId,stored);
+     return req.includeBackfill?{stored:structuredClone(stored),backfill:{urlUpdated:false,spuUpdated:false,urlSkipped:'local-only',spuSkipped:'local-only'}}:structuredClone(stored);
+    }
+    if(req.action==='background'){
+     const rows=remoteSummaries.filter(r=>r.productId===req.workbenchProductId);
+     return makeCapture(req.doudianProductId,rows.length+6,rows.map(r=>r.skuId));
+    }
+    return {};
+   },
+   toast:()=>{}
+  });
+
+  const host=[...document.body.children].find(el=>el.shadowRoot);
+  const sr=host.shadowRoot;
+  await new Promise(resolve=>{const l=sr.querySelector('link');if(!l)return resolve();l.onload=resolve;l.onerror=resolve;setTimeout(resolve,300);});
+
+  // 1) 打开 HAFII500 白（3 版本）：最极简顶栏仅显示 1 个总张数框（12 张）、零两版拦截红条；
+  //    点选第 2 张为首图，再点第 6 张角标「设间隔」-> 后续配置自动顺移生成 [{count:4,gapAfter:1},{count:8,gapAfter:0}] 并保存回读还原
+  document.getElementById('doudian-detail-map-open').click();
+  await new Promise(r=>setTimeout(r,140));
+  const hafInputCount=sr.querySelectorAll('#dd-params input[type="number"]').length;
+  const hafTotalBefore=sr.getElementById('dd-total-count').valueAsNumber;
+  const hafAlertOnOpen=sr.getElementById('dd-alerts').textContent;
+  sr.querySelectorAll('#dd-grid .dd-thumb')[1].click();
+  await new Promise(r=>setTimeout(r,40));
+  sr.querySelector('.dd-gap-chip[data-gap-pos="6"]').click();
+  await new Promise(r=>setTimeout(r,40));
+  const hafGapHint=sr.getElementById('dd-gap-hint').textContent;
+  sr.getElementById('dd-confirm-ok').click();
+  sr.getElementById('btn-save-db').click();
+  await new Promise(r=>setTimeout(r,140));
+  const hafSaved=structuredClone(savedDb.get('wb-haf'));
+  // 关窗重开 HAFII500 白，验证自动还原总张数 12 与第 #6 张间隔原图
+  sr.getElementById('dd-close-x').click();
+  await new Promise(r=>setTimeout(r,40));
+  document.getElementById('doudian-detail-map-open').click();
+  await new Promise(r=>setTimeout(r,140));
+  const hafRestoredTotal=sr.getElementById('dd-total-count').valueAsNumber;
+  const hafRestoredGapHint=sr.getElementById('dd-gap-hint').textContent;
+  const hafRestoredSlot6Gap=sr.querySelectorAll('#dd-grid .dd-thumb')[5].classList.contains('role-gap');
+
+  // 2) 切到 4 版本商品，设 1 张间隔图后测量浅/深双主题对比度 >= 4.5 与 0 溢出
+  sr.getElementById('dd-compact-prod-select').value='wb-four';
+  sr.getElementById('dd-compact-prod-select').dispatchEvent(new Event('change'));
+  await new Promise(r=>setTimeout(r,140));
+  sr.querySelectorAll('#dd-grid .dd-thumb')[0].click();
+  await new Promise(r=>setTimeout(r,40));
+  sr.querySelector('.dd-gap-chip[data-gap-pos="3"]').click();
+  await new Promise(r=>setTimeout(r,40));
+  const fourGapCleared=(()=>{
+   const before=sr.querySelectorAll('#dd-grid .dd-thumb.role-gap').length;
+   return before;
+  })();
+  const themeAudit={};
+  for(const th of ['light','dark']){
+   document.documentElement.dataset.workbenchTheme=th;
+   host.dataset.workbenchTheme=th;
+   await new Promise(r=>setTimeout(r,160));
+   await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+   const parse=str=>{
+    const m=/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/.exec(str||'');
+    return m?[Number(m[1]),Number(m[2]),Number(m[3]),m[4]==null?1:Number(m[4])]:null;
+   };
+   const blend=(fg,bg)=>[fg[0]*fg[3]+bg[0]*(1-fg[3]),fg[1]*fg[3]+bg[1]*(1-fg[3]),fg[2]*fg[3]+bg[2]*(1-fg[3]),1];
+   const effectiveBg=el=>{
+    const chain=[];let cur=el;
+    while(cur&&cur.nodeType===1){chain.push(cur);cur=cur.parentElement||cur.getRootNode()?.host||null;}
+    let bg=th==='dark'?[25,25,25,1]:[244,244,242,1];
+    for(let i=chain.length-1;i>=0;i--){const c=parse(getComputedStyle(chain[i]).backgroundColor);if(c&&c[3]>0)bg=blend(c,bg);}
+    return bg;
+   };
+   const lum=rgb=>rgb.slice(0,3).map(v=>v/255).map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4).reduce((s,v,i)=>s+v*[0.2126,0.7152,0.0722][i],0);
+   const dlg=sr.getElementById('doudian-detail-dialog');
+   const targets=[
+    {name:'total-label',el:sr.querySelector('#dd-params label')},
+    {name:'total-input',el:sr.getElementById('dd-total-count')},
+    {name:'gap-pill',el:sr.getElementById('dd-gap-hint')},
+    {name:'clear-gaps',el:sr.getElementById('dd-clear-gaps')},
+    {name:'gap-chip',el:sr.querySelector('.dd-gap-chip')},
+    {name:'gap-chip-cancel',el:sr.querySelector('.dd-gap-chip.is-gap')}
+   ].filter(t=>t.el&&!t.el.hidden);
+   const entries=targets.map(({name,el})=>{
+    const bg=effectiveBg(el),fg=parse(getComputedStyle(el).color);
+    const l1=lum(blend(fg,bg)),l2=lum(bg);
+    return {name,ratio:(Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05)};
+   });
+   const worst=entries.reduce((a,b)=>a.ratio<=b.ratio?a:b);
+   themeAudit[th]={minRatio:worst.ratio,worstName:worst.name,overflow:Math.max(0,dlg.scrollWidth-dlg.clientWidth)};
+  }
+  document.documentElement.dataset.workbenchTheme='light';
+  host.dataset.workbenchTheme='light';
+
+  // 3) 切到 CR680反（2 版本默认连续 11 张无间隔）：模拟远端改价（nasVersion+1）与改版本名 -> 照常保存成功！
+  sr.getElementById('dd-compact-prod-select').value='wb-cr';
+  sr.getElementById('dd-compact-prod-select').dispatchEvent(new Event('change'));
+  await new Promise(r=>setTimeout(r,40));
+  if(sr.getElementById('dd-guard').open)sr.getElementById('dd-discard').click();
+  await new Promise(r=>setTimeout(r,140));
+  sr.querySelectorAll('#dd-grid .dd-thumb')[2].click();
+  await new Promise(r=>setTimeout(r,40));
+  // 模拟打开期间同事在主表改价 & 改版本名
+  for(const row of remoteSummaries)if(row.productId==='wb-cr'){row.nasVersion=8;row.version=row.version+'-改名';}
+  sr.getElementById('dd-confirm-ok').click();
+  sr.getElementById('btn-save-db').click();
+  await new Promise(r=>setTimeout(r,140));
+  const crSaved=structuredClone(savedDb.get('wb-cr'));
+  const crFootAfterPriceEdit=sr.getElementById('dd-foot-msg').textContent;
+
+  // 4) 模拟打开期间同事真实修改了 SKU -> 拦截并展示「刷新最新配置」按钮 -> 点击刷新后可顺利保存！
+  for(const row of remoteSummaries)if(row.id==='wb-cr-c1')row.skuId='9999999999';
+  sr.querySelectorAll('#dd-grid .dd-thumb')[1].click();
+  await new Promise(r=>setTimeout(r,40));
+  sr.getElementById('btn-save-db').click();
+  await new Promise(r=>setTimeout(r,100));
+  const basisChangedAlert=sr.getElementById('dd-alerts').textContent;
+  const hasRefreshBtn=Boolean(sr.getElementById('dd-config-refresh'));
+  sr.getElementById('dd-config-refresh').click();
+  await new Promise(r=>setTimeout(r,140));
+  const footAfterConfigRefresh=sr.getElementById('dd-foot-msg').textContent;
+  return {
+   hafInputCount,hafTotalBefore,hafAlertOnOpen,hafGapHint,hafSaved,hafRestoredTotal,hafRestoredGapHint,hafRestoredSlot6Gap,
+   fourGapCleared,themeAudit,crSaved,crFootAfterPriceEdit,basisChangedAlert,hasRefreshBtn,footAfterConfigRefresh,
+   firstReadIndexCall:readIndexCalls[0]
+  };
+ });
+
+ assert.equal(res.firstReadIndexCall.forceFresh,true,'openView 打开必须优先 forceFresh: true 拉取最新索引');
+ assert.equal(res.hafInputCount,1,'最极简顶栏应仅展示 1 个总张数框');
+ assert.equal(res.hafTotalBefore,12);
+ assert.equal(res.hafAlertOnOpen,'','3 版本商品打开绝不应出现超过两版拦截红条');
+ assert.equal(res.hafGapHint,'含 1 张间隔图');
+ assert.deepEqual(res.hafSaved.counts,[12,0]);
+ assert.deepEqual(res.hafSaved.layoutBands,[{count:4,gapAfter:1},{count:8,gapAfter:0}]);
+ assert.ok(res.hafSaved.detail.filter(s=>s.number!==null).every(s=>s.role==='v1'&&s.configId));
+ assert.equal(res.hafRestoredTotal,12);
+ assert.equal(res.hafRestoredGapHint,'含 1 张间隔图');
+ assert.equal(res.hafRestoredSlot6Gap,true);
+ assert.equal(res.fourGapCleared,1);
+ for(const th of ['light','dark']){
+  assert.ok(res.themeAudit[th].minRatio>=4.5,`minimal-mode@${th} 对比度不足：${res.themeAudit[th].worstName}=${res.themeAudit[th].minRatio.toFixed(2)}`);
+  assert.ok(res.themeAudit[th].overflow<=1,`minimal-mode@${th} 发生横向溢出：${res.themeAudit[th].overflow}px`);
+ }
+ assert.deepEqual(res.crSaved.counts,[11,0]);
+ assert.deepEqual(res.crSaved.layoutBands,[{count:11,gapAfter:0}]);
+ assert.match(res.crFootAfterPriceEdit,/保存成功/,'仅改价/改版本名不得阻塞保存');
+ assert.match(res.basisChangedAlert,/线上商品配置列表或 SKU\/链接已变更/);
+ assert.equal(res.hasRefreshBtn,true,'真实配置变更时必须提供一键「刷新最新配置」按钮');
+ assert.match(res.footAfterConfigRefresh,/已刷新最新线上配置/);
+});
+
+test('事项 #450 极简模式 + A冲榜新全链路实机 Playwright · 单总张数、穿插版本零错位、点中间图跳过顺移与取消、旧双版带间隔回读、上市时间旧值零红条、760~1440px 双主题0溢出与对比度>=4.5',async t=>{
+ const browser=await chromium.launch({channel:'msedge',headless:true});
+ t.after(()=>browser.close());
+ const context=await browser.newContext({viewport:{width:1440,height:820}});
+ const page=await context.newPage();
+ const rootDir=fileURLToPath(new URL('../public/workbench/',import.meta.url));
+ const TINY_PNG=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=','base64');
+ await page.route('https://test.invalid/**',async route=>{
+  const u=new URL(route.request().url());
+  if(u.pathname==='/'){
+   await route.fulfill({
+    status:200,contentType:'text/html; charset=utf-8',
+    body:`<!doctype html><html data-workbench-theme="light"><body style="margin:0;background:#F4F4F2">
+     <div class="product-heading"></div>
+     <div id="workspace-tools"><div class="nav"><button id="global-batch-open"></button></div></div>
+     <button id="edit-product">编辑</button>
+    </body></html>`
+   });
+   return;
+  }
+  const rel=u.pathname.replace(/^\/(workbench\/)?/,'');
+  const file=path.join(rootDir,rel);
+  const ct=rel.endsWith('.css')?'text/css; charset=utf-8':'application/javascript; charset=utf-8';
+  await route.fulfill({status:200,contentType:ct,body:await fs.promises.readFile(file)});
+ });
+ await page.route('https://p3-aio.ecombdimg.com/**',r=>r.fulfill({status:200,contentType:'image/png',body:TINY_PNG}));
+ await page.goto('https://test.invalid/');
+
+ await page.evaluate(async()=>{
+  const {install}=await import('https://test.invalid/detail-map-ui.js');
+  const {applyManualBindings,plan,products}=await import('https://test.invalid/detail-map-model.js');
+  const shop={id:'intel',name:'英特尔官方旗舰店'};
+  const spuAcb='3851140657267737075';
+  const oldListingSpu='3842052044802359563';
+  const spuLegacy='3888000000000002001';
+  const spuMan='3888000000000002002';
+  // A冲榜新：配置1..8 标准版 + 配置9 标准版主播推荐 + 配置10..22 标准版 + 配置23 进阶版主播推荐
+  const rowsAcb=Array.from({length:23},(_,i)=>{
+   const n=i+1;
+   const ver=n===9?'标准版主播推荐':n===23?'进阶版主播推荐':'标准版';
+   return {
+    id:`acb-c${n}`,shopId:shop.id,productId:'wb-acb',product:`A冲榜新 ${spuAcb} A`,spu:spuAcb,
+    productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${spuAcb}`,
+    skuId:`3851140000${String(n).padStart(2,'0')}`,name:`配置${n}`,version:ver,
+    shortName:`配置${n}（${ver}）`,nasVersion:1,workspaceOrder:n
+   };
+  });
+  // 旧版双版带间隔商品（counts: [8, 4]）
+  const rowsLegacy=Array.from({length:12},(_,i)=>({
+   id:`leg-c${i+1}`,shopId:shop.id,productId:'wb-legacy-gap',product:'旧双版带间隔商品',spu:spuLegacy,
+   productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${spuLegacy}`,
+   skuId:`388800000${String(i+1).padStart(2,'0')}`,name:`配置${i+1}`,version:i<8?'一版':'二版',
+   shortName:`配置${i+1}`,nasVersion:1,workspaceOrder:i+1
+  }));
+  // 纯手绑商品（start: 0）
+  const rowsMan=Array.from({length:12},(_,i)=>({
+   id:`man-c${i+1}`,shopId:shop.id,productId:'wb-man-p2',product:'纯手绑三版主机',spu:spuMan,
+   productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${spuMan}`,
+   skuId:`388810000${String(i+1).padStart(2,'0')}`,name:`配置${i+1}`,version:i<4?'基础版':i<9?'高级版':'豪华版',
+   shortName:`配置${i+1}`,nasVersion:1,workspaceOrder:i+1
+  }));
+  const remoteSummaries=[...rowsAcb,...rowsLegacy,...rowsMan];
+  const makeCapture=(pid,listingSpu,count,skus)=>({
+   schema:'doudian.detail-map.v1',productId:pid,shop:shop.name,spu:listingSpu,actualSpu:pid,
+   detected:{productId:pid,shop:shop.name,spu:listingSpu},source:'表单',
+   skus:skus.map(s=>({skuId:s,names:['配置'],images:[]})),specs:[],shared:[],warnings:[],
+   loaded:count,pending:false,
+   detail:Array.from({length:count},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_${i+1}.png`,pending:false}))
+  });
+  const capLegacy=makeCapture(spuLegacy,spuLegacy,18,rowsLegacy.map(r=>r.skuId));
+  const savedLegacy={
+   ...capLegacy,workbenchProductId:'wb-legacy-gap',shopId:shop.id,doudianProductId:spuLegacy,
+   start:2,counts:[8,4],detail:plan(capLegacy.detail,2,[8,4]),skippedConfigIds:[],
+   confirmedAt:'2026-12-20T04:00:00Z',nasVersion:'1',version:'1'
+  };
+  const [prodMan]=products(rowsMan,shop);
+  const capMan=makeCapture(spuMan,spuMan,16,rowsMan.map(r=>r.skuId));
+  const appliedMan=applyManualBindings(prodMan,capMan.detail,0,[1,0],[],[
+   {position:2,mode:'config',configId:'man-c1'},
+   {position:6,mode:'config',configId:'man-c2'}
+  ]);
+  const savedMan={
+   ...capMan,workbenchProductId:'wb-man-p2',shopId:shop.id,doudianProductId:spuMan,
+   start:0,counts:[2,0],detail:appliedMan.detail,manualBindings:appliedMan.manualBindings,
+   skippedConfigIds:[],confirmedAt:'2026-12-25T04:00:00Z',nasVersion:'1',version:'1'
+  };
+  const savedDb=new Map([['wb-legacy-gap',savedLegacy],['wb-man-p2',savedMan]]);
+
+  install({
+   allowed:()=>true,shop:()=>shop,product:()=>'wb-acb',account:()=>'op-p2',
+   readIndex:async()=>({summaries:structuredClone(remoteSummaries)}),
+   invoke:async req=>{
+    if(req.action==='runtime-info')return {mode:'formal-local-beta',storage:'nas',acceptance:false,appVersion:'0.2.95'};
+    if(req.action==='relations')return [];
+    if(req.action==='probe-login')return {logged:true,hasProfile:true,shop:shop.name};
+    if(req.action==='read-many'){
+     const records={};
+     for(const k of req.workbenchProductIds)if(savedDb.has(k))records[k]=structuredClone(savedDb.get(k));
+     return {records};
+    }
+    if(req.action==='read')return savedDb.has(req.workbenchProductId)?structuredClone(savedDb.get(req.workbenchProductId)):null;
+    if(req.action==='read-preset')return null;
+    if(req.action==='save'){
+     const stored={...structuredClone(req.map),nasVersion:'1',version:'1',updatedByName:'运营',updatedAt:'2026-12-25T07:30:00Z'};
+     savedDb.set(req.workbenchProductId,stored);
+     return req.includeBackfill?{stored:structuredClone(stored),backfill:{urlUpdated:false,spuUpdated:false,urlSkipped:'local-only',spuSkipped:'local-only'}}:structuredClone(stored);
+    }
+    if(req.action==='background'){
+     const rows=remoteSummaries.filter(r=>r.productId===req.workbenchProductId);
+     const listing=req.workbenchProductId==='wb-acb'?oldListingSpu:req.doudianProductId;
+     return makeCapture(req.doudianProductId,listing,rows.length+6,rows.map(r=>r.skuId));
+    }
+    return {};
+   },
+   toast:()=>{}
+  });
+
+  const host=[...document.body.children].find(el=>el.shadowRoot);
+  const sr=host.shadowRoot;
+  await new Promise(resolve=>{const l=sr.querySelector('link');if(!l)return resolve();l.onload=resolve;l.onerror=resolve;setTimeout(resolve,300);});
+  document.getElementById('doudian-detail-map-open').click();
+  await new Promise(r=>setTimeout(r,160));
+  sr.querySelectorAll('#dd-grid .dd-thumb')[2].click(); // 首图 #3
+  await new Promise(r=>setTimeout(r,50));
+  window.__p2={host,sr,savedDb};
+ });
+
+ // 1) A冲榜新实测：仅 1 个总张数框(23)、零红条、温和提示、#10/#11/#12/#24/#25 严格工作台原序零错位；
+ //    点 #11 角标设间隔 -> 自动顺移生成 [{count:8,gapAfter:1},{count:15,gapAfter:0}]；再点取消 -> 自动移回！
+ const acbCheck=await page.evaluate(async()=>{
+  const {sr,savedDb}=window.__p2;
+  const thumbs=()=>[...sr.querySelectorAll('#dd-grid .dd-thumb')];
+  const capAt=pos=>thumbs()[pos-1]?.querySelector('.dd-thumb-cap')?.textContent||'';
+  const openState={
+   inputCount:sr.querySelectorAll('#dd-params input[type="number"]').length,
+   totalVal:sr.getElementById('dd-total-count').valueAsNumber,
+   alerts:sr.getElementById('dd-alerts').textContent,
+   spuMatch:sr.getElementById('dd-spu-match-text').textContent,
+   warnText:sr.getElementById('dd-warn-list').textContent,
+   cap10:capAt(10),cap11:capAt(11),cap12:capAt(12),cap24:capAt(24),cap25:capAt(25)
+  };
+  // 点 #11 设间隔 -> 后续自动顺移
+  sr.querySelector('.dd-gap-chip[data-gap-pos="11"]').click();
+  await new Promise(r=>setTimeout(r,40));
+  const afterMark={
+   gapHint:sr.getElementById('dd-gap-hint').textContent,
+   clearVisible:!sr.getElementById('dd-clear-gaps').hidden,
+   cap10:capAt(10),cap11:capAt(11),cap12:capAt(12),cap25:capAt(25),cap26:capAt(26)
+  };
+  // 保存带间隔的 A冲榜新
+  sr.getElementById('dd-confirm-ok').click();
+  sr.getElementById('btn-save-db').click();
+  await new Promise(r=>setTimeout(r,140));
+  const savedWithGap=structuredClone(savedDb.get('wb-acb'));
+  // 再次点击 #11 「取消」间隔 -> 后续配置自动顺移回位
+  sr.querySelector('.dd-gap-chip[data-gap-pos="11"]').click();
+  await new Promise(r=>setTimeout(r,40));
+  const afterCancel={
+   gapHintHidden:sr.getElementById('dd-gap-hint').hidden,
+   cap11:capAt(11),cap12:capAt(12),cap25:capAt(25)
+  };
+  // 再点一次标间隔用于下方 760~1440px 全控件对比度审计
+  sr.querySelector('.dd-gap-chip[data-gap-pos="11"]').click();
+  await new Promise(r=>setTimeout(r,40));
+  return {openState,afterMark,savedWithGap,afterCancel};
+ });
+ assert.equal(acbCheck.openState.inputCount,1,'顶栏只显示 1 个总张数框');
+ assert.equal(acbCheck.openState.totalVal,23);
+ assert.equal(acbCheck.openState.alerts,'','上市时间旧值但链接 ID 一致时顶部不得弹红条');
+ assert.match(acbCheck.openState.spuMatch,/链接 SPU 已一致/);
+ assert.match(acbCheck.openState.warnText,/3842052044802359563/);
+ assert.equal(acbCheck.openState.cap10,'配置8 · 标准版');
+ assert.equal(acbCheck.openState.cap11,'配置9 · 标准版主播推荐','#11 必须严格为配置9，严禁错位');
+ assert.equal(acbCheck.openState.cap12,'配置10 · 标准版');
+ assert.equal(acbCheck.openState.cap24,'配置22 · 标准版');
+ assert.equal(acbCheck.openState.cap25,'配置23 · 进阶版主播推荐');
+ assert.equal(acbCheck.afterMark.gapHint,'含 1 张间隔图');
+ assert.equal(acbCheck.afterMark.clearVisible,true);
+ assert.equal(acbCheck.afterMark.cap10,'配置8 · 标准版');
+ assert.equal(acbCheck.afterMark.cap11,'间隔原图');
+ assert.equal(acbCheck.afterMark.cap12,'配置9 · 标准版主播推荐','设间隔后配置9自动顺移到 #12');
+ assert.equal(acbCheck.afterMark.cap26,'配置23 · 进阶版主播推荐','设间隔后配置23自动顺移到 #26');
+ assert.deepEqual(acbCheck.savedWithGap.layoutBands,[{count:8,gapAfter:1},{count:15,gapAfter:0}]);
+ assert.equal(acbCheck.savedWithGap.spu,'3851140657267737075');
+ assert.equal(acbCheck.savedWithGap.detected.spu,'3842052044802359563');
+ assert.equal(acbCheck.savedWithGap.detail[10].role,'gap');
+ assert.equal(acbCheck.savedWithGap.detail[11].configId,'acb-c9');
+ assert.equal(acbCheck.afterCancel.gapHintHidden,true);
+ assert.equal(acbCheck.afterCancel.cap11,'配置9 · 标准版主播推荐','取消间隔后配置9自动移回 #11');
+ assert.equal(acbCheck.afterCancel.cap25,'配置23 · 进阶版主播推荐');
+
+ // 2) 覆盖 760 / 840 / 1024 / 1120 / 1280 / 1440 px × 浅/深双主题：横向溢出必须严格 === 0，全部控件对比度稳定 >= 4.5
+ for(const width of [760,840,1024,1120,1280,1440]){
+  await page.setViewportSize({width,height:820});
+  for(const theme of ['light','dark']){
+   const report=await page.evaluate(async th=>{
+    const {host,sr}=window.__p2;
+    document.documentElement.dataset.workbenchTheme=th;
+    host.dataset.workbenchTheme=th;
+    const more=sr.getElementById('dd-more');
+    more.open=true;
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const parse=str=>{
+     const m=/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/.exec(str||'');
+     return m?[Number(m[1]),Number(m[2]),Number(m[3]),m[4]==null?1:Number(m[4])]:null;
+    };
+    const blend=(fg,bg)=>[fg[0]*fg[3]+bg[0]*(1-fg[3]),fg[1]*fg[3]+bg[1]*(1-fg[3]),fg[2]*fg[3]+bg[2]*(1-fg[3]),1];
+    const effectiveBg=el=>{
+     const chain=[];let cur=el;
+     while(cur&&cur.nodeType===1){chain.push(cur);cur=cur.parentElement||cur.getRootNode()?.host||null;}
+     let bg=th==='dark'?[25,25,25,1]:[244,244,242,1];
+     for(let i=chain.length-1;i>=0;i--){const c=parse(getComputedStyle(chain[i]).backgroundColor);if(c&&c[3]>0)bg=blend(c,bg);}
+     return bg;
+    };
+    const lum=rgb=>rgb.slice(0,3).map(v=>v/255).map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4).reduce((s,v,i)=>s+v*[0.2126,0.7152,0.0722][i],0);
+    const ratioOf=el=>{
+     const bg=effectiveBg(el),fg=parse(getComputedStyle(el).color);
+     const l1=lum(blend(fg,bg)),l2=lum(bg);
+     return (Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05);
+    };
+
+    const dlg=sr.getElementById('doudian-detail-dialog');
+    const tools=sr.getElementById('tools');
+    const ctrl=sr.getElementById('dd-maint-config');
+    const bar=sr.getElementById('dd-params');
+    const dlgRect=dlg.getBoundingClientRect();
+    const totalInput=sr.getElementById('dd-total-count');
+    const inpRect=totalInput.getBoundingClientRect();
+    const totalInBounds=inpRect.width>0&&inpRect.height>0&&inpRect.left>=dlgRect.left-1&&inpRect.right<=dlgRect.right+1;
+
+    const contrastTargets=[
+     {name:'more-summary',el:sr.querySelector('#dd-more > summary')},
+     ...[...sr.querySelectorAll('#dd-more > div button')].map((el,i)=>({name:`more-btn-${i}`,el})),
+     {name:'total-label',el:sr.querySelector('#dd-params label')},
+     {name:'total-input',el:totalInput},
+     {name:'gap-pill',el:sr.getElementById('dd-gap-hint')},
+     {name:'clear-gaps',el:sr.getElementById('dd-clear-gaps')},
+     {name:'gap-mark-toggle',el:sr.getElementById('dd-gap-mark-toggle')},
+     {name:'gap-chip',el:sr.querySelector('.dd-gap-chip:not(.is-gap)')},
+     {name:'gap-chip-cancel',el:sr.querySelector('.dd-gap-chip.is-gap')}
+    ].filter(t=>t.el&&!t.el.hidden);
+    const contrasts=contrastTargets.map(({name,el})=>({name,ratio:ratioOf(el)}));
+    const worst=contrasts.reduce((a,b)=>a.ratio<=b.ratio?a:b);
+    more.open=false;
+    return {
+     dlgOverflow:Math.max(0,dlg.scrollWidth-dlg.clientWidth),
+     toolsOverflow:Math.max(0,tools.scrollWidth-tools.clientWidth),
+     ctrlOverflow:Math.max(0,ctrl.scrollWidth-ctrl.clientWidth),
+     barOverflow:Math.max(0,bar.scrollWidth-bar.clientWidth),
+     totalInBounds,
+     worst
+    };
+   },theme);
+
+   assert.equal(report.dlgOverflow,0,`${width}px@${theme} dialog 发生横向溢出: ${report.dlgOverflow}px`);
+   assert.equal(report.toolsOverflow,0,`${width}px@${theme} #tools 发生横向溢出: ${report.toolsOverflow}px`);
+   assert.equal(report.ctrlOverflow,0,`${width}px@${theme} .dd-config-controls 发生横向溢出: ${report.ctrlOverflow}px`);
+   assert.equal(report.barOverflow,0,`${width}px@${theme} .dd-param-bar 发生横向溢出: ${report.barOverflow}px`);
+   assert.equal(report.totalInBounds,true,`${width}px@${theme} 总张数框被裁切越界`);
+   assert.ok(report.worst.ratio>=4.5,`${width}px@${theme} 对比度不足（${report.worst.name}=${report.worst.ratio.toFixed(2)}）`);
+  }
+ }
+
+ // 3) 回读旧双版带间隔记录（counts:[8,4], start:2）自动还原黄色间隔图 #10 + 「含 1 张间隔图」；
+ //    以及从 start === 0 纯手绑态点「恢复自动顺位」自动还原总张数 12
+ await page.setViewportSize({width:1280,height:820});
+ const extraRes=await page.evaluate(async()=>{
+  const {sr}=window.__p2;
+  sr.getElementById('dd-compact-prod-select').value='wb-legacy-gap';
+  sr.getElementById('dd-compact-prod-select').dispatchEvent(new Event('change'));
+  await new Promise(r=>setTimeout(r,40));
+  if(sr.getElementById('dd-guard').open)sr.getElementById('dd-discard').click();
+  await new Promise(r=>setTimeout(r,140));
+  const legacyTotal=sr.getElementById('dd-total-count').valueAsNumber;
+  const legacyGapHint=sr.getElementById('dd-gap-hint').textContent;
+  const legacyPos10IsGap=sr.querySelectorAll('#dd-grid .dd-thumb')[9]?.classList.contains('role-gap');
+
+  sr.getElementById('dd-compact-prod-select').value='wb-man-p2';
+  sr.getElementById('dd-compact-prod-select').dispatchEvent(new Event('change'));
+  await new Promise(r=>setTimeout(r,140));
+  const beforeResetTotal=sr.getElementById('dd-total-count').valueAsNumber;
+  sr.getElementById('dd-manual-bind-reset').click();
+  await new Promise(r=>setTimeout(r,60));
+  const afterResetTotal=sr.getElementById('dd-total-count').valueAsNumber;
+  const afterResetGapHidden=sr.getElementById('dd-gap-hint').hidden;
+  return {legacyTotal,legacyGapHint,legacyPos10IsGap,beforeResetTotal,afterResetTotal,afterResetGapHidden};
+ });
+ assert.equal(extraRes.legacyTotal,12);
+ assert.equal(extraRes.legacyGapHint,'含 1 张间隔图');
+ assert.equal(extraRes.legacyPos10IsGap,true,'旧双版带间隔记录回读必须自动标出第 #10 张为间隔原图');
+ assert.equal(extraRes.beforeResetTotal,2);
+ assert.equal(extraRes.afterResetTotal,12,'从 start=0 点恢复自动顺位必须还原参与配置总张数 12');
+ assert.equal(extraRes.afterResetGapHidden,true);
 });

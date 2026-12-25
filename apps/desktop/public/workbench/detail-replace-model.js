@@ -1,4 +1,4 @@
-import {activeConfigs,applyManualBindings,imageKey,imageUrl,plan as planDetailSlots} from './detail-map-model.js';
+import {activeConfigs,applyManualBindings,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,imageKey,imageUrl,isLayoutBandsInput,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan as planDetailSlots} from './detail-map-model.js';
 import {computeExportConfigDigest,normalizeManifestRelativePath} from './image-export-manifest.js';
 
 export const DETAIL_IMAGE_MAX_COUNT=50;
@@ -37,8 +37,10 @@ export const LINK_STATES=Object.freeze({
  manualDone:'manual_done'
 });
 
-/** 每店最多保留的最近换图任务数。 */
+/** 顶部快捷切换条最多展示的最近换图任务数。 */
 export const MAX_RECENT_TASKS=3;
+/** 单店本机 IndexedDB 换图记录最多保留条数（含文件夹换图与自选商品换图，含待确认锁定任务永久保护不淘汰）。 */
+export const MAX_HISTORY_TASKS=50;
 
 /** 暂不自动关联批量改件/替换任务，主流程统一先走「手动选择导出图片文件夹 → 开始换图」；稳定后改回 true 即可 1 行恢复。 */
 export const AUTO_LINK_BATCH_EDIT_TASKS=false;
@@ -80,10 +82,13 @@ export function normalizeStoredTask(rawJob,fallbackShopId=''){
  const id=cleanText(rawJob.id||rawJob.jobId)||crypto.randomUUID();
  const shopId=cleanText(rawJob.shopId||fallbackShopId);
  const links=Array.isArray(rawJob.links)?rawJob.links.map(l=>structuredClone(l)):[];
- const createdAt=Number.isFinite(Number(rawJob.createdAt))?Number(rawJob.createdAt):(Number.isFinite(Number(rawJob.updatedAt))?Number(rawJob.updatedAt):Date.now());
- const updatedAt=Number.isFinite(Number(rawJob.updatedAt))?Number(rawJob.updatedAt):createdAt;
+ const validTs=v=>v!=null&&Number.isFinite(Number(v))&&Number(v)>0;
+ const createdAt=validTs(rawJob.createdAt)?Number(rawJob.createdAt):(validTs(rawJob.updatedAt)?Number(rawJob.updatedAt):Date.now());
+ const updatedAt=validTs(rawJob.updatedAt)?Number(rawJob.updatedAt):createdAt;
  const source=normalizeTaskSource(rawJob.source);
- const title=cleanText(rawJob.title)||defaultTitleForSource(source);
+ const folderName=cleanText(rawJob.folderName);
+ const folderPath=cleanText(rawJob.folderPath);
+ const title=cleanText(rawJob.title)||(source===TASK_SOURCES.externalFolder&&folderName?`文件夹 · ${folderName}`:defaultTitleForSource(source));
  const wantDetail=typeof rawJob.wantDetail==='boolean'?rawJob.wantDetail:(links.length?links.some(l=>l?.wantDetail!==false):true);
  const wantSku=typeof rawJob.wantSku==='boolean'?rawJob.wantSku:(links.length?links.some(l=>l?.wantSku!==false):true);
  const selectedProductIds=Array.isArray(rawJob.selectedProductIds)
@@ -116,6 +121,8 @@ export function normalizeStoredTask(rawJob,fallbackShopId=''){
   shopId,
   source,
   title,
+  folderName,
+  folderPath,
   wantDetail,
   wantSku,
   selectedProductIds,
@@ -193,6 +200,47 @@ export function summarizeTaskCard(job){
  return {linkCount,configCount,committed,manualDone,running,queued,unknown,exceptions,badge,summaryText};
 }
 
+/** 生成极简「换图记录」列表行所需的汇总信息（含范围标签、同图跳过张数与统一状态徽章）。 */
+export function summarizeHistoryTask(job){
+ const base=summarizeTaskCard(job);
+ const links=Array.isArray(job?.links)?job.links:[];
+ const skippedSameTotal=links.reduce((sum,l)=>{
+  const rec=l?.receipt||{};
+  return sum+Math.max(0,Number(rec.alreadySameDetailCount||0))+Math.max(0,Number(rec.alreadySameSkuCount||0));
+ },0);
+ const wantDetail=Boolean(job?.wantDetail);
+ const wantSku=Boolean(job?.wantSku);
+ const scopeLabel=wantDetail&&wantSku
+  ? '配置图 + SKU 图'
+  : wantDetail
+   ? '仅配置图'
+   : wantSku
+    ? '仅 SKU 图'
+    : '未选图种';
+ const isCompleted=base.linkCount>0&&(base.committed+base.manualDone)===base.linkCount&&base.exceptions===0;
+ const hasExceptions=base.exceptions>0;
+ let badge={label:'待开始',tone:'neutral'};
+ if(base.running>0){
+  badge={label:'进行中',tone:'info'};
+ }else if(base.unknown>0){
+  badge={label:'待确认',tone:'danger'};
+ }else if(isCompleted){
+  badge={label:'已完成',tone:'ok'};
+ }else if(hasExceptions){
+  badge={label:`剩 ${base.exceptions} 异常`,tone:'warn'};
+ }else if(job?.paused||(base.queued>0&&(base.committed+base.manualDone)>0)){
+  badge={label:'已暂停',tone:'warn'};
+ }
+ return {
+  ...base,
+  skippedSameTotal,
+  scopeLabel,
+  isCompleted,
+  hasExceptions,
+  badge
+ };
+}
+
 /** 将时间戳格式化为简明中文时间（今天 / 昨天 / 月-日 时:分）。 */
 export function formatTaskTime(ts,nowMs=Date.now()){
  const d=new Date(Number(ts)||nowMs);
@@ -266,6 +314,7 @@ export function computeRecordVersion(record){
   doudianProductId:cleanText(record.doudianProductId||record.productId),
   start:record.start??null,
   counts:Array.isArray(record.counts)?record.counts:null,
+  ...(Array.isArray(record.layoutBands)&&record.layoutBands.length?{layoutBands:record.layoutBands}:{}),
   skippedConfigIds:Array.isArray(record.skippedConfigIds)?[...record.skippedConfigIds]:[],
   ...(Array.isArray(record.manualBindings)&&record.manualBindings.length?{manualBindings:record.manualBindings}:{}),
   detailKeys:Array.isArray(record.detail)?record.detail.map(x=>x?.url?replaceImageKey(x.url):''):[]
@@ -423,10 +472,12 @@ export function buildFrozenLinkPlan({
  const hasManualBindings=Boolean(Array.isArray(savedRecord?.manualBindings)&&savedRecord.manualBindings.length>0);
  if(savedRecord&&!blockedReasons.length){
   try{
-   const active=activeConfigs(product,skippedConfigIds);
-   const ordered=product.versions.flatMap(v=>active.filter(c=>versionOf(c)===v));
+   // 严格保持工作台原顺序，绝不按版本名重排（避免穿插版本如「标准版主播推荐」错位）。
+   const ordered=orderedActiveConfigs(product,skippedConfigIds);
+   const savedBands=layoutBandsOf(savedRecord);
+   const planArg=savedBands.length?savedBands:savedRecord.counts;
    if(hasManualBindings){
-    const applied=applyManualBindings(product,savedRecord.detail,savedRecord.start||0,savedRecord.counts,skippedConfigIds,savedRecord.manualBindings);
+    const applied=applyManualBindings(product,savedRecord.detail,savedRecord.start||0,planArg,skippedConfigIds,savedRecord.manualBindings);
     const slotByConfigId=new Map();
     for(const slot of applied.detail){
      if(slot.configId&&!slot.protected){
@@ -478,19 +529,20 @@ export function buildFrozenLinkPlan({
      });
     }
    }else{
-    const canonical=planDetailSlots(savedRecord.detail,savedRecord.start,savedRecord.counts);
-    const slots=canonical.filter(r=>r.number!==null);
-    if(slots.length!==ordered.length){
-     blockedReasons.push(`参与配置数量（${ordered.length}）与定位配置图槽位（${slots.length}）不一致，请先重新定位`);
-    }else{
-     const slotByConfigId=new Map();
-     for(const rawSlot of savedRecord.detail||[]){
-      if(rawSlot?.configId&&!rawSlot.protected&&!slotByConfigId.has(rawSlot.configId))slotByConfigId.set(rawSlot.configId,rawSlot);
-     }
-     for(const slot of slots){
-      const cfg=ordered[slot.number-1];
+    // 优先使用已落盘的非保护 configId 槽位（支持任意 1/2/3/4+ 版、0 间隔与多间隔），旧记录无 configId 时回退到 layoutBands / counts 顺位规划。
+    const explicitSlotByConfigId=new Map();
+    let dupConfigId=false;
+    for(const [idx,rawSlot] of (savedRecord.detail||[]).entries()){
+     if(!rawSlot?.configId||rawSlot.protected||rawSlot.role==='protected'||rawSlot.role==='gap')continue;
+     if(explicitSlotByConfigId.has(rawSlot.configId)){dupConfigId=true;break;}
+     explicitSlotByConfigId.set(rawSlot.configId,{...rawSlot,position:rawSlot.position||idx+1});
+    }
+    if(dupConfigId){
+     blockedReasons.push('定位记录中存在同一配置绑定多张详情图，请先重新定位');
+    }else if(explicitSlotByConfigId.size>0&&explicitSlotByConfigId.size===ordered.length&&ordered.every(cfg=>explicitSlotByConfigId.has(cfg.id))){
+     ordered.forEach((cfg,idx)=>{
       const liveRow=linkConfigs.find(c=>c.id===cfg.id);
-      const chosen=slotByConfigId.get(cfg.id)||slot;
+      const chosen=explicitSlotByConfigId.get(cfg.id);
       mappedByConfigId.set(cfg.id,{
        configId:cfg.id,
        name:liveRow?.name||cfg.name||'',
@@ -500,13 +552,41 @@ export function buildFrozenLinkPlan({
        version:versionOf(liveRow||cfg),
        nasVersion:cleanText(liveRow?.nasVersion),
        position:chosen.position,
-       role:chosen.role||slot.role,
-       number:chosen.number??slot.number,
+       role:chosen.role||'v1',
+       number:chosen.number??(idx+1),
        detailProtected:false,
        detailSkipReason:'',
        expectedOldDetailUrl:savedRecord.detail[chosen.position-1]?.url||'',
        expectedOldDetailKey:savedRecord.detail[chosen.position-1]?.url?replaceImageKey(savedRecord.detail[chosen.position-1].url):''
       });
+     });
+    }else{
+     const canonical=planDetailSlots(savedRecord.detail,savedRecord.start,planArg);
+     const slots=canonical.filter(r=>r.number!==null);
+     if(slots.length!==ordered.length){
+      blockedReasons.push(`参与配置数量（${ordered.length}）与定位配置图槽位（${slots.length}）不一致，请先重新定位`);
+     }else{
+      for(const slot of slots){
+       const cfg=ordered[slot.number-1];
+       const liveRow=linkConfigs.find(c=>c.id===cfg.id);
+       const chosen=explicitSlotByConfigId.get(cfg.id)||slot;
+       mappedByConfigId.set(cfg.id,{
+        configId:cfg.id,
+        name:liveRow?.name||cfg.name||'',
+        shortName:liveRow?.shortName||cfg.shortName||'',
+        skuId:cleanText(liveRow?.skuId??cfg.skuId),
+        skuExportMode:liveRow?.skuExportMode==='dedicated'?'dedicated':'padded',
+        version:versionOf(liveRow||cfg),
+        nasVersion:cleanText(liveRow?.nasVersion),
+        position:chosen.position,
+        role:savedRecord.detail[chosen.position-1]?.role||chosen.role||slot.role,
+        number:chosen.number??slot.number,
+        detailProtected:false,
+        detailSkipReason:'',
+        expectedOldDetailUrl:savedRecord.detail[chosen.position-1]?.url||'',
+        expectedOldDetailKey:savedRecord.detail[chosen.position-1]?.url?replaceImageKey(savedRecord.detail[chosen.position-1].url):''
+       });
+      }
      }
     }
    }
@@ -715,7 +795,7 @@ export function preflightDoudianPage(frozenPlan,pageProbe,{detailOps=[],skuOps=[
  if(!pageProbe||pageProbe.ready!==true){
   return {ok:false,blockers:['编辑页表单尚未就绪，已停止'],warnings,detailPlan:[],skuPlan:[]};
  }
- // 1. 店铺、商品 ID 与主备/原链 SPU 身份强锁（空页面 SPU 一律 fail-closed）
+ // 1. 店铺与链接商品 ID 身份强锁（页面「上市时间」仅作温和提示，绝不阻断自动换图）
  if(cleanText(pageProbe.shop)!==frozenPlan.shop){
   blockers.push(`店铺不符：工作台为「${frozenPlan.shop}」，抖店页面为「${cleanText(pageProbe.shop)||'未识别'}」`);
  }
@@ -723,14 +803,11 @@ export function preflightDoudianPage(frozenPlan,pageProbe,{detailOps=[],skuOps=[
   blockers.push(`抖店商品 ID 不符：预期 ${frozenPlan.doudianProductId}，页面为 route=${pageProbe.routeId||'空'} / origin=${pageProbe.originProductId||'空'}`);
  }
  const liveSpu=cleanText(pageProbe.spu);
- if(frozenPlan.linkedOriginalSpu){
-  if(!liveSpu||liveSpu!==frozenPlan.linkedOriginalSpu){
-   blockers.push(`主备链上市时间 SPU 不符或缺失：预期原链 ${frozenPlan.linkedOriginalSpu}，页面为 ${liveSpu||'空'}`);
-  }
- }else if(frozenPlan.expectedSpu){
-  if(!liveSpu||liveSpu!==frozenPlan.expectedSpu){
-   blockers.push(`上市时间 SPU 不符或缺失：预期 ${frozenPlan.expectedSpu}，页面为 ${liveSpu||'空'}`);
-  }
+ const expectedHintSpu=cleanText(frozenPlan.linkedOriginalSpu||frozenPlan.expectedSpu||frozenPlan.doudianProductId);
+ if(!liveSpu){
+  warnings.push('提示：页面上市时间为空，已按链接商品 ID 核对身份');
+ }else if(expectedHintSpu&&liveSpu!==expectedHintSpu){
+  warnings.push(`提示：页面上市时间（${liveSpu}）与预期 SPU（${expectedHintSpu}）不同，已按链接商品 ID 核对身份`);
  }
 
  if(pageProbe.auditStatus&&pageProbe.auditStatus!=='normal'){
@@ -924,6 +1001,8 @@ export function createReplaceJob({
  plans=[],
  title='',
  source=TASK_SOURCES.manual,
+ folderName='',
+ folderPath='',
  wantDetail=true,
  wantSku=true,
  selectedProductIds=null,
@@ -933,10 +1012,12 @@ export function createReplaceJob({
  now=Date.now
 }){
  const ts=now();
- const createdAt=Number.isFinite(Number(presetCreatedAt))?Number(presetCreatedAt):ts;
+ const createdAt=presetCreatedAt!=null&&Number.isFinite(Number(presetCreatedAt))&&Number(presetCreatedAt)>0?Number(presetCreatedAt):ts;
  const id=cleanText(jobId)||crypto.randomUUID();
  const normSource=normalizeTaskSource(source);
- const normTitle=cleanText(title)||defaultTitleForSource(normSource);
+ const normFolderName=cleanText(folderName);
+ const normFolderPath=cleanText(folderPath);
+ const normTitle=cleanText(title)||(normSource===TASK_SOURCES.externalFolder&&normFolderName?`文件夹 · ${normFolderName}`:defaultTitleForSource(normSource));
  const normSelected=Array.isArray(selectedProductIds)
   ? unique(selectedProductIds.map(cleanText))
   : unique(plans.map(p=>cleanText(p?.workbenchProductId)));
@@ -965,6 +1046,8 @@ export function createReplaceJob({
   submitMode,
   source:normSource,
   title:normTitle,
+  folderName:normFolderName,
+  folderPath:normFolderPath,
   wantDetail:Boolean(wantDetail),
   wantSku:Boolean(wantSku),
   selectedProductIds:normSelected,
@@ -1257,16 +1340,25 @@ export function planCasDetailMapUpdate(savedRecord,verifiedDetail,expectedRecord
  const hasManualBindings=Boolean(Array.isArray(savedRecord.manualBindings)&&savedRecord.manualBindings.length>0);
  const ts=now();
  const iso=new Date(ts).toISOString();
- const nextDetail=hasManualBindings
-  ? savedRecord.detail.map((prev,i)=>({
-     ...verifiedDetail[i],
-     role:prev.role,
-     number:prev.number??null,
-     configId:prev.configId??null,
-     manualBinding:prev.manualBinding??null,
-     protected:Boolean(prev.protected)
-    }))
-  : planDetailSlots(verifiedDetail,savedRecord.start,savedRecord.counts).map((slot,i)=>({...verifiedDetail[i],role:slot.role,number:slot.number}));
+ // 对所有记录（含多段间隔与手工绑定）保留原 detail[i] 的 role/number/configId/manualBinding/protected 及 layoutBands，绝不因写回丢槽。
+ const hasExplicitSlots=savedRecord.detail.some(r=>r&&(r.role==='v1'||r.role==='v2'||r.role==='gap'||r.role==='protected'||r.configId));
+ const savedBands=layoutBandsOf(savedRecord);
+ const fallbackSlots=hasExplicitSlots?null:planDetailSlots(verifiedDetail,savedRecord.start,savedBands.length?savedBands:savedRecord.counts);
+ const nextDetail=savedRecord.detail.map((prev,i)=>{
+  if(hasExplicitSlots){
+   const row={
+    ...verifiedDetail[i],
+    role:prev.role,
+    number:prev.number??null
+   };
+   if(Object.hasOwn(prev,'configId')||hasManualBindings)row.configId=prev.configId??null;
+   if(Object.hasOwn(prev,'manualBinding')||hasManualBindings)row.manualBinding=prev.manualBinding??null;
+   if(Object.hasOwn(prev,'protected')||hasManualBindings)row.protected=Boolean(prev.protected);
+   return row;
+  }
+  const slot=fallbackSlots[i];
+  return {...verifiedDetail[i],role:slot.role,number:slot.number};
+ });
  const nextRecord={
   ...savedRecord,
   version:String(ts),
@@ -1277,6 +1369,7 @@ export function planCasDetailMapUpdate(savedRecord,verifiedDetail,expectedRecord
   previousSnapshot:{
    version:currentVersion,
    capturedAt:iso,
+   ...(Array.isArray(savedRecord.layoutBands)&&savedRecord.layoutBands.length?{layoutBands:savedRecord.layoutBands.map(b=>({...b}))}:{}),
    detail:savedRecord.detail.map(r=>({...r}))
   }
  };
@@ -1284,9 +1377,9 @@ export function planCasDetailMapUpdate(savedRecord,verifiedDetail,expectedRecord
 }
 
 /**
- * 根据给定首图与版数，对比旧已存定位与最新线上详情图，逐张标注未变/单改/新增，并按真实未跳过配置号输出映射对照。
+ * 根据给定首图与分段布局，对比旧已存定位与最新线上详情图，逐张标注未变/单改/新增，并按真实未跳过配置号输出映射对照。
  */
-export function classifyRelocateItems(savedRecord,liveDetailItems,start,counts,manualBindings=[],product=null,skippedConfigIds=null){
+export function classifyRelocateItems(savedRecord,liveDetailItems,start,countsOrBands,manualBindings=[],product=null,skippedConfigIds=null){
  const oldDetail=Array.isArray(savedRecord?.detail)?savedRecord.detail:[];
  const oldKeys=oldDetail.map(r=>replaceImageKey(r?.url||''));
  const oldKeySet=new Set(oldKeys.filter(Boolean));
@@ -1297,18 +1390,39 @@ export function classifyRelocateItems(savedRecord,liveDetailItems,start,counts,m
   key:replaceImageKey(x?.key||x?.url||''),
   pending:Boolean(x?.pending)
  }));
- const safeCounts=[Math.max(1,Number(counts?.[0]||1)),Math.max(0,Number(counts?.[1]||0))];
+ let bands;
+ if(isLayoutBandsInput(countsOrBands)){
+  bands=normalizeLayoutBands(countsOrBands);
+ }else{
+  const safeCounts=[Math.max(1,Number(countsOrBands?.[0]||1)),Math.max(0,Number(countsOrBands?.[1]||0))];
+  bands=bandsFromCounts(safeCounts);
+ }
  const effStart=Math.max(1,Number(start||1));
- const slotSpan=safeCounts[0]+(safeCounts[1]>0?1+safeCounts[1]:0);
+ const slotSpan=bandsSpan(bands);
  const canPlan=liveList.length>0&&effStart>=1&&effStart-1+slotSpan<=liveList.length;
+ const skipList=Array.isArray(skippedConfigIds)?skippedConfigIds:(Array.isArray(savedRecord?.skippedConfigIds)?savedRecord.skippedConfigIds:[]);
+ const orderedActives=product
+  ? orderedActiveConfigs(product,skipList)
+  : [];
+ const mbByPos=new Map((Array.isArray(manualBindings)?manualBindings:[]).filter(b=>b&&Number.isSafeInteger(Number(b.position))).map(b=>[Number(b.position),b]));
  let slotted=[];
  if(canPlan){
-  const base=planDetailSlots(liveList,effStart,safeCounts);
+  const base=planDetailSlots(liveList,effStart,bands);
   if(Array.isArray(manualBindings)&&manualBindings.length){
-   try{
-    slotted=applyManualBindings(base,manualBindings);
-   }catch{
-    slotted=base;
+   if(product){
+    try{
+     slotted=applyManualBindings(product,liveList,effStart,bands,skipList,manualBindings).detail;
+    }catch{
+     slotted=base;
+    }
+   }else{
+    slotted=base.map((slot,i)=>{
+     const mb=mbByPos.get(i+1);
+     if(!mb)return slot;
+     if(mb.mode==='config')return {...slot,role:'v1',number:mb.number??slot.number,configId:mb.configId||null,manualBinding:'config',protected:false};
+     if(mb.mode==='protect')return {...slot,role:'protected',number:null,configId:null,manualBinding:'protect',protected:true};
+     return {...slot,role:'original',number:null,configId:null,manualBinding:'unassigned',protected:false};
+    });
    }
   }else{
    slotted=base;
@@ -1316,8 +1430,6 @@ export function classifyRelocateItems(savedRecord,liveDetailItems,start,counts,m
  }else{
   slotted=liveList.map((x,i)=>({...x,position:i+1,role:'original',number:null}));
  }
- const skipList=Array.isArray(skippedConfigIds)?skippedConfigIds:(Array.isArray(savedRecord?.skippedConfigIds)?savedRecord.skippedConfigIds:[]);
- const orderedActives=product?activeConfigs(product,skipList):[];
  const activeById=new Map(orderedActives.map(c=>[c.id,c]));
  const oldPosByConfigId=new Map();
  const oldPosByNumber=new Map();
@@ -1330,12 +1442,14 @@ export function classifyRelocateItems(savedRecord,liveDetailItems,start,counts,m
   const pos=i+1;
   const slot=slotted[i]||{role:'original',number:null};
   const role=slot.role||'original';
+  const mbObj=mbByPos.get(pos)||null;
+  const isManualCfg=mbObj?.mode==='config'||slot.manualBinding==='config'||slot.manualBinding?.mode==='config';
   const cfgObj=slot.configId?activeById.get(slot.configId):(slot.number?orderedActives[slot.number-1]:null);
   const oldAlignedIdx=i-shift;
   const oldAlignedKey=oldAlignedIdx>=0&&oldAlignedIdx<oldKeys.length?oldKeys[oldAlignedIdx]:'';
   const sameIdxKey=i<oldKeys.length?oldKeys[i]:'';
   let status='unchanged';
-  if(role==='v1'||role==='v2'||slot.manualBinding?.mode==='config'){
+  if(role==='v1'||role==='v2'||isManualCfg){
    const prevPos=cfgObj&&oldPosByConfigId.has(cfgObj.id)
     ? oldPosByConfigId.get(cfgObj.id)
     : (slot.number&&oldPosByNumber.has(slot.number)?oldPosByNumber.get(slot.number):oldAlignedIdx+1);
@@ -1352,17 +1466,20 @@ export function classifyRelocateItems(savedRecord,liveDetailItems,start,counts,m
    ? oldPosByConfigId.get(cfgObj.id)
    : (slot.number&&oldPosByNumber.has(slot.number)?oldPosByNumber.get(slot.number):null);
   const shifted=Boolean(prevPosForSlot&&prevPosForSlot!==pos);
+  const verIdx=cfgObj&&product?Math.max(0,product.versions.indexOf(versionOf(cfgObj))):0;
   return {
    position:pos,
    url:item.url,
    key:item.key,
    pending:item.pending,
    role,
+   segIndex:verIdx,
+   versionLabel:cfgObj?versionOf(cfgObj):'',
    number:slot.number??null,
    configId:cfgObj?.id||slot.configId||'',
    configName:cfgObj?.shortName||cfgObj?.name||(slot.number?`配置${slot.number}`:''),
    configShortTag:cfgObj?.name||(slot.number?`配置${slot.number}`:''),
-   manualBinding:slot.manualBinding||null,
+   manualBinding:mbObj,
    status,
    shifted,
    oldPosition:prevPosForSlot
@@ -1373,6 +1490,7 @@ export function classifyRelocateItems(savedRecord,liveDetailItems,start,counts,m
  const insertedPositions=items.filter(x=>x.status==='inserted').map(x=>x.position);
  return {
   canPlan,
+  layoutBands:bands,
   slotSpan,
   maxStart:Math.max(1,liveList.length-slotSpan+1),
   items,
@@ -1384,7 +1502,7 @@ export function classifyRelocateItems(savedRecord,liveDetailItems,start,counts,m
 
 /**
  * 异常行「一键重新定位」智能差异分析与首图推算（纯函数）：
- * - 自动比对总张数变化、前后未变头尾/间隔锚点与未变配置图滑窗，精准推算 recommended start；
+ * - 支持任意 1/2/3/4+ 版与多间隔 layoutBands，自动比对总张数变化、全部头/间隔/尾锚点与未变配置图滑窗，精准推算 recommended start；
  * - 若旧定位含手工绑定（manualBindings），按图片指纹安全重映射，失配或冲突绝不沿用旧位置号。
  */
 export function analyzeRelocateDrift(savedRecord,liveDetailItems,product=null){
@@ -1401,14 +1519,31 @@ export function analyzeRelocateDrift(savedRecord,liveDetailItems,product=null){
  const newCount=liveList.length;
  const countDelta=newCount-oldCount;
  const oldStart=Math.max(1,Number(savedRecord?.start||1));
- const baseCounts=Array.isArray(savedRecord?.counts)&&savedRecord.counts.length===2
-  ? [Math.max(1,Number(savedRecord.counts[0]||1)),Math.max(0,Number(savedRecord.counts[1]||0))]
-  : [Math.max(1,Number(product?.counts?.[0]||1)),Math.max(0,Number(product?.counts?.[1]||0))];
- const c1=baseCounts[0],c2=baseCounts[1];
- const slotSpan=c1+(c2>0?1+c2:0);
+ let baseBands=layoutBandsOf(savedRecord);
+ if(!baseBands.length&&product){
+  baseBands=defaultLayoutBands(product,savedRecord?.skippedConfigIds||[]);
+ }
+ if(!baseBands.length){
+  baseBands=bandsFromCounts([Math.max(1,Number(product?.counts?.[0]||1)),Math.max(0,Number(product?.counts?.[1]||0))]);
+ }
+ const totalConfigs=bandsTotal(baseBands);
+ const baseCounts=[totalConfigs,0];
+ const slotSpan=bandsSpan(baseBands);
  const maxStart=Math.max(1,newCount-slotSpan+1);
 
- // 1. 检查同总数且全部非配置图锚点（头图/间隔图/尾图）100% 吻合
+ // 从 layoutBands 提取全部配置槽位相对偏移与全部版间间隔相对偏移（兼容多段多间隔与 0 间隔）
+ const configOffsets=[];
+ const gapOffsets=[];
+ let rel=0;
+ for(let bIdx=0;bIdx<baseBands.length;bIdx++){
+  const band=baseBands[bIdx];
+  for(let k=0;k<band.count;k++){configOffsets.push(rel);rel++;}
+  if(bIdx<baseBands.length-1){
+   for(let g=0;g<band.gapAfter;g++){gapOffsets.push(rel);rel++;}
+  }
+ }
+
+ // 1. 检查同总数且全部非配置图锚点（头图/全部间隔图/尾图）100% 吻合
  let headTailAllExact=oldCount>0&&oldCount===newCount&&oldStart<=maxStart;
  if(headTailAllExact){
   for(let i=0;i<oldCount;i++){
@@ -1426,7 +1561,6 @@ export function analyzeRelocateDrift(savedRecord,liveDetailItems,product=null){
  if(!headTailAllExact&&newCount>=slotSpan&&oldCount>0){
   let bestStart=suggestedStart;
   let bestScore=-1;
-  const oldGapIdx=c2>0?(oldStart-1+c1):-1;
   const oldTailStart=oldStart-1+slotSpan;
   const headWeights=[12,6,4,2];
   const tailWeights=[10,5,3,2];
@@ -1438,10 +1572,11 @@ export function analyzeRelocateDrift(savedRecord,liveDetailItems,product=null){
     const ni=cand-1-d;
     if(oi>=0&&ni>=0&&oldKeys[oi]&&oldKeys[oi]===newKeys[ni])score+=headWeights[d-1];
    }
-   // 一二版间隔固定图锚点匹配
-   if(oldGapIdx>=0&&oldGapIdx<oldKeys.length){
-    const ng=cand-1+c1;
-    if(ng<newKeys.length&&oldKeys[oldGapIdx]&&oldKeys[oldGapIdx]===newKeys[ng])score+=10;
+   // 全部版间间隔固定图锚点匹配（支持 1/2/3+ 个间隔锚点）
+   for(const gOff of gapOffsets){
+    const oi=oldStart-1+gOff;
+    const ni=cand-1+gOff;
+    if(oi>=0&&oi<oldKeys.length&&ni>=0&&ni<newKeys.length&&oldKeys[oi]&&oldKeys[oi]===newKeys[ni])score+=10;
    }
    // 尾图紧邻锚点匹配
    for(let d=0;d<tailWeights.length;d++){
@@ -1450,11 +1585,10 @@ export function analyzeRelocateDrift(savedRecord,liveDetailItems,product=null){
     if(oi<oldKeys.length&&ni<newKeys.length&&oldKeys[oi]&&oldKeys[oi]===newKeys[ni])score+=tailWeights[d];
    }
    // 配置槽位内未变配置图指纹匹配
-   for(let k=0;k<c1+c2;k++){
-    const offset=k<c1?k:k+1;
-    const oi=oldStart-1+offset;
-    const ni=cand-1+offset;
-    if(oi<oldKeys.length&&ni<newKeys.length&&oldKeys[oi]&&oldKeys[oi]===newKeys[ni])score+=4;
+   for(const cOff of configOffsets){
+    const oi=oldStart-1+cOff;
+    const ni=cand-1+cOff;
+    if(oi>=0&&oi<oldKeys.length&&ni>=0&&ni<newKeys.length&&oldKeys[oi]&&oldKeys[oi]===newKeys[ni])score+=4;
    }
    const better=score>bestScore||(score===bestScore&&Math.abs(cand-oldStart)<Math.abs(bestStart-oldStart));
    if(better){bestScore=score;bestStart=cand;}
@@ -1490,7 +1624,7 @@ export function analyzeRelocateDrift(savedRecord,liveDetailItems,product=null){
   }
  }
 
- const classified=classifyRelocateItems(savedRecord,liveList,suggestedStart,baseCounts,remappedManualBindings,product,savedRecord?.skippedConfigIds||[]);
+ const classified=classifyRelocateItems(savedRecord,liveList,suggestedStart,baseBands,remappedManualBindings,product,savedRecord?.skippedConfigIds||[]);
  const fmtPos=arr=>arr.length<=4?arr.map(n=>`#${n}`).join('、'):`${arr.slice(0,4).map(n=>`#${n}`).join('、')} 等 ${arr.length} 张`;
  const summaryParts=[];
  if(countDelta===0){
@@ -1515,6 +1649,7 @@ export function analyzeRelocateDrift(savedRecord,liveDetailItems,product=null){
   oldStart,
   suggestedStart,
   counts:baseCounts,
+  layoutBands:baseBands,
   anchorMatchKind,
   headTailAllExact,
   remappedManualBindings,
@@ -1525,9 +1660,9 @@ export function analyzeRelocateDrift(savedRecord,liveDetailItems,product=null){
 }
 
 /**
- * 构造重新定位后的待保存记录草稿（保留旧定位快照 previousSnapshot 以便留痕，提交时仍须经 detail-map-model.js:validate() 校验）。
+ * 构造重新定位后的待保存记录草稿（保存不区分版本：counts 恒为 [N, 0]、统一 role: 'v1' 并写 configId 与纯几何 layoutBands）。
  */
-export function buildRelocatedRecordDraft({savedRecord,product,liveSnapshot,start,counts,skippedConfigIds=[],manualBindings=[],now=Date.now}){
+export function buildRelocatedRecordDraft({savedRecord,product,liveSnapshot,start,counts,layoutBands=null,skippedConfigIds=[],manualBindings=[],now=Date.now}){
  const ts=now();
  const iso=new Date(ts).toISOString();
  const full=liveSnapshot?.fullCapture||null;
@@ -1541,25 +1676,47 @@ export function buildRelocatedRecordDraft({savedRecord,product,liveSnapshot,star
   pending:Boolean(x?.pending)
  }));
  const nextStart=Math.max(1,Number(start||1));
- const nextCounts=[Math.max(1,Number(counts?.[0]||1)),Math.max(0,Number(counts?.[1]||0))];
  const baseRecord=savedRecord||{};
  const nextSkipped=[...(Array.isArray(skippedConfigIds)?skippedConfigIds:[])];
+ let bands;
+ if(Array.isArray(layoutBands)&&layoutBands.length){
+  bands=normalizeLayoutBands(layoutBands);
+ }else if(Array.isArray(counts)&&counts.length===2&&Number.isSafeInteger(Number(counts[0]))&&Number(counts[0])>0){
+  const derived=layoutBandsOf(baseRecord);
+  const c0=Math.max(1,Number(counts[0]||1)),c1=Math.max(0,Number(counts[1]||0));
+  if(c1===0&&derived.length>1&&bandsTotal(derived)===c0)bands=derived;
+  else bands=bandsFromCounts([c0,c1]);
+ }else{
+  bands=layoutBandsOf(baseRecord);
+ }
+ if(!bands.length&&product)bands=defaultLayoutBands(product,nextSkipped);
+ if(!bands.length)bands=[{count:1,gapAfter:0}];
+ let nextCounts=[bandsTotal(bands),0];
  const cleanManualBindings=(Array.isArray(manualBindings)?manualBindings:[]).map(b=>({
   position:Number(b.position),
   mode:b.mode,
   ...(b.configId?{configId:b.configId}:{}),
   ...(Number.isSafeInteger(b.number)?{number:b.number}:{})
  }));
+ const ordered=product
+  ? orderedActiveConfigs(product,nextSkipped)
+  : [];
  // 按正式槽位规则生成带 role/number/configId/manualBinding/protected 的 detail，确保严格通过 detail-map-model.js:validate() 校验。
  let slottedDetail;
  let finalManualBindings=cleanManualBindings;
  if(cleanManualBindings.length&&product){
-  const applied=applyManualBindings(product,cleanDetail,nextStart,nextCounts,nextSkipped,cleanManualBindings);
+  const applied=applyManualBindings(product,cleanDetail,nextStart,bands,nextSkipped,cleanManualBindings);
   slottedDetail=applied.detail.map((slot,i)=>({...cleanDetail[i],...slot}));
   finalManualBindings=applied.manualBindings;
+  const mappedCnt=slottedDetail.filter(x=>x.configId).length;
+  if(mappedCnt>0)nextCounts=[mappedCnt,0];
  }else{
-  const planned=planDetailSlots(cleanDetail,nextStart,nextCounts);
-  slottedDetail=planned.map((slot,i)=>({...cleanDetail[i],...slot}));
+  const planned=planDetailSlots(cleanDetail,nextStart,bands);
+  slottedDetail=planned.map((slot,i)=>({
+   ...cleanDetail[i],
+   ...slot,
+   configId:slot.number!==null?(ordered[slot.number-1]?.id??null):null
+  }));
  }
  const baseProductId=cleanText(full?.productId||baseRecord.productId||baseRecord.doudianProductId||product?.doudianProductId||'');
  const baseSpu=cleanText(full?.spu??baseRecord.spu??product?.spu??'');
@@ -1589,6 +1746,7 @@ export function buildRelocatedRecordDraft({savedRecord,product,liveSnapshot,star
   pending:false,
   start:nextStart,
   counts:nextCounts,
+  layoutBands:bands,
   skippedConfigIds:nextSkipped,
   manualBindings:finalManualBindings,
   detail:slottedDetail,
@@ -1602,6 +1760,7 @@ export function buildRelocatedRecordDraft({savedRecord,product,liveSnapshot,star
     capturedAt:iso,
     start:savedRecord.start,
     counts:Array.isArray(savedRecord.counts)?[...savedRecord.counts]:undefined,
+    ...(Array.isArray(savedRecord.layoutBands)&&savedRecord.layoutBands.length?{layoutBands:savedRecord.layoutBands.map(b=>({...b}))}:{}),
     detail:savedRecord.detail.map(r=>({...r}))
    }
   }:{})
@@ -1644,7 +1803,8 @@ export function classifyDetailBaselineDrift(savedRecord,liveDetailItems,targetPo
   }));
  }else{
   try{
-   canonicalSlots=planDetailSlots(savedDetail,savedRecord.start,savedRecord.counts);
+   const savedBands=layoutBandsOf(savedRecord);
+   canonicalSlots=planDetailSlots(savedDetail,savedRecord.start,savedBands.length?savedBands:savedRecord.counts);
   }catch(e){
    return {
     kind:'shifted_or_count_changed',
@@ -1653,7 +1813,8 @@ export function classifyDetailBaselineDrift(savedRecord,liveDetailItems,targetPo
     reason:'本地定位槽位结构异常（'+(e?.message||String(e))+'），请去「详情图定位」重新采集定位'
    };
   }
-  if(!canonicalSlots.every((slot,i)=>!savedDetail[i]?.role||savedDetail[i].role===slot.role)){
+  const sameSlotKind=(a,b)=>!a||a===b||((a==='v1'||a==='v2')&&(b==='v1'||b==='v2'));
+  if(!canonicalSlots.every((slot,i)=>sameSlotKind(savedDetail[i]?.role,slot.role))){
    return {
     kind:'shifted_or_count_changed',
     canInPlaceRefresh:false,
@@ -1714,7 +1875,7 @@ export function classifyDetailBaselineDrift(savedRecord,liveDetailItems,targetPo
   const isAnchor=slot.protected||(role!=='v1'&&role!=='v2')||(hasManualBindings&&!slot.configId);
   if(isAnchor){
    changedAnchorPositions.push(position);
-   const anchorName=slot.protected||role==='protected'?'固定保护图':role==='gap'?'一二版间隔图':(savedRecord.start>0&&position<savedRecord.start?'头图':'非配置/尾图');
+   const anchorName=slot.protected||role==='protected'?'固定保护图':role==='gap'?'版间间隔图':(savedRecord.start>0&&position<savedRecord.start?'头图':'非配置/尾图');
    changedAnchorLabels.push(`第 ${position} 张（${anchorName}）`);
   }else{
    changedConfigSlots.push({

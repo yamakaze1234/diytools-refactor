@@ -1,5 +1,5 @@
 import {layout} from './detail-map-layout.js';
-import {bridgeLookup,bridgeDecision,buildDoudianEditUrl,createPendingReviewStore,extractNasVersion,formatDetailLabError,formatUpdatedMeta,NAS_META_KEYS,parseDetailLabError,products,stripNasMeta,validate,validatePreset,autoSkippedConfigIds,activeConfigs,activeCounts,plan,applyManualBindings,retainManualBindings,imageKey,externalId,targetId,detailChanged,requiresReview,ownerOf} from './detail-map-model.js';
+import {bridgeLookup,bridgeDecision,buildDoudianEditUrl,createPendingReviewStore,extractNasVersion,formatDetailLabError,formatUpdatedMeta,NAS_META_KEYS,parseDetailLabError,products,stripNasMeta,validate,validatePreset,autoSkippedConfigIds,activeConfigs,activeCounts,activeVersionCounts,activeVersionRuns,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,gapOffsetsFromLayoutBands,hasInterleavedVersionRuns,isLayoutBandsInput,layoutBandsFromGapOffsets,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan,applyManualBindings,retainManualBindings,imageKey,externalId,targetId,detailChanged,requiresReview,ownerOf} from './detail-map-model.js';
 import {AUTO_LINK_BATCH_EDIT_TASKS,buildFrozenLinkPlan,computeRecordVersion,replaceImageKey} from './detail-replace-model.js';
 import {createReplaceTaskController} from './detail-replace-ui.js';
 import {nasErrorText} from './nas-main-workspace.js';
@@ -76,8 +76,14 @@ const versionGroupTitle=(version,index,total)=>{
  return label===prefix?label:`${prefix} · ${label}`;
 };
 const compactSpu=spu=>spu.length>10?spu.slice(0,4)+'…'+spu.slice(-4):spu;
-const imageRange=(start,[a,b])=>'#'+start+'–#'+(start+a+b+(b?1:0)-1);
-const versionWarning='已人工调整版本划分，请核对';
+const imageRange=(start,countsOrBands)=>{
+ if(!Number.isSafeInteger(start)||start<=0)return '';
+ try{
+  const bands=isLayoutBandsInput(countsOrBands)?normalizeLayoutBands(countsOrBands):bandsFromCounts(countsOrBands);
+  const span=bandsSpan(bands);
+  return span>0?'#'+start+'–#'+(start+span-1):'';
+ }catch{return '';}
+};
 const timing=value=>value?.timing?.totalMs>0?' · '+Math.round(value.timing.totalMs)+'ms':'';
 const sessionCopy={
  'signed-out':{title:'请先登录当前店铺抖店账号',action:'去登录抖店',pill:'去登录抖店'},
@@ -222,6 +228,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
  // 主表刷新、切店、关闭与更新都要识别收起的队列和原手动窗口。
  let opening=false,openingReplace=false,epoch=0,editEpoch=0;
  let skippedConfigIds=[],manualBindings=[],manualBindMode=false,presetRead,presetSave,presetError='',presetSaveError='',presetRemembered=false,spuEditing=false;
+ let totalCount=0,gapOffsets=[],gapMarkMode=false;
  const presetWrites=new Map();
  const presetKey=item=>JSON.stringify([item.shopId,item.workbenchProductId]);
  // 同一链接重开、来回切模式也会产生新代次。过期响应和异常都不能回写。
@@ -336,12 +343,60 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    if(isCurrent(snap)){busyKind='';if(p)stage();}
   }
  }
+ async function refreshLatestProductConfig(){
+  let snap=snapshotView();
+  if(!p||!lockedShop)return;
+  const prevCapture=m?structuredClone(m):null;
+  const prevStart=start;
+  const prevProductId=p.workbenchProductId;
+  busyKind='restore';stage();
+  try{
+   const list=await index(snap,{forceFresh:true});
+   if(!isCurrent(snap))return;
+   const loadedRecords=await readRecordsBatch(lockedShop.id,list,snap);
+   if(!loadedRecords||!isCurrent(snap))return;
+   rows=list;
+   const nextItem=rows.find(x=>x.workbenchProductId===prevProductId);
+   if(!nextItem)throw Error('当前商品在最新线上列表中已不存在或已归档，请切换其他商品');
+   if(pendingMode){
+    busyKind='';
+    await selectPendingItem(activePendingKey,{force:true});
+    status('已刷新最新线上配置，请核对后再保存','已刷新');
+    return;
+   }
+   reset(nextItem);snap=snapshotView();
+   if(prevCapture){
+    try{
+     accept(prevCapture,'刷新配置',true,false,publishing);
+     if(prevStart>0&&prevStart<=prevCapture.detail.length){
+      start=prevStart;
+      render();
+     }
+    }catch(err){
+     issue(err);
+    }
+   }else if(nextItem.record){
+    accept(nextItem.record,storageLabel()+'回读',false,true);
+   }
+   status('已刷新最新线上配置，请核对编号后再保存','已刷新');
+  }catch(err){
+   if(isCurrent(snap))issue(err);
+  }finally{
+   if(isCurrent(snap)){busyKind='';if(p)stage();}
+  }
+ }
  const issue=e=>{
   const parsed=parseDetailLabError(e);
   const message=formatReadableError(e);
   txt('dd-alerts',message);
-  const pill=e?.other?'已拦截':parsed?.code==='VERSION_CONFLICT'?'版本冲突':'已拦截';
+  const pill=e?.other?'已拦截':parsed?.code==='VERSION_CONFLICT'?'版本冲突':e?.code==='CONFIG_BASIS_CHANGED'?'配置已变更':'已拦截';
   status(e?.other?'同店 ID 冲突，请核对已绑商品':message,pill);
+  if(e?.code==='CONFIG_BASIS_CHANGED'&&p){
+   const btn=node('button','刷新最新配置','dd-conflict-refresh-btn');
+   btn.id='dd-config-refresh';btn.type='button';
+   btn.onclick=guarded(()=>refreshLatestProductConfig());
+   $('dd-alerts').append(btn);
+  }
   if(parsed?.code==='VERSION_CONFLICT'&&p){
    const btn=node('button','刷新读取最新定位','dd-conflict-refresh-btn');
    btn.id='dd-conflict-refresh';btn.type='button';
@@ -369,11 +424,12 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   box.classList.toggle('first',!saved);
   box.replaceChildren(node('b',saved?'已绑定 · ':'首次绑定 · 确认保存后生效  '));
   if(!saved)box.firstChild.style.display='block';
-  const left='工作台 '+p.workbenchProductId+' · 实际 SPU '+(p.spu||'为空')+' · '+p.skuIds.length+' SKU';
-  const right='抖店 '+(m?.productId||saved?.productId||p.doudianProductId||'待核对')+' · '+(m?m.shop+(m.linkedOriginalSpu?' · 关联原 SPU ':' · 上市时间 ')+(m.spu||'空')+' · '+m.skus.length+' SKU':'待采集');
+  const left='工作台 '+p.workbenchProductId+' · 工作台 SPU '+(p.spu||'为空')+' · '+p.skuIds.length+' SKU';
+  const detectedSpuText=typeof m?.detected?.spu==='string'?m.detected.spu.trim():'';
+  const right='链接 SPU / ID '+(m?.productId||saved?.productId||p.doudianProductId||'待核对')+' · '+(m?m.shop+(m.linkedOriginalSpu?' · 关联原 SPU '+m.linkedOriginalSpu:' · 上市时间（参考）'+(detectedSpuText||'空'))+' · '+m.skus.length+' SKU':'待采集');
   const id=m?.productId||$('dd-product-id').value;
-  txt('dd-mini','抖店 '+(id?id.slice(0,4)+'…'+id.slice(-4):'待填写')+'  /  实际 SPU '+(p.spu||'空')+(m?.linkedOriginalSpu?'  /  关联原 SPU '+m.linkedOriginalSpu:''));
-  if(publishing&&capture)txt('dd-mini',capture.shop+' · ID '+capture.productId+' · SPU '+(capture.spu||'空'));
+  txt('dd-mini','链接 SPU '+(id?id.slice(0,4)+'…'+id.slice(-4):'待填写')+'  /  工作台 SPU '+(p.spu||'空')+(m?.linkedOriginalSpu?'  /  关联原 SPU '+m.linkedOriginalSpu:''));
+  if(publishing&&capture)txt('dd-mini',capture.shop+' · 链接 ID '+capture.productId);
   if(m?.simulated)txt('dd-mini','【模拟】'+$('dd-mini').textContent);
   $('dd-mini').title=left+' ↔ '+right;
   box.append(node('span',left),node('br',''),node('span',right));
@@ -507,9 +563,23 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   const compact=$('dd-compact-prod-select');
   compact.replaceChildren(...rows.filter(item=>!publishing||item===p||!item.record).map(item=>new Option(item.name,item.workbenchProductId,false,item===p)));
  }
- async function index(snap,{forceFresh=false}={}){
-  // 打开弹窗优先传入 lockedShop.id 复用工作台已载入的本店索引缓存；保存前复核（forceFresh=true）强制拉远端最新索引。
-  const head=forceFresh?await readIndex():await readIndex(lockedShop.id);
+ async function index(snap,{forceFresh=false,fallbackCache=false}={}){
+  // 打开弹窗优先拉取最新线上索引（forceFresh: true）避免旧缓存引发保存死循环；非权限类瞬断可回退本店缓存。
+  let head;
+  if(forceFresh){
+   try{
+    head=await readIndex(lockedShop.id,{forceFresh:true});
+   }catch(err){
+    if(!isCurrent(snap))return;
+    const code=err?.code||parseDetailLabError(err)?.code||'';
+    const msg=String(code||err?.message||'');
+    const isAuthErr=/PERMISSION|SESSION|AUTH|IDENTITY|VERIFIER|FORBIDDEN|UNAUTHORIZED|401|403/i.test(msg);
+    if(!fallbackCache||isAuthErr)throw err;
+    head=await readIndex(lockedShop.id);
+   }
+  }else{
+   head=await readIndex(lockedShop.id);
+  }
   if(!isCurrent(snap))return;
   if(shop().id!==lockedShop.id||!allowed())throw Error('店铺或权限已变化');
   const first=head.summaries.find(row=>row.shopId===lockedShop.id&&!row.deletedAt&&!row.productDraft&&!row.emptyLinkDraft)?.productId;
@@ -562,13 +632,15 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   const list=await index(snap,{forceFresh:true});
   if(!isCurrent(snap))return;
   const actual=list.find(x=>x.workbenchProductId===snap.productId);
-  if(!actual||!equal(actual.basis,p.basis))throw Error('已保存配置发生变化，请重新打开定位');
+  if(!actual||!equal(actual.basis,p.basis)){
+   throw Object.assign(Error('线上商品配置列表或 SKU/链接已变更，请刷新最新配置后再核对保存'),{code:'CONFIG_BASIS_CHANGED'});
+  }
  }
  function reset(item,settings){
   epoch++;
   p=item;saved=p.record;$('dd-inspect').open=false;m=null;start=0;dirty=false;lastClick=null;
   clearPreview();
-  manualBindings=[];manualBindMode=false;
+  manualBindings=[];manualBindMode=false;gapMarkMode=false;
   if(!probeIssue&&!probeUnconfirmed)clearLoginIssue();
   $('inline-id').value='';
   $('dd-publish-id').value='';
@@ -587,9 +659,11 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   if(saved){
    const savedMeta=formatUpdatedMeta(saved);
    const savedVer=extractNasVersion(saved);
+   const savedBands=layoutBandsOf(saved);
+   const savedCountExpr=savedBands.length>1?savedBands.map(b=>b.count).join('+'):String(bandsTotal(savedBands)||saved.counts?.[0]||0);
    txt('dd-saved-summary',[
     (saved.simulated?'模拟 · ':'')+saved.productId,
-    saved.start>0?'首图 #'+saved.start+' · '+saved.counts.join('+')+' 张':'手工绑定 '+(saved.detail?.filter(x=>x.configId).length||0)+' 张',
+    saved.start>0?'首图 #'+saved.start+' · '+savedCountExpr+' 张':'手工绑定 '+(saved.detail?.filter(x=>x.configId).length||0)+' 张',
     savedMeta?'最后更新：'+savedMeta:'',
     savedVer?'v'+savedVer:''
    ].filter(Boolean).join(' · '));
@@ -684,7 +758,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   if(!dialog.open)dialog.showModal();
   let item;
   try{
-   const list=await index(snap);
+   const list=await index(snap,{forceFresh:true,fallbackCache:true});
    if(!isCurrent(snap))return;
    const loadedRecords=await readRecordsBatch(lockedShop.id,list,snap);
    if(!loadedRecords||!isCurrent(snap))return;
@@ -748,8 +822,9 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   dialog.close();
   queue=[];rows=[];collected=new Map();m=preview=p=saved=capture=lockedShop=null;
   overview=pendingMode=pendingUnbound=false;activePendingKey=null;
-  skippedConfigIds=[];manualBindings=[];manualBindMode=false;presetRead=presetSave=null;presetError=presetSaveError='';presetRemembered=spuEditing=false;
-  $('dd-product-id').value='';$('dd-skip-list').replaceChildren();
+  skippedConfigIds=[];manualBindings=[];manualBindMode=false;gapMarkMode=false;presetRead=presetSave=null;presetError=presetSaveError='';presetRemembered=spuEditing=false;
+  totalCount=0;gapOffsets=[];
+  $('dd-product-id').value='';$('dd-total-count').value='';$('dd-skip-list').replaceChildren();
   $('dd-more').open=$('dd-batch-settings').open=false;
   logged=false;clearLoginIssue();
   txt('btn-open-login',sessionCopy['signed-out'].pill);
@@ -774,17 +849,108 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   await guarded(()=>select(rows.find(x=>x.workbenchProductId===key)))();
   if(isCurrent(snap))rail();
  };
- const counts=()=>[$('dd-v1-count').valueAsNumber,$('dd-v2-count').valueAsNumber];
- const setCounts=values=>{[$('dd-v1-count').value,$('dd-v2-count').value]=values;};
- const configSettings=()=>({counts:counts(),skippedConfigIds});
+ // 最极简定位模型：仅维护「参与配置总张数 totalCount」与「相对首图的间隔图偏移列表 gapOffsets」，实时推导纯几何 layoutBands。
+ function sanitizeGapOffsetsForStart(targetStart,count,offsets,detailLen=0){
+  if(!Array.isArray(offsets)||!offsets.length||!Number.isSafeInteger(count)||count<=0)return [];
+  const sorted=[...new Set(offsets.filter(o=>Number.isSafeInteger(o)&&o>0))].sort((a,b)=>a-b);
+  const kept=[];
+  for(const off of sorted){
+   const candidate=[...kept,off];
+   const bands=layoutBandsFromGapOffsets(count,candidate);
+   const span=bandsSpan(bands);
+   if(off<span&&(!detailLen||!targetStart||targetStart+span-1<=detailLen)){
+    kept.push(off);
+   }
+  }
+  return kept;
+ }
+ function buildCurrentLayoutBands(){
+  if(!Number.isSafeInteger(totalCount)||totalCount<=0)throw Error('配置图张数必须为正整数');
+  return layoutBandsFromGapOffsets(totalCount,gapOffsets);
+ }
+ function configSettings(){
+  const layoutBands=buildCurrentLayoutBands();
+  return {counts:[bandsTotal(layoutBands),0],layoutBands,skippedConfigIds};
+ }
  function defaultConfigSettings(){
   const ids=autoSkippedConfigIds(p);
-  return {counts:activeCounts(p,ids),skippedConfigIds:ids};
+  const layoutBands=defaultLayoutBands(p,ids);
+  return {counts:[bandsTotal(layoutBands),0],layoutBands,skippedConfigIds:ids};
  }
+ function syncParamControls(locked=false){
+  const inp=$('dd-total-count');
+  if(!inp||!p)return;
+  if(root.activeElement!==inp&&Number.isSafeInteger(totalCount)&&totalCount>0)inp.value=String(totalCount);
+  inp.disabled=locked;
+  const gapCount=gapOffsets.length;
+  $('dd-gap-hint').hidden=gapCount===0;
+  txt('dd-gap-hint',gapCount>0?`含 ${gapCount} 张间隔图`:'');
+  $('dd-clear-gaps').hidden=gapCount===0;
+  $('dd-clear-gaps').disabled=locked;
+ }
+ $('dd-total-count').oninput=()=>{
+  if(!p)return;
+  const nextVal=$('dd-total-count').valueAsNumber;
+  totalCount=Number.isSafeInteger(nextVal)?nextVal:0;
+  if(totalCount>0){
+   gapOffsets=sanitizeGapOffsetsForStart(start,totalCount,gapOffsets,m?.detail?.length||0);
+  }
+  syncParamControls(false);
+  change();
+  rememberPreset();
+ };
  function applyConfigSettings(value){
   const settings=value??defaultConfigSettings();
   skippedConfigIds=settings.skippedConfigIds??[];
-  setCounts(settings.counts);
+  const bands=value?layoutBandsOf(value):defaultLayoutBands(p,skippedConfigIds);
+  if(bands.length){
+   totalCount=bandsTotal(bands);
+   gapOffsets=gapOffsetsFromLayoutBands(bands);
+  }else{
+   totalCount=activeConfigs(p,skippedConfigIds).length;
+   gapOffsets=[];
+  }
+  syncParamControls(false);
+ }
+ function setStartPosition(nextStart){
+  const detailLen=m?.detail?.length||0;
+  if(gapOffsets.length&&totalCount>0){
+   const candidateOffsets=start>0
+    ? gapOffsets.map(o=>start+o).filter(pos=>pos>nextStart).map(pos=>pos-nextStart)
+    : gapOffsets;
+   gapOffsets=sanitizeGapOffsetsForStart(nextStart,totalCount,candidateOffsets,detailLen);
+  }
+  start=nextStart;
+  change();
+ }
+ function toggleGapAtPosition(pos){
+  if(!m||m.pending||busyKind||queueRun||!start||pos<=start)return;
+  if(!Number.isSafeInteger(totalCount)||totalCount<=0)return;
+  const offset=pos-start;
+  if(gapOffsets.includes(offset)){
+   gapOffsets=gapOffsets.filter(o=>o!==offset);
+   syncParamControls(false);
+   change();
+   rememberPreset();
+   status(`已取消第 #${pos} 张间隔图，后续配置已自动顺移回位`,'未保存');
+   return;
+  }
+  const candidate=[...gapOffsets,offset].sort((a,b)=>a-b);
+  const nextBands=layoutBandsFromGapOffsets(totalCount,candidate);
+  const nextSpan=bandsSpan(nextBands);
+  if(offset>=nextSpan){
+   status('只能将配置图范围内的中间图片设为间隔原图','提示');
+   return;
+  }
+  if(start+nextSpan-1>m.detail.length){
+   issue(Error('标记此间隔图后配置图将超出详情图总数，请先确认首图位置或跳过配置'));
+   return;
+  }
+  gapOffsets=candidate;
+  syncParamControls(false);
+  change();
+  rememberPreset();
+  status(`已将第 #${pos} 张设为间隔原图，后续配置自动顺移`,'未保存');
  }
  function toggleSkipList(open){
   $('dd-skip-list').hidden=!open;
@@ -793,16 +959,10 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
  }
  function buildSkipList(){
   toggleSkipList(false);
-  const versionGroups=p.versions.map((ver,vIdx)=>({
-   version:ver,
-   index:vIdx,
-   configs:p.configs
-    .filter(c=>(c.version.trim()||'未分版')===ver)
-    // 同版内建议跳过项置顶，其余严格保持工作台原顺序。
-    .toSorted((a,b)=>Number(b.suggestedSkip)-Number(a.suggestedSkip))
-  })).filter(g=>g.configs.length);
-  const renderOption=c=>{
-   const labelText=configDisplayLabel(c);
+  const allRuns=activeVersionRuns(p,[]);
+  const interleaved=hasInterleavedVersionRuns(allRuns);
+  const renderOption=(c,includeVersion=false)=>{
+   const labelText=configDisplayLabel(c,includeVersion);
    const row=node('label','','dd-skip-option'+(c.suggestedSkip?' suggested':''));
    row.title=labelText+(c.suggestedSkip?'（建议跳过）':'');
    const input=node('input',''),caption=node('span',labelText);
@@ -816,13 +976,21 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    row.append(input,caption);
    return row;
   };
-  if(versionGroups.length<=1){
-   const only=versionGroups[0];
+  // 单版本或存在非连续穿插版本（如「标准版主播推荐」穿插在中间）时，严格保持工作台原顺序（绝不把穿插配置抽到底部）。
+  if(p.versions.length<=1||interleaved){
+   const ordered=p.configs.toSorted((a,b)=>Number(b.suggestedSkip)-Number(a.suggestedSkip));
    const wrap=node('div','','dd-skip-group-items');
-   wrap.append(...(only?only.configs.map(renderOption):[]));
+   wrap.append(...ordered.map(c=>renderOption(c,p.versions.length>1)));
    $('dd-skip-list').replaceChildren(wrap);
    return;
   }
+  const versionGroups=p.versions.map((ver,vIdx)=>({
+   version:ver,
+   index:vIdx,
+   configs:p.configs
+    .filter(c=>(c.version.trim()||'未分版')===ver)
+    .toSorted((a,b)=>Number(b.suggestedSkip)-Number(a.suggestedSkip))
+  })).filter(g=>g.configs.length);
   $('dd-skip-list').replaceChildren(...versionGroups.map(group=>{
    const box=node('div','','dd-skip-group');
    box.dataset.versionIndex=String(group.index);
@@ -843,7 +1011,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    };
    head.append(title,btn);
    const items=node('div','','dd-skip-group-items');
-   items.append(...group.configs.map(renderOption));
+   items.append(...group.configs.map(c=>renderOption(c,false)));
    box.append(head,items);
    return box;
   }));
@@ -859,20 +1027,45 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    const skippedSet=new Set(ids);
    manualBindings=manualBindings.filter(b=>b.mode!=='config'||!skippedSet.has(b.configId));
   }
-  setCounts(activeCounts(p,ids));
+  totalCount=activeConfigs(p,ids).length;
+  gapOffsets=sanitizeGapOffsetsForStart(start,totalCount,gapOffsets,m?.detail?.length||0);
+  syncParamControls(false);
   change();
   refreshUnplannedDifferences();
   rememberPreset();
  }
+ on('dd-gap-mark-toggle',()=>{
+  if(!m||m.pending||busyKind||queueRun)return;
+  if(!start){
+   status('请先点击选择第 1 张配置图，再标记中间间隔图','提示');
+   return;
+  }
+  gapMarkMode=!gapMarkMode;
+  if(gapMarkMode)manualBindMode=false;
+  render();
+ });
+ on('dd-gap-mark-done',()=>{
+  if(!gapMarkMode)return;
+  gapMarkMode=false;
+  render();
+ });
  on('dd-manual-bind-toggle',()=>{
   if(!m||m.pending||busyKind||queueRun)return;
   manualBindMode=!manualBindMode;
+  if(manualBindMode)gapMarkMode=false;
   render();
  });
  on('dd-manual-bind-reset',()=>{
   if(!m||m.pending||busyKind||queueRun)return;
   if(!manualBindings.length){manualBindMode=false;render();return;}
+  const wasPureManual=!start;
   manualBindings=[];
+  // 从 start === 0 纯手工绑定态恢复自动顺位时，还原为当前有效参与配置总张数且无间隔。
+  if(wasPureManual&&p){
+   totalCount=activeConfigs(p,skippedConfigIds).length;
+   gapOffsets=[];
+   syncParamControls(false);
+  }
   change();
   status('已清除全部手工绑定，恢复自动顺位','未保存');
  });
@@ -881,8 +1074,14 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
  on('dd-skip-suggested',()=>{
   idle();editSkips(new Set([...skippedConfigIds,...skipSuggestions().map(c=>c.id)]));
  });
- on('dd-single-segment',()=>{
-  idle();setCounts([activeConfigs(p,skippedConfigIds).length,0]);change();rememberPreset();
+ on('dd-clear-gaps',()=>{
+  idle();
+  if(!gapOffsets.length)return;
+  gapOffsets=[];
+  syncParamControls(false);
+  change();
+  rememberPreset();
+  status('已清除全部间隔图，恢复连续顺位','未保存');
  });
  function showConfigSettings(locked){
   const remaining=p.configs.length-skippedConfigIds.length;
@@ -949,18 +1148,16 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
     btn.title=wouldEmptyAll?'至少保留一套参与配置，不可跳过全部版本':(allSkipped?`恢复「${ver}」全部 ${groupConfigs.length} 套`:`一键跳过「${ver}」全部 ${groupConfigs.length} 套`);
    }
   }
-  const firstEmpty=activeCounts(p,skippedConfigIds)[0]===0&&counts()[0]===0;
-  $('dd-config-guidance').hidden=!firstEmpty;
-  $('dd-single-segment').hidden=!firstEmpty;
-  $('dd-single-segment').disabled=locked;
-  txt('dd-config-note',firstEmpty?'一版已全部跳过。可改为单段定位，保存时核对差异和图序。':'');
-  const applied=!!p.preset&&equal(p.preset,configSettings());
+  $('dd-config-guidance').hidden=true;
+  txt('dd-config-note','');
+  let curPresetApplied=false;
+  try{curPresetApplied=!!p.preset&&equal(layoutBandsOf(p.preset),buildCurrentLayoutBands())&&equal(p.preset.skippedConfigIds??[],skippedConfigIds);}catch{}
   $('dd-preset').hidden=!publishing;
   txt('dd-active-count','参与 '+remaining+' 套');
   $('dd-save-preset').hidden=!!saved||!presetSaveError;
-  $('dd-save-preset').disabled=locked||!!presetSave||applied||firstEmpty;
+  $('dd-save-preset').disabled=locked||!!presetSave||curPresetApplied;
   txt('dd-preset-state',saved?'沿用已存定位':presetSave?'正在记住…':presetSaveError||
-   (presetRead?'正在读取…':presetError||(applied?(presetRemembered?'已自动记住':'预设已应用'):'')));
+   (presetRead?'正在读取…':presetError||(curPresetApplied?(presetRemembered?'已自动记住':'预设已应用'):'')));
  }
  function startPresetRead(){
   const snap=snapshotView(),item=p,request=presetRead={};
@@ -997,10 +1194,11 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   if(!publishing||saved||busyKind||queueRun)return;
   const item=p,key=presetKey(item),snap=snapshotView();
   let value;
-  // 改两版张数时允许暂时不平账，只有通过原预设校验的值才写入。
+  // 改分段张数时允许暂时不平账，只有通过预设校验的值才写入。
   try{value=validatePreset(item,configSettings());}catch{return;}
+  const samePreset=(a,b)=>!!a&&!!b&&equal(layoutBandsOf(a),layoutBandsOf(b))&&equal(a.skippedConfigIds??[],b.skippedConfigIds??[]);
   const pending=presetWrites.get(key);
-  if(pending?presetSave===pending&&equal(value,pending.value):equal(value,item.preset)){
+  if(pending?presetSave===pending&&samePreset(value,pending.value):samePreset(value,item.preset)){
    if(!pending&&presetSaveError){presetSaveError='';showConfigSettings(false);}
    return;
   }
@@ -1243,8 +1441,9 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
     node('strong',item.name),
     node('small','抖店 ID '+(record?.productId||targetId(item)||'—')+' · SPU '+(item.spu||'—')+(updatedMeta?' · 更新：'+updatedMeta:''))
    );
-   const range=record?[record.start>0?imageRange(record.start,record.counts):'手工绑定 '+(record.detail?.filter(x=>x.configId).length||0)+' 张',
-    record.manualBindings?.length?'含手工绑定':record.counts.reduce((sum,n)=>sum+n,0)+' 套参与',
+   const recBands=record?layoutBandsOf(record):[];
+   const range=record?[record.start>0?imageRange(record.start,recBands.length?recBands:record.counts):'手工绑定 '+(record.detail?.filter(x=>x.configId).length||0)+' 张',
+    record.manualBindings?.length?'含手工绑定':(bandsTotal(recBands)||record.counts.reduce((sum,n)=>sum+n,0))+' 套参与',
     record.skippedConfigIds?.length?'已跳过 '+record.skippedConfigIds.length+' 项':''].filter(Boolean).join(' · '):'—';
    const state=node('span',record?'已定位 · 可换图':'未定位','dd-tag-soft '+(record?'ok':'warn'));
    const actionsBox=node('div','','dd-overview-row-actions');
@@ -1369,10 +1568,12 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   txt('dd-grid-origin',detail.length?'脚本已回传 '+detail.length+' 张详情图':'暂无详情图');
   $('dd-grid-origin').classList.remove('incomplete');
   $('dd-grid-hint').hidden=true;
+  $('dd-gap-mark-toggle').hidden=true;
+  $('dd-gap-mark-bar').hidden=true;
   $('dd-manual-bind-toggle').hidden=true;
   $('dd-manual-bind-bar').hidden=true;
   $('dd-range-badge').hidden=true;
-  $('dd-legend-gap').hidden=$('dd-legend-v2').hidden=$('dd-legend-manual').hidden=$('dd-legend-protect').hidden=true;
+  $('dd-legend-manual').hidden=$('dd-legend-protect').hidden=true;
   if(!detail.length){
    grid.append(node('p','脚本未附带详情图列表，可直接忽略此条或重新采集。','dd-empty-grid'));
    return;
@@ -1484,16 +1685,14 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
       payloadSkips.every(id=>typeof id==='string'&&knownConfigIds.has(id))&&
       new Set(payloadSkips).size===payloadSkips.length){
     skippedConfigIds=p.configs.filter(c=>payloadSkips.includes(c.id)).map(c=>c.id);
-    setCounts(activeCounts(p,skippedConfigIds));
    }
-   // 若脚本回传带有有效套数与首图位置，载入即自动选中预览，无需重复找首图。
-   const payloadCounts=entry.payload?.counts;
+   // 若脚本回传带有有效分段布局或套数，载入即自动还原段间隔与预览。
    const activeLen=activeConfigs(p,skippedConfigIds).length;
-   if(Array.isArray(payloadCounts)&&payloadCounts.length===2&&
-      Number.isSafeInteger(payloadCounts[0])&&payloadCounts[0]>0&&
-      Number.isSafeInteger(payloadCounts[1])&&payloadCounts[1]>=0&&
-      payloadCounts[0]+payloadCounts[1]===activeLen){
-    setCounts(payloadCounts);
+   const payloadBands=layoutBandsOf(entry.payload);
+   if(payloadBands.length&&bandsTotal(payloadBands)===activeLen){
+    applyConfigSettings({layoutBands:payloadBands,counts:[activeLen,0],skippedConfigIds});
+   }else{
+    applyConfigSettings({skippedConfigIds,layoutBands:defaultLayoutBands(p,skippedConfigIds),counts:[activeLen,0]});
    }
    if(m&&!m.pending&&Number.isSafeInteger(entry.payload?.start)&&entry.payload.start>0&&entry.payload.start<=m.detail.length){
     start=entry.payload.start;
@@ -1605,19 +1804,27 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   const empty=!publishing&&!pendingMode&&!targetId(p)&&!m&&!needsLogin;
   const guide=!pendingMode&&(!m||(needsLogin&&!probeIssue));
   const locked=!!busyKind||!!queueRun;
-  $('dd-v1-count').disabled=$('dd-v2-count').disabled=locked||guide&&!!saved;
+  syncParamControls(locked||(guide&&!!saved));
   showConfigSettings(locked);
+  $('dd-gap-mark-toggle').disabled=locked||!start;
+  $('dd-manual-bind-toggle').disabled=locked;
+  $('dd-manual-bind-reset').disabled=locked||!manualBindings.length;
+  for(const ctrlEl of $('dd-grid').querySelectorAll('.dd-gap-chip,.dd-bind-select'))ctrlEl.disabled=locked;
   $('dd-product-id').disabled=$('dd-shop-input').disabled=locked;
   $('manual-spu').disabled=$('dd-edit-spu').disabled=locked;
-  const spuMatches=m?.spu&&p.spu&&m.spu===p.spu&&(!m.detected.spu||m.spu===m.detected.spu);
+  // 核对以链接商品 ID 与工作台 SPU 为准；上市时间不同仅作温和参考提示，不再强行展开手填框或标红阻断。
+  const linkSpuMatches=Boolean(m?.productId&&p.spu&&m.productId===p.spu&&m.spu===p.spu);
+  const detectedSpuRaw=typeof m?.detected?.spu==='string'?m.detected.spu.trim():'';
+  const spuNoteDiff=Boolean(linkSpuMatches&&!m?.linkedOriginalSpu&&detectedSpuRaw&&detectedSpuRaw!==p.spu);
   $('spu-check').hidden=!m;
-  $('dd-spu-match').hidden=!spuMatches||spuEditing;
-  $('dd-spu-editor').hidden=!m||spuMatches&&!spuEditing;
-  if(spuMatches)txt('dd-spu-match-text','✓ SPU 已一致 · '+compactSpu(m.spu));
+  $('dd-spu-match').hidden=!linkSpuMatches||spuEditing;
+  $('dd-spu-editor').hidden=!m||linkSpuMatches&&!spuEditing;
+  if(linkSpuMatches){
+   txt('dd-spu-match-text','✓ 链接 SPU 已一致 · '+compactSpu(m.productId)+(spuNoteDiff?'（上市时间仅参考）':''));
+  }
   $('btn-pending-ignore').disabled=locked;
   unlock();
   $('guide').hidden=overview||pendingMode||!guide;
-  $('dd-gap-hint').hidden=!(counts()[1]>0);
   $('bind-title').hidden=!publishing;
   $('batch-options').hidden=publishing||pendingMode;
   $('refresh').hidden=publishing||pendingMode||(!saved&&!(id&&(m||closedWindow)));
@@ -1654,14 +1861,22 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   txt('dd-catalog-detail',m?JSON.stringify({skus:m.skus,shared:m.shared},null,2):'');
   let numbered=[];
   const hasDetail=detail.length>0&&!m?.pending;
-  const allOrdered=p?p.versions.flatMap(v=>p.configs.filter(c=>(c.version.trim()||'未分版')===v)):[];
+  // 严格保持工作台原顺序，绝不按版本名重排（避免穿插版本如「标准版主播推荐」错位）。
+  const allOrdered=p?[...p.configs]:[];
   const origNumberById=new Map(allOrdered.map((c,idx)=>[c.id,idx+1]));
-  const activeOrdered=p?p.versions.flatMap(v=>activeConfigs(p,skippedConfigIds).filter(c=>(c.version.trim()||'未分版')===v)):[];
+  const activeOrdered=p?orderedActiveConfigs(p,skippedConfigIds):[];
   const activeById=new Map(activeOrdered.map(c=>[c.id,c]));
+  const interleavedVersions=p?hasInterleavedVersionRuns(activeVersionRuns(p,[])):false;
   const manualConfigCount=manualBindings.filter(b=>b.mode==='config').length;
   const manualProtectCount=manualBindings.filter(b=>b.mode==='protect').length;
   const manualUnassignedCount=manualBindings.filter(b=>b.mode==='unassigned').length;
   const showManualControls=hasDetail&&(manualBindMode||manualBindings.length>0);
+  if(showManualControls&&gapMarkMode)gapMarkMode=false;
+  $('dd-gap-mark-toggle').hidden=!hasDetail||showManualControls;
+  $('dd-gap-mark-toggle').disabled=!!(busyKind||queueRun)||!start;
+  $('dd-gap-mark-toggle').setAttribute('aria-pressed',String(gapMarkMode));
+  txt('dd-gap-mark-toggle',gapMarkMode?'退出标间隔':gapOffsets.length?`标间隔图 (${gapOffsets.length})`:'标间隔图');
+  $('dd-gap-mark-bar').hidden=!hasDetail||!gapMarkMode||!start;
   $('dd-manual-bind-toggle').hidden=!hasDetail;
   $('dd-manual-bind-toggle').disabled=!!(busyKind||queueRun);
   $('dd-manual-bind-toggle').setAttribute('aria-pressed',String(manualBindMode));
@@ -1674,21 +1889,20 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    $('dd-manual-bind-reset').disabled=!!(busyKind||queueRun)||!manualBindings.length;
   }
   $('dd-grid-hint').hidden=!!start||manualBindings.length>0||!detail.length;
-  $('dd-legend-gap').hidden=$('dd-legend-v2').hidden=!(counts()[1]>0);
   $('dd-legend-manual').hidden=!showManualControls;
   $('dd-legend-protect').hidden=!showManualControls;
   $('dd-range-badge').hidden=true;txt('dd-range-badge','');
   if((start||manualBindings.length)&&!m?.pending)try{
+   const curBands=start?buildCurrentLayoutBands():null;
    if(manualBindings.length){
-    const applied=applyManualBindings(p,detail,start||0,counts(),skippedConfigIds,manualBindings);
+    const applied=applyManualBindings(p,detail,start||0,curBands||[1,0],skippedConfigIds,manualBindings);
     numbered=applied.detail;
     const boundCount=numbered.filter(x=>x.configId).length;
-    txt('dd-range-badge',(start?imageRange(start,counts())+' · ':'')+'有效绑定 '+boundCount+' 张'+(manualProtectCount?' · 保护 '+manualProtectCount+' 张':''));
+    txt('dd-range-badge',(start&&curBands?imageRange(start,curBands)+' · ':'')+'有效绑定 '+boundCount+' 张'+(manualProtectCount?' · 保护 '+manualProtectCount+' 张':''));
     $('dd-range-badge').hidden=false;
    }else{
-    numbered=plan(detail,start,counts());
-    const [a,b]=counts();
-    txt('dd-range-badge',imageRange(start,[a,b])+' · 共 '+(a+b)+' 张');
+    numbered=plan(detail,start,curBands);
+    txt('dd-range-badge',imageRange(start,curBands)+' · 共 '+bandsTotal(curBands)+' 张'+(gapOffsets.length?`（含 ${gapOffsets.length} 张间隔）`:''));
     $('dd-range-badge').hidden=false;
    }
   }catch(e){issue(e);}
@@ -1699,13 +1913,12 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   const frequency=new Map();
   for(const r of detail){if(r.pending)continue;const k=imageKey(r.url);frequency.set(k,(frequency.get(k)||0)+1);}
   const mbByPos=new Map(manualBindings.map(b=>[b.position,b]));
-  // 缩略图底标保持简短真实编号，手工绑定下拉与悬停提示展示完整规格简称（彻底去除误导性的假顺位前缀）；
-  // number 仍保留参与配置内的 1-based 顺位供 manualBindings 数据模型校验使用。
   const cfgLabelById=new Map(activeOrdered.map((c,idx)=>{
    const origNumber=origNumberById.get(c.id)??(idx+1);
    const nameText=(c.name||'').trim(),shortText=(c.shortName||'').trim();
    const explicitNumberName=[nameText,shortText].find(s=>/^配置\s*\d+$/.test(s));
    const shortTag=explicitNumberName?explicitNumberName.replace(/\s+/g,''):`配置${origNumber}`;
+   const ver=(c.version||'').trim()||'未分版';
    const optionLabel=configDisplayLabel(c,false);
    const fullLabel=configDisplayLabel(c,p.versions.length>1);
    const sameAsTag=!optionLabel||optionLabel.replace(/\s+/g,'')===shortTag;
@@ -1713,7 +1926,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
     number:idx+1,
     origNumber,
     shortTag,
-    version:(c.version||'').trim()||'未分版',
+    version:ver,
     optionLabel,
     fullLabel,
     sameAsTag,
@@ -1725,18 +1938,34 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    const slotCfg=row?.configId?activeById.get(row.configId):(row?.number?activeOrdered[row.number-1]:null);
    const slotInfo=slotCfg?cfgLabelById.get(slotCfg.id):null;
    const mbInfo=mb?.mode==='config'?cfgLabelById.get(mb.configId):null;
-   const roleClass=mb?.mode==='config'?'is-manual-config':mb?.mode==='protect'?'is-manual-protect':mb?.mode==='unassigned'?'is-manual-unassigned':'role-'+(role==='original'?'orig':role);
-   const btn=node('button','','dd-thumb '+roleClass);
+   const isMappedCfg=role==='v1'||role==='v2';
+   const roleClass=mb?.mode==='config'
+    ? 'is-manual-config'
+    : mb?.mode==='protect'
+     ? 'is-manual-protect'
+     : mb?.mode==='unassigned'
+      ? 'is-manual-unassigned'
+      : isMappedCfg
+       ? 'seg-0'
+       : 'role-'+(role==='original'?'orig':role);
+   const canQuickGap=!r.pending&&start>0&&n>start&&!showManualControls&&(isMappedCfg||role==='gap');
+   const btn=node('div','','dd-thumb '+roleClass+(gapMarkMode&&canQuickGap?' is-gap-mark-target':''));
+   btn.setAttribute('role','option');
+   btn.setAttribute('aria-selected',String(start===n));
+   btn.dataset.position=String(n);
    if(r.pending){
-    btn.classList.add('is-pending');btn.disabled=true;btn.textContent='#'+n+' · 待加载';grid.append(btn);return;
+    btn.classList.add('is-pending');btn.setAttribute('aria-disabled','true');btn.textContent='#'+n+' · 待加载';grid.append(btn);return;
    }
+   btn.tabIndex=0;
    const capText=mb?.mode==='config'
     ? '手工绑定 · '+(mbInfo?.shortTag??slotInfo?.shortTag??('配置'+(row?.number??'')))
     : mb?.mode==='protect'
      ? '固定保护 · 不自动换'
      : mb?.mode==='unassigned'
       ? '非配置图'
-      : row?.number?(role==='v1'?'一版':'二版')+' · '+(slotInfo?.shortTag??('配置'+row.number)):role==='gap'?'固定保留':'原图';
+      : row?.number
+       ? (p.versions.length>1&&slotInfo?.version?`${slotInfo.shortTag} · ${slotInfo.version}`:(slotInfo?.shortTag??('配置'+row.number)))
+       : role==='gap'?'间隔原图':'原图';
    const activeInfo=mbInfo||slotInfo;
    btn.title=activeInfo&&!activeInfo.sameAsTag?`${capText} · ${activeInfo.fullLabel} · ${r.url}`:activeInfo?`${capText} · ${r.url}`:r.url;
    const pic=node('div','','dd-thumb-pic'),img=new Image(),u=new URL(r.url);
@@ -1750,6 +1979,20 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    pic.append(node('span','#'+n,'dd-pos-chip'));
    if(frequency.get(imageKey(r.url))>1)pic.append(node('span','重复','dd-dup-chip'));
    if(start===n)pic.append(node('span','首图','dd-start-chip'));
+   if(canQuickGap){
+    const gapChip=node('button',role==='gap'?'取消':'设间隔','dd-gap-chip'+(role==='gap'?' is-gap':''));
+    gapChip.type='button';
+    gapChip.disabled=!!(busyKind||queueRun);
+    gapChip.dataset.gapPos=String(n);
+    gapChip.setAttribute('aria-label',role==='gap'?`取消第 #${n} 张间隔图`:`将第 #${n} 张设为间隔原图`);
+    gapChip.onclick=e=>{
+     e.stopPropagation();
+     toggleGapAtPosition(n);
+    };
+    gapChip.onmousedown=e=>e.stopPropagation();
+    gapChip.ondblclick=e=>e.stopPropagation();
+    pic.append(gapChip);
+   }
    btn.append(pic,node('span',capText,'dd-thumb-cap'));
    if(showManualControls){
     const sel=document.createElement('select');
@@ -1757,7 +2000,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
     sel.setAttribute('aria-label',`第 ${n} 张详情图绑定`);
     sel.disabled=!!(busyKind||queueRun);
     sel.append(new Option('自动顺位',''));
-    if(p&&p.versions.length>1){
+    if(p&&p.versions.length>1&&!interleavedVersions){
      p.versions.forEach((ver,vIdx)=>{
       const members=activeOrdered.filter(c=>(c.version.trim()||'未分版')===ver);
       if(!members.length)return;
@@ -1771,7 +2014,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
      });
     }else{
      for(const [cid,info] of cfgLabelById.entries()){
-      sel.append(new Option(info.optionLabel,'config:'+cid));
+      sel.append(new Option(p.versions.length>1?info.fullLabel:info.optionLabel,'config:'+cid));
      }
     }
     sel.append(new Option('固定/共用（不自动换）','protect'));
@@ -1805,12 +2048,24 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    }
    btn.onclick=()=>{
     if(busyKind||queueRun||m.pending)return;
+    if(gapMarkMode&&start>0&&n>start){
+     toggleGapAtPosition(n);
+     return;
+    }
     if(lastClick?.n===n&&Date.now()-lastClick.at<380){
      lastClick=null;
      if(!m.simulated)guarded(()=>manual('manual-maintain',r.url))();
      return;
     }
-    lastClick={n,at:Date.now()};start=n;change();
+    lastClick={n,at:Date.now()};
+    setStartPosition(n);
+   };
+   btn.onkeydown=e=>{
+    if(e.target!==btn)return;
+    if(e.key==='Enter'||e.key===' '){
+     e.preventDefault();
+     btn.onclick();
+    }
    };
    grid.append(btn);
   });
@@ -1820,12 +2075,15 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   markEdited();txt('dd-alerts','');status('请核对配置编号','未保存');render();
  }
  for(const id of ['dd-product-id','dd-shop-input'])$(id).oninput=change;
- for(const id of ['dd-v1-count','dd-v2-count'])$(id).oninput=()=>{change();rememberPreset();};
  on('dd-edit-spu',()=>{spuEditing=true;stage();$('manual-spu').focus();});
  // 输入保持字符串与光标位置，原始上市时间留在 detected 中用于前后端复核。
  function syncSpuInput(){
+  const detectedSpu=typeof m.detected?.spu==='string'?m.detected.spu.trim():'';
   $('manual-spu').value=m.spu;
-  txt('spu-detected',m.detected.spu||'空');txt('spu-workbench',p.spu||'空');
+  if($('spu-link-id'))txt('spu-link-id',m.productId||'空');
+  txt('spu-detected',detectedSpu||'空');txt('spu-workbench',p.spu||'空');
+  const diffTag=$('dd-spu-diff-tag');
+  if(diffTag)diffTag.hidden=!(detectedSpu&&detectedSpu!==(p.spu||m.productId));
   txt('spu-error',m.spu?'':'请填入纯数字 SPU');
   $('manual-spu').removeAttribute('aria-invalid');
  }
@@ -1864,7 +2122,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   m=next;start=changed||m.pending?0:raw?(saved?.start||0):m.start;
   $('dd-product-id').value=m.productId;$('dd-product-id').readOnly=true;
   if(!m.shop){$('dd-inspect').open=true;$('extra').showModal();}
-  $('dd-shop-input').readOnly=!!m.shop;$('dd-shop-input').value=m.shop;$('dd-spu-input').value=m.spu;
+  $('dd-shop-input').readOnly=!!m.shop;$('dd-shop-input').value=m.shop;$('dd-spu-input').value=m.detected?.spu||'';
   syncSpuInput();
   txt('dd-shop-detect-note',m.detected.shop?'店名一致':'手动核对');
   if(restored){saved=p.record=m;applyConfigSettings(saved);manualBindings=Array.isArray(saved.manualBindings)?structuredClone(saved.manualBindings):[];}
@@ -1883,38 +2141,59 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   const verifiedBridgeAlert=bridgeMeta
    ? `脚本回传已核验：来源 ${bridgeMeta.scriptName||bridgeMeta.scriptId||'浏览器脚本'} v${bridgeMeta.scriptVersion||''} · 登录账号 ${bridgeMeta.account?.displayName||bridgeMeta.account?.uid||''} · 工作台 v${bridgeMeta.workbenchVersion||runtimeInfo.appVersion||''}`
    : '';
-  txt('dd-alerts',[verifiedBridgeAlert,changed?'图序、数量或采集来源已变化（原 '+saved.detail.length+' 张，现 '+next.detail.length+' 张），请重新点选首图':!raw&&!restored&&!equal(m.counts,activeCounts(p,skippedConfigIds))?'导入数量与工作台不同，请核对版本数量':'',retainedAlert].filter(Boolean).join(' · '));
+  txt('dd-alerts',[verifiedBridgeAlert,changed?'图序、数量或采集来源已变化（原 '+saved.detail.length+' 张，现 '+next.detail.length+' 张），请重新点选首图':'',retainedAlert].filter(Boolean).join(' · '));
   if(m.differences.length)txt('dd-alerts',[$('dd-alerts').textContent,...m.differences].filter(Boolean).join(' · '));
-  status((verifiedBridgeAlert?verifiedBridgeAlert+' · ':'')+(m.linkedOriginalSpu?'备用 · 实际 SPU '+p.spu+' · 关联原 SPU ':'上市时间 ')+(m.spu||'空')+' · 采集 '+m.skus.length+' 个 SKU · '+m.detail.length+' 张图',restored?storageLabel()+'回读':'待确认');
+  status((verifiedBridgeAlert?verifiedBridgeAlert+' · ':'')+(m.linkedOriginalSpu?'备用 · 实际 SPU '+p.spu+' · 关联原 SPU '+m.linkedOriginalSpu:'链接 SPU '+m.productId)+' · 采集 '+m.skus.length+' 个 SKU · '+m.detail.length+' 张图',restored?storageLabel()+'回读':'待确认');
   if(!restored)editEpoch++;
   const baseline=saved||p.preset||defaultConfigSettings();
-  dirty=!restored&&(!raw||!!start||manualBindings.length>0||!!m.manual||!equal(counts(),baseline.counts)||
+  let bandsChanged=false;
+  try{bandsChanged=!equal(buildCurrentLayoutBands(),layoutBandsOf(baseline));}catch{bandsChanged=true;}
+  dirty=!restored&&(!raw||!!start||manualBindings.length>0||!!m.manual||bandsChanged||
    !equal(skippedConfigIds,baseline.skippedConfigIds??[]));
   render();
  }
  function snapshot(){
   if(!m||m.pending)throw Error('请先采集或补全全部图片');
   if(!/^\d{1,40}$/.test($('manual-spu').value))throw Error('请填入纯数字 SPU（最多 40 位）');
-  const v=counts();
   const hasManual=manualBindings.length>0;
-  const activeCount=activeConfigs(p,skippedConfigIds).length;
-  if(!hasManual&&v[0]+v[1]!==activeCount)throw Error('两版合计必须与参与配置数一致');
-  if(hasManual&&start>0&&v[0]+v[1]>activeCount)throw Error('两版合计不能超过参与配置数');
+  const active=activeConfigs(p,skippedConfigIds);
+  const activeCount=active.length;
+  // 严格保持工作台原顺序，绝不按版本名重排。
+  const ordered=active;
+  const bands=(start>0||!hasManual)?buildCurrentLayoutBands():null;
+  if(!hasManual&&bandsTotal(bands)!==activeCount)throw Error('配置图合计必须与参与配置数一致');
+  if(hasManual&&start>0&&bandsTotal(bands)>activeCount)throw Error('配置图合计不能超过参与配置数');
   const fullName=$('dd-shop-input').value.trim();
   if(fullName!==p.shop)throw Error('请输入锁定店铺全名 '+p.shop);
-  // 当前勾选以工作台顺序保存。空选择省略该字段，兼容旧定位的回读和导出。
+  // 保存不区分版本：counts 恒为合法 2 元组 [totalMapped, 0]，所有配置槽位统一 role: 'v1' 并明确写入 configId。
   const source={...m};
   delete source.skippedConfigIds;
   delete source.manualBindings;
-  const planned=hasManual
-   ? applyManualBindings(p,m.detail,start||0,v,skippedConfigIds,manualBindings)
-   : {detail:plan(m.detail,start,v),manualBindings:[]};
-  const data=validate(p,{...source,shop:fullName,start:start||0,counts:v,detail:planned.detail,
-   warnings:source.warnings.filter(w=>w!==versionWarning),
+  delete source.layoutBands;
+  let plannedDetail;
+  let plannedManualBindings=[];
+  let saveCounts;
+  if(hasManual){
+   const applied=applyManualBindings(p,m.detail,start||0,bands||[1,0],skippedConfigIds,manualBindings);
+   plannedDetail=applied.detail;
+   plannedManualBindings=applied.manualBindings;
+   const mappedCount=plannedDetail.filter(x=>x.configId).length;
+   if(mappedCount<=0)throw Error('至少绑定一张配置图后再保存');
+   saveCounts=[mappedCount,0];
+  }else{
+   const baseSlots=plan(m.detail,start,bands);
+   plannedDetail=baseSlots.map(slot=>({
+    ...slot,
+    configId:slot.number!==null?(ordered[slot.number-1]?.id??null):null
+   }));
+   saveCounts=[activeCount,0];
+  }
+  const data=validate(p,{...source,shop:fullName,start:start||0,counts:saveCounts,detail:plannedDetail,
+   ...(bands&&start>0?{layoutBands:bands}:{}),
+   warnings:source.warnings.filter(w=>w!=='已人工调整版本划分，请核对'),
    ...(skippedConfigIds.length?{skippedConfigIds}:{}),
-   ...(planned.manualBindings.length?{manualBindings:planned.manualBindings}:{})},saved,false,true);
+   ...(plannedManualBindings.length?{manualBindings:plannedManualBindings}:{})},saved,false,true);
   if(rows.some(x=>x!==p&&x.spu===data.productId)){data.associationConflict=true;data.differences.unshift('商品 ID 对应本店其他实际 SPU，请切换后核对');}
-  if(!equal(v,activeCounts(p,skippedConfigIds)))data.warnings.push(versionWarning);
   return data;
  }
  function updatePlan(){
@@ -1933,28 +2212,34 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    preview.manual?'图片链接已手工校正，请确认图序和编号':
    preview.differences.length?'请确认编号及核对栏差异':
    hasManual&&!equal(saved?.manualBindings??[],preview.manualBindings??[])?'手工指定绑定已调整，请确认每张配置图归属':
-   preview.warnings.includes(versionWarning)?'版数已调整，请确认配置编号':
    saved&&!equal(saved.skippedConfigIds??[],skippedConfigIds)?'跳过的配置已调整，请确认配置编号':'确认以上编号无误';
   txt('risk',risk);
-  const range=preview.start>0?imageRange(preview.start,preview.counts):`手工绑定 ${preview.detail.filter(x=>x.configId).length} 张`;
+  const range=preview.start>0?imageRange(preview.start,preview.layoutBands||preview.counts):`手工绑定 ${preview.detail.filter(x=>x.configId).length} 张`;
   txt('dd-preview-badge',pendingMode?'待确认保存':(preview.simulated?'模拟 · ':'')+(preview.start>0?'已框选 ':'')+range);
-  const detectedSpu=preview.detected.spu||'';
+  const detectedSpu=typeof preview.detected?.spu==='string'?preview.detected.spu.trim():'';
   const linkedOriginalSpu=m.linkedOriginalSpu;
+  const expectedRefSpu=p.spu||preview.productId;
+  const listingHintValue=!detectedSpu
+   ? '空（仅参考）'
+   : (detectedSpu!==expectedRefSpu?`${detectedSpu}（仅参考）`:detectedSpu);
   const meta=[
    ...(pendingMode?[['商品',p.name]]:[]),
    ...(nasStorage?[['存储库','部门 NAS 共享库 · 全员同步']]:[]),
-   ['商品 ID',preview.productId],['图序范围',range],
-   linkedOriginalSpu?['关联原 SPU',linkedOriginalSpu]:['上市时间',detectedSpu||'空']
+   ['链接 SPU / 商品 ID',preview.productId],['图序范围',range],
+   linkedOriginalSpu?['关联原 SPU',linkedOriginalSpu]:['上市时间（参考）',listingHintValue]
   ];
   const savedUpdatedMeta=saved?formatUpdatedMeta(saved):'';
   const savedNasVer=saved?extractNasVersion(saved):null;
   if(savedUpdatedMeta||savedNasVer){
    meta.push(['最后更新',[savedUpdatedMeta,savedNasVer?'v'+savedNasVer:''].filter(Boolean).join(' · ')]);
   }
-  if(preview.spu!==detectedSpu)meta.push(['拟补 SPU',preview.spu]);
+  const hasManualSpuChange=linkedOriginalSpu
+   ? preview.spu!==linkedOriginalSpu
+   : preview.spu!==expectedRefSpu;
+  if(hasManualSpuChange)meta.push(['拟补 SPU',preview.spu]);
   if(skippedConfigIds.length)meta.push(['已跳过',p.configs.filter(c=>skippedConfigIds.includes(c.id)).map(configName).join('、')]);
   const active=activeConfigs(p,skippedConfigIds);
-  const ordered=p.versions.flatMap(v=>active.filter(c=>(c.version.trim()||'未分版')===v));
+  const ordered=active;
   const cfgById=new Map(ordered.map(c=>[c.id,c]));
   if(hasManual){
    const boundIds=new Set(preview.detail.map(x=>x.configId).filter(Boolean));
@@ -1985,7 +2270,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
     row.append(node('span','#'+x.position+' · 配置 '+x.number,'dd-map-position'),
      node('span',cfgText+(x.manualBinding==='config'?'（手工绑定）':'')));
    }else{
-    row.append(node('span','#'+x.position,'dd-map-position'),node('span','固定原图保留'));
+    row.append(node('span','#'+x.position,'dd-map-position'),node('span','间隔原图（跳过不换）'));
    }
    return row;
   }));
@@ -2032,7 +2317,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    if(backfill?.urlUpdated||backfill?.spuUpdated||urlConcurrent||spuConcurrent){
     // 只更新弹窗内选中项。直接读取已保存索引，不刷新主表或覆盖它的草稿。
     try{
-     actual=(await index(snap))?.find(row=>row.workbenchProductId===snap.productId);
+     actual=(await index(snap,{forceFresh:true}))?.find(row=>row.workbenchProductId===snap.productId);
      if(!actual)throw Error('未找到商品');
     }catch{refreshError='工作台商品索引暂未刷新，请重新打开定位';}
     if(!sameDraft(snap))return;

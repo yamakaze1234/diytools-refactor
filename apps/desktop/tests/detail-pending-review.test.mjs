@@ -294,7 +294,7 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
    return list;
   };
 
-  // 交替双版商品 s960无卡黑（10 套「进阶版」+ 10 套「进阶版32G+1T」按 workspaceOrder 交替排列，验证零请求补全 shortName 与分组交互）
+  // 双版分块商品 s960无卡黑（10 套「进阶版」+ 10 套「进阶版32G+1T」连续成块，验证零请求补全 shortName、整版跳过与分组交互）
   const s960Cpus=['i5-12490F','i5-14490F','i5-13400F','i5-14600KF','i7-14700KF','U5 230F','U7 265K','R5 7500F','R7 7700','R7 9700X'];
   const s960Rows=[];
   for(let i=0;i<10;i++){
@@ -302,13 +302,16 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
    s960Rows.push({
     id:`s960-v1-${i}`,productId:'wb-s960',shopId:'intel',product:'s960无卡黑3836915120076881935',
     skuId:`3836100${String(i+1).padStart(2,'0')}`,spu:'3836915120076881935',
-    version:'进阶版',name:`配置${i+1}`,shortName:'',workspaceOrder:i*2,
+    version:'进阶版',name:`配置${i+1}`,shortName:'',workspaceOrder:i,
     parts:[{slot:'CPU',name:cpu,qty:1},{slot:'显卡',name:'无显卡',qty:1,goodsId:'0'},{slot:'内存',name:'16G DDR4',qty:1},{slot:'硬盘',name:'500G NVMe',qty:1}]
    });
+  }
+  for(let i=0;i<10;i++){
+   const cpu=s960Cpus[i];
    s960Rows.push({
     id:`s960-v2-${i}`,productId:'wb-s960',shopId:'intel',product:'s960无卡黑3836915120076881935',
     skuId:`3836200${String(i+1).padStart(2,'0')}`,spu:'3836915120076881935',
-    version:'进阶版32G+1T',name:`配置${i+1}`,shortName:'',workspaceOrder:i*2+1,
+    version:'进阶版32G+1T',name:`配置${i+1}`,shortName:'',workspaceOrder:10+i,
     parts:[{slot:'CPU',name:cpu,qty:1},{slot:'显卡',name:'无显卡',qty:1,goodsId:'0'},{slot:'内存',name:'32G DDR4',qty:1},{slot:'硬盘',name:'1T NVMe',qty:1}]
    });
   }
@@ -507,8 +510,8 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
    saveDisabled:sr.getElementById('btn-save-db').disabled,
    confirmRisk:sr.getElementById('risk').textContent,
    startChips:sr.querySelectorAll('.dd-start-chip').length,
-   v1Thumbs:sr.querySelectorAll('.dd-thumb.role-v1').length,
-   v2Thumbs:sr.querySelectorAll('.dd-thumb.role-v2').length,
+   cfgThumbs:sr.querySelectorAll('.dd-thumb.seg-0').length,
+   gapThumbs:sr.querySelectorAll('.dd-thumb.role-gap').length,
    cards,
    allVisibleText:sr.getElementById('doudian-detail-dialog').innerText
   };
@@ -524,8 +527,8 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
  assert.equal(openedState.saveDisabled,true,'未勾选差异确认前禁止保存');
  assert.equal(openedState.confirmRisk,'已核对以上图序与张数差异，确认保存本次定位');
  assert.equal(openedState.startChips,1,'脚本自带首图应自动选中');
- assert.equal(openedState.v1Thumbs,14);
- assert.equal(openedState.v2Thumbs,5);
+ assert.equal(openedState.cfgThumbs,19,'最极简高亮：全部 19 张配置图统一高亮');
+ assert.equal(openedState.gapThumbs,1,'原 14+5 带间隔布局自动还原 1 张间隔原图');
  assert.equal(openedState.cards.length,3);
  assert.doesNotMatch(openedState.allVisibleText,/HTTP|payload|schema|loopback|SPU mismatch/i,'用户可见文案禁止开发黑话');
 
@@ -907,9 +910,9 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
   return {caps,skipChecked};
  });
  assert.equal(pendingSkipCaps.skipChecked,true,'脚本回传的跳过配置应在待核对页签自动勾选');
- assert.equal(pendingSkipCaps.caps[2],'一版 · 配置2','跳过配置1后，第 1 个高亮缩略图必须显示真实配置2而非机械配置1');
- assert.equal(pendingSkipCaps.caps[3],'一版 · 配置3');
- assert.equal(pendingSkipCaps.caps[4],'一版 · 配置4');
+ assert.equal(pendingSkipCaps.caps[2],'配置2','跳过配置1后，第 1 个高亮缩略图必须显示真实配置2而非机械配置1');
+ assert.equal(pendingSkipCaps.caps[3],'配置3');
+ assert.equal(pendingSkipCaps.caps[4],'配置4');
 
  // 11b. 「手工绑定」下拉与底标在跳过配置1后也显示真实配置2..配置4，绑定后显示「手工绑定 · 配置2」
  await page.evaluate(()=>{
@@ -962,11 +965,11 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
   };
  });
  assert.deepEqual(maintainSkipCaps,{
-  firstV1:'一版 · 配置2',
-  lastV1:'一版 · 配置11',
-  gap:'固定保留',
-  firstV2:'二版 · 配置12',
-  lastV2:'二版 · 配置16'
+  firstV1:'配置2 · 一版',
+  lastV1:'配置11 · 一版',
+  gap:'配置12 · 二版',
+  firstV2:'间隔原图',
+  lastV2:'配置16 · 二版'
  });
 
  // 12. 方式 A 回归：交替双版商品 s960无卡黑（10 套进阶版 + 10 套进阶版32G+1T）按版本分组跳过/整版跳过、手工绑定 <optgroup> 分组与双主题审计
@@ -1005,14 +1008,13 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
  assert.ok(s960SkipView.groups.flatMap(g=>g.options).every(t=>!/^配置\s*1[1-9]|^配置\s*20/.test(t)),'跳过配置选项不得出现假顺位前缀（如配置 11）');
  assert.ok(s960SkipView.previewItems.some(t=>t.includes('12490F')&&t.includes('进阶版32G+1T')),'右侧核对清单应清晰展示完整规格简称');
 
- // 一键跳过二版整版 -> 二版按钮变「恢复整版」、一版「跳过整版」自动禁用、张数变为 10+0
+ // 一键跳过二版整版 -> 二版按钮变「恢复整版」、一版「跳过整版」自动禁用、总张数变为 10
  await page.evaluate(()=>window.pendingTest.sr().querySelector('.dd-skip-group-btn[data-skip-version="1"]').click());
  await page.waitForTimeout(100);
  const afterSkipV2=await page.evaluate(()=>{
   const sr=window.pendingTest.sr();
   return {
-   v1Count:sr.getElementById('dd-v1-count').valueAsNumber,
-   v2Count:sr.getElementById('dd-v2-count').valueAsNumber,
+   totalCount:sr.getElementById('dd-total-count').valueAsNumber,
    v1BtnDisabled:sr.querySelector('.dd-skip-group-btn[data-skip-version="0"]').disabled,
    v2BtnText:sr.querySelector('.dd-skip-group-btn[data-skip-version="1"]').textContent,
    v2BtnPressed:sr.querySelector('.dd-skip-group-btn[data-skip-version="1"]').getAttribute('aria-pressed'),
@@ -1020,7 +1022,7 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
    summary:sr.getElementById('dd-skip-summary').textContent
   };
  });
- assert.deepEqual([afterSkipV2.v1Count,afterSkipV2.v2Count],[10,0]);
+ assert.equal(afterSkipV2.totalCount,10);
  assert.equal(afterSkipV2.v1BtnDisabled,true,'不可把最后剩余版本也整版跳过');
  assert.equal(afterSkipV2.v2BtnText,'恢复整版');
  assert.equal(afterSkipV2.v2BtnPressed,'true');
@@ -1092,12 +1094,11 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
    options:[...og.querySelectorAll('option')].map(o=>o.textContent)
   }));
   return {
-   v1Count:sr.getElementById('dd-v1-count').valueAsNumber,
-   v2Count:sr.getElementById('dd-v2-count').valueAsNumber,
+   totalCount:sr.getElementById('dd-total-count').valueAsNumber,
    groups
   };
  });
- assert.deepEqual([s960BindDropdown.v1Count,s960BindDropdown.v2Count],[10,10]);
+ assert.equal(s960BindDropdown.totalCount,20);
  assert.equal(s960BindDropdown.groups.length,2,'手工绑定下拉应按版本分成 2 个 optgroup');
  assert.equal(s960BindDropdown.groups[0].label,'一版 · 进阶版');
  assert.equal(s960BindDropdown.groups[1].label,'二版 · 进阶版32G+1T');
@@ -1118,7 +1119,9 @@ test('同店查询保留 SPU 原串、预设与旧定位优先，冲突不泄露
  assert.deepEqual(result.counts,[16,4]);assert.equal(result.spu,spu);assert.equal(result.configs.length,21);
  assert.equal(result.configs[16].versionIndex,1);assert.equal(result.configs[20].hasSku,false);
  assert.deepEqual(result.autoSkippedConfigIds,['c20']);
- assert.deepEqual(bridgeLookup({...request,payload:{...payload,spu:'123'}},rows),{status:'ambiguous'});
+ // 链接商品 ID 唯一命中时，上市时间（m.spu）与工作台不同也必须放行返回 unique，绝不因上市时间差异拒收！
+ assert.equal(bridgeLookup({...request,payload:{...payload,spu:'123'}},rows).status,'unique');
+ assert.equal(bridgeLookup({...request,payload:{...payload,spu:''}},rows).status,'unique');
  assert.deepEqual(bridgeLookup({...request,payload:{...payload,productId:'999'}},rows),{status:'ambiguous'});
  assert.deepEqual(bridgeLookup(request,[...rows,{...rows[0],productId:'other'}]),{status:'ambiguous'});
  assert.deepEqual(bridgeLookup({...request,shopId:'gigabyte'},rows),{status:'unmatched'});
@@ -1126,7 +1129,7 @@ test('同店查询保留 SPU 原串、预设与旧定位优先，冲突不泄露
  const presets={wb:{counts:[16,5],skippedConfigIds:[]}};
  assert.deepEqual(bridgeLookup({...request,presets},rows).counts,[16,5]);
  const saved={start:3,counts:[20,0],skippedConfigIds:['c20'],manualBindings:[{position:2,mode:'protect'}]};
- assert.deepEqual(bridgeLookup({...request,presets,records:{wb:saved}},rows).savedMap,{exists:true,...saved});
+ assert.deepEqual(bridgeLookup({...request,presets,records:{wb:saved}},rows).savedMap,{exists:true,layoutBands:[{count:20,gapAfter:0}],...saved});
 });
 
 test('首次显式跳过和手工保护经完整校验，冻结目标跟随手工绑定，已有差异不覆盖',()=>{
@@ -1172,19 +1175,20 @@ test('方式 A · bridgeLookup：交替双版商品透传完整规格简称、�
  assert.deepEqual(res.versions,['进阶版','进阶版32G+1T']);
  assert.deepEqual(res.counts,[10,10]);
  assert.equal(res.configs.length,20);
- // 一版 1..10（workspaceOrder 为偶数），二版 11..20（workspaceOrder 为奇数），全部具备完整 shortName / hardwareSummary / version 且绝不泄露裸 skuId
+ // 严格保持工作台原顺序（交替行绝不按版本名重排！），全部具备完整 shortName / hardwareSummary / version 且绝不泄露裸 skuId
  assert.equal(res.configs[0].number,1);
  assert.equal(res.configs[0].version,'进阶版');
  assert.equal(res.configs[0].versionIndex,0);
  assert.equal(res.configs[0].workspaceOrder,0);
  assert.equal(res.configs[0].shortName,'配置1：12490F | 无卡 进阶版');
  assert.match(res.configs[0].hardwareSummary,/12490F.*无卡/);
- assert.equal(res.configs[1].shortName.includes('14490F')&&res.configs[1].shortName.includes('进阶版'),true);
- assert.equal(res.configs[10].number,11);
- assert.equal(res.configs[10].version,'进阶版32G+1T');
- assert.equal(res.configs[10].versionIndex,1);
- assert.equal(res.configs[10].workspaceOrder,1);
- assert.match(res.configs[10].shortName,/配置1.*12490F.*无卡.*进阶版32G\+1T/);
- assert.match(res.configs[10].hardwareSummary,/12490F.*无卡/);
+ assert.equal(res.configs[1].number,2);
+ assert.equal(res.configs[1].version,'进阶版32G+1T');
+ assert.equal(res.configs[1].versionIndex,1);
+ assert.equal(res.configs[1].workspaceOrder,1);
+ assert.match(res.configs[1].shortName,/配置1.*12490F.*无卡.*进阶版32G\+1T/);
+ assert.match(res.configs[1].hardwareSummary,/12490F.*无卡/);
+ assert.equal(res.configs[2].shortName.includes('14490F')&&res.configs[2].shortName.includes('进阶版'),true);
+ assert.equal(res.versionRuns.length,20);
  assert.ok(res.configs.every(c=>c.hasSku===true&&!('skuId' in c)),'configs 不得泄露裸 skuId');
 });

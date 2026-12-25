@@ -1,4 +1,4 @@
-# 仅反射调用已发布 DLL 的纯判定函数，不打开窗口或读取业务目录。
+﻿# 仅反射调用已发布 DLL 的纯判定函数，不打开窗口或读取业务目录。
 param([Parameter(Mandatory)][string]$Dll)
 $ErrorActionPreference = 'Stop'
 $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Resolve-Path $Dll)))
@@ -69,3 +69,49 @@ foreach ($status in 'already_up_to_date','submitted_by_user','closed_by_user') {
         $reply.exposedToUser -ne $same -and $reply.alreadySameDetailCount -eq 2 -and $reply.alreadySameSkuCount -eq 1 -and
         $reply.detailReplaced.Count -eq [int](!$same) -and $reply.skuReplaced.Count -eq [int](!$same) -and !$reply.error) $true
 }
+
+# 底部详情区懒加载等待判定回归：规格先挂但详情未挂 -> 宽限内等待；超过 7000ms -> 正常收敛交 fail-closed；高级装修/多视图/禁用 -> 0 宽限立即返回。
+$lazyBase = @{
+    hasNormalView = $false
+    hasMultiNormalViews = $false
+    hasAdvancedView = $false
+    detailDisabled = $false
+    hasDetailFileInput = $false
+    detailFileDisabled = $false
+    originDescKeys = @('https://fixture.invalid/1','https://fixture.invalid/2')
+    liveDescKeys = @('https://fixture.invalid/1','https://fixture.invalid/2')
+    detailItems = @()
+}
+Test-Rule 懒加载未挂视图需等待 (Invoke-Guard NeedsDetailLazyLoadWait @((Convert-Probe $lazyBase),'initial')) $true
+Test-Rule 懒加载宽限内继续等待 (Invoke-Guard ShouldContinueDetailLazyLoadWait @((Convert-Probe $lazyBase),'initial',1500.0,7000)) $true
+Test-Rule 懒加载超宽限立即收敛 (Invoke-Guard ShouldContinueDetailLazyLoadWait @((Convert-Probe $lazyBase),'initial',7000.0,7000)) $false
+Test-Rule postSubmit未挂视图需等待 (Invoke-Guard NeedsDetailLazyLoadWait @((Convert-Probe $lazyBase),'post-submit')) $true
+Test-Rule editing态不等待懒加载 (Invoke-Guard NeedsDetailLazyLoadWait @((Convert-Probe $lazyBase),'editing')) $false
+
+$mountedEmpty = $lazyBase.Clone(); $mountedEmpty.hasNormalView = $true
+Test-Rule 视图已挂但零图需等待 (Invoke-Guard NeedsDetailLazyLoadWait @((Convert-Probe $mountedEmpty),'initial')) $true
+
+$mountedNoInput = $mountedEmpty.Clone(); $mountedNoInput.detailItems = @(@{index=0;url='https://fixture.invalid/1'})
+Test-Rule 初检缺上传控件需等待 (Invoke-Guard NeedsDetailLazyLoadWait @((Convert-Probe $mountedNoInput),'initial')) $true
+Test-Rule 终检无需上传控件不等待 (Invoke-Guard NeedsDetailLazyLoadWait @((Convert-Probe $mountedNoInput),'post-submit')) $false
+
+$mountedReady = $mountedNoInput.Clone(); $mountedReady.hasDetailFileInput = $true
+Test-Rule 详情图与上传控件就绪无需等待 (Invoke-Guard NeedsDetailLazyLoadWait @((Convert-Probe $mountedReady),'initial')) $false
+
+foreach ($fastExit in @(
+    @{ name = '高级装修立即拦截'; patch = @{ hasAdvancedView = $true } },
+    @{ name = '多普通视图立即拦截'; patch = @{ hasMultiNormalViews = $true } },
+    @{ name = '详情禁用立即拦截'; patch = @{ detailDisabled = $true } },
+    @{ name = '原零详情图不等待'; patch = @{ originDescKeys = @(); liveDescKeys = @() } }
+)) {
+    $probe = $lazyBase.Clone()
+    foreach ($k in $fastExit.patch.Keys) { $probe[$k] = $fastExit.patch[$k] }
+    Test-Rule $fastExit.name (Invoke-Guard ShouldContinueDetailLazyLoadWait @((Convert-Probe $probe),'initial',0.0,7000)) $false
+}
+
+# 终审上市时间防误改校验：允许换图前为空或旧值，只要换图期间未被脚本改动即放行，若发生篡改严格拦截。
+Test-Rule 上市时间均为空未变 (Invoke-Guard SpuUnchanged @('','')) $true
+Test-Rule 上市时间旧值未变 (Invoke-Guard SpuUnchanged @('3842052044802359563','3842052044802359563')) $true
+Test-Rule 上市时间被误改必拦 (Invoke-Guard SpuUnchanged @('3842052044802359563','3851140657267737075')) $false
+Test-Rule 上市时间从空被写入必拦 (Invoke-Guard SpuUnchanged @('','3851140657267737075')) $false
+Test-Rule 上市时间被清空必拦 (Invoke-Guard SpuUnchanged @('3842052044802359563','')) $false

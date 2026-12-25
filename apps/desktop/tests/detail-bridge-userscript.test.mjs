@@ -288,19 +288,29 @@ test('正式工作台测试版 UI：无黄色隔离标签、标注「测试版�
   );
 });
 
-// 同店精确匹配和旧记录保护，包含已有图序、首图、身份和数量差异。
+// 同店精确匹配和旧记录保护：以链接商品 ID 为准，上市时间差异或空值仅提示不拦截，链接/图序/数量差异仍严格拦截。
 test('持久配对仅接受无冲突的已核验商品',async()=>{
  const {bridgeDecision,plan}=await import('../public/workbench/detail-map-model.js');
- const shop='英特尔官方旗舰店',shopId='intel',productId='111',spu='222';
- const row={shopId,productId:'internal',product:'样本',spu,skuId:'123',id:'cfg',name:'配置',version:'一版',productUrl:'https://fxg.jinritemai.com/ffa/g/create?product_id=111'};
+ const shop='英特尔官方旗舰店',shopId='intel',productId='3851140657267737075',spu='3851140657267737075';
+ const row={shopId,productId:'internal',product:'A冲榜新',spu,skuId:'123',id:'cfg',name:'配置',version:'标准版',productUrl:`https://fxg.jinritemai.com/ffa/g/create?product_id=${productId}`};
  const counts=[1,0],detail=plan([{url:'https://img.test/one'},{url:'https://img.test/two'}],1,counts);
  const payload={shop,productId,spu,schema:'doudian.detail-map.v1',detected:{shop,productId,spu},skus:[{skuId:'123',images:[],names:[]}],specs:[],shared:[],warnings:[],start:1,detail,counts};
  const run=(changes={},records={},rows=[row])=>bridgeDecision({shopId,payload:{...payload,...changes},records},rows);
  const first=run();assert.equal(first.status,'saved');
  assert.equal(run({},{internal:first.map}).status,'saved');
+ // 页面上市时间为旧值或空值时，只要链接商品 ID 与工作台 SPU 一致，照常自动保存且仅写入温和提示。
+ for(const oldListing of ['3842052044802359563','']){
+  const res=run({spu:oldListing,detected:{shop,productId,spu:oldListing}});
+  assert.equal(res.status,'saved',res.reason);
+  assert.equal(res.map.spu,spu);
+  assert.equal(res.map.detected.spu,oldListing);
+  assert.deepEqual(res.map.differences,[]);
+  assert.ok(res.map.warnings.some(w=>w.includes('上市时间')));
+  assert.equal(run({spu:oldListing,detected:{shop,productId,spu:oldListing}},{internal:{...first.map,spu:'3842052044802359563'}}).status,'saved');
+ }
  assert.equal(run({}, {},[{...row,shopId:'jonsbo'}]).status,'unmatched');
  assert.equal(run({}, {},[row,{...row,productId:'another'}]).status,'pending_review');
  assert.equal(run({}, {other:{productId}}).status,'pending_review');
- for(const patch of [{pending:true},{start:0},{counts:[2,0]},{spu:''},{spu:'x'},{detail:plan([...detail].reverse(),1,counts)}])
+ for(const patch of [{pending:true},{start:0},{counts:[2,0]},{productId:''},{spu:'x'},{detail:plan([...detail].reverse(),1,counts)}])
   assert.equal(run(patch,{internal:first.map}).status,'pending_review');
 });

@@ -1,12 +1,12 @@
 import {
  analyzeRelocateDrift,AUTO_LINK_BATCH_EDIT_TASKS,buildFrozenLinkPlan,buildRelocatedRecordDraft,classifyDetailBaselineDrift,classifyRelocateItems,
  collectManualExportTargets,collectReplaceCandidates,computeRecordVersion,createReplaceJob,evaluateExternalAutoPublishPolicy,
- formatTaskTime,isLiveBatchAllowed,LINK_STATES,matchExternalExportFolder,MAX_RECENT_TASKS,mergeLinkCandidates,normalizeStoredTask,
+ formatTaskTime,isLiveBatchAllowed,LINK_STATES,matchExternalExportFolder,MAX_HISTORY_TASKS,MAX_RECENT_TASKS,mergeLinkCandidates,normalizeStoredTask,
  planCasDetailMapUpdate,pruneRecentTasks,reconcileUnknownOutcome,recordCommitIntent,replaceImageKey,stableDigest,
- summarizeLinkExceptions,summarizeTaskCard,TASK_SOURCES,transitionLinkState,validateRenderedAsset,verifyFrozenLinkPlan
+ summarizeHistoryTask,summarizeLinkExceptions,summarizeTaskCard,TASK_SOURCES,transitionLinkState,validateRenderedAsset,verifyFrozenLinkPlan
 } from './detail-replace-model.js';
 import {createMemoryReplaceStore,createReplaceStore} from './detail-replace-store.js';
-import {activeConfigs,activeCounts,buildDoudianEditUrl,extractNasVersion,formatDetailLabError,plan as planDetailSlots,validate as validateDetailMapRecord} from './detail-map-model.js';
+import {activeConfigs,activeCounts,activeVersionCounts,activeVersionRuns,bandsTotal,buildDoudianEditUrl,defaultLayoutBands,extractNasVersion,formatDetailLabError,hasInterleavedVersionRuns,layoutBandsOf,normalizeLayoutBands,plan as planDetailSlots,validate as validateDetailMapRecord} from './detail-map-model.js';
 import {computeExportConfigDigest} from './image-export-manifest.js';
 
 const STATE_LABELS={
@@ -89,6 +89,12 @@ export function createReplaceTaskController({
  let recentTasks=[];
  let activeTaskId=null;
  let isDraftNewTask=true;
+ let activeMainView='current';
+ let historyStatusFilter='all';
+ let historySearchQuery='';
+ const expandedHistoryIds=new Set();
+ let pendingExternalRetryContext=null;
+ let pickExternalFolderFn=null;
  const liveProgressByKey=new Map();
  const elapsedSecByKey=new Map();
  const expandedRows=new Set();
@@ -105,8 +111,14 @@ export function createReplaceTaskController({
  const isDemoMode=()=>runMode==='sandbox-demo';
  const isLiveMode=()=>runMode==='phase2-grayscale';
  const progressKey=(shopId,pid)=>`${shopId||''}::${pid||''}`;
- // 外部导出文件夹严格限定在「+ 新建任务」手工草稿内，与最近 3 次内置任务互斥。
- const activeExternalFolderFor=shopId=>(!isDemoMode()&&isDraftNewTask&&externalFolder&&externalFolder.shopId===shopId)?externalFolder:null;
+ // 外部导出文件夹仅绑定当前新建草稿或本次已启动的同任务，切到过往历史文件夹任务时绝不盲用旧缓存。
+ const activeExternalFolderFor=(shopId,jobId=null)=>{
+  if(isDemoMode()||!externalFolder||externalFolder.shopId!==shopId)return null;
+  if(isDraftNewTask)return externalFolder;
+  const targetId=jobId||currentJob?.jobId||activeTaskId||'';
+  if(targetId&&externalFolder.boundJobId===targetId)return externalFolder;
+  return null;
+ };
  const invalidateExternalFolder=()=>{
   externalPickGeneration++;
   externalFolder=null;
@@ -114,13 +126,16 @@ export function createReplaceTaskController({
  };
  const getExternalAutoPublishPolicy=(curExt,job)=>evaluateExternalAutoPublishPolicy(curExt,job,{scopeConfirmed:externalScopeConfirmed});
  const syncRecentTasksInMemory=job=>{
-  if(isDemoMode()||!job||job.mode==='sandbox-demo'||job.source===TASK_SOURCES.externalFolder)return;
+  if(isDemoMode()||!job||job.mode==='sandbox-demo')return;
   const sid=job.shopId||shop()?.id||'';
   if(!sid||sid!==shop()?.id)return;
   const norm=normalizeStoredTask(job,sid);
   if(!norm)return;
+  if(norm.source===TASK_SOURCES.externalFolder&&externalFolder&&externalFolder.shopId===sid){
+   externalFolder.boundJobId=norm.jobId;
+  }
   const merged=[norm,...recentTasks.filter(t=>t.jobId!==norm.jobId)];
-  recentTasks=pruneRecentTasks(merged,MAX_RECENT_TASKS).kept;
+  recentTasks=pruneRecentTasks(merged,MAX_HISTORY_TASKS).kept;
   activeTaskId=norm.jobId;
   isDraftNewTask=false;
  };
@@ -646,12 +661,13 @@ export function createReplaceTaskController({
   if(!id)throw Error('缺少明确店铺标识，禁止写入换图存储');
   if(!stores.has(id)){
    const raw=storeFactory(id);
-   // 外部导出文件夹手工任务与最近 3 次内置历史任务互斥，禁止写入历史任务存储污染/挤占记录。
+   // 文件夹换图与自选商品换图统一经 normalizeStoredTask 清洗为纯可序列化快照后落盘，绝不写入 DOM 或文件句柄。
    stores.set(id,{
     ...raw,
-    saveJob:async job=>{
-     if(job?.source===TASK_SOURCES.externalFolder)return job;
-     return raw.saveJob(job);
+    saveJob:async(job,opts)=>{
+     const clean=normalizeStoredTask(job,id);
+     if(!clean)return job;
+     return raw.saveJob(clean,opts);
     }
    });
   }
@@ -993,6 +1009,11 @@ export function createReplaceTaskController({
   resetAutoPublishToggle();
   activeExceptionFilter='all';
   activeStatusTab='all';
+  activeMainView='current';
+  historyStatusFilter='all';
+  historySearchQuery='';
+  expandedHistoryIds.clear();
+  pendingExternalRetryContext=null;
   leftCollapsed=false;
   leftSearchQuery='';
   recentTasks=[];
@@ -1056,7 +1077,7 @@ export function createReplaceTaskController({
    const emptyBox=el('div','dd-replace-task-empty');
    emptyBox.append(
     el('strong','','暂无历史换图任务'),
-    el('span','','可直接勾选下方已定位商品开始换图；系统自动为本店保留最近 3 次替换任务。')
+    el('span','','可直接勾选下方已定位商品或选择导出图片文件夹开始换图；系统自动为本店保存换图记录。')
    );
    nodes.push(emptyBox);
   }else{
@@ -1121,6 +1142,216 @@ export function createReplaceTaskController({
   strip.replaceChildren(...nodes);
  }
 
+ const isHistoryExceptionLink=link=>Boolean(
+  link&&
+  link.status!==LINK_STATES.committed&&
+  link.status!==LINK_STATES.manualDone&&
+  link.status!==LINK_STATES.queued&&
+  !isRunningStatus(link.status)
+ );
+
+ function formatHistoryLinkResult(link){
+  if(!link)return {text:'—',isError:false,casUpdated:false};
+  if(link.status===LINK_STATES.committed){
+   return {
+    text:formatCommittedSummary(link),
+    isError:false,
+    casUpdated:Boolean(link.receipt?.casUpdated)
+   };
+  }
+  if(link.status===LINK_STATES.manualDone){
+   return {text:'已人工完成',isError:false,casUpdated:false};
+  }
+  if(link.status===LINK_STATES.queued){
+   return {text:'尚未执行',isError:false,casUpdated:false};
+  }
+  if(isRunningStatus(link.status)){
+   return {text:'执行中…',isError:false,casUpdated:false};
+  }
+  const reasons=[
+   ...(Array.isArray(link.blockers)?link.blockers:[]),
+   link.lastError||'',
+   ...(Array.isArray(link.warnings)?link.warnings:[])
+  ].map(x=>String(x||'').trim()).filter(Boolean);
+  return {
+   text:reasons.length?[...new Set(reasons)].join('；'):'存在未处理异常',
+   isError:true,
+   casUpdated:Boolean(link.receipt?.casUpdated)
+  };
+ }
+
+ function rerunHistoryExceptions(taskId){
+  if(running||exportingManual){
+   toast?.('队列执行中，请先暂停');
+   return;
+  }
+  const task=recentTasks.find(t=>t.jobId===taskId);
+  if(!task)return;
+  const exLinks=(task.links||[]).filter(isHistoryExceptionLink);
+  const doneLinks=(task.links||[]).filter(l=>l&&(l.status===LINK_STATES.committed||l.status===LINK_STATES.manualDone));
+  const exPids=exLinks.map(l=>l.workbenchProductId).filter(Boolean);
+  const donePids=doneLinks.map(l=>l.workbenchProductId).filter(Boolean);
+
+  activeMainView='current';
+  if(task.source!==TASK_SOURCES.externalFolder){
+   selectRecentTaskFn?.(task.jobId);
+   if(exPids.length)activeStatusTab='exception';
+   renderJob();
+   toast?.('已载入任务异常项，可直接重试或处理（已发布链接保持不变）');
+   return;
+  }
+
+  // 文件夹换图任务：若当前内存中正好仍是同一目录快照则直接定位到异常链接；否则引导重新选择目录核验后再仅勾选异常链接。
+  const liveSameFolder=externalFolder&&
+   externalFolder.shopId===task.shopId&&
+   (externalFolder.boundJobId===task.jobId||(task.folderPath&&externalFolder.folderPath===task.folderPath));
+  if(liveSameFolder){
+   externalFolder.boundJobId=task.jobId;
+   selectRecentTaskFn?.(task.jobId);
+   if(exPids.length)activeStatusTab='exception';
+   renderJob();
+   toast?.('已定位到本次文件夹换图的异常链接（已发布链接保持不变）');
+   return;
+  }
+
+  enterNewTaskDraftFn?.();
+  pendingExternalRetryContext={
+   sourceTaskId:task.jobId,
+   title:task.title||'文件夹换图',
+   folderName:task.folderName||'',
+   folderPath:task.folderPath||'',
+   exceptionProductIds:new Set(exPids),
+   committedProductIds:new Set(donePids)
+  };
+  renderJob();
+  const folderHint=task.folderName||task.folderPath||task.title||'原导出图片文件夹';
+  toast?.(`请重新选择导出文件夹「${folderHint}」，校验通过后将仅载入 ${exPids.length} 条异常链接`);
+ }
+
+ function renderHistoryView(){
+  if(!dialog)return;
+  const listEl=dialog.querySelector('#ddr-history-list');
+  if(!listEl)return;
+  const searchInput=dialog.querySelector('#ddr-hist-search');
+  if(searchInput&&searchInput.value!==historySearchQuery)searchInput.value=historySearchQuery;
+  for(const [btnId,val] of [['ddr-hist-filter-all','all'],['ddr-hist-filter-done','done'],['ddr-hist-filter-exc','exception']]){
+   const btn=dialog.querySelector('#'+btnId);
+   if(!btn)continue;
+   const active=historyStatusFilter===val;
+   btn.classList.toggle('is-active',active);
+   btn.setAttribute('aria-pressed',active?'true':'false');
+  }
+  const busy=running||exportingManual;
+  const kw=historySearchQuery.trim().toLowerCase();
+  const effectiveList=recentTasks.map(t=>(currentJob&&currentJob.jobId===t.jobId&&currentJob.mode!=='sandbox-demo')?currentJob:t);
+  const filtered=effectiveList.filter(task=>{
+   const sum=summarizeHistoryTask(task);
+   if(historyStatusFilter==='done'&&!sum.isCompleted)return false;
+   if(historyStatusFilter==='exception'&&!sum.hasExceptions)return false;
+   if(kw){
+    const hay=[
+     task.title||'',
+     task.folderName||'',
+     task.folderPath||'',
+     ...(task.links||[]).flatMap(l=>[l?.productName||'',l?.expectedSpu||'',l?.doudianProductId||''])
+    ].join('\n').toLowerCase();
+    if(!hay.includes(kw))return false;
+   }
+   return true;
+  });
+
+  if(!filtered.length){
+   const empty=el('li','dd-hist-empty',effectiveList.length?'当前筛选下暂无匹配的换图记录':'暂无换图记录');
+   listEl.replaceChildren(empty);
+   return;
+  }
+
+  const rows=filtered.map(task=>{
+   const sum=summarizeHistoryTask(task);
+   const expanded=expandedHistoryIds.has(task.jobId);
+   const item=el('li','dd-hist-item');
+   item.dataset.taskId=task.jobId;
+
+   const row=el('div','dd-hist-row');
+   const main=el('div','dd-hist-main');
+   const badgeCls=sum.badge.tone==='neutral'?'dd-tag-soft dd-replace-task-badge-neutral':`dd-tag-soft ${sum.badge.tone==='danger'?'err':sum.badge.tone}`;
+   const titleText=task.title||(task.source===TASK_SOURCES.externalFolder&&task.folderName?`文件夹 · ${task.folderName}`:'自选商品换图');
+   const titleEl=el('span','dd-hist-title',titleText);
+   titleEl.title=task.folderPath?`${titleText}（${task.folderPath}）`:titleText;
+   const scopeEl=el('span','dd-hist-scope',sum.scopeLabel);
+   const metaParts=[
+    formatTaskTime(task.createdAt),
+    `共 ${sum.linkCount} 条`,
+    `已发 ${sum.committed}`+(sum.manualDone?`（人工 ${sum.manualDone}）`:''),
+    `同图跳过 ${sum.skippedSameTotal} 张`,
+    `异常 ${sum.exceptions}`
+   ];
+   const metaEl=el('span','dd-hist-meta',metaParts.join(' · '));
+   main.append(el('span',badgeCls,sum.badge.label),titleEl,scopeEl,metaEl);
+
+   const actions=el('div','dd-hist-actions');
+   const toggleBtn=el('button','dd-hist-toggle-btn',expanded?'收起':'明细');
+   toggleBtn.type='button';
+   toggleBtn.setAttribute('aria-expanded',expanded?'true':'false');
+   const toggleExpand=()=>{
+    if(expandedHistoryIds.has(task.jobId))expandedHistoryIds.delete(task.jobId);
+    else expandedHistoryIds.add(task.jobId);
+    renderHistoryView();
+   };
+   toggleBtn.onclick=e=>{e.stopPropagation();toggleExpand();};
+   actions.append(toggleBtn);
+
+   if(sum.exceptions>0&&!busy){
+    const rerunBtn=el('button','dd-hist-rerun-btn',`补跑异常 (${sum.exceptions})`);
+    rerunBtn.type='button';
+    rerunBtn.onclick=e=>{
+     e.stopPropagation();
+     rerunHistoryExceptions(task.jobId);
+    };
+    actions.append(rerunBtn);
+   }
+
+   row.onclick=()=>toggleExpand();
+   row.append(main,actions);
+   item.append(row);
+
+   if(expanded){
+    const detailWrap=el('div','dd-hist-detail');
+    const tbl=el('table','dd-hist-table');
+    const thead=document.createElement('thead');
+    const htr=document.createElement('tr');
+    const thStatus=el('th','dd-hist-col-status','状态');
+    const thLink=el('th','dd-hist-col-link','商品链接');
+    const thRes=el('th','','结果 / 原因');
+    htr.append(thStatus,thLink,thRes);
+    thead.append(htr);
+    const tbody=document.createElement('tbody');
+    for(const link of task.links||[]){
+     const tr=document.createElement('tr');
+     const [stLabel,stTone]=STATE_LABELS[link.status]||[String(link.status||'未知'),''];
+     const tdSt=document.createElement('td');
+     tdSt.append(el('span',stTone?`dd-tag-soft ${stTone}`:'dd-tag-soft dd-replace-task-badge-neutral',stLabel));
+     const tdLink=document.createElement('td');
+     tdLink.append(el('span','dd-hist-link-name',link.productName||link.workbenchProductId||'未命名商品'));
+     const spuText=link.expectedSpu||link.doudianProductId||'';
+     if(spuText)tdLink.append(el('span','dd-hist-link-spu',spuText));
+     const tdRes=document.createElement('td');
+     const res=formatHistoryLinkResult(link);
+     tdRes.append(el('span',res.isError?'dd-hist-reason-err':'dd-hist-reason-ok',res.text));
+     if(res.casUpdated)tdRes.append(el('span','dd-hist-cas-tag','已更新定位'));
+     tr.append(tdSt,tdLink,tdRes);
+     tbody.append(tr);
+    }
+    tbl.append(thead,tbody);
+    detailWrap.append(tbl);
+    item.append(detailWrap);
+   }
+
+   return item;
+  });
+  listEl.replaceChildren(...rows);
+ }
+
  function ensureDialog(){
   if(dialog)return dialog;
   dialog=el('dialog','dd-replace-dialog');
@@ -1131,6 +1362,10 @@ export function createReplaceTaskController({
    <div class="dd-replace-head-left">
     <strong class="dd-replace-title">抖店自动换图任务</strong>
     <span class="dd-test-pill">测试版</span>
+    <div class="dd-replace-view-tabs" id="ddr-view-tabs" role="tablist" aria-label="换图视图切换">
+     <button type="button" id="ddr-tab-current" role="tab" aria-selected="true">当前任务</button>
+     <button type="button" id="ddr-tab-history" role="tab" aria-selected="false">换图记录</button>
+    </div>
     <span class="dd-tag-soft ok" id="ddr-mode-badge">自动发布</span>
     <button type="button" id="ddr-toggle-left" class="dd-replace-mini-btn dd-replace-collapse-btn" aria-expanded="true" hidden>◀ 收起左栏</button>
     <span id="ddr-shop-pill" class="dd-replace-shop-pill" hidden></span>
@@ -1199,8 +1434,38 @@ export function createReplaceTaskController({
      <ul class="dd-replace-list" id="ddr-list"></ul>
     </div>
    </section>
-  </div>`;
+  </div>
+  <section class="dd-replace-history" id="ddr-history-view" aria-label="换图记录" hidden>
+   <div class="dd-hist-toolbar" id="ddr-history-toolbar">
+    <div class="dd-hist-filters" role="group" aria-label="按记录状态筛选">
+     <button type="button" id="ddr-hist-filter-all" class="dd-hist-filter-btn is-active" aria-pressed="true">全部</button>
+     <button type="button" id="ddr-hist-filter-done" class="dd-hist-filter-btn" aria-pressed="false">已完成</button>
+     <button type="button" id="ddr-hist-filter-exc" class="dd-hist-filter-btn" aria-pressed="false">有异常</button>
+    </div>
+    <input type="search" id="ddr-hist-search" class="dd-hist-search" placeholder="搜索文件夹名、任务标题、商品名或 SPU" aria-label="搜索换图记录">
+   </div>
+   <ul class="dd-hist-list" id="ddr-history-list"></ul>
+  </section>`;
   (mountRoot||document.body).append(dialog);
+  dialog.querySelector('#ddr-tab-current').onclick=()=>{
+   activeMainView='current';
+   renderJob();
+  };
+  dialog.querySelector('#ddr-tab-history').onclick=()=>{
+   if(isDemoMode())return;
+   activeMainView='history';
+   renderJob();
+  };
+  for(const [btnId,val] of [['ddr-hist-filter-all','all'],['ddr-hist-filter-done','done'],['ddr-hist-filter-exc','exception']]){
+   dialog.querySelector('#'+btnId).onclick=()=>{
+    historyStatusFilter=val;
+    renderHistoryView();
+   };
+  }
+  dialog.querySelector('#ddr-hist-search').oninput=e=>{
+   historySearchQuery=String(e.target.value||'');
+   renderHistoryView();
+  };
   dialog.querySelector('#ddr-toggle-left').onclick=()=>{
    leftCollapsed=!leftCollapsed;
    syncLeftCollapseUi();
@@ -1573,24 +1838,48 @@ export function createReplaceTaskController({
   if(shopPill){
    if(!isDemo&&curShop?.name){
     shopPill.hidden=false;
-    shopPill.textContent=`${curShop.name} · 保留最近 ${MAX_RECENT_TASKS} 次任务`;
+    shopPill.textContent=`${curShop.name} · 保留最近 ${MAX_HISTORY_TASKS} 条记录`;
    }else{
     shopPill.hidden=true;
     shopPill.textContent='';
    }
   }
+  const viewTabs=dialog.querySelector('#ddr-view-tabs');
+  const tabCurrent=dialog.querySelector('#ddr-tab-current');
+  const tabHistory=dialog.querySelector('#ddr-tab-history');
+  if(isDemo&&activeMainView==='history')activeMainView='current';
+  if(viewTabs){
+   viewTabs.hidden=isDemo;
+   if(!isDemo){
+    if(tabCurrent)tabCurrent.setAttribute('aria-selected',activeMainView==='current'?'true':'false');
+    if(tabHistory){
+     tabHistory.setAttribute('aria-selected',activeMainView==='history'?'true':'false');
+     tabHistory.textContent=recentTasks.length?`换图记录 (${recentTasks.length})`:'换图记录';
+    }
+   }
+  }
+  const inHistoryView=!isDemo&&activeMainView==='history';
+  const taskStripEl=dialog.querySelector('#ddr-task-strip');
+  const replaceBarEl=dialog.querySelector('.dd-replace-bar');
+  const splitEl=dialog.querySelector('#ddr-split');
+  const historyViewEl=dialog.querySelector('#ddr-history-view');
+  if(taskStripEl)taskStripEl.hidden=isDemo||inHistoryView;
+  if(replaceBarEl)replaceBarEl.hidden=inHistoryView;
+  if(notice)notice.hidden=inHistoryView;
+  if(splitEl)splitEl.hidden=inHistoryView;
+  if(historyViewEl)historyViewEl.hidden=!inHistoryView;
   if(pickFolderBtn){
-   // 仅在「+ 新建任务」手工草稿视图展示外部导出文件夹入口，与最近 3 次内置任务严格互斥。
-   const canPickExt=isLive&&Boolean(invoke)&&isDraftNewTask;
+   // 仅在「+ 新建任务」手工草稿视图或待补跑外部文件夹引导态展示入口；历史内置任务卡保持隐藏。
+   const canPickExt=!inHistoryView&&isLive&&Boolean(invoke)&&(isDraftNewTask||Boolean(pendingExternalRetryContext));
    pickFolderBtn.hidden=!canPickExt;
    pickFolderBtn.disabled=busy||!canPickExt;
-   pickFolderBtn.textContent=curExt?'更换导出图片文件夹':'选择导出图片文件夹';
+   pickFolderBtn.textContent=curExt?'更换导出图片文件夹':pendingExternalRetryContext?'重新选择该导出文件夹':'选择导出图片文件夹';
   }
   if(extBar){
-   if(!curExt||!isLive||!isDraftNewTask){
+   if(inHistoryView||!isLive){
     extBar.hidden=true;
     extBar.replaceChildren();
-   }else{
+   }else if(curExt){
     extBar.hidden=false;
     const head=el('div','dd-replace-ext-head');
     const info=el('div','dd-replace-ext-info');
@@ -1642,6 +1931,55 @@ export function createReplaceTaskController({
      barNodes.push(confirmLabel);
     }
     extBar.replaceChildren(...barNodes);
+   }else if(pendingExternalRetryContext){
+    extBar.hidden=false;
+    const ctx=pendingExternalRetryContext;
+    const head=el('div','dd-replace-ext-head');
+    const info=el('div','dd-replace-ext-info');
+    const folderLabel=ctx.folderName||ctx.title||'原导出图片文件夹';
+    const pathPart=ctx.folderPath?`（${ctx.folderPath}）`:'';
+    info.append(
+     el('span','dd-tag-soft warn','补跑异常引导'),
+     el('strong','',`请重新选择原导出文件夹：${folderLabel}`),
+     el('span','dd-replace-ext-stats',`待补跑 ${ctx.exceptionProductIds.size} 条异常链接${ctx.committedProductIds.size?` · 已排除已发布 ${ctx.committedProductIds.size} 条`:''}${pathPart}`)
+    );
+    const acts=el('div','dd-replace-ext-actions');
+    const pickBtn=el('button','dd-replace-mini-btn primary','重新选择导出文件夹');
+    pickBtn.id='ddr-retry-pick-folder';
+    pickBtn.type='button';
+    pickBtn.disabled=busy;
+    pickBtn.onclick=()=>{pickExternalFolderFn?.();};
+    const cancelBtn=el('button','dd-replace-mini-btn','取消');
+    cancelBtn.type='button';
+    cancelBtn.disabled=busy;
+    cancelBtn.onclick=()=>{pendingExternalRetryContext=null;renderJob();};
+    acts.append(pickBtn,cancelBtn);
+    head.append(info,acts);
+    extBar.replaceChildren(head);
+   }else if(job?.source===TASK_SOURCES.externalFolder&&!isDraftNewTask){
+    // 查看过往已存的文件夹换图记录时，禁止静默复用失效目录，提供清晰的重新选目录入口。
+    extBar.hidden=false;
+    const head=el('div','dd-replace-ext-head');
+    const info=el('div','dd-replace-ext-info');
+    const folderHint=job.folderName||job.title||'过往文件夹换图';
+    const exCnt=summarizeLinkExceptions(job).totalExceptions;
+    info.append(
+     el('span','dd-tag-soft dd-replace-task-badge-neutral','历史文件夹记录'),
+     el('strong','',folderHint),
+     el('span','dd-replace-ext-stats',job.folderPath?`原目录：${job.folderPath}（为保证安全不复用旧缓存）`:'为保证安全不静默复用过往文件夹缓存')
+    );
+    const acts=el('div','dd-replace-ext-actions');
+    if(exCnt>0&&!busy){
+     const rerunBtn=el('button','dd-replace-mini-btn primary',`补跑异常 (${exCnt})`);
+     rerunBtn.type='button';
+     rerunBtn.onclick=()=>rerunHistoryExceptions(job.jobId);
+     acts.append(rerunBtn);
+    }
+    head.append(info,acts);
+    extBar.replaceChildren(head);
+   }else{
+    extBar.hidden=true;
+    extBar.replaceChildren();
    }
   }
   if(bgBtn){
@@ -1705,8 +2043,9 @@ export function createReplaceTaskController({
   }
   if(moreSep)moreSep.hidden=isDemo;
 
-  // 同步刷新顶部最近任务切换卡与左侧选品栏状态圆点
-  renderTaskStrip();
+  // 同步刷新顶部最近任务切换卡、换图记录视图与左侧选品栏状态圆点
+  if(!inHistoryView)renderTaskStrip();
+  if(inHistoryView)renderHistoryView();
   renderLinkPickerFn?.();
   syncLeftCollapseUi();
 
@@ -2581,7 +2920,7 @@ export function createReplaceTaskController({
   if(!prod)return {ok:false,reason:'未找到当前商品缓存，请重新打开自动换图任务'};
   prod.record=freshSaved;
   const isExternalJob=job.source===TASK_SOURCES.externalFolder;
-  const curExt=isExternalJob?activeExternalFolderFor(job.shopId):null;
+  const curExt=isExternalJob?activeExternalFolderFor(job.shopId,job.jobId):null;
   const extBucket=curExt?.matchedByProduct?.get(pid)||null;
   if(isExternalJob&&!extBucket){
    return {ok:false,reason:'外部导出文件夹快照已失效或不包含该商品，请重新选择文件夹'};
@@ -2708,12 +3047,12 @@ export function createReplaceTaskController({
    : null);
   let analysis=batchDraft?.analysis||null;
   let draftStart=batchDraft?.draftStart??Math.max(1,Number(latestSaved.start||1));
-  let draftCounts=batchDraft?.draftCounts
-   ? [...batchDraft.draftCounts]
-   : (Array.isArray(latestSaved.counts)&&latestSaved.counts.length===2
-      ? [Math.max(1,Number(latestSaved.counts[0]||1)),Math.max(0,Number(latestSaved.counts[1]||0))]
-      : activeCounts(prod,latestSaved.skippedConfigIds||[]));
   let draftSkipped=batchDraft?.draftSkipped?[...batchDraft.draftSkipped]:[...(latestSaved.skippedConfigIds||[])];
+  const initialBands=batchDraft?.draftBands?.length
+   ? batchDraft.draftBands.map(b=>({...b}))
+   : (layoutBandsOf(latestSaved).length?layoutBandsOf(latestSaved):defaultLayoutBands(prod,draftSkipped));
+  let draftBands=initialBands.length?initialBands:[{count:Math.max(1,activeConfigs(prod,draftSkipped).length),gapAfter:0}];
+  let draftCounts=[bandsTotal(draftBands),0];
   let draftManualBindings=batchDraft?.draftManualBindings?batchDraft.draftManualBindings.map(b=>({...b})):[];
   let unmatchedBindings=batchDraft?.unmatchedBindings?batchDraft.unmatchedBindings.map(b=>({...b})):[];
   let mismatchAcknowledged=batchDraft?Boolean(batchDraft.mismatchAcknowledged):false;
@@ -2723,7 +3062,8 @@ export function createReplaceTaskController({
    const items=snap?.fullCapture?.detail||snap?.liveDetailItems||[];
    analysis=analyzeRelocateDrift(latestSaved,items,prod);
    draftStart=analysis.suggestedStart;
-   draftCounts=[...analysis.counts];
+   draftBands=analysis.layoutBands?.length?analysis.layoutBands.map(b=>({...b})):[{count:Math.max(1,analysis.counts?.[0]||1),gapAfter:0}];
+   draftCounts=[bandsTotal(draftBands),0];
    draftManualBindings=analysis.remappedManualBindings.map(b=>({
     position:b.position,mode:b.mode,...(b.configId?{configId:b.configId}:{}),...(Number.isSafeInteger(b.number)?{number:b.number}:{})
    }));
@@ -2811,9 +3151,10 @@ export function createReplaceTaskController({
     return;
    }
    const curLiveItems=liveSnapshot.fullCapture?.detail||liveSnapshot.liveDetailItems||[];
-   const checkPlan=classifyRelocateItems(latestSaved,curLiveItems,draftStart,draftCounts,draftManualBindings,prod,draftSkipped);
+   const normBands=normalizeLayoutBands(draftBands);
+   const checkPlan=classifyRelocateItems(latestSaved,curLiveItems,draftStart,normBands,draftManualBindings,prod,draftSkipped);
    if(!checkPlan.canPlan){
-    toast?.(`首图 #${draftStart} 与版数（${draftCounts[0]}+${draftCounts[1]}）超出当前详情图总张数（${curLiveItems.length} 张），请调整后再保存`);
+    toast?.(`首图 #${draftStart} 与配置分段（共 ${bandsTotal(normBands)} 套）超出当前详情图总张数（${curLiveItems.length} 张），请调整后再保存`);
     return;
    }
    saving=true;
@@ -2824,7 +3165,8 @@ export function createReplaceTaskController({
      product:prod,
      liveSnapshot,
      start:draftStart,
-     counts:draftCounts,
+     counts:[bandsTotal(normBands),0],
+     layoutBands:normBands,
      skippedConfigIds:draftSkipped,
      manualBindings:draftManualBindings
     });
@@ -2930,19 +3272,21 @@ export function createReplaceTaskController({
    const curLiveItems=liveSnapshot?(liveSnapshot.fullCapture?.detail||liveSnapshot.liveDetailItems||[]):[];
    let liveClassified=null;
    if(liveSnapshot&&curLiveItems.length){
-    liveClassified=classifyRelocateItems(latestSaved,curLiveItems,draftStart,draftCounts,draftManualBindings,prod,draftSkipped);
+    const safeBands=draftBands.filter(b=>Number.isSafeInteger(b?.count)&&b.count>0);
+    const activeBands=safeBands.length?normalizeLayoutBands(safeBands):[{count:1,gapAfter:0}];
+    liveClassified=classifyRelocateItems(latestSaved,curLiveItems,draftStart,activeBands,draftManualBindings,prod,draftSkipped);
     const gridPane=el('section','dd-relocate-grid-pane');
     const gridHint=el('div','dd-relocate-grid-hint');
+    const bandExpr=activeBands.length>1?activeBands.map((b,i)=>i<activeBands.length-1?`${b.count}(隔${b.gapAfter})`:String(b.count)).join('+'):String(bandsTotal(activeBands));
     gridHint.append(
      el('span','',`共 ${curLiveItems.length} 张最新线上详情图 · 点击任意缩略图即可设为「首张配置图」`),
-     el('span','',`当前首图：#${draftStart} · 版本张数：${draftCounts[0]}${draftCounts[1]>0?' + '+draftCounts[1]:''}`)
+     el('span','',`当前首图：#${draftStart} · 配置分段：${bandExpr}（共 ${bandsTotal(activeBands)} 套）`)
     );
     const grid=el('div','dd-relocate-grid');
     grid.id='dd-relocate-grid';
     for(const item of liveClassified.items){
      const cls=['dd-relocate-card'];
-     if(item.role==='v1')cls.push('is-v1');
-     else if(item.role==='v2')cls.push('is-v2');
+     if(item.role==='v1'||item.role==='v2')cls.push(`is-seg-${(item.segIndex||0)%4}`);
      else if(item.role==='gap')cls.push('is-gap');
      if(item.status==='changed')cls.push('is-changed');
      else if(item.status==='inserted')cls.push('is-inserted');
@@ -2977,17 +3321,16 @@ export function createReplaceTaskController({
      }else if(item.status==='changed'){
       pic.append(el('span','dd-relocate-flag is-changed','已被单改'));
      }
+     const verPrefix=prod.versions?.length>1&&item.versionLabel?`${item.versionLabel}·`:'';
      const capText=item.manualBinding?.mode==='config'
       ? `手工绑定·${item.configShortTag}`
       : item.manualBinding?.mode==='protect'
        ? '固定保护'
-       : item.role==='v1'
-        ? `一版·${item.configShortTag}`
-        : item.role==='v2'
-         ? `二版·${item.configShortTag}`
-         : item.role==='gap'
-          ? '固定保留'
-          : '原图';
+       : (item.role==='v1'||item.role==='v2')
+        ? `${verPrefix}${item.configShortTag}`
+        : item.role==='gap'
+         ? '固定保留'
+         : '原图';
      const cap=el('span','dd-relocate-cap',capText);
      card.title=`#${item.position} ${capText}${item.configName&&item.configName!==item.configShortTag?' · '+item.configName:''}`;
      card.onclick=()=>{
@@ -3000,7 +3343,7 @@ export function createReplaceTaskController({
     gridPane.append(gridHint,grid);
 
     const side=el('aside','dd-relocate-side');
-    // 参数设置区
+    // 参数设置区（支持 1/2/3/4+ 段与段间间隔切换）
     const paramSec=el('section','dd-relocate-sec');
     paramSec.append(el('h4','','定位参数（可微调）'));
     const paramGrid=el('div','dd-relocate-params');
@@ -3014,11 +3357,58 @@ export function createReplaceTaskController({
      return lab;
     };
     paramGrid.append(
-     mkNum('dd-relocate-start','首图位置',draftStart,1,Math.max(1,curLiveItems.length),v=>{draftStart=v;}),
-     mkNum('dd-relocate-v1','一版张数',draftCounts[0],1,Math.max(1,curLiveItems.length),v=>{draftCounts=[v,draftCounts[1]];}),
-     mkNum('dd-relocate-v2','二版张数',draftCounts[1],0,Math.max(0,curLiveItems.length),v=>{draftCounts=[draftCounts[0],v];})
+     mkNum('dd-relocate-start','首图位置',draftStart,1,Math.max(1,curLiveItems.length),v=>{draftStart=v;})
     );
     paramSec.append(paramGrid);
+    const segWrap=el('div','dd-relocate-segments');
+    const curRuns=activeVersionRuns(prod,draftSkipped);
+    draftBands.forEach((band,bIdx)=>{
+     const chip=el('label','dd-relocate-seg-chip');
+     const segTitle=draftBands.length===curRuns.length
+      ? (curRuns[bIdx]?.name||`第${bIdx+1}段`)
+      : draftBands.length===prod.versions?.length
+       ? (prod.versions[bIdx]||`第${bIdx+1}段`)
+       : (draftBands.length===1?(prod.versions?.[0]||'连续段'):`第${bIdx+1}段`);
+     const nameSpan=el('span','',segTitle);
+     nameSpan.title=segTitle;
+     const inp=document.createElement('input');
+     inp.type='number';
+     if(bIdx===0)inp.id='dd-relocate-v1';
+     if(bIdx===1)inp.id='dd-relocate-v2';
+     inp.min='1';
+     inp.max=String(Math.max(1,curLiveItems.length));
+     inp.value=String(band.count);
+     inp.disabled=saving||fetching;
+     inp.onchange=()=>{
+      band.count=Math.max(1,Math.min(curLiveItems.length,Math.floor(Number(inp.value)||1)));
+      draftCounts=[bandsTotal(draftBands),0];
+      renderRelocate();
+     };
+     chip.append(nameSpan,inp,document.createTextNode('张'));
+     segWrap.append(chip);
+     if(bIdx<draftBands.length-1){
+      const gBtn=el('button','dd-gap-toggle'+(band.gapAfter===0?' is-continuous':''),band.gapAfter>0?`隔 ${band.gapAfter} 张`:'无间隔');
+      gBtn.type='button';
+      gBtn.disabled=saving||fetching;
+      gBtn.onclick=()=>{
+       band.gapAfter=band.gapAfter>0?0:1;
+       renderRelocate();
+      };
+      segWrap.append(gBtn);
+     }
+    });
+    if(draftBands.length>=2&&draftBands.some((b,i)=>i<draftBands.length-1&&b.gapAfter>0)){
+     const contBtn=el('button','dd-continuous-btn','改为连续（无间隔）');
+     contBtn.type='button';
+     contBtn.disabled=saving||fetching;
+     contBtn.onclick=()=>{
+      draftBands=[{count:bandsTotal(draftBands),gapAfter:0}];
+      draftCounts=[bandsTotal(draftBands),0];
+      renderRelocate();
+     };
+     segWrap.append(contBtn);
+    }
+    paramSec.append(segWrap);
 
     // 跳过配置折叠区
     if(Array.isArray(prod.configs)&&prod.configs.length>1){
@@ -3041,8 +3431,11 @@ export function createReplaceTaskController({
         toast?.('至少保留 1 套参与换图的配置');
         return;
        }
+       const wasContinuous=draftBands.length===1&&activeVersionRuns(prod,draftSkipped).length>=2;
        draftSkipped=nextSkips;
-       draftCounts=activeCounts(prod,draftSkipped);
+       const nextInterleaved=hasInterleavedVersionRuns(activeVersionRuns(prod,draftSkipped));
+       draftBands=defaultLayoutBands(prod,draftSkipped,{defaultGap:(wasContinuous||nextInterleaved)?0:1});
+       draftCounts=[bandsTotal(draftBands),0];
        // 同步剔除指向新跳过配置的手工绑定，避免保存时触发配置冲突
        const nextSkipSet=new Set(draftSkipped);
        draftManualBindings=draftManualBindings.filter(b=>b.mode!=='config'||!nextSkipSet.has(b.configId));
@@ -3137,12 +3530,14 @@ export function createReplaceTaskController({
     confirmBackBtn.onclick=()=>{
      if(!canSave)return;
      try{
+      const normBands=normalizeLayoutBands(draftBands);
       const testDraft=buildRelocatedRecordDraft({
        savedRecord:latestSaved,
        product:prod,
        liveSnapshot,
        start:draftStart,
-       counts:draftCounts,
+       counts:[bandsTotal(normBands),0],
+       layoutBands:normBands,
        skippedConfigIds:draftSkipped,
        manualBindings:draftManualBindings
       });
@@ -3157,7 +3552,8 @@ export function createReplaceTaskController({
       liveSnapshot,
       analysis,
       draftStart,
-      draftCounts:[...draftCounts],
+      draftBands:normalizeLayoutBands(draftBands),
+      draftCounts:[bandsTotal(draftBands),0],
       draftSkipped:[...draftSkipped],
       draftManualBindings:draftManualBindings.map(b=>({...b})),
       unmatchedBindings:unmatchedBindings.map(b=>({...b})),
@@ -3233,9 +3629,8 @@ export function createReplaceTaskController({
     liveSnapshot:hasCached?{source:'preflight',liveDetailItems:link.liveDriftSnapshot.liveDetailItems,fullCapture:null}:null,
     analysis:null,
     draftStart:Math.max(1,Number(savedRecord.start||1)),
-    draftCounts:Array.isArray(savedRecord.counts)&&savedRecord.counts.length===2
-     ? [Math.max(1,Number(savedRecord.counts[0]||1)),Math.max(0,Number(savedRecord.counts[1]||0))]
-     : activeCounts(prod,savedRecord.skippedConfigIds||[]),
+    draftBands:layoutBandsOf(savedRecord).length?layoutBandsOf(savedRecord):defaultLayoutBands(prod,savedRecord.skippedConfigIds||[]),
+    draftCounts:[bandsTotal(layoutBandsOf(savedRecord))||activeConfigs(prod,savedRecord.skippedConfigIds||[]).length,0],
     draftSkipped:[...(savedRecord.skippedConfigIds||[])],
     draftManualBindings:[],
     unmatchedBindings:[],
@@ -3263,19 +3658,21 @@ export function createReplaceTaskController({
    if(!entry.analysis){
     entry.analysis=analyzeRelocateDrift(entry.savedRecord,items,entry.prod);
     entry.draftStart=entry.analysis.suggestedStart;
-    entry.draftCounts=[...entry.analysis.counts];
+    entry.draftBands=entry.analysis.layoutBands?.length?entry.analysis.layoutBands.map(b=>({...b})):[{count:Math.max(1,entry.analysis.counts?.[0]||1),gapAfter:0}];
+    entry.draftCounts=[bandsTotal(entry.draftBands),0];
     entry.draftManualBindings=entry.analysis.remappedManualBindings.map(b=>({
      position:b.position,mode:b.mode,...(b.configId?{configId:b.configId}:{}),...(Number.isSafeInteger(b.number)?{number:b.number}:{})
     }));
     entry.unmatchedBindings=[...entry.analysis.unmatchedManualBindings];
     entry.mismatchAcknowledged=entry.unmatchedBindings.length===0;
    }
+   const normEntryBands=normalizeLayoutBands(entry.draftBands?.length?entry.draftBands:[{count:1,gapAfter:0}]);
    const checkPlan=classifyRelocateItems(
-    entry.savedRecord,items,entry.draftStart,entry.draftCounts,entry.draftManualBindings,entry.prod,entry.draftSkipped
+    entry.savedRecord,items,entry.draftStart,normEntryBands,entry.draftManualBindings,entry.prod,entry.draftSkipped
    );
    if(!checkPlan.canPlan){
     entry.validateOk=false;
-    entry.validateError=`首图 #${entry.draftStart} 与版数（${entry.draftCounts[0]}+${entry.draftCounts[1]}）超出当前总张数（${items.length} 张）`;
+    entry.validateError=`首图 #${entry.draftStart} 与配置分段（共 ${bandsTotal(normEntryBands)} 套）超出当前总张数（${items.length} 张）`;
    }else{
     try{
      const draft=buildRelocatedRecordDraft({
@@ -3283,7 +3680,8 @@ export function createReplaceTaskController({
       product:entry.prod,
       liveSnapshot:entry.liveSnapshot,
       start:entry.draftStart,
-      counts:entry.draftCounts,
+      counts:[bandsTotal(normEntryBands),0],
+      layoutBands:normEntryBands,
       skippedConfigIds:entry.draftSkipped,
       manualBindings:entry.draftManualBindings
      });
@@ -3419,6 +3817,7 @@ export function createReplaceTaskController({
        entry.liveSnapshot=nextDraft.liveSnapshot;
        entry.analysis=nextDraft.analysis;
        entry.draftStart=nextDraft.draftStart;
+       entry.draftBands=nextDraft.draftBands;
        entry.draftCounts=nextDraft.draftCounts;
        entry.draftSkipped=nextDraft.draftSkipped;
        entry.draftManualBindings=nextDraft.draftManualBindings;
@@ -3484,12 +3883,14 @@ export function createReplaceTaskController({
      entry.saveError='';
      renderBatchModal();
      try{
+      const normEntryBands=normalizeLayoutBands(entry.draftBands?.length?entry.draftBands:[{count:1,gapAfter:0}]);
       const draftRecord=buildRelocatedRecordDraft({
        savedRecord:entry.savedRecord,
        product:entry.prod,
        liveSnapshot:entry.liveSnapshot,
        start:entry.draftStart,
-       counts:entry.draftCounts,
+       counts:[bandsTotal(normEntryBands),0],
+       layoutBands:normEntryBands,
        skippedConfigIds:entry.draftSkipped,
        manualBindings:entry.draftManualBindings
       });
@@ -4240,7 +4641,7 @@ export function createReplaceTaskController({
    ? new Set(onlyIndices)
    : (onlyIndex!==null&&onlyIndex!==undefined?new Set([onlyIndex]):null);
   const isExternalJob=job.source===TASK_SOURCES.externalFolder;
-  const curExt=isExternalJob?activeExternalFolderFor(job.shopId):null;
+  const curExt=isExternalJob?activeExternalFolderFor(job.shopId,job.jobId):null;
   if(isExternalJob){
    if(!curExt||curExt.totals.links===0){
     toast?.('所选导出文件夹暂无可执行商品，请重新选择文件夹');
@@ -4249,6 +4650,13 @@ export function createReplaceTaskController({
    if(curExt.requiresScopeConfirm&&!externalScopeConfirmed){
     toast?.('请先勾选确认外部图片命中范围后再开始换图');
     return;
+   }
+   // 绑定本次运行任务 ID 与干净的目录元信息，确保文件夹换图与自选换图一样自动落盘记录。
+   curExt.boundJobId=job.jobId;
+   job.folderName=curExt.folderName||job.folderName||'';
+   job.folderPath=curExt.folderPath||job.folderPath||'';
+   if(!job.title||job.title==='正式图文件夹换图'){
+    job.title=job.folderName?`文件夹 · ${job.folderName}`:'文件夹换图';
    }
    const extRunPolicy=getExternalAutoPublishPolicy(curExt,job);
    // 启动时冻结外部来源快照与每条链接的独立自动发布许可，执行期间不受外部界面重置或切目录污染
@@ -4274,8 +4682,8 @@ export function createReplaceTaskController({
   floatingDismissedSig='';
   floatingNoticeSentSig='';
   running=true;paused=false;job.paused=false;
-  // 外部导出文件夹任务严格限定在手工草稿内运行，绝不挤占或污染最近 3 次内置批量任务记录
-  if(!isDemoMode()&&!isExternalJob&&job.links.length){
+  // 文件夹换图与自选/内置商品换图统一自动落盘写入本店换图记录。
+  if(!isDemoMode()&&job.links.length){
    job.updatedAt=Date.now();
    await st.saveJob(job);
    syncRecentTasksInMemory(job);
@@ -4290,7 +4698,8 @@ export function createReplaceTaskController({
     if(link.status!==LINK_STATES.queued)continue;
     link=transitionLinkState(link,{type:'start-preflight'});
     job.links[i]=link;
-    if(!isExternalJob){await st.saveJob(job);syncRecentTasksInMemory(job);}
+    await st.saveJob(job);
+    syncRecentTasksInMemory(job);
     if(stillActive())renderJob();
     if(!stillActive())break;
 
@@ -4309,7 +4718,7 @@ export function createReplaceTaskController({
       link=transitionLinkState(link,{type:'block',reasons:[check1.reason]});
      }else{
       link=transitionLinkState(link,{type:'start-replace'});
-      job.links[i]=link;if(!isExternalJob){await st.saveJob(job);syncRecentTasksInMemory(job);}if(stillActive())renderJob();
+      job.links[i]=link;await st.saveJob(job);syncRecentTasksInMemory(job);if(stillActive())renderJob();
       if(!stillActive())break;
       const liveBeforeWrite=readLiveSnapshot?await readLiveSnapshot(link):null;
       const check2=verifyFrozenLinkPlan(link,liveBeforeWrite,'before-first-write');
@@ -4323,22 +4732,18 @@ export function createReplaceTaskController({
     if(!stillActive())break;
     job.links[i]=link;
     job.updatedAt=Date.now();
-    if(!isExternalJob){
-     await st.saveJob(job);
-     syncRecentTasksInMemory(job);
-    }
+    await st.saveJob(job);
+    syncRecentTasksInMemory(job);
     renderJob();
    }
   }finally{
    stopProgressBridge();
    liveProgressByKey.clear();
    if(runEpoch===epoch){
-    if(paused&&job&&!isExternalJob){
+    if(paused&&job){
      job.paused=true;
      await st.saveJob(job).catch(()=>{});
      syncRecentTasksInMemory(job);
-    }else if(paused&&job){
-     job.paused=true;
     }
     activeRunExternalSnapshot=null;
     running=false;paused=false;
@@ -4377,6 +4782,11 @@ export function createReplaceTaskController({
   resetAutoPublishToggle();
   activeExceptionFilter='all';
   activeStatusTab='all';
+  activeMainView='current';
+  historyStatusFilter='all';
+  historySearchQuery='';
+  expandedHistoryIds.clear();
+  pendingExternalRetryContext=null;
   leftCollapsed=false;
   leftSearchQuery='';
   expandedRows.clear();
@@ -4415,11 +4825,11 @@ export function createReplaceTaskController({
   latestProductsById=byId;
   const st=getStore(s.id);
 
-  // 加载本店最近 3 次换图任务（自动兼容迁移旧版单任务记录）
+  // 加载本店全部换图记录（最多保留 50 条，顶部快捷条展示最新 3 条，自动兼容迁移旧版单任务记录）
   let savedJobs=[];
   try{
    savedJobs=(await st.listJobs(s.id)||[]).map(j=>normalizeStoredTask(j,s.id)).filter(Boolean);
-   savedJobs=pruneRecentTasks(savedJobs,MAX_RECENT_TASKS).kept;
+   savedJobs=pruneRecentTasks(savedJobs,MAX_HISTORY_TASKS).kept;
   }catch{
    savedJobs=[];
   }
@@ -4730,7 +5140,10 @@ export function createReplaceTaskController({
    isDraftNewTask=false;
    activeTaskId=hydrated.jobId;
    activeBatchContext=null;
-   invalidateExternalFolder();
+   pendingExternalRetryContext=null;
+   if(hydrated.source!==TASK_SOURCES.externalFolder||externalFolder?.boundJobId!==hydrated.jobId){
+    invalidateExternalFolder();
+   }
    resetAutoRefreshToggle();
    resetAutoPublishToggle();
    activeExceptionFilter='all';
@@ -4758,6 +5171,7 @@ export function createReplaceTaskController({
    isDraftNewTask=true;
    activeTaskId=null;
    activeBatchContext=null;
+   pendingExternalRetryContext=null;
    invalidateExternalFolder();
    resetAutoRefreshToggle();
    resetAutoPublishToggle();
@@ -4916,7 +5330,7 @@ export function createReplaceTaskController({
    const resolvedTitle=prevTask
     ? prevTask.title
     : curExt
-     ? (curExt.folderName?`正式图文件夹：${curExt.folderName}`:'正式图文件夹换图')
+     ? (curExt.folderName?`文件夹 · ${curExt.folderName}`:'文件夹换图')
      : activeBatchContext?.taskTitle
       ? activeBatchContext.taskTitle
       : activeBatchContext?.autoGenerated
@@ -4931,6 +5345,8 @@ export function createReplaceTaskController({
     plans,
     source:resolvedSource,
     title:resolvedTitle,
+    folderName:curExt?.folderName||prevTask?.folderName||'',
+    folderPath:curExt?.folderPath||prevTask?.folderPath||'',
     wantDetail:d,
     wantSku:sk,
     selectedProductIds:[...realSelectedIds],
@@ -5003,13 +5419,13 @@ export function createReplaceTaskController({
    rebuild();
   };
   const pickExternalFolder=async()=>{
-   if(running||exportingManual||!invoke||!isLiveMode()||!isDraftNewTask)return;
+   if(running||exportingManual||!invoke||!isLiveMode()||(!isDraftNewTask&&!pendingExternalRetryContext))return;
    const pickGen=++externalPickGeneration;
    const pickShopId=s.id;
    try{
     const scan=await invoke({action:'replace-pick-external-folder',shopId:pickShopId});
     // 单调代次校验：切店、切换顶部任务卡、切模式或再次选目录后，迟到的旧回调一律丢弃
-    if(pickGen!==externalPickGeneration||shop()?.id!==pickShopId||!isLiveMode()||!isDraftNewTask||!dlg.open)return;
+    if(pickGen!==externalPickGeneration||shop()?.id!==pickShopId||!isLiveMode()||(!isDraftNewTask&&!pendingExternalRetryContext)||!dlg.open)return;
     if(!scan||scan.cancelled)return;
     const liveConfigs=fullConfigs??(readFullConfigs?readFullConfigs():[]);
     const matched=matchExternalExportFolder({
@@ -5044,8 +5460,22 @@ export function createReplaceTaskController({
      toast?.(msg);
      return;
     }
+    // 若来自「换图记录 → 补跑异常」引导，仅载入原任务异常链接并严格排除已发布链接。
+    const retryCtx=pendingExternalRetryContext;
+    let targetItems=matched.matchedLinks;
+    if(retryCtx){
+     targetItems=matched.matchedLinks.filter(item=>
+      retryCtx.exceptionProductIds.has(item.workbenchProductId)&&
+      !retryCtx.committedProductIds.has(item.workbenchProductId)
+     );
+     if(!targetItems.length){
+      toast?.('所选文件夹未命中原任务的异常链接，请确认是否选对导出目录');
+      return;
+     }
+    }
     externalFolder={
      shopId:pickShopId,
+     boundJobId:null,
      selectionId:scan.selectionId||scan.folderToken||'',
      folderToken:scan.folderToken||scan.selectionId||'',
      folderName:scan.folderName||'',
@@ -5053,6 +5483,7 @@ export function createReplaceTaskController({
      ...matched
     };
     externalScopeConfirmed=false;
+    pendingExternalRetryContext=null;
     if(matched.requiresScopeConfirm){
      // 存在范围确认提示时默认先关掉自动发布，待用户勾选命中范围确认后即可自由开启无异常商品的自动发布
      autoPublishEnabled=false;
@@ -5073,7 +5504,7 @@ export function createReplaceTaskController({
     activeTaskId=null;
     activeBatchContext=null;
     realSelectedIds.clear();
-    for(const item of matched.matchedLinks){
+    for(const item of targetItems){
      realSelectedIds.add(item.workbenchProductId);
      selectedConfigsByLink.delete(linkSelectKey(pickShopId,item.workbenchProductId));
     }
@@ -5081,12 +5512,15 @@ export function createReplaceTaskController({
     activeStatusTab='all';
     rebuild({preserveTaskMeta:false});
     const totalActive=Number(matched.totals.totalActiveConfigs||matched.totals.configs||0);
-    toast?.(`已载入导出图片文件夹：匹配 ${matched.totals.links} 条商品（配置图 ${matched.totals.detailImages}/${totalActive} 套、SKU 图 ${matched.totals.skuImages}/${totalActive} 套）`);
+    toast?.(retryCtx
+     ? `已核验目录，仅载入原任务的 ${targetItems.length} 条异常链接供补跑（已排除已发布链接）`
+     : `已载入导出图片文件夹：匹配 ${matched.totals.links} 条商品（配置图 ${matched.totals.detailImages}/${totalActive} 套、SKU 图 ${matched.totals.skuImages}/${totalActive} 套）`);
    }catch(err){
     if(pickGen!==externalPickGeneration)return;
     toast?.('读取图片文件夹失败：'+(err?.message||String(err)));
    }
   };
+  pickExternalFolderFn=pickExternalFolder;
   dlg.querySelector('#ddr-pick-folder').onclick=pickExternalFolder;
   dlg.onExternalCleared&&dlg.removeEventListener('ddr-external-cleared',dlg.onExternalCleared);
   dlg.onExternalCleared=()=>{

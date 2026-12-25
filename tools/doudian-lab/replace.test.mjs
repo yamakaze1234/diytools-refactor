@@ -1262,3 +1262,236 @@ test('WorkbenchReader 自动发布安全闸门：体检通过单次点击识别�
     await browser.close();
   }
 });
+
+test('事项 #450 Task 2 回归 · 底部详情图区懒加载滚屏触发等待与高级装修/缺失详情快速 fail-closed', async () => {
+  const preflightCode = (await readFile(new URL('./replace-preflight.js', import.meta.url), 'utf8')).trim().replace(/;$/, '');
+  const cs = await readFile(new URL('./WorkbenchReader.cs', import.meta.url), 'utf8');
+  const nudgeMatch = cs.match(/const string DetailLazyLoadNudgeScript = """([\s\S]*?)""";/);
+  assert.ok(nudgeMatch, 'WorkbenchReader.cs 必须定义纯只读滚动推进脚本 DetailLazyLoadNudgeScript');
+  const nudgeScript = nudgeMatch[1].trim();
+  assert.match(cs, /ShouldContinueDetailLazyLoadWait/);
+  // 确保滚动推进脚本严格纯只读：不含 click() / dispatchEvent / value=
+  assert.doesNotMatch(nudgeScript, /\.click\s*\(|dispatchEvent|\.value\s*=/);
+
+  const needsDetailLazyWait = (probe, stage) => {
+    if (stage === 'editing') return false;
+    if (probe.hasAdvancedView || probe.hasMultiNormalViews || probe.detailDisabled) return false;
+    const expected = stage === 'post-submit' && (probe.liveDescKeys?.length || 0) > 0
+      ? probe.liveDescKeys.length
+      : (probe.originDescKeys?.length || 0);
+    if (expected <= 0) return false;
+    if (!probe.hasNormalView) return true;
+    if (!Array.isArray(probe.detailItems) || probe.detailItems.length === 0) return true;
+    if (stage === 'initial' && !probe.hasDetailFileInput && !probe.detailFileDisabled) return true;
+    return false;
+  };
+
+  const runWaitPreflight = async (page, stage, {graceMs = 2000, timeoutMs = 8000} = {}) => {
+    const startMs = Date.now();
+    let firstReadyAt = null;
+    let lastNudgeAt = null;
+    let nudges = 0;
+    while (Date.now() - startMs < timeoutMs) {
+      const p1 = await page.evaluate(({code, st}) => eval('(' + code + ')')(st), {code: preflightCode, st: stage});
+      if (p1?.ready) {
+        if (firstReadyAt === null) firstReadyAt = Date.now();
+        const elapsedReady = Date.now() - firstReadyAt;
+        if (needsDetailLazyWait(p1, stage) && elapsedReady < graceMs) {
+          if (lastNudgeAt === null || Date.now() - lastNudgeAt >= 400) {
+            await page.evaluate(s => eval(s), nudgeScript);
+            nudges++;
+            lastNudgeAt = Date.now();
+          }
+          await new Promise(r => setTimeout(r, 150));
+          continue;
+        }
+        await new Promise(r => setTimeout(r, 180));
+        const p2 = await page.evaluate(({code, st}) => eval('(' + code + ')')(st), {code: preflightCode, st: stage});
+        if (p2?.ready && p2.hasNormalView === p1.hasNormalView && (p2.detailItems?.length || 0) === (p1.detailItems?.length || 0)) {
+          return {probe: p2, nudges, elapsedMs: Date.now() - startMs};
+        }
+      }
+      await new Promise(r => setTimeout(r, 80));
+    }
+    throw new Error('WaitReplacePreflight timed out');
+  };
+
+  const makeLazyHtml = mode => {
+    const pid = '3797540741002166999';
+    const shop = '技嘉旗舰店';
+    const detailCount = 12;
+    return `<!doctype html><meta charset="utf-8"><title>懒加载回归夹具</title>
+    <div class="index_shopTitle__x"><span class="index_userName__y" title="${shop}">${shop}</span></div>
+    <div attr-field-id="上市时间"><input value="${pid}"></div>
+    <section id="spec-section"><div id="skuValue-配置"></div></section>
+    <div style="height:2400px"></div>
+    <section id="detail-section" attr-field-id="商品详情" style="min-height:240px"></section>
+    <script>
+    (() => {
+      window.__clickCount = 0;
+      document.addEventListener('click', () => { window.__clickCount++; }, true);
+      const mode = ${JSON.stringify(mode)};
+      const pid = ${JSON.stringify(pid)};
+      const detail = Array.from({length: ${detailCount}}, (_, i) => ({
+        id: '$instance-id$lazy-' + (i + 1),
+        url: 'https://p3-aio.ecombdimg.com/ecom-shop-material/lazy_' + (i + 1) + '.png'
+      }));
+      const descHtml = detail.map(x => '<img src="' + x.url + '">').join('');
+      const specs = [{
+        id: 'grp_1', name: '配置', is_default: false,
+        spec_values: [{id: 'val_1', name: '配置1', img_url: 'https://p3-aio.ecombdimg.com/ecom-shop-material/sku_1.png'}]
+      }];
+      const skus = [{sku_id: '600000000001', spec_detail_ids: ['val_1']}];
+      const editor = {
+        originData: { product_id: pid, description: descHtml, spec_detail: specs, sku_detail: skus },
+        form: {
+          node(name) { return name === 'description' ? { state: { value: descHtml, modified: false, error: null } } : null; },
+          nodeArray(name) { return { state: { value: name === 'spec_detail' ? specs : name === 'sku_detail' ? skus : [] } }; },
+          getAllChildren() { return [{ field: 'description', state: { modified: false, error: null } }]; }
+        }
+      };
+      const specBox = document.getElementById('skuValue-配置');
+      const row = document.createElement('div');
+      row.innerHTML = '<input type="text" value="配置1" disabled><input type="file"><div class="styles-module_imgWrapper"><img src="https://p3-aio.ecombdimg.com/ecom-shop-material/sku_1.png"></div>';
+      specBox.appendChild(row);
+      specBox.__reactFiber$mock = { return: { memoizedState: { memoizedState: [null, [null, editor]], next: null }, return: null } };
+      row.querySelector('.styles-module_imgWrapper').__reactFiber$mock = { memoizedProps: { url: specs[0].spec_values[0].img_url, onDelete() {}, imgList: [], disabled: false }, return: null };
+
+      const sec = document.getElementById('detail-section');
+      const mountNormal = (withUpload) => {
+        if (sec.dataset.mounted) return;
+        sec.dataset.mounted = '1';
+        const list = document.createElement('div');
+        list.className = 'styles_previewInstanceImgSortableList__mock';
+        list.__reactFiber$mock = { memoizedProps: { disabled: false, imgList: detail.map(d => d.url) }, return: null };
+        for (const item of detail) {
+          const card = document.createElement('div');
+          card.dataset.instanceId = item.id;
+          const img = document.createElement('img');
+          img.src = item.url;
+          img.__reactFiber$mock = { memoizedProps: { id: item.id, url: item.url }, return: null };
+          card.appendChild(img);
+          list.appendChild(card);
+        }
+        sec.appendChild(list);
+        if (withUpload) {
+          const inp = document.createElement('input');
+          inp.type = 'file';
+          inp.__reactFiber$mock = { memoizedProps: { maxCount: 50 }, return: null };
+          sec.appendChild(inp);
+        }
+      };
+
+      if (mode === 'advanced') {
+        const adv = document.createElement('div');
+        adv.className = 'style_root__adv';
+        adv.style.width = '375px';
+        adv.innerHTML = '<img src="https://p3-aio.ecombdimg.com/ecom-shop-material/adv_1.png">';
+        sec.appendChild(adv);
+      } else if (mode === 'lazy-scroll') {
+        let scheduled = false;
+        const onScroll = () => {
+          if (scheduled) return;
+          if (window.scrollY > 400 || sec.getBoundingClientRect().top < window.innerHeight + 200) {
+            scheduled = true;
+            setTimeout(() => mountNormal(true), 350);
+          }
+        };
+        window.addEventListener('scroll', onScroll, { passive: true });
+      } else if (mode === 'missing-upload') {
+        mountNormal(false);
+      }
+    })();
+    </script>`;
+  };
+
+  const browser = await chromium.launch({channel: 'msedge', headless: true});
+  try {
+    const context = await browser.newContext({viewport: {width: 1280, height: 800}});
+    const page = await context.newPage();
+    let html = '';
+    await page.route('https://fixture.invalid/**', route => route.fulfill({status: 200, contentType: 'text/html; charset=utf-8', body: html}));
+    await page.route('https://p3-aio.ecombdimg.com/**', route => route.fulfill({status: 200, contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64')}));
+    const url = 'https://fixture.invalid/ffa/g/create?product_id=3797540741002166999';
+
+    // 1) 规格先挂载，底部详情区在滚入视口 + 延迟后才挂载：必须等待并滚屏触发，绝不抢跑返回 0 张
+    html = makeLazyHtml('lazy-scroll');
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    const lazyRes = await runWaitPreflight(page, 'initial', {graceMs: 3000, timeoutMs: 8000});
+    assert.ok(lazyRes.nudges >= 1, '应触发至少 1 次纯只读滚屏推进');
+    assert.equal(await page.evaluate(() => window.__clickCount), 0, '只读滚屏推进绝不得触发任何点击');
+    assert.equal(lazyRes.probe.hasNormalView, true);
+    assert.equal(lazyRes.probe.detailItems.length, 12);
+    assert.equal(lazyRes.probe.hasDetailFileInput, true);
+
+    // 2) 真正高级装修画布：0 次宽限等待，快速返回并被硬预检拦截
+    html = makeLazyHtml('advanced');
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    const advRes = await runWaitPreflight(page, 'initial', {graceMs: 3000, timeoutMs: 8000});
+    assert.equal(advRes.nudges, 0, '高级装修画布不得浪费懒加载宽限等待');
+    assert.equal(advRes.probe.hasAdvancedView, true);
+    assert.ok(advRes.elapsedMs < 1500, `高级装修应快速拦截返回（实际 ${advRes.elapsedMs}ms）`);
+
+    // 3) 真正缺失详情图上传控件：到达宽限窗口后正常收敛交 fail-closed，绝不拖到总超时
+    html = makeLazyHtml('missing-upload');
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    const missRes = await runWaitPreflight(page, 'initial', {graceMs: 900, timeoutMs: 8000});
+    assert.equal(missRes.probe.hasNormalView, true);
+    assert.equal(missRes.probe.hasDetailFileInput, false);
+    assert.ok(missRes.elapsedMs < 4000, `缺失上传控件应在宽限后迅速收敛（实际 ${missRes.elapsedMs}ms）`);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('事项 #450 试用反馈回归：A冲榜新链接 ID 一致但上市时间为旧值或空时预检放行（仅提示），链接 ID 不符仍严拦', async () => {
+  const preflightJs = await readFile(new URL('replace-preflight.js', import.meta.url), 'utf8');
+  const browser = await chromium.launch(process.platform === 'win32' ? {channel: 'msedge'} : {});
+  try {
+    const context = await browser.newContext({serviceWorkers: 'block'});
+    let html = '';
+    await context.route('**/*', route => route.fulfill({
+      body: route.request().url().includes('/ffa/g/create') ? html : '',
+      contentType: 'text/html; charset=utf-8'
+    }));
+    const page = await context.newPage();
+    const linkId = '3851140657267737075';
+
+    for (const listingSpu of ['3842052044802359563', '']) {
+      html = buildFixtureHtml({productId: linkId, detailCount: 28})
+        .replace(`<input value="${linkId}">`, `<input value="${listingSpu}">`);
+      await page.goto(`https://fixture.invalid/ffa/g/create?product_id=${linkId}`, {waitUntil: 'domcontentloaded'});
+      const probe = await page.evaluate(`(${preflightJs})('initial')`);
+      assert.equal(probe.ready, true);
+      assert.equal(probe.routeId, linkId);
+      assert.equal(probe.originProductId, linkId);
+      assert.equal(probe.spu, listingSpu);
+
+      const frozenPlan = {
+        shop: '英特尔官方旗舰店',
+        doudianProductId: linkId,
+        expectedSpu: linkId,
+        linkedOriginalSpu: '',
+        expectedDetailKeys: probe.detailItems.map(x => x.url),
+        targets: [{configId: 'c1', name: '配置1', skuId: '500000000001', position: 3}]
+      };
+      const pf = preflightDoudianPage(frozenPlan, probe, {
+        detailOps: [{configId: 'c1', name: '配置1', position: 3, expectedOldDetailKey: probe.detailItems[2].url}],
+        skuOps: [{configId: 'c1', name: '配置1', skuId: '500000000001'}]
+      });
+      assert.equal(pf.ok, true, `上市时间为 "${listingSpu}" 时不得阻断换图：${pf.blockers.join('；')}`);
+      assert.deepEqual(pf.blockers, []);
+      assert.ok(pf.warnings.some(w => w.includes('上市时间')), '上市时间差异或为空应给出温和提示');
+
+      // 链接商品 ID 不符必须严格拦截
+      const wrongIdPf = preflightDoudianPage({...frozenPlan, doudianProductId: '3899999999999999999'}, probe, {
+        detailOps: [{configId: 'c1', name: '配置1', position: 3, expectedOldDetailKey: probe.detailItems[2].url}],
+        skuOps: []
+      });
+      assert.equal(wrongIdPf.ok, false);
+      assert.ok(wrongIdPf.blockers.some(b => b.includes('抖店商品 ID 不符')));
+    }
+  } finally {
+    await browser.close();
+  }
+});

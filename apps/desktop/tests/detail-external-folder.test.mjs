@@ -395,6 +395,7 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
    let builtinRenderCalls=0;
    const stagedCalls=[];
    const takeoverCalls=[];
+   let lastTargetIdxSet=new Set([2,3,4]);
    const toasts=[];
 
    const ctrl=createReplaceTaskController({
@@ -421,7 +422,8 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
      }
      if(req.action==='replace-takeover'){
       takeoverCalls.push({autoPublish:req.autoPublish,detailCount:req.detailOps.length,skuCount:req.skuOps.length});
-      const afterKeys=savedRec.detail.map((d,i)=>[2,3,13].includes(i)?replaceImageKey(`https://p6-aio.ecombdimg.com/ecom-shop-material/new_${i}.png`):replaceImageKey(d.url));
+      lastTargetIdxSet=new Set(req.detailOps.map(op=>op.position-1));
+      const afterKeys=savedRec.detail.map((d,i)=>lastTargetIdxSet.has(i)?replaceImageKey(`https://p6-aio.ecombdimg.com/ecom-shop-material/new_${i}.png`):replaceImageKey(d.url));
       return {
        status:'submitted_by_user',exposedToUser:true,
        beforeDetailKeys:savedRec.detail.map(d=>replaceImageKey(d.url)),
@@ -437,7 +439,7 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
      }
      if(req.action==='replace-reconcile'){
       const items=savedRec.detail.map((d,i)=>{
-       const u=[2,3,13].includes(i)?`https://p6-aio.ecombdimg.com/ecom-shop-material/new_${i}.png`:d.url;
+       const u=lastTargetIdxSet.has(i)?`https://p6-aio.ecombdimg.com/ecom-shop-material/new_${i}.png`:d.url;
        return {index:i,instanceId:`$instance-id$slot-${i+1}`,url:u,key:replaceImageKey(u),sourceConflict:false};
       });
       const vals=pickedConfigs.map(c=>{
@@ -627,12 +629,14 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
     await new Promise(r=>setTimeout(r,20));
    }
    await new Promise(r=>setTimeout(r,40));
-   const storedAfterRun=(await store.listJobs('intel')).map(t=>t.jobId);
+   const storedList=await store.listJobs('intel');
+   const storedAfterRun=storedList.map(t=>t.jobId);
    return {
     disabledBefore,disabledAfter,
     finalStatus:ctrl.getCurrentJob().links[0]?.status,
     builtinRenderCalls:getBuiltinRenderCalls(),
-    stagedCalls,takeoverCalls,storedAfterRun
+    stagedCalls,takeoverCalls,storedAfterRun,
+    latestStored:storedList[0]?{source:storedList[0].source,folderName:storedList[0].folderName,status:storedList[0].links?.[0]?.status}:null
    };
   });
   assert.equal(runResult.disabledBefore,true,'部分匹配未勾选确认前禁止开始换图');
@@ -641,7 +645,9 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
   assert.equal(runResult.builtinRenderCalls,0,'外部导出文件夹换图绝不得调用内置出图');
   assert.equal(runResult.stagedCalls.length,6,'应仅暂存命中的 3 套配置图 + 3 套 SKU 图');
   assert.ok(runResult.stagedCalls.every(c=>c.selectionId==='sel-v2-partial-001'&&Boolean(c.assetId)),'暂存调用必须携带受限引用 selectionId 与 assetId');
-  assert.deepEqual(runResult.storedAfterRun,['hist-task-3','hist-task-2','hist-task-1'],'外部文件夹手工任务绝不得挤占或污染最近 3 次内置任务');
+  assert.equal(runResult.latestStored?.source,'external-folder','外部文件夹换图应自动写入本店换图记录首位');
+  assert.equal(runResult.latestStored?.status,'committed');
+  assert.deepEqual(runResult.storedAfterRun.slice(1),['hist-task-3','hist-task-2','hist-task-1'],'历史 3 条内置任务须完整保留不被覆盖');
  }finally{
   await browser.close();
  }

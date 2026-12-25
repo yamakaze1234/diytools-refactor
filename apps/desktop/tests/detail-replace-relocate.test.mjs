@@ -875,7 +875,8 @@ test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 �
    while(ctrl.isRunning()||md.open)await new Promise(r=>setTimeout(r,20));
    await new Promise(r=>setTimeout(r,50));
 
-   const storedAfter=(await store.listJobs('intel')).map(t=>t.jobId);
+   const storedList=await store.listJobs('intel');
+   const storedAfter=storedList.map(t=>t.jobId);
    const finalLink=ctrl.getCurrentJob().links[0];
    return {
     openHookExposed,autoLinkFlag,suggestedStart,
@@ -884,7 +885,8 @@ test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 �
     wantSku:finalLink.wantSku,
     builtinRenderCalls,
     stagedExternalCalls,
-    storedAfter
+    storedAfter,
+    latestSource:storedList[0]?.source||''
    };
   });
 
@@ -896,8 +898,78 @@ test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 �
   assert.equal(extIsolation.wantSku,false,'外部文件夹无 SKU 图时绝不补换 SKU 图');
   assert.equal(extIsolation.builtinRenderCalls,0,'外部文件夹重定位重换严禁调用内置出图');
   assert.ok(extIsolation.stagedExternalCalls.length>=1&&extIsolation.stagedExternalCalls.every(c=>c.assetId==='ast-ext-c1'));
-  assert.deepEqual(extIsolation.storedAfter,['hist-task-3','hist-task-2','hist-task-1'],'外部文件夹重定位重换绝不污染最近 3 次内置历史任务');
+  assert.equal(extIsolation.latestSource,'external-folder','外部文件夹重定位重换应自动写入本店换图记录');
+  assert.deepEqual(extIsolation.storedAfter.slice(1),['hist-task-3','hist-task-2','hist-task-1'],'原有 3 条内置历史任务须完整保留');
  }finally{
   await browser.close();
  }
+});
+
+test('事项 #450 · 3 版本多间隔商品头部插图一键重定位滑窗推荐与手工绑定预览修复',()=>{
+ const shop={id:'gigabyte',name:'技嘉旗舰店'};
+ const spu='3888999900001111222';
+ const spec=[['基础版',4],['高级版',5],['豪华版',3]];
+ const rows=[];
+ let idx=0;
+ for(const [ver,cnt] of spec){
+  for(let k=0;k<cnt;k++){
+   idx++;
+   rows.push({
+    id:`rel3-c${idx}`,shopId:shop.id,productId:'wb-rel3',product:'HAFII500 白',spu,
+    skuId:`770000000${String(idx).padStart(2,'0')}`,name:`配置${idx}`,version:ver,
+    shortName:`配置${idx}（${ver}）`,nasVersion:1,workspaceOrder:idx
+   });
+  }
+ }
+ const [prod]=products(rows,shop);
+ const rawDetail=Array.from({length:20},(_,i)=>({
+  position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/rel3_${i+1}.png`,pending:false
+ }));
+ const bands=[{count:4,gapAfter:1},{count:5,gapAfter:1},{count:3,gapAfter:0}];
+ const slotted=planDetailSlots(rawDetail,3,bands).map(s=>({...s,configId:s.number!==null?rows[s.number-1].id:null}));
+ const savedRecord=validate(prod,{
+  schema:'doudian.detail-map.v1',shop:shop.name,productId:spu,spu,
+  detected:{shop:shop.name,productId:spu,spu},specs:[],shared:[],warnings:[],
+  skus:rows.map(r=>({skuId:r.skuId,names:[r.name],images:[]})),
+  start:3,counts:[12,0],layoutBands:bands,detail:slotted,confirmedAt:'2026-12-25T03:00:00Z'
+ });
+
+ // 顶部插入 2 张新活动头图，且把全部配置图也换成新图，仅靠头/多间隔/尾锚点滑窗精准推荐新首图 #5
+ const liveInserted=[
+  {position:1,url:'https://p6-aio.ecombdimg.com/ecom-shop-material/promo_1.png',pending:false},
+  {position:2,url:'https://p6-aio.ecombdimg.com/ecom-shop-material/promo_2.png',pending:false},
+  ...savedRecord.detail.map((r,i)=>({
+   position:i+3,
+   url:r.role==='v1'?`https://p6-aio.ecombdimg.com/ecom-shop-material/rel3_replaced_${i+1}.png`:r.url,
+   pending:false
+  }))
+ ];
+ const drift=analyzeRelocateDrift(savedRecord,liveInserted,prod);
+ assert.equal(drift.countDelta,2);
+ assert.equal(drift.suggestedStart,5,'3 版本多间隔商品顶部插 2 图后应利用全部间隔与头尾锚点推荐首图 #5');
+ assert.deepEqual(drift.layoutBands,bands);
+
+ // 构造新定位草稿并通过 validate() 校验（counts=[12,0], role='v1', configId 齐全）
+ const draft=buildRelocatedRecordDraft({
+  savedRecord,product:prod,liveSnapshot:{source:'background',liveDetailItems:liveInserted},
+  start:drift.suggestedStart,counts:drift.counts,layoutBands:drift.layoutBands
+ });
+ const validated=validate(prod,draft,savedRecord);
+ assert.equal(validated.start,5);
+ assert.deepEqual(validated.counts,[12,0]);
+ assert.deepEqual(validated.layoutBands,bands);
+ assert.equal(validated.detail[8].role,'gap');
+ assert.equal(validated.detail[14].role,'gap');
+ assert.equal(validated.detail[4].configId,'rel3-c1');
+ assert.equal(validated.detail[17].configId,'rel3-c12');
+
+ // 验证 classifyRelocateItems 修复后的手工绑定签名：保护槽与手工改绑槽正确渲染
+ const mbPreview=classifyRelocateItems(savedRecord,liveInserted,5,bands,[
+  {position:3,mode:'protect'},
+  {position:20,mode:'config',configId:'rel3-c1',number:1}
+ ],prod,[]);
+ assert.equal(mbPreview.items[2].role,'protected');
+ assert.equal(mbPreview.items[2].manualBinding?.mode,'protect');
+ assert.equal(mbPreview.items[19].manualBinding?.mode,'config');
+ assert.equal(mbPreview.items[19].configId,'rel3-c1');
 });

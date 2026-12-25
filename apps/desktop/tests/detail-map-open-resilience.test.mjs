@@ -243,9 +243,11 @@ test('实机 Playwright · openView 命中本地索引缓存、fresh 保存前�
   assert.equal(recovery.afterRetry.overviewVisible,true);
   assert.equal(recovery.afterRetry.overviewRows,1);
   assert.equal(recovery.afterRetry.lastOpenCall.target,'intel','重试读取应继续传 lockedShop.id');
-  assert.equal(recovery.afterRetry.remoteCallsAfterOpen,0,'打开弹窗命中本地缓存，0 次冗余远端请求');
-  assert.equal(recovery.remoteCallsAfterSave,1,'保存前 fresh(snap) 复核必须强制拉取远端最新索引');
-  assert.equal(recovery.saveFreshCall.target,null,'fresh(snap) 保持不传 target 强制刷新远端索引');
+  assert.equal(recovery.afterRetry.lastOpenCall.forceFresh,true,'openView 应优先传 forceFresh: true 拉取最新线上索引');
+  assert.equal(recovery.afterRetry.remoteCallsAfterOpen,1,'openView 优先拉取最新远端索引消除旧缓存死循环');
+  assert.equal(recovery.remoteCallsAfterSave,2,'保存前 fresh(snap) 复核必须再次强制拉取远端最新索引');
+  assert.equal(recovery.saveFreshCall.target,'intel','fresh(snap) 传入 lockedShop.id 与 forceFresh: true 强制刷新远端索引');
+  assert.equal(recovery.saveFreshCall.forceFresh,true,'fresh(snap) 必须携带 forceFresh: true');
  }finally{
   await browser.close();
  }
@@ -462,9 +464,9 @@ test('实机 Playwright · openReplaceTasksDirectly 与 openView：传入 shopId
   assert.equal(res.s1.replaceDialogOpen,true);
   assert.equal(res.s1.mappedRows,3,'3 条已定位商品应正确加载');
 
-  // 断言场景 2
+  // 断言场景 2（openView 优先 forceFresh 拉取最新远端索引，防止旧缓存与保存前 fresh 不一致死循环）
   assert.deepEqual(res.s2.readIndexArgs,['intel']);
-  assert.equal(res.s2.remoteIndexCount,0);
+  assert.equal(res.s2.remoteIndexCount,1);
   assert.equal(res.s2.readManyCalls.length,1,'openView 应仅调用 1 次 read-many');
   assert.equal(res.s2.singleReadCount,0,'支持 read-many 时 0 次逐条 read');
   assert.equal(res.s2.detailDialogOpen,true);
@@ -486,6 +488,74 @@ test('实机 Playwright · openReplaceTasksDirectly 与 openView：传入 shopId
   assert.equal(res.s5.readManyCount,1);
   assert.equal(res.s5.singleReadCount,0,'真实鉴权报错严禁降级继续发 N 次 read');
   assert.match(res.s5.lastToast,/公司员工身份或权限暂时无法核验/);
+ }finally{
+  await browser.close();
+ }
+});
+
+test('实机 Playwright · openView 优先 forceFresh 拉远端，非权限类网络瞬断自动回退本店缓存不报错',async()=>{
+ const browser=await chromium.launch({channel:'msedge',headless:true});
+ try{
+  const context=await browser.newContext({viewport:{width:1440,height:880}});
+  const page=await context.newPage();
+  const rootDir=fileURLToPath(new URL('../public/workbench/',import.meta.url));
+  await page.route('https://test.invalid/**',async route=>{
+   const u=new URL(route.request().url());
+   if(u.pathname==='/'){
+    await route.fulfill({
+     status:200,contentType:'text/html; charset=utf-8',
+     body:`<!doctype html><html data-workbench-theme="light"><body style="margin:0;background:#F4F4F2">
+      <div class="product-heading"></div>
+      <div id="workspace-tools"><div class="nav"><button id="global-batch-open"></button></div></div>
+      <button id="edit-product">编辑</button>
+     </body></html>`
+    });
+    return;
+   }
+   const rel=u.pathname.replace(/^\/(workbench\/)?/,'');
+   const file=path.join(rootDir,rel);
+   const ct=rel.endsWith('.css')?'text/css; charset=utf-8':'application/javascript; charset=utf-8';
+   await route.fulfill({status:200,contentType:ct,body:await fs.promises.readFile(file)});
+  });
+  await page.goto('https://test.invalid/');
+
+  const out=await page.evaluate(async()=>{
+   const {install}=await import('https://test.invalid/detail-map-ui.js');
+   const shop={id:'intel',name:'英特尔官方旗舰店'};
+   const calls=[];
+   const cached={summaries:[{id:'c1',shopId:'intel',productId:'wb-1',product:'主机A',spu:'3836915120076881935',skuId:'1001',name:'配置1',version:'标准版'}]};
+   install({
+    allowed:()=>true,shop:()=>shop,product:()=>'wb-1',account:()=>'emp-1',
+    readIndex:async(target,options)=>{
+     calls.push({target:target??null,forceFresh:Boolean(options?.forceFresh)});
+     if(options?.forceFresh)throw new Error('NETWORK_TIMEOUT');
+     return cached;
+    },
+    invoke:async req=>{
+     if(req.action==='runtime-info')return {mode:'formal-local-beta',storage:'nas',acceptance:false};
+     if(req.action==='relations')return [];
+     if(req.action==='read-many')return {records:{}};
+     if(req.action==='probe-login')return {logged:true,hasProfile:true,shop:shop.name};
+     return {};
+    },
+    toast:()=>{}
+   });
+   const host=[...document.body.children].find(el=>el.shadowRoot);
+   const sr=host.shadowRoot;
+   document.getElementById('doudian-detail-map-sidebar-open').click();
+   await new Promise(r=>setTimeout(r,120));
+   return {
+    calls,
+    dialogOpen:sr.getElementById('doudian-detail-dialog').open,
+    errHidden:sr.getElementById('dd-open-error').hidden,
+    rows:sr.querySelectorAll('#dd-overview-list > li.dd-overview-row').length
+   };
+  });
+
+  assert.deepEqual(out.calls,[{target:'intel',forceFresh:true},{target:'intel',forceFresh:false}]);
+  assert.equal(out.dialogOpen,true);
+  assert.equal(out.errHidden,true,'非权限类远端瞬断回退本店缓存后不应展示错误卡');
+  assert.equal(out.rows,1);
  }finally{
   await browser.close();
  }

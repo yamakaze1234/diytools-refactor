@@ -12,7 +12,7 @@ import {shops} from '../public/workbench/shops.js';
 
 const shop=shops.find(entry=>entry.id==='intel');
 const sample=(n,group=1)=>({
- shopId:'intel',workbenchProductId:'wb-'+group,productId:'0010'+group,spu:'0020'+group,name:'合成商品',
+ shopId:'intel',workbenchProductId:'wb-'+group,productId:'0010'+group,spu:'0010'+group,name:'合成商品',
  configs:Array.from({length:n+1},(_,i)=>({id:`config-${group}-${i}`,version:i<5?'标准':'进阶',
   skuId:i===n?'':`03${group}${i}`,name:i===n?'颜值升级包':'合成配置 '+i,shortName:i===1?'升级包简称':'仅作检索'}))
 });
@@ -96,14 +96,15 @@ test('非法跳过拒绝，规范化按原顺序且只映射核验过的图序',
  const requested=[ids[3],ids[0]],active=activeConfigs(p,requested),counts=activeCounts(p,requested);
  const m=validate(p,dataFor(s,counts,{skippedConfigIds:requested,mappedConfigs:[{id:'forged'}]}));
  assert.deepEqual(m.skippedConfigIds,[ids[0],ids[3]]);
- assert.deepEqual(m.mappedConfigs.map(c=>c.id),p.versions.flatMap(v=>active.filter(c=>c.version===v).map(c=>c.id)));
+ // 严格按工作台原顺序映射，绝不按版本名重排！
+ assert.deepEqual(m.mappedConfigs.map(c=>c.id),active.map(c=>c.id));
  const raw=validate(p,dataFor(s,counts,{skippedConfigIds:requested,mappedConfigs:m.mappedConfigs}),undefined,true,true);
  assert.deepEqual(raw.skippedConfigIds,m.skippedConfigIds);
  assert.equal(Object.hasOwn(raw,'mappedConfigs'),false);
  assert.deepEqual(activeCounts(p,p.configs.filter(c=>c.version==='标准').map(c=>c.id)),[0,6]);
 });
 
-test('跳过变化或手调版数需要确认，完整 SKU 冲突仍拒绝',()=>{
+test('跳过变化需要确认、手调分段/合并无间隔不触发多余阻断，完整 SKU 冲突仍拒绝',()=>{
  const s=sample(10),p=products(asRows(s),shop)[0];
  const legacy=validate(p,dataFor(s,p.counts));
  const stable={...legacy,differences:[]};
@@ -112,7 +113,7 @@ test('跳过变化或手调版数需要确认，完整 SKU 冲突仍拒绝',()=>
  const next={...validate(p,dataFor(s,[4,6],{skippedConfigIds:skipped})),differences:[]};
  assert.equal(requiresReview(p,next,stable),true);
  assert.equal(requiresReview(p,next,next),false);
- assert.equal(requiresReview(p,{...next,counts:[6,4]},next),true);
+ assert.equal(requiresReview(p,{...next,counts:[6,4]},next),false,'调整分段张数或合并无间隔不再触发多余确认阻断');
  const m=dataFor(s,[4,6],{skippedConfigIds:skipped});
  m.skus[0].skuId='99998';
  m.skus.at(-1).skuId='99999';

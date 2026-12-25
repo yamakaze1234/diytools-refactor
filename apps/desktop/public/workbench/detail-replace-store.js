@@ -1,18 +1,18 @@
-import {MAX_RECENT_TASKS,normalizeStoredTask,pruneRecentTasks} from './detail-replace-model.js';
+import {MAX_HISTORY_TASKS,normalizeStoredTask,pruneRecentTasks} from './detail-replace-model.js';
 
-// 批量自动换图任务持久化存储（按分店独立隔离，保留最近 3 次任务并保护待确认发布锁定；IndexedDB + 内存存储用于离线单测）。
+// 批量自动换图任务持久化存储（按分店独立隔离，默认保留最近 50 条换图记录并永久保护含待确认发布锁定的任务；IndexedDB + 内存存储用于离线单测）。
 export function createMemoryReplaceStore(defaultShopId=''){
  const jobs=new Map();
  const candidates=new Map();
- const listForShop=shopId=>{
+ const listForShop=(shopId,maxTasks=MAX_HISTORY_TASKS)=>{
   const target=shopId||defaultShopId;
   const matched=[...jobs.values()]
    .map(j=>normalizeStoredTask(j,target))
    .filter(j=>j&&(!target||j.shopId===target));
-  return pruneRecentTasks(matched,MAX_RECENT_TASKS);
+  return pruneRecentTasks(matched,maxTasks);
  };
  return {
-  async saveJob(job,{maxTasks=MAX_RECENT_TASKS}={}){
+  async saveJob(job,{maxTasks=MAX_HISTORY_TASKS}={}){
    const norm=normalizeStoredTask(job,defaultShopId);
    if(!norm)throw Error('无效的换图任务记录');
    jobs.set(norm.jobId,structuredClone(norm));
@@ -27,8 +27,8 @@ export function createMemoryReplaceStore(defaultShopId=''){
   async deleteJob(jobId){
    jobs.delete(jobId);
   },
-  async listJobs(shopId){
-   return listForShop(shopId).kept.map(j=>structuredClone(j));
+  async listJobs(shopId,{maxTasks=MAX_HISTORY_TASKS}={}){
+   return listForShop(shopId,maxTasks).kept.map(j=>structuredClone(j));
   },
   async saveCandidates(shopId,list){candidates.set(shopId,structuredClone(list));return structuredClone(list);},
   async loadCandidates(shopId){return structuredClone(candidates.get(shopId)||[]);},
@@ -69,7 +69,7 @@ export function createReplaceStore(shopId,{dbFactory=typeof indexedDB!=='undefin
   });
  }
  return {
-  saveJob:async(job,{maxTasks=MAX_RECENT_TASKS}={})=>{
+  saveJob:async(job,{maxTasks=MAX_HISTORY_TASKS}={})=>{
    const norm=normalizeStoredTask(job,shopId);
    if(!norm)throw Error('无效的换图任务记录');
    await tx('jobs',true,s=>s.put(structuredClone(norm),norm.jobId));
@@ -88,13 +88,13 @@ export function createReplaceStore(shopId,{dbFactory=typeof indexedDB!=='undefin
    return raw?normalizeStoredTask(raw,shopId):null;
   },
   deleteJob:jobId=>tx('jobs',true,s=>s.delete(jobId)),
-  listJobs:async sid=>{
+  listJobs:async(sid,{maxTasks=MAX_HISTORY_TASKS}={})=>{
    const targetShop=sid||shopId;
    const all=(await tx('jobs',false,s=>s.getAll()))||[];
    const matched=all
     .map(j=>normalizeStoredTask(j,targetShop))
     .filter(j=>j&&(!targetShop||j.shopId===targetShop));
-   return pruneRecentTasks(matched,MAX_RECENT_TASKS).kept;
+   return pruneRecentTasks(matched,maxTasks).kept;
   },
   saveCandidates:(sid,list)=>tx('candidates',true,s=>s.put(structuredClone(list),sid||shopId)),
   loadCandidates:async sid=>(await tx('candidates',false,s=>s.get(sid||shopId)))||[],
