@@ -77,3 +77,7 @@ Windows release 构建前执行 `pwsh -File tools/build-cost-reader.ps1`，设�
 轻量表在替换前核验同目录候选文件，Windows 按已锁定句柄原子改名，销售回执沿用该句柄，异常恢复重新校验指纹。商品草稿识别见 product-drafts.js。销售补写通过 xlsb_reader.rs 从同一指纹副本回读草稿主行和明细，lite-maintenance-workbook.js 按新位置生成受控公式。ERP 回读未知结果必须使用原任务范围。
 
 主机模板在 Canvas 绘制前按配置所属店铺读取服务承诺，缺省沿用店铺设置的默认规则，历史默认文字只在绘图副本中替换。
+
+## 保存与配图
+
+本次保存选择由 `image-choice.js` 消费，确认回执后才允许 `detail-replace-batch-link.js` 关联任务。补导沿用历史快照和原范围，不重新提交保存。正式服务先执行 043 和 044，再启动新版 API。旧客户端未传来源时仍可保存。

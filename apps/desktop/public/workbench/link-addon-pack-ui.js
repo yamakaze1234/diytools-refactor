@@ -1,3 +1,4 @@
+import {imageChoice,takeChoice,imageReport} from './image-choice.js';
 import {addonOriginalIds,addonOriginalLimit,addonPackCopy,addonPackDisplayRules,addonPackLine,addonPackValidationIssue,addonPartSlot,addonPartsCopy,assessAddonPack,isAddonRemoval} from './link-addon-packs.js';
 import {sameNasDocument} from './nas-main-workspace.js';
 import {moneyCents} from './pricing.js';
@@ -98,7 +99,7 @@ export function mountAddonPackEditor(root,api){
    <section class="pack-section">
     <div class="pack-head"><h2>加购与选配</h2><div class="pack-actions"><span id="pack-status" class="hint" role="status"></span>
      ${draft?'<button id="pack-discard" type="button" hidden>放弃草稿</button>':''}
-     <button id="pack-save" class="primary" type="button">${structured?'保存加购包':draft?'保存文案方案':'保存配置文案'}</button></div></div>
+     ${imageChoice('pack-images')}<button id="pack-save" class="primary" type="button">${structured?'保存加购包':draft?'保存文案方案':'保存配置文案'}</button></div></div>
     <div class="pack-plan-bar"><label class="field">加购选配方案<select id="pack-select">${options(planOptions,draft?.id??currentConfigCopy,esc)}</select></label>
     <div class="pack-actions"><button id="pack-new" type="button">＋ ${structured?'新建加购包':'新建链接文案'}</button><button id="pack-reuse-open" type="button">${structured?'套用已有加购包':'套用链接文案'}</button></div></div>
     ${reuseOrigin?`<p class="hint pack-origin">${esc(reuseOrigin)}</p>`:''}
@@ -206,7 +207,7 @@ export function mountAddonPackEditor(root,api){
   };
   save.onclick=async()=>{
    busy=true;notice='正在保存…';root.inert=true;update();
-   try{await configCopy.onSave();notice='';}
+   try{await configCopy.onSave(takeChoice($('pack-images')));notice='';}
    catch(error){notice=api.errorText(error);}
    finally{busy=false;if(alive()){root.inert=false;update();}}
   };
@@ -325,10 +326,11 @@ export function mountAddonPackEditor(root,api){
   busy=true;notice='正在保存…';root.inert=true;draw(false);
   let receipt;
   try{
-   receipt=await api.save({id:pack.id,productId:product.id,pack},base);
+   receipt=await api.save({id:pack.id,productId:product.id,pack},base,drafts.revision(pack.id),takeChoice($('pack-images')));
    base=structuredClone(pack);baseline=editablePlan(pack);
-   drafts.delete(pack.id);api.refresh();
-   if(alive()){notice=receipt?.addonRefreshPending?'已保存，页面刷新未完成。请刷新工作台。':'已保存';render();$('pack-save').focus();}
+   // 草稿核销与联动已由保存队列统一处理，此时可能已有另一代编辑。
+   api.refresh();
+   if(alive()){notice=receipt?.addonRefreshPending?'已保存，页面刷新未完成。请刷新工作台。':'已保存'+imageReport(receipt);render();$('pack-save').focus();}
   }catch(error){notice=receipt?'已保存，页面刷新未完成。请刷新工作台。':api.errorText(error);}
   finally{
    busy=false;

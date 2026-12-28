@@ -367,7 +367,16 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
  .history-item-box small {display:inline}
  .history-arrow {color:var(--wb-muted);font-size:11px}
  .history-tags {display:flex;align-items:center;gap:4px 6px;flex-wrap:wrap}
- .history-card .history-export-note {padding:5px 7px;border:1px solid var(--wb-ok-line);border-radius:2px;background:var(--wb-ok-bg);color:var(--wb-ok-ink);font-size:11px}
+ .history-card .history-export-note {padding:5px 7px;border:1px solid var(--wb-ok-line);border-radius:2px;background:var(--wb-ok-bg);color:var(--wb-ok-ink);font-size:11px;display:grid;gap:4px}
+ .history-card .history-export-note.is-warn {border-color:var(--wb-low-line);background:var(--wb-low-bg);color:var(--wb-low-ink)}
+ .history-card .history-export-note.is-error {border-color:var(--wb-out-line);background:var(--wb-out-bg);color:var(--wb-out-ink)}
+ .history-card .history-save-error {padding:5px 7px;border:1px solid var(--wb-out-line);border-radius:2px;background:var(--wb-out-bg);color:var(--wb-out-ink);font-size:11px}
+ .history-card .history-reexport-box {display:grid;gap:6px;padding:7px 8px;border:1px solid var(--wb-rule);border-radius:2px;background:var(--wb-control)}
+ .history-card .history-reexport-row {display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+ .history-card .history-reexport-settings {display:grid;gap:5px;padding-top:5px;border-top:1px dashed var(--wb-rule)}
+ .history-card .history-reexport-settings select {height:25px;font-size:11px;padding:0 6px}
+ .history-card .history-failure-list {margin:4px 0 0;padding-left:18px;display:grid;gap:2px;color:var(--wb-out-ink);font-size:11px}
+ .history-card .history-op-ids {color:var(--wb-muted);font-size:10.5px;word-break:break-all}
  .history-card details {margin:0;padding:0;border:0;background:transparent}
  .history-card .history-links-toggle {display:inline-block;padding:0;border:0;background:transparent;color:var(--wb-muted);font-size:11px;text-decoration:underline;cursor:pointer}
  .history-links-toggle::after {content:' ▼';float:none;margin:0;color:inherit;font-size:9px}

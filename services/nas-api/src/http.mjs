@@ -1,4 +1,5 @@
 import {detailRoute,detailMaps} from './detail-maps.mjs';
+import {AUDIT_VALID_SHOPS,dispatchAuditReadonlyRoute} from './audit-readonly-api.mjs';
 import {traceNasRequest,markNasResponse} from './request-timing.mjs';
 // HTTP 层统一验证身份、店铺范围及请求体；运行区与旧样本不会混读。
 import {createServer} from 'node:http';
@@ -50,7 +51,7 @@ function capabilities(store,operations,dataSource){
 }
 // 只读账号只访问明确审核过的查询。新路由和批量数据导出默认仍需运营权限。
 const viewerReadRoutes=/^\/api\/v1\/operations\/(?:workspace-(?:index|catalog)|workspace\/quotations\/[^/]+|configurations(?:\/[^/]+(?:\/addons)?)?|(?:sources|costs|templates|gallery)\/[^/]+|catalog\/(?:sources|addons|gallery|templates)(?:\/[^/]+)?)$/;
-export function createHandler({authenticate,store:defaultStore,shopStores=null,serveImage,clientOrigins=[],deploymentId=null,lanGallery=null,lanSalesSnapshot=null,internalHostTax=null,localAuth=null,authMode='disabled',accessPolicy=null,formalAccess=null,scopedImage=null,companyLogin=false}){
+export function createHandler({detailReview=null,monitor=null,authenticate,store:defaultStore,shopStores=null,serveImage,clientOrigins=[],deploymentId=null,lanGallery=null,lanSalesSnapshot=null,internalHostTax=null,localAuth=null,authMode='disabled',accessPolicy=null,formalAccess=null,scopedImage=null,companyLogin=false}){
  const live=!!shopStores||typeof defaultStore?.lookupReceipt==='function';
  const rolePolicy=formalAccess??accessPolicy;
  return async(req,res)=>{
@@ -69,6 +70,11 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    if(url.pathname==='/healthz'&&method==='GET')return send(200,{ok:true,checks:{process:true},...(deploymentId?{deployment_id:deploymentId}:{}),
     ...(companyLogin&&formalAccess?{company_identity:'verified-name-v1'}:{}),
     ...(localAuth?{auth_mode:authMode}:{}),...(companyLogin?{company_login:'short-ticket-v1'}:{})});
+   if(url.pathname==='/api/v1/database'||url.pathname==='/api/v1/database/access'){
+    requireValue(monitor,'NOT_FOUND',404);
+    requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
+    return send(200,await monitor(req.headers.authorization,url.pathname.endsWith('/access')));
+   }
    if(url.pathname.startsWith('/sales-snapshot/v1/')){
     requireValue(lanSalesSnapshot&&req.socket.encrypted,'NOT_FOUND',404);
     const manifest=url.pathname==='/sales-snapshot/v1/manifest';
@@ -196,6 +202,30 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    if(!live)requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
    const prefixes=/^\/api\/v1\/(operations|sales)\//.exec(url.pathname);
    requireValue(prefixes,'NOT_FOUND',404);
+   // 阶段二按店只读审计接口：仅允许 GET、必须显式传单个合法 shop_id（缺/非法 400）、严格要求目标店 operations 权限（viewer/跨店 403）。
+   if(live&&prefixes[1]==='operations'&&url.pathname.startsWith('/api/v1/operations/audit/')){
+    requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
+    const shopValues=url.searchParams.getAll('shop_id');
+    if(shopValues.length!==1||!AUDIT_VALID_SHOPS.has(shopValues[0]))
+     throw new Fault('VALIDATION_FAILED',400,{field:'shop_id'});
+    const auditShop=shopValues[0];
+    const auditStore=shopStores?shopStores.get(auditShop):(auditShop===(defaultStore?.shopId??'intel')?defaultStore:null);
+    requireValue(auditStore,'FORBIDDEN',403);
+    const storedAuditRoles=await auditStore.roles(member);
+    const auditRoles=rolePolicy?rolePolicy.roles(member,auditShop,storedAuditRoles):storedAuditRoles;
+    authorize(auditRoles,auditShop,false,false);
+    if(accessPolicy)filter=accessPolicy.authorize(member,auditShop,method,url.pathname);
+    if(formalAccess)filter=formalAccess.filter(auditRoles,url.pathname);
+    const result=await dispatchAuditReadonlyRoute({
+     pathname:url.pathname,
+     params:url.searchParams,
+     store:auditStore,
+     member,
+     shop:auditShop,
+     decodeId:identifier,
+    });
+    return send(result.status,result.body);
+   }
    // 旧客户端默认使用英特尔；显式参数只能选已启动的一个店。
    const sales=prefixes[1]==='sales',shop=url.searchParams.get('shop_id')??'intel';
    if(sales)requireValue(method==='GET','METHOD_NOT_ALLOWED',405);
@@ -244,7 +274,7 @@ export function createHandler({authenticate,store:defaultStore,shopStores=null,s
    }
    // 详情定位沿用上方 fresh 身份、运营角色与本店权限。
    const detail=live&&!sales&&detailRoute.exec(url.pathname);
-   if(detail)return send(200,{ok:true,data:await detailMaps(store,member,shop,detail,method,url.searchParams,()=>jsonBody(req,2*1024*1024))});
+   if(detail)return send(200,{ok:true,data:await detailMaps(store,member,shop,detail,method,url.searchParams,()=>jsonBody(req,2*1024*1024),detailReview)});
    const catalogRoute=live&&!sales&&/^\/api\/v1\/operations\/catalog\/(sources|addons|gallery|templates|assets|receipts|shared-sources)(?:\/([^/]+)(?:\/(archive|restore|copy|apply|purge))?)?$/.exec(url.pathname);
    const isUpload=catalogRoute?.[1]==='assets'&&!catalogRoute[2]&&method==='POST';
    const activityPage=live&&!sales&&url.pathname==='/api/v1/operations/workspace/activity';
@@ -412,7 +442,7 @@ export function scopedHandler(deps,tls){
  const dispatch=deps.requestScope?(req,res)=>deps.requestScope(req,()=>handler(req,res)):handler;
  return (req,res)=>traceNasRequest(req,res,()=>dispatch(req,res));
 }
-export function serve(deps,tls=null,{healthOnly=false}={}){
+export function serve(deps,tls=null,{healthOnly=false,requestTimeoutMs=25000}={}){
  const handler=scopedHandler(deps,tls);
  const server=tls?(()=>{const inside=lanAllowed(tls.network,tls.prefix);
   return createTlsServer({cert:tls.cert,key:tls.key,minVersion:'TLSv1.2'},(req,res)=>{
@@ -426,5 +456,5 @@ export function serve(deps,tls=null,{healthOnly=false}={}){
   if(req.method==='GET'&&req.url==='/healthz')return handler(req,res);
   res.writeHead(404,{'content-type':'application/json','cache-control':'no-store'});res.end('{"ok":false,"error":"NOT_FOUND"}');
  }:handler);
- server.requestTimeout=15000;server.headersTimeout=10000;return server;
+ server.requestTimeout=requestTimeoutMs;server.headersTimeout=Math.min(10000,requestTimeoutMs);return server;
 }

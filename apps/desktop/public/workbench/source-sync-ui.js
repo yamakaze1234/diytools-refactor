@@ -1,3 +1,4 @@
+import {imageChoice,takeChoice,imageReport} from './image-choice.js';
 /** 输出源差异只保存显式选择的字段；单独导图不触碰配置。 */
 import {sourceComparisonHtml} from './source-sync-data.js';
 import {captureBatchRevert,batchRevertPlan} from './batch-revert.js';
@@ -64,7 +65,7 @@ function reviewHtml(shop,webLite,holdSales){
  <details class="sd-fields"><summary aria-label="字段筛选">字段筛选 ▾</summary><div>${Object.entries(labels).map(([key,label])=>`<label><input type="checkbox" data-source-field="${key}"${sourceAlertFields.includes(key)?' checked':''}>${label}</label>`).join('')}</div></details><button id="source-check" type="button">刷新</button></div></section>
  <div class="sd-list" id="source-diff" data-source-groups></div><nav class="sd-pagination" data-review-pagination aria-label="差异分组分页" hidden></nav>
  <footer class="sd-footer"><div class="sd-export-row"><div class="sd-footer-settings">
- <label><input type="checkbox" data-review-export${webLite?'':' checked'}>导出图片</label><div class="sd-footer-options">${exportOptionsHtml()}</div></div>
+ ${imageChoice('review-images',{local:!webLite,replace:!webLite})}<div class="sd-footer-options">${exportOptionsHtml()}</div></div>
  <div class="sd-footnote"><small role="status" data-source-sync-message></small><button type="button" id="source-export-retry" hidden>重新导出</button><button type="button" id="source-undo" hidden>还原本次修改（一次）</button></div></div>
  ${holdSales?salesHoldControl('review-hold-sales'):''}
  <div class="sd-actions"><strong data-review-selected>已选 0 项</strong><div class="sd-action-buttons"><button id="source-keep-all" type="button" disabled>标记已处理 / 忽略本次</button><button id="diff-export-only-btn" type="button" disabled>仅导出所选配置图片</button><button id="source-apply" type="button" class="sd-primary" disabled>${webLite?'采用新内容':'采用新内容并导出图片'}</button></div></div></footer>`;
@@ -116,14 +117,14 @@ export function mountSourceSync(root,api){
  function updateSelection(){
   const chosen=tab==='ignored'?[]:items.filter(item=>selected.has(item.detail.key)&&!item.detail.ignored);
   const follow=chosen.filter(item=>item.detail.kind==='follow'),count=chosen.length,ignorable=chosen.filter(item=>item.detail.field!=='tax').length,hasTax=ignorable<count;
-  const layouts=readExportOptions(root).layouts,auto=$('[data-review-export]').checked&&layouts.length>0;
+  const layouts=readExportOptions(root).layouts,auto=$('#review-images').value==='local'&&layouts.length>0;
   $('#source-apply').disabled=busy||!count;$('#diff-export-only-btn').disabled=busy||!count||!layouts.length;
   $('#source-undo').disabled=busy||!undo;
   $('#source-keep-all').disabled=busy||!ignorable;
   $('#source-keep-all').title=hasTax?'含核算单价，不能忽略源版本。':'';
   $('#source-keep-all').textContent='标记已处理 / 忽略本次'+(ignorable?' ('+ignorable+')':'');
   $('#source-apply').textContent=(auto?'采用新内容并导出图片':'采用新内容')+(count?' ('+count+')':'');
-  $('.sd-footer-options').classList.toggle('sd-muted-options',!$('[data-review-export]').checked);
+  $('.sd-footer-options').classList.toggle('sd-muted-options',$('#review-images').value!=='local');
   const label=$('[data-review-selected]');
   // visible 包括筛选命中的全部明细，不受分页或分组展开状态影响。
   if(tab==='ignored')label.textContent=`已处理 / 已忽略 ${visible.length} 项（满 7 天自动清理）`;
@@ -228,8 +229,9 @@ export function mountSourceSync(root,api){
    const approved=sourceFollowPlan(preview.changes.map(c=>c.before),preview.sources,preview.fields,preview.shopId,{keys,action});
    approved.nasPreview=preview.nasPreview;
    if(!approved.changes.length)return;
-   const options=readExportOptions(root),auto=!api.webLite&&action==='update'&&$('[data-review-export]').checked&&options.layouts.length;
-   lock(true);await api.apply(approved,{holdSales:action==='update'&&!!$('#review-hold-sales')?.checked});saved=true;
+   const options=readExportOptions(root),choice=takeChoice($('#review-images')),imageAction=action==='update'?choice:'save',auto=!api.webLite&&imageAction==='local';
+   if(auto&&!options.layouts.length)throw Error('请选择导出图型。');
+   lock(true);const outcome=await api.apply(approved,{imageAction,holdSales:action==='update'&&!!$('#review-hold-sales')?.checked});saved=true;
    undo=captureBatchRevert(approved,api.getConfigs());$('#source-undo').hidden=false;
    // 保留上次更新范围。重新导出使用最新渲染内容，不重新提交同步计划。
    lastExport=action==='update'?{shop:approved.shopId,changes:approved.changes.map(c=>({id:c.id,before:{shopId:approved.shopId,productId:c.before.productId,product:c.product,spu:c.before.spu}}))}:null;
@@ -238,7 +240,7 @@ export function mountSourceSync(root,api){
    if(auto){
     const task=await exportSourceImages(api,approved.changes,approved.shopId,options,message);
     result='配置已更新。'+task.message;
-   }else result=action==='ignore'?'已忽略本次输出源内容，配置文案已保留。':action==='unignore'?'已恢复待确认。':`已更新 ${approved.changes.length} 套配置。`;
+   }else result=action==='ignore'?'已忽略本次输出源内容，配置文案已保留。':action==='unignore'?'已恢复待确认。':`已更新 ${approved.changes.length} 套配置。`+imageReport(outcome);
   }catch(error){result=(saved?'配置已保存，后续操作未完成：':'操作未完成：')+errorText(error);}
   finally{lock(false);if(saved)await refresh();else invalidate();message(result);}
  }
@@ -276,7 +278,7 @@ export function mountSourceSync(root,api){
  for(const el of all('[data-diff-tab]'))el.onclick=()=>{tab=el.dataset.diffTab;filterChanged();};
  $('[data-review-search]').oninput=filterChanged;
  for(const el of all('[data-review-link],[data-review-slot]'))el.onchange=filterChanged;
- for(const el of all('[data-review-export],[data-layout],[data-export-scope]'))el.onchange=updateSelection;
+ for(const el of all('#review-images,[data-layout],[data-export-scope]'))el.onchange=updateSelection;
  for(const el of all('[data-source-field]'))el.onchange=refresh;
  $('#diff-select-follow').onclick=()=>{
   if(busy)return;selected.clear();

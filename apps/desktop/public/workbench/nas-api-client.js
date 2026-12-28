@@ -36,8 +36,31 @@ export const originalVersionRejected=error=>error?.status===409&&['VERSION_CONFL
 // 这些受限接口明确回滚缺少迁移的事务；其它 5xx 仍视为提交结果未知。
 export const migrationNotInstalled=error=>error?.status===503&&['NAS_SALES_FREEZE_NOT_INSTALLED','NAS_SALES_PENDING_IMAGE_NOT_INSTALLED','NAS_SALES_RECOVERY_NOT_INSTALLED','NAS_GLOBAL_TAX_NOT_INSTALLED','NAS_GLOBAL_UPGRADE_NOT_INSTALLED','NAS_ERP_ADOPTION_NOT_INSTALLED','NAS_COST_SYNC_NOT_INSTALLED','NAS_RETENTION_NOT_INSTALLED','NAS_SOURCE_CREATION_NOT_INSTALLED'].includes(error.code);
 
-/** 每次请求读取当前登录令牌；禁止自动重试，避免未来写请求出现重复提交。 */
-export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,timeoutMs=15000,nativeRequest,shopId='intel',onSaved}){
+// 只读 GET 临时 503/超时指数退避重试；严禁用于任何 POST/PUT 写请求。
+export const isTransientReadError=error=>error instanceof NasApiError&&(
+ (error.code==='SERVICE_UNAVAILABLE'&&error.status===503)||
+ (error.code==='REQUEST_TIMEOUT'&&(error.status===0||error.status===504)));
+
+export async function retryReadOnlyGet(read,{maxRetries=3,baseDelayMs=300,signal,sleep}={}){
+ const wait=sleep??(ms=>new Promise((resolve,reject)=>{
+  if(signal?.aborted)return reject(signal.reason??new DOMException('已取消','AbortError'));
+  const timer=setTimeout(()=>{signal?.removeEventListener('abort',onAbort);resolve();},ms);
+  const onAbort=()=>{clearTimeout(timer);reject(signal.reason??new DOMException('已取消','AbortError'));};
+  signal?.addEventListener('abort',onAbort,{once:true});
+ }));
+ for(let attempt=0;;attempt++){
+  signal?.throwIfAborted();
+  try{return await read();}
+  catch(error){
+   signal?.throwIfAborted();
+   if(!isTransientReadError(error)||attempt>=maxRetries)throw error;
+   await wait(baseDelayMs*2**attempt);
+  }
+ }
+}
+
+/** 每次请求读取当前登录令牌；写请求禁止自动重试，避免重复提交。写超时默认 35s > 原生 30s > 服务端 25s。 */
+export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,timeoutMs=15000,writeTimeoutMs,nativeRequest,shopId='intel',onSaved}){
  if(!nasShopIds.includes(shopId))throw new NasApiError('INVALID_SHOP');
  const native=typeof nativeRequest==='function';
  let base;
@@ -48,6 +71,8 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   base.pathname=base.pathname.replace(/\/+$/,'')+'/';
  }
  if(!Number.isInteger(timeoutMs)||timeoutMs<1)throw new NasApiError('INVALID_CLIENT_OPTIONS');
+ const effectiveWriteTimeoutMs=writeTimeoutMs===undefined?(timeoutMs===15000?35000:timeoutMs):writeTimeoutMs;
+ if(!Number.isInteger(effectiveWriteTimeoutMs)||effectiveWriteTimeoutMs<1)throw new NasApiError('INVALID_CLIENT_OPTIONS');
  let identityHeader=null,pendingCommits=0;
  const segment=value=>{
   if(typeof value!=='string'||!value||value.length>256||/[\x00-\x1f]/.test(value)||value==='.'||value==='..')throw new NasApiError('INVALID_IDENTIFIER');
@@ -73,7 +98,7 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
   if(commit)pendingCommits++;
   const controller=new AbortController();
   const requestSignal=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
-  const timer=setTimeout(()=>controller.abort(),timeoutMs);
+  const timer=setTimeout(()=>controller.abort(),write?effectiveWriteTimeoutMs:timeoutMs);
   try{
    // 拒绝重定向，避免服务器重定向到其他地址时暴露原账号令牌。
    requestSignal.throwIfAborted();
@@ -233,9 +258,10 @@ export function createNasApiClient({baseUrl,getToken,fetchImpl=globalThis.fetch,
    const {path,parameters}=scope(role,shop);
    return (await request(path,{...parameters,limit,offset,search,archived:archived?true:undefined})).data;
   },
-  async detail(id,{shop=shopId,role='operations',archived=false,signal}={}){
+  async detail(id,{shop=shopId,role='operations',archived=false,signal,retryTransient=false,retryOptions}={}){
    const {path,parameters}=scope(role,shop);
-   return (await request(path+'/'+segment(id),{...parameters,archived:archived?true:undefined},'GET',undefined,{signal})).data;
+   const load=async()=>(await request(path+'/'+segment(id),{...parameters,archived:archived?true:undefined},'GET',undefined,{signal})).data;
+   return retryTransient?retryReadOnlyGet(load,{...retryOptions,signal}):load();
   },
   async addons(id,{shop=shopId,role='operations'}={}){
    const {path,parameters}=scope(role,shop);

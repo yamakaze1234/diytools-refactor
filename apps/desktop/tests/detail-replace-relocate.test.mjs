@@ -1,4 +1,4 @@
-// 事项 #369：异常行「一键重新定位」（纯前端闭环：双路径抓图、锚点推算、手工绑定安全重映射、CAS 保存重建冻结计划、外部文件夹隔离、暂不自动关联批量改件与双主题验收）。
+// 事项 #369：异常行「一键重新定位」（纯前端闭环：双路径抓图、锚点推算、手工绑定安全重映射、CAS 保存重建冻结计划、外部文件夹隔离、开启批量改件关联与双主题验收）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -92,8 +92,8 @@ function makeLinkFixture({
  return {spu,rows,product:{...p,record:validated},record:validated};
 }
 
-test('单元 ① · 集中开关 AUTO_LINK_BATCH_EDIT_TASKS 默认关闭（不自动关联批量改件/替换任务）',()=>{
- assert.equal(AUTO_LINK_BATCH_EDIT_TASKS,false);
+test('单元 ① · 集中开关 AUTO_LINK_BATCH_EDIT_TASKS 开启已确认批次关联',()=>{
+ assert.equal(AUTO_LINK_BATCH_EDIT_TASKS,true);
 });
 
 test('单元 ② · analyzeRelocateDrift 与 buildRelocatedRecordDraft：同总数多图单改、删头/删尾、顶部插图与手工绑定安全重映射',()=>{
@@ -200,7 +200,7 @@ test('单元 ② · analyzeRelocateDrift 与 buildRelocatedRecordDraft：同总�
  assert.ok(classifyRelocateItems(mbFix.record,liveMb,6,[4,0],[],mbFix.product,[]).canPlan);
 });
 
-test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选首图、手工绑定失配确认、确认更新+单条重换、外部文件夹隔离、锁死态防误开、批量改件不自动关联与双主题对比度>=4.5',async t=>{
+test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选首图、手工绑定失配确认、确认更新+单条重换、外部文件夹隔离、锁死态防误开、批量改件自动关联与双主题对比度>=4.5',async t=>{
  const browser=await chromium.launch({channel:'msedge',headless:true});
  try{
   const context=await browser.newContext({viewport:{width:1440,height:880}});
@@ -694,7 +694,7 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
  }
 });
 
-test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 → 更新定位并立即重换」严格隔离（0 内置出图、0 污染最近 3 次内置任务）与 batch 自动关联开关关闭验证',async()=>{
+test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 → 更新定位并立即重换」严格隔离（0 内置出图、0 污染最近 3 次内置任务）与 batch 自动关联开关开启验证',async()=>{
  const browser=await chromium.launch({channel:'msedge',headless:true});
  try{
   const context=await browser.newContext({viewport:{width:1440,height:880}});
@@ -724,7 +724,7 @@ test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 �
    const {buildExportManifest,buildExportManifestMeta}=await import('https://test.invalid/image-export-manifest.js');
    const {install}=await import('https://test.invalid/detail-map-ui.js');
 
-   // 1. 验证 detail-map-ui.js install() 在 AUTO_LINK_BATCH_EDIT_TASKS=false 时不暴露 window.openDoudianReplaceTasks
+   // 1. 验证 detail-map-ui.js install() 在 AUTO_LINK_BATCH_EDIT_TASKS=true 时暴露 window.openDoudianReplaceTasks
    const shop={id:'intel',name:'英特尔官方旗舰店'};
    const host=document.getElementById('host');
    host.dataset.workbenchTheme='light';
@@ -890,8 +890,8 @@ test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 �
    };
   });
 
-  assert.equal(extIsolation.openHookExposed,false,'暂不自动关联批量改件时 window.openDoudianReplaceTasks 应关闭');
-  assert.equal(extIsolation.autoLinkFlag,false);
+  assert.equal(extIsolation.openHookExposed,true,'批量改件保存后应提供任务入口');
+  assert.equal(extIsolation.autoLinkFlag,true);
   assert.equal(extIsolation.suggestedStart,'4','顶部插 1 张头图后应推算新首图 #4');
   assert.equal(extIsolation.finalStatus,'committed');
   assert.equal(extIsolation.targetCount,1,'重建外部文件夹任务后仅保留外部文件夹实际提供的 1 套配置');

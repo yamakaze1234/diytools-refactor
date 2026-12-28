@@ -1,6 +1,8 @@
+import {releaseArchivedMap} from './detail-maps.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {Fault} from './config.mjs';
 import {shopLock} from './shop-scope.mjs';
+import {buildConfigurationChangeEntry} from './config-change-log.mjs';
 import {clearFreeze,freezeProduct,isLinkSalesReview,isPendingImageFreeze,readLinkSalesReviews,readSalesReview,reviewFrozenProduct,salesFreezeInstalled,salesPendingImageInstalled,salesTaskId,validateThaw} from './lan-sales-snapshot.mjs';
 
 export async function lockProduct(db,shop,product){
@@ -62,7 +64,7 @@ export async function applyLinkZone(db,shop,body,op,{legacy=false}={}){
  const {product_id:product,members,action}=body;
  if(!await salesFreezeInstalled(db))throw new Fault('NAS_SALES_FREEZE_NOT_INSTALLED',503);
  await lockProduct(db,shop,product);
- const {rows}=await db.query(`SELECT configuration_id,version::text,fields->'productDraft'='true'::jsonb AS draft
+ const {rows}=await db.query(`SELECT configuration_id,product_id,name,fields->>'product' AS product_name,spu,sku,version::text,fields->'productDraft'='true'::jsonb AS draft
   FROM intel_live.configurations WHERE shop_id=$1 AND product_id=$2 AND archived_at IS NULL ORDER BY configuration_id FOR UPDATE`,[shop,product]);
  const current=new Map(rows.map(row=>[row.configuration_id,row]));
  if(current.size!==members.length||members.some(m=>!current.has(m.id)))throw new Fault('PRODUCT_MEMBERS_CHANGED',409);
@@ -97,9 +99,21 @@ export async function applyLinkZone(db,shop,body,op,{legacy=false}={}){
  // 图片待同步快照跨草稿区保留，只有显式发布或整链删除才会释放。
  if(action==='delete'||action==='thaw'&&!(await salesPendingImageInstalled(db)&&await isPendingImageFreeze(db,shop,product)))
   await clearFreeze(db,shop,product);
+ if(action==='delete')await releaseArchivedMap(db,shop,product);
  const versions=new Map(changed.map(row=>[row.configuration_id,row.version]));
- return members.map(({id,expected_version})=>({id,action:action==='delete'?'archive':'replace',previousVersion:expected_version,
-  result:{configuration_id:id,shop_id:shop,operation_id:op,version:versions.get(id),archived:action==='delete'}}));
+ const logAction=action==='delete'?'link_delete':action==='freeze'?'link_freeze':'link_thaw';
+ return members.map(({id,expected_version})=>{
+  const prev=current.get(id);
+  const nextVersion=versions.get(id);
+  // 链接冻结/解冻/删链均属于纯生命周期切区或归档，不修改配件本身，严禁误标 has_actual_bom_change。
+  return {id,action:action==='delete'?'archive':'replace',previousVersion:expected_version,
+   result:{configuration_id:id,shop_id:shop,operation_id:op,version:nextVersion,archived:action==='delete'},
+   changeLog:buildConfigurationChangeEntry({
+    configurationId:id,productId:prev?.product_id??product,configurationName:prev?.name??'',
+    productName:prev?.product_name??'',spu:prev?.spu??'',sku:prev?.sku??'',
+    action:logAction,changeSource:logAction,beforeVersion:expected_version,afterVersion:nextVersion,
+   })};
+ });
 }
 
 async function publishProduct(db,shop,item,review,validatePublished){

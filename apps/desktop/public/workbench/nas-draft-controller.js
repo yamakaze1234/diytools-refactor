@@ -319,7 +319,7 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   }
   return finish(receipt);
  }
- async function save(action=record?.version?'replace':'create'){
+ async function save(action=record?.version?'replace':'create',onRequest=null){
   assertOwned();
   if(working||!record||record.pending)throw new NasApiError('SAVE_IN_PROGRESS');
   if(['archive','restore'].includes(action)&&!same(record.base,record.document))throw new NasApiError('UNSAVED_DRAFT');
@@ -347,6 +347,8 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
    for(let refreshed=0;;refreshed++){
     await persist({...record,pending:{action,body:clone(body)}},true);
     try{
+     // 只把最终发送的原请求交给本窗口，依赖冲突重新组装时同步更换操作号。
+     onRequest?.(clone(body),clone(record.base));
      const result=await submitPending();
      return refreshed?{...result,dependenciesRefreshed:true}:result;
     }catch(error){

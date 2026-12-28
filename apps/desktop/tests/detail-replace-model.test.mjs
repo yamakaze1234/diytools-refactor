@@ -12,7 +12,7 @@ import {products,plan as planDetail,validate as validateDetailMap} from '../publ
 import {
  buildFrozenLinkPlan,classifyDetailBaselineDrift,classifyLinkException,collectManualExportTargets,collectReplaceCandidates,computeRecordVersion,createReplaceJob,diffRenderedTargets,
  EXCEPTION_CATEGORIES,formatTaskTime,hasLockedUnknownLink,isLiveBatchAllowed,isPhase2GrayscaleAllowed,LINK_STATES,matchExternalExportFolder,MAX_HISTORY_TASKS,MAX_RECENT_TASKS,mergeLinkCandidates,
- normalizeStoredTask,planCasDetailMapUpdate,preflightDoudianPage,pruneRecentTasks,
+ normalizeStoredTask,planCasDetailMapUpdate,preflightDoudianPage,projectTaskLists,
  reconcileUnknownOutcome,recordCommitIntent,replaceImageKey,stableDigest,summarizeHistoryTask,summarizeLinkExceptions,summarizeTaskCard,TASK_SOURCES,transitionLinkState,validateRenderedAsset,
  verifyFrozenLinkPlan
 } from '../public/workbench/detail-replace-model.js';
@@ -1834,7 +1834,7 @@ test('collectManualExportTargets 纯函数全分支：未定位/blocked/failed/r
  assert.deepEqual(singleSkip.items[0].configIds,['c_up']);
 });
 
-test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入不变，测试版默认自动换图、草稿不触发、正式保存透传参数且不先全量导图',async()=>{
+test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入不变，测试版显式选择换图、草稿不触发、正式保存只打开已核验的本批链接且不先全量导图',async()=>{
  const {readFile}=await import('node:fs/promises');
  const gbSrc=await readFile(new URL('../public/workbench/global-batch.js',import.meta.url),'utf8');
  // 零渗入扫描：global-batch.js 不得包含任何实验标识
@@ -1926,6 +1926,12 @@ test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入�
    await closeDlg();
 
    // 2. 隔离测试版（挂载 window.openDoudianReplaceTasks）
+   window.detailReplaceAutoLinkBatchTasks=()=>true;
+   const choose=(id,mode='replace')=>{
+    const select=document.getElementById(id+'-export-dest');
+    if(select.value!=='save')throw Error('未恢复默认仅保存');
+    select.value=mode;select.dispatchEvent(new Event('change'));
+   };
    const replaceCalls=[];
    window.openDoudianReplaceTasks=(ids,options)=>{replaceCalls.push({ids:[...ids],options:options?structuredClone(options):null});};
    let renderImageCalls=0;
@@ -1935,7 +1941,7 @@ test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入�
      const target=configs.find(c=>c.id===ch.id);
      if(target)Object.assign(target,structuredClone(ch.after));
     }
-    return {configs:structuredClone(configs)};
+    return {configs:structuredClone(configs),linkedBatch:{jobId:'batch:intel:example',shopId:'intel',productIds:['wb-1']}};
    };
    openGlobalBatch({
     shopName:'英特尔官方旗舰店',openDialog,esc,toast:()=>{},
@@ -1957,13 +1963,13 @@ test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入�
    newInput.dispatchEvent(new Event('input',{bubbles:true}));
    const firstOption=document.querySelector('#global-product-search [data-product-results] button');
    firstOption.click();
-   document.getElementById('global-export').checked=true;
+   choose('global');
    document.getElementById('global-export').dispatchEvent(new Event('change'));
    document.getElementById('global-export-scope').value='changed';
    document.getElementById('global-image-kind').value='square';
    document.getElementById('global-sku-mode').value='dedicated';
 
-   // 预览：虽然含无 SPU 链接，但 doudian-auto 不阻断预览
+   // 预览：虽然含无 SPU 链接，但 replace 不阻断预览
    document.getElementById('global-preview').click();
    await new Promise(r=>setTimeout(r,20));
    const previewStatusAuto=document.getElementById('global-status').textContent;
@@ -1994,7 +2000,7 @@ test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入�
    newInput2.value='i5-14600K';
    newInput2.dispatchEvent(new Event('input',{bubbles:true}));
    document.querySelector('#global-product-search [data-product-results] button').click();
-   document.getElementById('global-export').checked=true;
+   choose('global');
    document.getElementById('global-export-scope').value='changed';
    document.getElementById('global-image-kind').value='square';
    document.getElementById('global-sku-mode').value='dedicated';
@@ -2024,14 +2030,13 @@ test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入�
    newInput3.value='i5-14600K';
    newInput3.dispatchEvent(new Event('input',{bubbles:true}));
    document.querySelector('#global-product-search [data-product-results] button').click();
-   document.getElementById('global-export').checked=true;
-   document.getElementById('global-export-dest').value='local-export';
+   choose('global','local');
    document.getElementById('global-preview').click();
    await new Promise(r=>setTimeout(r,20));
    const localExportMissingSpuStatus=document.getElementById('global-status').textContent;
    await closeDlg();
 
-   // 3. openUpgradeDescriptionBatch：非草稿默认 doudian-auto，草稿保存不触发，正式保存自动透传；草稿链接无该控件
+   // 3. openUpgradeDescriptionBatch：非草稿手选 replace，草稿保存不触发，正式保存自动透传；草稿链接无该控件
    replaceCalls.length=0;
    configs=makeConfigs();
    openUpgradeDescriptionBatch({
@@ -2044,7 +2049,7 @@ test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入�
    document.querySelector('[data-upgrade-part="0"]').click();
    document.getElementById('upgrade-batch-text').value='加200升级水冷';
    document.getElementById('upgrade-batch-text').dispatchEvent(new Event('input'));
-   document.getElementById('upgrade-batch-export').checked=true;
+   choose('upgrade-batch');
    document.getElementById('upgrade-batch-export-scope').value='changed';
    document.getElementById('upgrade-batch-sku-mode').value='dedicated';
    document.getElementById('upgrade-batch-preview').click();
@@ -2056,7 +2061,8 @@ test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入�
    const upgradeAfterDraftCalls=replaceCalls.length;
    const upgradeAfterDraftStatus=document.getElementById('upgrade-batch-status').textContent;
 
-   // 正式保存到服务端自动触发
+   // 新操作需要重新显式选择
+   choose('upgrade-batch');
    configs=makeConfigs();
    document.getElementById('upgrade-batch-text').value='加300升级散热';
    document.getElementById('upgrade-batch-text').dispatchEvent(new Event('input'));
@@ -2090,48 +2096,25 @@ test('global-batch.js 源码与真实浏览器逻辑回归：正式版 0 渗入�
 
   assert.deepEqual(report.prodGlobal,{hasDestSelect:false,hasOpenBtn:false,exportLabel:'保存后导出图片'});
   assert.deepEqual(report.prodUpgrade,{hasDestSelect:false,hasReplaceBtn:false});
-  assert.deepEqual(report.labGlobalInit,{destValue:'doudian-auto',exportLabel:'保存后处理图片'});
+  assert.deepEqual(report.labGlobalInit,{destValue:'save',exportLabel:'保存后导出图片'});
   assert.equal(report.saveEnabledAuto,true);
-  assert.match(report.previewStatusAuto,/保存后自动生成 2 条抖店换图任务（异常项可导出人工替换）/);
+  assert.match(report.previewStatusAuto,/保存后核验 2 条链接/);
   assert.equal(report.afterDraftReplaceCalls,0,'本机草稿严禁触发抖店换图任务');
-  assert.equal(report.afterDraftRenderCalls,0,'doudian-auto 本机草稿不得先全量导图');
+  assert.equal(report.afterDraftRenderCalls,0,'replace 本机草稿不得先全量导图');
   assert.equal(report.afterDraftBtnHidden,true);
-  assert.match(report.afterDraftStatus,/已应用到本机草稿；正式保存到服务端后才会自动生成抖店换图任务/);
+  assert.match(report.afterDraftStatus,/已应用到本机草稿；本次没有生成换图任务/);
   assert.equal(report.afterFormalRenderCalls,0,'正式保存自动换图分支不得先全量导出图片到本地');
   assert.equal(report.afterFormalBtnVisible,true);
-  assert.match(report.afterFormalStatus,/已自动生成 2 条抖店换图任务（异常项可在任务内导出人工替换图片）/);
-  assert.deepEqual(report.afterFormalReplaceCall,{
-   ids:['wb-1','wb-unmapped'],
-   options:{
-    exportScope:'changed',
-    changedConfigIds:['cfg-1','cfg-3'],
-    changedConfigIdsByProduct:{'wb-1':['cfg-1'],'wb-unmapped':['cfg-3']},
-    imageKind:'square',
-    skuMode:'dedicated',
-    autoGenerated:true,
-    source:'batch-parts',
-    taskTitle:'i5-14600KF → i5-14600K 散片 · 不改价'
-   }
-  });
+  assert.match(report.afterFormalStatus,/已关联 1 条链接/);
+  const confirmedCall={ids:['wb-1'],options:{linkedJobId:'batch:intel:example',shopId:'intel'}};
+  assert.deepEqual(report.afterFormalReplaceCall,confirmedCall);
   assert.match(report.localExportMissingSpuStatus,/缺少有效 SPU/);
-  assert.equal(report.upgradeInitDest,'doudian-auto');
-  assert.match(report.upgradePreviewStatus,/保存后自动生成 2 条抖店换图任务/);
+  assert.equal(report.upgradeInitDest,'save');
+  assert.match(report.upgradePreviewStatus,/保存后核验 2 条链接/);
   assert.equal(report.upgradeAfterDraftCalls,0,'加购说明本机草稿严禁触发抖店换图任务');
-  assert.match(report.upgradeAfterDraftStatus,/已应用到本机草稿；正式保存到服务端后才会自动生成抖店换图任务/);
+  assert.match(report.upgradeAfterDraftStatus,/已应用到本机草稿；本次没有生成换图任务/);
   assert.equal(report.upgradeFormalRenderCalls,0);
-  assert.deepEqual(report.upgradeFormalCall,{
-   ids:['wb-1','wb-unmapped'],
-   options:{
-    exportScope:'changed',
-    changedConfigIds:['cfg-1','cfg-3'],
-    changedConfigIdsByProduct:{'wb-1':['cfg-1'],'wb-unmapped':['cfg-3']},
-    imageKind:'both',
-    skuMode:'dedicated',
-    autoGenerated:true,
-    source:'batch-addons',
-    taskTitle:'批量修改加购说明（i5-14600KF → 加300升级散热）'
-   }
-  });
+  assert.deepEqual(report.upgradeFormalCall,confirmedCall);
   assert.equal(report.draftLinkHasDest,false,'草稿链接加购弹窗不得出现抖店换图下拉');
   assert.equal(report.draftLinkHasBtn,false,'草稿链接加购弹窗不得出现抖店换图按钮');
  }finally{
@@ -4550,9 +4533,9 @@ test('方案 2 左右双栏大窗真实浏览器压测：40 链选品搜索不�
  }
 });
 
-test('换图记录存储（MAX_HISTORY_TASKS=50 / 顶部快捷条 MAX_RECENT_TASKS=3）：旧单任务平滑迁移、超限淘汰最旧、保护 unknown_outcome 锁定与跨店隔离',async()=>{
+test('换图记录存储（MAX_HISTORY_TASKS=5 / 顶部快捷条 MAX_RECENT_TASKS=3）：旧单任务平滑迁移、全量保存、保护 unknown_outcome 锁定与跨店隔离',async()=>{
  assert.equal(MAX_RECENT_TASKS,3);
- assert.equal(MAX_HISTORY_TASKS,50);
+ assert.equal(MAX_HISTORY_TASKS,5);
  const store=createMemoryReplaceStore('intel');
 
  // 1. 旧版单任务记录（无 id/title/source/wantDetail/wantSku/createdAt）平滑迁移
@@ -4572,7 +4555,7 @@ test('换图记录存储（MAX_HISTORY_TASKS=50 / 顶部快捷条 MAX_RECENT_TAS
  assert.equal(legacySaved.wantSku,false);
  assert.deepEqual(legacySaved.selectedProductIds,['wb-legacy']);
 
- // 2. 指定 maxTasks=3 时第 4 次淘汰最旧；默认保留 50 条并在第 51 条时淘汰最旧（同时支持外部文件夹换图落盘）
+ // 旧参数不得造成隐式删除。
  const mkTask=(id,ts,title,status=LINK_STATES.committed,shopId='intel',extra={})=>({
   jobId:id,id,shopId,shop:shopId==='intel'?'英特尔官方旗舰店':'技嘉官方旗舰店',
   createdAt:ts,updatedAt:ts,source:TASK_SOURCES.batchParts,title,
@@ -4588,9 +4571,9 @@ test('换图记录存储（MAX_HISTORY_TASKS=50 / 顶部快捷条 MAX_RECENT_TAS
  await store.saveJob(mkTask('task-3',1700000300000,'任务 3'),{maxTasks:MAX_RECENT_TASKS});
  await store.saveJob(mkTask('task-4',1700000400000,'任务 4'),{maxTasks:MAX_RECENT_TASKS});
  const keptNormal=await store.listJobs('intel',{maxTasks:MAX_RECENT_TASKS});
- assert.deepEqual(keptNormal.map(t=>t.jobId),['task-4','task-3','task-2'],'显式 maxTasks=3 时应保留最新 3 条并淘汰最早记录');
+ assert.deepEqual(keptNormal.map(t=>t.jobId),['task-4','task-3','task-2',legacySaved.jobId]);
 
- // 2b. 默认 50 条上限：写入 51 条（最旧含 unknown_outcome 锁定 + 第 51 条为外部文件夹换图）-> 保留 50 条且永久保护最旧锁定记录
+ // 超过旧上限后仍完整读回，历史仅显示五条。
  const histStore=createMemoryReplaceStore('intel');
  await histStore.saveJob(mkTask('locked-1',1700000000000,'最旧锁定任务',LINK_STATES.unknownOutcome));
  for(let i=2;i<=50;i++){
@@ -4600,26 +4583,28 @@ test('换图记录存储（MAX_HISTORY_TASKS=50 / 顶部快捷条 MAX_RECENT_TAS
   source:TASK_SOURCES.externalFolder,folderName:'技嘉1225导出',folderPath:'D:/exports/giga-1225'
  }));
  const histKept=await histStore.listJobs('intel');
- assert.equal(histKept.length,50,'单店默认应保留 50 条历史记录');
+ assert.equal(histKept.length,51);
  assert.equal(histKept[0].jobId,'ext-51');
  assert.equal(histKept[0].title,'文件夹 · 技嘉1225导出');
  assert.equal(histKept[0].folderPath,'D:/exports/giga-1225');
- assert.ok(histKept.some(t=>t.jobId==='locked-1'),'超 50 条淘汰时必须永久保护含 unknown_outcome 锁定的最旧任务');
- assert.ok(!histKept.some(t=>t.jobId==='hist-2'),'应淘汰次旧无锁定的普通任务 hist-2');
+ const {history,recovery}=projectTaskLists(histKept);
+ assert.deepEqual(history.map(j=>j.jobId),['ext-51','hist-50','hist-49','hist-48','hist-47']);
+ assert.deepEqual(recovery.map(j=>j.jobId),['locked-1']);
+ assert.ok(histKept.some(t=>t.jobId==='hist-2'));
 
- // 3. 最早任务含 unknown_outcome 锁定时，显式 maxTasks=3 同样优先淘汰次旧无锁定任务
+ // 旧调用方指定的显示上限不会改变存储。
  const lockStore=createMemoryReplaceStore('intel');
  await lockStore.saveJob(mkTask('locked-oldest',1700000100000,'含待确认锁定（最旧）',LINK_STATES.unknownOutcome),{maxTasks:MAX_RECENT_TASKS});
  await lockStore.saveJob(mkTask('normal-mid',1700000200000,'普通任务（次旧）',LINK_STATES.committed),{maxTasks:MAX_RECENT_TASKS});
  await lockStore.saveJob(mkTask('normal-recent',1700000300000,'普通任务（较新）',LINK_STATES.committed),{maxTasks:MAX_RECENT_TASKS});
  await lockStore.saveJob(mkTask('normal-newest',1700000400000,'最新任务',LINK_STATES.queued),{maxTasks:MAX_RECENT_TASKS});
  const keptProtected=await lockStore.listJobs('intel',{maxTasks:MAX_RECENT_TASKS});
- assert.deepEqual(keptProtected.map(t=>t.jobId),['normal-newest','normal-recent','locked-oldest'],'淘汰最旧任务时严禁丢弃含 unknown_outcome 锁定的记录');
- assert.equal(hasLockedUnknownLink(keptProtected[2]),true);
+ assert.deepEqual(keptProtected.map(t=>t.jobId),['normal-newest','normal-recent','normal-mid','locked-oldest']);
+ assert.equal(hasLockedUnknownLink(keptProtected[3]),true);
 
  // 4. 跨店隔离 + 任务卡/极简历史摘要与时间格式
  await lockStore.saveJob(mkTask('giga-1',1700000500000,'技嘉换件',LINK_STATES.committed,'gigabyte'));
- assert.equal((await lockStore.listJobs('intel')).length,3);
+ assert.equal((await lockStore.listJobs('intel')).length,4);
  assert.deepEqual((await lockStore.listJobs('gigabyte')).map(t=>t.jobId),['giga-1']);
  const cardDone=summarizeTaskCard(mkTask('c-done',1700000500000,'已完成',LINK_STATES.committed));
  assert.equal(cardDone.badge.label,'全部完成');

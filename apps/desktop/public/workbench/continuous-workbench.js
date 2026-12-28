@@ -3,7 +3,7 @@ import {resetConfigCost} from './config-cost.js';
 import {configHardwareIssues} from './component-hardware.js';
 import {createSourceIndex} from './component-index.js';
 import {doubleMemoryUpgrade,memoryUpgradeHidden,memoryUpgradeKey,displayUpgrade} from './memory-upgrade.js';
-import {addonMatchesPart,addonHardwareWarning,hardwareUpgradeSelected,partHardwareWarning,selectHardwareUpgrade,upgradeDisplaySegments,withUpgradeHardware} from './hardware-upgrade.js';
+import {glowCaseWarnings,addonMatchesPart,addonHardwareWarning,hardwareUpgradeSelected,partHardwareWarning,selectHardwareUpgrade,upgradeDisplaySegments,withUpgradeHardware} from './hardware-upgrade.js';
 /** 连续编辑只编排现有领域操作；业务保存、批量、同步仍由原工作台持有。 */
 import {projectedRows,copyRows,planPasteRows,continuousSlotsFor,appendAccessoryRow,planRemoveRow,removeLastAccessoryRow,setAccessoryRowCount,filledAccessoryRowsBeyond} from './continuous-parts.js';
 import {totals} from './core.js';
@@ -200,7 +200,7 @@ export function createContinuousWorkbench(api){
    }
   }
   // 总表模式隐藏了基本信息面板，卡片复用相同的非阻断提示和已有投影缓存。
-  const value={...view,memoryHint:memoryConsistencyHint(config),hardwareIssues:configHardwareIssues(hardwareView),rows,addonAlerts:summarizeConfigAddonAlerts(rows),extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
+  const value={...view,memoryHint:memoryConsistencyHint(config),hardwareIssues:[...configHardwareIssues(hardwareView),...glowCaseWarnings(hardwareView)],rows,addonAlerts:summarizeConfigAddonAlerts(rows),extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
   projections.set(config.id,{version,value});
   return value;
  }

@@ -160,7 +160,7 @@ function EditableText({value,label,placeholder,onCommit,segments}:{value:string;
   element.replaceChildren(...segments.map(({text,hidden})=>{
    if(!hidden)return doc.createTextNode(text);
    const span=doc.createElement('span');
-   span.textContent=text;span.className='ov-addon-seg-hidden';span.title='当前机箱不支持此加购的主板板型，已自动隐藏';
+   span.textContent=text;span.className='ov-addon-seg-hidden';span.title='此加购与当前机箱不兼容，已自动隐藏';
    return span;
   }));
  },[value,segments]);
@@ -194,10 +194,10 @@ function DisplayPart({row,c,model,addons}:{row:Row;c:Row;model:Row;addons:boolea
  const stateClass=loss?' ov-addon-loss':special?' ov-addon-special':unbound?' ov-addon-unbound':'';
  const editSpecial=()=>model.editSpecialAddon(c.id,slot);
  const shift=addonVisible&&!model.templateRow?model.inlinePriceShift?.(c.id,slot):null;
- const shortReason=auto?.memory&&!auto.memoryConfirmed?'2条内存重复升级':'主板机箱不兼容';
+ const shortReason=auto?.memory&&!auto.memoryConfirmed?'2条内存重复升级':'机箱不兼容';
  const reasons=[
   auto?.memory&&!auto.memoryConfirmed&&'本配置已有 2 条内存，双条升级文案已自动隐藏。',
-  auto?.hardware&&!auto.hardwareConfirmed&&'当前机箱不支持加购选项对应的主板板型，已自动隐藏不兼容项。',
+  auto?.hardware&&!auto.hardwareConfirmed&&'已按机箱支持板型隐藏不兼容的加购，可手动恢复显示。',
  ].filter(Boolean).join('\n');
  const autoTitle=forced?'已手动打开显示，将输出到配置图与销售':auto?[reasons,part.upgrade].join('\n'):undefined;
  return <><div className="ov-display-line">

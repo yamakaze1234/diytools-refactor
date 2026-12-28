@@ -940,7 +940,7 @@ fn nas_record(row: &Value, meta: bool) -> Result<Value, String> {
 fn nas_index(
     remote: &DetailRemote,
     actor: &DetailActor,
-) -> Result<(BTreeMap<String, Value>, BTreeMap<String, Value>), String> {
+) -> Result<(BTreeMap<String, Value>, BTreeMap<String, Value>, Value), String> {
     let shop = &actor.active_shop_id;
     let data = nas_data(
         remote,
@@ -965,7 +965,7 @@ fn nas_index(
             })
             .collect()
     };
-    Ok((rows("records", true)?, rows("presets", false)?))
+    Ok((rows("records", true)?, rows("presets", false)?, data["uncertain"].clone()))
 }
 
 fn nas_execute(remote: &DetailRemote, actor: &DetailActor, input: &Value) -> Result<Value, String> {
@@ -979,7 +979,7 @@ fn nas_execute(remote: &DetailRemote, actor: &DetailActor, input: &Value) -> Res
     }
     if action == "read-many" {
         let keys = many_keys(input)?;
-        let (mut records, _) = nas_index(remote, actor)?;
+        let (mut records, _, _) = nas_index(remote, actor)?;
         records.retain(|k, _| keys.contains(k));
         return Ok(json!({"records":records}));
     }
@@ -992,7 +992,14 @@ fn nas_execute(remote: &DetailRemote, actor: &DetailActor, input: &Value) -> Res
         return Ok(json!([]));
     }
     let preset = matches!(action, "read-preset" | "save-preset");
-    let suffix = if preset { "/preset" } else { "" };
+    let transfer=matches!(action,"transfer-inspect"|"transfer-approve"|"transfer-takeover");
+    let suffix = match action {
+        "transfer-inspect"=>"/inspect",
+        "transfer-approve"=>"/approve",
+        "transfer-takeover"=>"/takeover",
+        _ if preset=>"/preset",
+        _=>""
+    };
     let path = format!("/api/v1/operations/workspace/detail-maps/{id}{suffix}?shop_id={shop}");
     // 冻结版预设只接受 counts 和 skippedConfigIds。新调用可显式取版本。
     let meta = !preset
@@ -1007,7 +1014,7 @@ fn nas_execute(remote: &DetailRemote, actor: &DetailActor, input: &Value) -> Res
         }
         return nas_record(&row, meta);
     }
-    if !matches!(action, "save" | "save-preset") {
+    if !transfer && !matches!(action, "save" | "save-preset") {
         return Err("未知操作".into());
     }
     let mut body = input[if preset { "preset" } else { "map" }].clone();
@@ -1054,7 +1061,10 @@ fn nas_execute(remote: &DetailRemote, actor: &DetailActor, input: &Value) -> Res
         "source_kind":input["sourceKind"].as_str().unwrap_or("manual_ui"),
         "record_version":if preset{String::new()}else{compute_record_version(&body)}
     });
+    let mut request=request;
+    if transfer { request["review"]=input["review"].clone(); }
     let row = nas_data(remote, actor, &path, Some(request))?;
+    if transfer && action!="transfer-takeover" { return Ok(row); }
     let stored = nas_record(&row, meta)?;
     if input["includeBackfill"] == true {
         return Ok(
@@ -1509,7 +1519,7 @@ async fn detail_command(app:tauri::AppHandle,webview:tauri::Webview,input:Value)
         }).await.map_err(|_|"扫描中断")?;
     }
     // 选定正式服务后，包括拒绝、断线及未装表在内的错误都原路返回。
-    if matches!(action,"read"|"read-many"|"save"|"read-preset"|"save-preset"|"relations") {
+    if matches!(action,"read"|"read-many"|"save"|"read-preset"|"save-preset"|"relations"|"transfer-inspect"|"transfer-approve"|"transfer-takeover") {
         if let Some(cloud)=nas {
             let shop=input["shopId"].as_str().ok_or("缺少店铺")?.to_owned();
             shop_index(&shop)?;
@@ -1669,7 +1679,7 @@ async fn detail_command(app:tauri::AppHandle,webview:tauri::Webview,input:Value)
     // 定位与预设操作：验收模式沿用本机验收管道，隔离离线模式落盘本机 data/detail-lab 原子存储。
     if !matches!(
         action,
-        "save" | "read" | "relations" | "read-preset" | "save-preset"
+        "save" | "read" | "relations" | "read-preset" | "save-preset" | "transfer-inspect" | "transfer-approve" | "transfer-takeover"
     ) {
         return Err("未知操作".into());
     }
@@ -1678,6 +1688,7 @@ async fn detail_command(app:tauri::AppHandle,webview:tauri::Webview,input:Value)
         return Err("数据超过 2 MiB".into());
     }
     if !has_acceptance_channel() {
+        if action.starts_with("transfer-") {return Err("接管必须在线核验".into());}
         let data_dir = app
             .try_state::<DetailLabDataDir>()
             .ok_or("本机数据目录未初始化")?
@@ -2344,36 +2355,26 @@ fn read_replace_intents(root: &Path, input: &Value) -> Result<Value, String> {
     let prefix = format!("intent-{shop}-");
     let mut intents: Vec<Value> = Vec::new();
     let entries = std::fs::read_dir(&dir).map_err(|_| "无法读取提交凭证目录")?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.starts_with(&prefix) || !name_str.ends_with(".json") {
-            continue;
-        }
-        let job_part = &name_str[prefix.len()..name_str.len() - 5];
-        // 严格校验规范小写 UUID，确保每份读出的凭证均可被 clear_replace_intent 精确清理
-        let Ok(parsed_uuid) = uuid::Uuid::parse_str(job_part) else { continue };
-        if parsed_uuid.to_string() != job_part {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if !meta.file_type().is_file() || is_reparse_or_symlink(&meta) || meta.len() > LIMIT as u64 {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) {
-                if val["schema"].as_str() != Some("doudian.replace-intent.v1")
-                    || val["shopId"].as_str() != Some(shop)
-                {
-                    continue;
-                }
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("jobId".into(), Value::String(job_part.to_owned()));
-                }
-                intents.push(val);
-            }
-        }
+    // 人工接管必须能证明本机凭证可读。旧任务列表仍允许显示其余完好的凭证。
+    let strict=input["strict"]==true;
+    for entry in entries {
+        let entry=match entry { Ok(v)=>v,Err(_) if strict=>return Err("读取提交凭证失败".into()),Err(_)=>continue };
+        let name=entry.file_name();
+        let text=name.to_string_lossy();
+        if !text.starts_with(&prefix) || !text.ends_with(".json") { continue; }
+        let job=&text[prefix.len()..text.len()-5];
+        let load=||->Option<Value>{
+            if uuid::Uuid::parse_str(job).ok()?.to_string()!=job {return None;}
+            let path=entry.path();
+            let meta=std::fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_file()||is_reparse_or_symlink(&meta)||meta.len()>LIMIT as u64 {return None;}
+            let mut val:Value=serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            if val["schema"]!="doudian.replace-intent.v1"||val["shopId"]!=shop {return None;}
+            val.as_object_mut()?.insert("jobId".into(),Value::String(job.to_owned()));
+            Some(val)
+        };
+        if let Some(val)=load(){intents.push(val);}
+        else if strict {return Err("提交凭证内容不完整，禁止接管".into());}
     }
     intents.sort_by(|a, b| {
         let ta = a["exposedAt"].as_str().unwrap_or("");

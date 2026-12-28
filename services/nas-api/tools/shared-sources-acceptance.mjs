@@ -68,7 +68,7 @@ async function openFixture(fixture,folder,sharedSources,approvedSample) {
 }
 
 export async function startSourceAcceptance({fixture,folder,root,authenticate,tls,verifyError=()=>{},onStartupRequest=null,sharedSources=true,erpAdoption=true,
- deploymentId=fixtureDeployment,localAuth=null,accessPolicy=null,prepareAccess=null,approvedSample=null,mountOnly=false,beforeCommit=null}) {
+ deploymentId=fixtureDeployment,localAuth=null,accessPolicy=null,prepareAccess=null,approvedSample=null,mountOnly=false,beforeCommit=null,detailReview=null}) {
  // 核权模式只导入传进来的店铺投影，并保留请求到提交前复核的上下文。
  const {db,fresh} = await openFixture(fixture,folder,sharedSources,approvedSample);
  const localRequest=beforeCommit?new AsyncLocalStorage():null;
@@ -151,7 +151,7 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
   databases.set(shop,scoped);
   handlers.push(createImageHandler(scoped,original,upload));
  }
- const deps={authenticate,shopStores:stores,deploymentId,localAuth,accessPolicy,authMode:localAuth?'local':'cloud',
+ const deps={detailReview,authenticate,shopStores:stores,deploymentId,localAuth,accessPolicy,authMode:localAuth?'local':'cloud',
   serveImage:combineImageHandlers(handlers),lanGallery:accessPolicy?null:createLanCaseGallery(databases),
   ...(localRequest?{requestScope:(req,run)=>localRequest.run(req,run)}:{})};
  if(mountOnly)return {handle:scopedHandler(deps,tls),async close(){await pending;await db.close();}};

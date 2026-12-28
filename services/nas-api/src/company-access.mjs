@@ -60,6 +60,7 @@ export function parseCompanyAccess(raw){
 }
 
 export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy,storeFor,projectDb,
+ beforeCommitReuseMs=0,now=()=>Date.now(),
  verify=mapping&&createCompanyIdentity({workspacePath:mapping.workspacePath,projectAccess:mapping.projectAccess})}){
  if(mapping?.projectAccess)requireValue(workspace===mapping.workspace&&deploymentId===mapping.deploymentId&&projectDb,
   'INVALID_COMPANY_ACCESS_MAPPING');
@@ -128,7 +129,8 @@ export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy
    if(!mapping)throw new Fault('COMPANY_SESSION_REJECTED',401);
    const proof={authorization:incoming.authorization,apikey:incoming.apikey};
    const member=await resolve(proof,options);
-   Object.assign(context.getStore(),{proof,member});
+   // 仅在同一写请求上下文内记录刚验时间，严禁跨请求复用外部核权结果。
+   Object.assign(context.getStore(),{proof,member,fresh:options.fresh===true,verifiedAt:now()});
    return member;
   },
   async prepareMember(member){
@@ -150,9 +152,11 @@ export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy
    // 系统巡检无 HTTP 请求，沿用原数据库账户和事务；旧客户端业务写须经新边界。
    if(!request)return;
    if(!request.proof)throw deny();
-   const current=await resolve(request.proof);
-   if(current.uid!==request.member.uid||!isDeepStrictEqual(current.companyGroups,request.member.companyGroups)||
-      !isDeepStrictEqual(current.companyRights,request.member.companyRights))throw deny();
+   const elapsed=Number.isFinite(request.verifiedAt)?now()-request.verifiedAt:Infinity;
+   const reuseRecent=beforeCommitReuseMs>0&&request.fresh===true&&elapsed>=0&&elapsed<beforeCommitReuseMs;
+   const current=reuseRecent?request.member:await resolve(request.proof);
+   if(!reuseRecent&&(current.uid!==request.member.uid||!isDeepStrictEqual(current.companyGroups,request.member.companyGroups)||
+      !isDeepStrictEqual(current.companyRights,request.member.companyRights)))throw deny();
    const targets=mode==='shared'?[...stores.values()]:[shop];
    for(const target of targets){
     const local=target===shop?(await db.query(`SELECT r.shop_id,r.role FROM nas_business.members m

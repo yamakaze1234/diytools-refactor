@@ -1,13 +1,17 @@
 /** 加购包草稿按当前 NAS、账号和店铺保存在本机，基线随草稿保留。 */
 export function createAddonPackDrafts(storage,scope){
- const prefix='diy-nas-addon-pack:'+scope+':',rows=new Map(),failures=new Set();
+ const prefix='diy-nas-addon-pack:'+scope+':',rows=new Map(),revisions=new Map(),failures=new Set();
  for(let i=0;i<storage.length;i++){
   const key=storage.key(i);
   if(!key?.startsWith(prefix))continue;
   try{
    const row=JSON.parse(storage.getItem(key));
    if(row?.pack?.id===key.slice(prefix.length)&&typeof row.pack.productId==='string'&&
-     ['parts','text'].includes(row.pack.mode)&&(row.base===null||row.base?.id===row.pack.id))rows.set(row.pack.id,row);
+     ['parts','text'].includes(row.pack.mode)&&(row.base===null||row.base?.id===row.pack.id)){
+    revisions.set(row.pack.id,row.localRevision??null);
+    delete row.localRevision;
+    rows.set(row.pack.id,row);
+   }
   }catch{/* 单条损坏草稿不影响其余方案。 */}
  }
  function persist(id,write){
@@ -21,12 +25,26 @@ export function createAddonPackDrafts(storage,scope){
   has:id=>rows.has(id),
   failed:id=>failures.has(id),
   hasFailure:()=>failures.size>0,
-  set(id,row){rows.set(id,row);persist(id,key=>storage.setItem(key,JSON.stringify(row)));},
+  // 不把本机编辑代号发送到 NAS；回执恢复只能删除提交时那一代，跨窗口也重读核对。
+  revision:id=>revisions.get(id),
+  set(id,row){
+   const localRevision=crypto.randomUUID();
+   rows.set(id,row);revisions.set(id,localRevision);
+   persist(id,key=>storage.setItem(key,JSON.stringify({...row,localRevision})));
+  },
+  consume(id,revision){
+   if(!revision||revision!==revisions.get(id)||failures.has(id))return false;
+   try{
+    const stored=JSON.parse(storage.getItem(prefix+id));
+    if(stored?.localRevision!==revision||stored?.pack?.id!==id)return false;
+   }catch{return false;}
+   return this.delete(id);
+  },
   delete(id){
    // 本机删除失败时保留草稿明细，仍能从缓存清理或维护总览再次尝试。
    if(!rows.has(id)&&!failures.has(id))return false;
    if(!persist(id,key=>storage.removeItem(key)))return false;
-   return rows.delete(id);
+   revisions.delete(id);return rows.delete(id);
   }
  };
 }

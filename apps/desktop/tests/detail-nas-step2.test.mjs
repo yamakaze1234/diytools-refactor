@@ -2,7 +2,7 @@
 // 1) NAS expectedVersion / sourceKind 契约、元信息刷新、409/503 明文化与一键刷新、预设 includeNasMeta；
 // 2) 全店总览「去抖店重定」与换图重定位弹窗复用白名单安全外链；
 // 3) 精简「更多 ▾」菜单：不含已移除的 4 项入口与悬空分割线，保留项在浅/深双主题下可见、无 console error 且可正常开合；
-// 4) 保留「测试版」标注与 AUTO_LINK_BATCH_EDIT_TASKS === false；
+// 4) 保留「测试版」标注与 AUTO_LINK_BATCH_EDIT_TASKS === true；
 // 5) 价格/SKU 表整链粘贴自动跳过无 SKU 颜值/升级包 3 场景实机验证；
 // 6) 浅/深双主题对比度 >= 4.5 且 0 横向溢出。
 import test from 'node:test';
@@ -102,7 +102,7 @@ test('单元 ① · parseDetailLabError 与 formatDetailLabError 严格覆盖 40
 
  const extConflict={status:409,code:'EXTERNAL_ID_CONFLICT',details:{internal_id:'a'},current:null,internalId:'a'};
  assert.equal(parseDetailLabError(JSON.stringify(extConflict)).internalId,'a');
- assert.equal(formatDetailLabError(JSON.stringify(extConflict)),'该抖店商品编号已被本店另一条链接占用，请核对后再试');
+ assert.equal(formatDetailLabError(JSON.stringify(extConflict)),'该抖店商品编号已被本店另一条链接占用（a），请核对后再试');
 
  const extMismatch={status:409,code:'EXTERNAL_ID_MISMATCH',details:{},current:null,internalId:null};
  assert.equal(formatDetailLabError(JSON.stringify(extMismatch)),'当前链接已绑定原有抖店商品编号，不可直接跨商品编号覆盖');
@@ -110,7 +110,7 @@ test('单元 ① · parseDetailLabError 与 formatDetailLabError 严格覆盖 40
  const notInstalled={status:503,code:'NAS_DETAIL_MAPS_NOT_INSTALLED',details:{},current:null,internalId:null};
  assert.equal(formatDetailLabError(JSON.stringify(notInstalled)),'部门 NAS 服务端尚未安装详情图定位表，请先完成服务端迁移后再保存');
 
- assert.equal(AUTO_LINK_BATCH_EDIT_TASKS,false,'必须保持暂不自动关联批量改件');
+ assert.equal(AUTO_LINK_BATCH_EDIT_TASKS,true,'必须保持开启批量改件关联');
  assert.equal(buildDoudianEditUrl('3836915120076881935'),'https://fxg.jinritemai.com/ffa/g/create?product_id=3836915120076881935');
  assert.equal(buildDoudianEditUrl('abc'),'');
 });
@@ -444,7 +444,7 @@ test('实机 Playwright ① · NAS CAS 契约、409/503 明文化与刷新、预
  assert.equal(init.sidebarTag,'测试版');
  assert.equal(init.replaceTag,'测试版');
  assert.equal(init.dialogPill,'测试版');
- assert.equal(init.autoLink,false);
+ assert.equal(init.autoLink,true);
 
  // 1) 打开单品定位：新建保存（expectedVersion: null, sourceKind: 'manual_ui'），核验 NAS 共享库标注与最后更新人/时间
  const stepCreate=await page.evaluate(async()=>{
@@ -568,7 +568,7 @@ test('实机 Playwright ① · NAS CAS 契约、409/503 明文化与刷新、预
   return out;
  });
  assert.match(stepErrors.notInstalled,/部门 NAS 服务端尚未安装详情图定位表，请先完成服务端迁移后再保存/);
- assert.match(stepErrors.extConflict,/该抖店商品编号已被本店另一条链接占用，请核对后再试/);
+ assert.match(stepErrors.extConflict,/该抖店商品编号已被本店另一条链接占用（wb-2），请核对后再试/);
  assert.match(stepErrors.extMismatch,/当前链接已绑定原有抖店商品编号，不可直接跨商品编号覆盖/);
 
  // 4) 切到上新定位测试未保存商品 wb-2 的预设保存：首次 expectedVersion: null，第二次 expectedVersion: '1'
@@ -1519,6 +1519,10 @@ test('事项 #450 · 真实 NAS services/nas-api/src/detail-maps.mjs 零改服�
  t.after(()=>db.close());
  await db.exec(`
   CREATE SCHEMA intel_live;
+  -- 同店有效定位依赖真实在用成员和冻结判断。
+  CREATE TABLE intel_live.configurations(shop_id text,product_id text,configuration_id text PRIMARY KEY,sku text,
+    spu text,version bigint,fields jsonb DEFAULT '{}',workspace_order int,archived_at timestamptz);
+  CREATE TABLE intel_live.sales_link_freezes(shop_id text,product_id text);
   CREATE TABLE intel_live.detail_maps(
    shop_id text NOT NULL,internal_id text NOT NULL,external_id text NOT NULL,spu text NOT NULL DEFAULT '',
    record_version text NOT NULL DEFAULT '',detail_count int NOT NULL DEFAULT 0,start_pos int NOT NULL DEFAULT 0,
@@ -1547,6 +1551,7 @@ test('事项 #450 · 真实 NAS services/nas-api/src/detail-maps.mjs 零改服�
  const putAndGet=async(internalId,body,sourceKind='manual_ui')=>{
   const match=detailRoute.exec(`/api/v1/operations/workspace/detail-maps/${internalId}`);
   const params=new URLSearchParams({shop_id:'intel'});
+  await db.query("INSERT INTO intel_live.configurations(shop_id,product_id,configuration_id,sku,spu,version) VALUES ('intel',$1,$1,'1',$2,1) ON CONFLICT DO NOTHING",[internalId,body.spu]);
   const putRes=await detailMaps(store,member,'intel',match,'PUT',params,async()=>({
    expected_version:null,
    record_version:'v1',
@@ -1624,6 +1629,10 @@ test('事项 #450 P2 回归 · v0.3.7 回传 11 套无间隔新版定位补齐 l
  t.after(()=>db.close());
  await db.exec(`
   CREATE SCHEMA intel_live;
+  -- 同店有效定位依赖真实在用成员和冻结判断。
+  CREATE TABLE intel_live.configurations(shop_id text,product_id text,configuration_id text PRIMARY KEY,sku text,
+    spu text,version bigint,fields jsonb DEFAULT '{}',workspace_order int,archived_at timestamptz);
+  CREATE TABLE intel_live.sales_link_freezes(shop_id text,product_id text);
   CREATE TABLE intel_live.detail_maps(
    shop_id text NOT NULL,internal_id text NOT NULL,external_id text NOT NULL,spu text NOT NULL DEFAULT '',
    record_version text NOT NULL DEFAULT '',detail_count int NOT NULL DEFAULT 0,start_pos int NOT NULL DEFAULT 0,
@@ -1652,6 +1661,7 @@ test('事项 #450 P2 回归 · v0.3.7 回传 11 套无间隔新版定位补齐 l
  const putAndGet=async(internalId,body,expectedVersion=null,sourceKind='script_bridge')=>{
   const match=detailRoute.exec(`/api/v1/operations/workspace/detail-maps/${internalId}`);
   const params=new URLSearchParams({shop_id:'intel'});
+  await db.query("INSERT INTO intel_live.configurations(shop_id,product_id,configuration_id,sku,spu,version) VALUES ('intel',$1,$1,'1',$2,1) ON CONFLICT DO NOTHING",[internalId,body.spu]);
   const putRes=await detailMaps(store,member,'intel',match,'PUT',params,async()=>({
    expected_version:expectedVersion,
    record_version:'v1',

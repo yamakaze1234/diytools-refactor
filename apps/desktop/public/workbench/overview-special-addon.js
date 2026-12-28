@@ -50,7 +50,7 @@ function sellableOffers(addon,part,config,actual){
  const description=text(displayedAddon(addon,config,slot).text);
  if(!description)return [];
  const options=legacy?[{...addon,text:description}]:addon.choices.filter(c=>c.enabled===true&&
-  (selected||!upgradeHiddenReason(c,config,slot))).map(c=>({...choiceAddon(c,addon.sourceId),
+  (selected||!upgradeHiddenReason(c,config,slot,addon))).map(c=>({...choiceAddon(c,addon.sourceId),
    choice:c,customText:c.customText,mode:c.mode??addon.mode,originalQty:c.originalQty}));
  const confirmed=part.memoryUpgradeConfirmed===memoryUpgradeKey(part);
  return options.flatMap(option=>{

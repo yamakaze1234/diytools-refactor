@@ -1257,3 +1257,12 @@ fn nas_startup_cancel_closes_socket_before_health_headers_or_body_timeout() {
         assert_eq!((error.status, error.code), (499, "REQUEST_CANCELLED"));
     }
 }
+
+#[test]
+fn nas_request_timeout_keeps_write_ladder_above_server_timeout() {
+    assert_eq!(nas_request_timeout(&reqwest::Method::GET), Duration::from_secs(15));
+    assert_eq!(nas_request_timeout(&reqwest::Method::HEAD), Duration::from_secs(15));
+    assert_eq!(nas_request_timeout(&reqwest::Method::POST), Duration::from_secs(30));
+    assert_eq!(nas_request_timeout(&reqwest::Method::PUT), Duration::from_secs(30));
+    assert!(nas_request_timeout(&reqwest::Method::POST) > Duration::from_secs(25));
+}

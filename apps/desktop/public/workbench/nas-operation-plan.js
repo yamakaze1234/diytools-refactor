@@ -68,9 +68,13 @@ export function buildSalesHold(changes,hold){
  return holdBody(changes,hold,holdChanges(changes,hold));
 }
 
-export function buildNasOperationPlan(kind,changes,{group=null,title='',holdSales=null,coverage=null,uuid=()=>crypto.randomUUID()}={}){
+export function buildNasOperationPlan(kind,changes,{group=null,title='',holdSales=null,coverage=null,changeSource=null,changeSourceLabel='',uuid=()=>crypto.randomUUID()}={}){
  if(!changes.length)throw new NasApiError('NO_CHANGES');
- const id=uuid(),body=(changes,operation_id)=>({operation_id,changes,...(group?{group}:{}),...(coverage?{coverage}:{})});
+ // 仅在显式提供业务来源时附带轻量审计字段，保持旧计划字节预算与兼容行为不变。
+ const sourceMeta=kind==='configurations'&&typeof changeSource==='string'&&changeSource
+  ?{change_source:changeSource,...(typeof changeSourceLabel==='string'&&changeSourceLabel.trim()?{change_source_label:changeSourceLabel.trim().slice(0,128)}:{})}
+  :{};
+ const id=uuid(),body=(changes,operation_id)=>({operation_id,changes,...(group?{group}:{}),...(coverage?{coverage}:{}),...sourceMeta});
  const hold=kind==='configurations'&&holdSales&&typeof holdSales==='object'?{...holdSales,batchId:holdSales.batchId??id}:null;
  const byId=hold?holdChanges(changes,hold,group):null;
  const itemBytes=new Map(changes.map(item=>[item,size(item)]));
@@ -204,8 +208,38 @@ export function nasPlanProgress(plan){
  const confirmed=plan.batches.reduce((count,batch)=>count+(batch.status==='done'?batch.result.changes.length:0),0);
  const unknown=plan.batches.some(batch=>batch.status==='unknown');
  const rejected=plan.batches.some(batch=>batch.status==='rejected');
- return {kind:plan.kind,confirmed,total:plan.total,unknown,rejected,retryable:unknown||!rejected&&confirmed<plan.total};
+ const ready=plan.batches.some(batch=>batch.status==='ready');
+ return {kind:plan.kind,confirmed,total:plan.total,unknown,rejected,ready,settled:!unknown&&!ready,retryable:unknown||!rejected&&confirmed<plan.total};
 }
+// 批量计划仍有未知回执或待续批次时视为未闭合，成本同步半程不触发全店详情重载风暴。
+export const isNasPlanSettled=plan=>Array.isArray(plan?.batches)&&!plan.batches.some(batch=>batch?.status==='unknown'||batch?.status==='ready');
+export const shouldReloadCostPlanScope=plan=>plan?.kind==='costs'&&isNasPlanSettled(plan);
+
+const batchStatusLabels={done:'已确认',unknown:'状态未知（待查回执）',rejected:'已拒绝',ready:'待发送'};
+// 供「服务端批量操作」弹窗逐批展示确认数、原操作编号与错误摘要，强化失败状态追踪。
+export function summarizeNasPlanBatches(plan){
+ if(!Array.isArray(plan?.batches))return [];
+ const countOf=batch=>plan.route==='link-zone'?(batch.body?.members?.length??0):(batch.body?.changes?.length??0);
+ return plan.batches.map((batch,index)=>{
+  const issue=batch.error??batch.lastError??null;
+  const errorSummary=issue?[issue.code,issue.status?`HTTP ${issue.status}`:'',issue.message&&issue.message!==issue.code?issue.message:''].filter(Boolean).join(' · '):'';
+  return {
+   index:index+1,
+   status:batch.status,
+   statusLabel:batchStatusLabels[batch.status]??batch.status,
+   operationId:batch.body?.operation_id??'',
+   itemCount:countOf(batch),
+   confirmedCount:batch.status==='done'?(batch.result?.changes?.length??countOf(batch)):0,
+   errorSummary,
+  };
+ });
+}
+const batchDiagnostic=error=>({
+ code:typeof error?.code==='string'?error.code:'UNKNOWN_ERROR',
+ status:Number.isInteger(error?.status)?error.status:undefined,
+ message:typeof error?.message==='string'?error.message.slice(0,240):'',
+ at:new Date().toISOString(),
+});
 export function createNasOperationQueue({client,storage,key,shopId='intel',lock=globalThis.navigator?.locks}){
  let busy=false;
  const read=()=>storage.get(key);
@@ -241,6 +275,8 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
  async function finish(plan,batch,receipt){
   batch.result=verify(plan,batch,receipt);
   batch.status='done';
+  delete batch.error;
+  delete batch.lastError;
   // 编号会推进同链接剩余配置的版本，只接续尚未送出的批次；未知/被拒绝正文仍保持原样。
   if(plan.kind==='configurations'&&!plan.route)for(const row of batch.result.changes.flatMap(change=>change.reordered??[])){
    for(const later of plan.batches.filter(next=>next.status==='ready'))for(const change of later.body.changes){
@@ -278,12 +314,15 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
    if(batch.status==='done')continue;
    if(batch.status==='rejected')break;
    // 写入未知检查点完成后才能发请求。关闭窗口也不能丢掉原操作号。
-   batch.status='unknown';await persist(plan);
+   batch.status='unknown';delete batch.lastError;await persist(plan);
    let receipt;
    try{receipt=await client.workspaceWrite(plan.route??plan.kind,batch.body);}
    catch(error){
     if(known.has(error?.code)&&error.status>=400&&error.status<500||migrationNotInstalled(error)){
      batch.status='rejected';batch.error={code:error.code,status:error.status,details:error.details};await persist(plan);
+    }else{
+     batch.lastError=batchDiagnostic(error);
+     try{await persist(plan);}catch{/* 诊断落盘失败不覆盖原异常，batch.status 已持久化为 unknown。 */}
     }
     throw error;
    }
@@ -300,16 +339,24 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
  function retry(expectedId=null){return run(async()=>{
   const plan=await readExpected(expectedId),batch=plan?.batches.find(row=>row.status==='unknown');
   if(!batch)throw new NasApiError('NO_CHANGES');
+  // 严格防重复写：仅允许对 unknown 批次先查原回执，绝不重提交已确认批次。
   let result;
   try{result=await client.workspaceReceipt(batch.body.operation_id);}
   catch(error){
-   if(!receiptNotFound(error))throw error;
+   if(!receiptNotFound(error)){
+    batch.lastError=batchDiagnostic(error);
+    try{await persist(plan);}catch{}
+    throw error;
+   }
    // 保留原批号和正文；确认后其余批次仍留待用户继续。
    try{result=await client.workspaceWrite(plan.route??plan.kind,batch.body);}
    catch(rejected){
     if(originalVersionRejected(rejected)||
      plan.route==='link-zone'&&(['PRODUCT_MEMBERS_CHANGED','SKU_ALREADY_USED','SALES_PROJECTION_EMPTY','SALES_PROJECTION_INVALID'].includes(rejected.code)&&rejected.status===409||migrationNotInstalled(rejected))){
      batch.status='rejected';batch.error={code:rejected.code,status:rejected.status,details:rejected.details};await persist(plan);
+    }else{
+     batch.lastError=batchDiagnostic(rejected);
+     try{await persist(plan);}catch{}
     }
     throw rejected;
    }

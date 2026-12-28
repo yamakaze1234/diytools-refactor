@@ -275,7 +275,7 @@ export class CatalogStore {
       version=purge.result.version;
      }else if(apply){
       requireValue(this.applyTemplate,'METHOD_NOT_ALLOWED',405);
-      document=await this.applyTemplate(db,existing.document,body);
+      document=await this.applyTemplate(db,existing.document,body,{member,operationId:op,requestId});
       version=existing.version;
      }else if(copy){
       resultId=body.target_id;

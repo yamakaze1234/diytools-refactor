@@ -69,6 +69,8 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
      const blob=await new Promise(resolve=>result.canvas.toBlob(resolve,'image/png'));active();if(!blob)throw Error('图片生成失败');
      item.bytes=new Uint8Array(await blob.arrayBuffer());active();
      const pngSha=await sha256HexBytes(item.bytes);active();
+     // 历史任务在落盘前核验实际 PNG，不把新版本文件当作旧图交付。
+     if(item.expectedSha256&&item.expectedSha256!==pngSha){item.bytes=null;throw Error('与原任务图片摘要不符');}
      item.manifestMeta=buildExportManifestMeta(item,{report,sha256:pngSha,width:result.canvas?.width||0,height:result.canvas?.height||0,bytes:item.bytes.byteLength});
     }catch(error){active();item.state='failed';item.error=error.message;continue;}
     finally{
@@ -126,13 +128,15 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
      const blob=await new Promise(resolve=>result.canvas.toBlob(resolve,'image/png'));active();if(!blob)throw Error('图片生成失败');
      item.bytes=new Uint8Array(await blob.arrayBuffer());active();
      const pngSha=await sha256HexBytes(item.bytes);active();
+     // 历史任务在落盘前核验实际 PNG，不把新版本文件当作旧图交付。
+     if(item.expectedSha256&&item.expectedSha256!==pngSha){item.bytes=null;throw Error('与原任务图片摘要不符');}
      item.manifestMeta=buildExportManifestMeta(item,{report,sha256:pngSha,width:result.canvas?.width||0,height:result.canvas?.height||0,bytes:item.bytes.byteLength});
      item.state='generated';
     }catch(error){active();item.state='failed';item.error=error.message;}
     emit();
    }
    const ready=selected.filter(item=>item.state==='generated');
-   if(!ready.length)throw Error('全部图片生成失败：'+selected.map(item=>item.error).join('；'));
+   if(!ready.length)throw Error('全部图片生成失败：'+selected.map(item=>[item.name,item.error].join(' · ')).join('；'));
    const failures=task.items.filter(item=>item.state==='failed').map(item=>({name:item.name,error:item.error}));
    const files=ready.map(item=>({name:item.name,bytes:item.bytes}));
    // 重试清单使用独立名称；仅收录本次实际生成并交付的文件，已交付或失败项不混入。

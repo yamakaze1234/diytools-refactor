@@ -16,7 +16,7 @@ const api=await startSourceAcceptance({fixture:resolve(fixture),root,
  authenticate:async()=>({uid:fixtureActor,workspaceId:fixtureWorkspace})});
 // 用已安装 ERP 分类迁移的隔离库，验证两种权限的建源都能读回原始类别。
 for(const file of ['020-workbench-global-tax.sql','021-workbench-alias-addons.sql','027-quotation-identity-invalidation.sql',
- '028-cross-shop-cost-sync.sql','029-manual-tax-protection.sql','030-incoming-stock.sql','031-erp-category.sql','033-source-default-tax-and-erp-name.sql','035-source-shared-global-tax.sql','040-source-creation-erp.sql'])
+ '028-cross-shop-cost-sync.sql','029-manual-tax-protection.sql','030-incoming-stock.sql','031-erp-category.sql','033-source-default-tax-and-erp-name.sql','035-source-shared-global-tax.sql','040-source-creation-erp.sql','043-cost-sync-perf-and-parts-index.sql'])
  await api.db.exec(await readFile(new URL('../../../services/nas-api/sql/'+file,import.meta.url),'utf8'));
 // 三组隔离样例分别覆盖缺共用价、缺共用名称和只有基础信息独享。
 await api.db.exec(`

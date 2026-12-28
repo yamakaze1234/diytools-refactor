@@ -1,3 +1,4 @@
+import {imageChoice,takeChoice} from './image-choice.js';
 import {markSourceFieldManual} from './source-follow.js';
 import {linkBatchScope} from './link-batch-scope.js';
 import {replaceable} from './product-drafts.js';
@@ -156,7 +157,7 @@ export function createLinkPartsExportSession(api){
     if(closed)return null;
     savedScope=null;
     savedScope=linkPartsExportScope(plan,result?.configs||api.getConfigs());
-    return savedScope;
+    return result?.linkedBatch?{...savedScope,linkedBatch:result.linkedBatch}:savedScope;
    }catch(error){if(saved)error.saved=true;throw error;}finally{saving=false;}
   },
   async export(kind,status,range='changed',skuMode='padded',prepareImageTask){
@@ -208,13 +209,13 @@ export function openLinkParts(api){
   const hold=salesHoldControl('link-part-hold',{checked:api.allLinks===true});
   $('#link-part-apply').closest('.link-part-preview-bar').insertAdjacentHTML('beforebegin',hold);
   $('#link-part-apply').insertAdjacentHTML('afterend','<button id="link-part-save" type="button" class="primary" disabled></button>');
-  const label=()=>$('#link-part-save').textContent='应用并保存到服务端'+($('#link-part-hold').checked?' → 进入任务清单':'');
+  const label=()=>$('#link-part-save').textContent='应用并保存到服务端'+($('#link-part-hold').checked?' → 销售暂保清单':'');
   $('#link-part-hold').onchange=label;label();
  }
- if(api.allLinks){
+ if(api.allLinks||api.saveBatch){
   $('#link-part-export-panel').classList.remove('hidden');
   $('#link-part-export').hidden=true;
-  $('#link-part-export-summary').insertAdjacentHTML('beforebegin','<label><input id="batch-auto-images" type="checkbox"> 保存后自动导图</label>');
+  $('#link-part-export-summary').insertAdjacentHTML('beforebegin',imageChoice('link-part-images',{replace:!!api.saveBatch}));
  }
  const enableApply=value=>{
   $('#link-part-apply').disabled=!value;
@@ -341,7 +342,7 @@ export function openLinkParts(api){
  $('#link-part-export-scope').onchange=showSavedScope;
  $('#link-part-export-kind').onchange=showSavedScope;
  async function execute(server){
-  if(!plan||busy||!active())return;const approved=plan;lock(true);phase='saving';
+  if(!plan||busy||!active())return;const approved=plan,imageAction=takeChoice($('#link-part-images'));lock(true);phase='saving';
   try{
    status(`正在${api.draftFirst&&!server?'暂存':'应用并保存'} ${approved.changes.length} 套配置…`);
    await new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
@@ -350,12 +351,16 @@ export function openLinkParts(api){
    validateReplacement({...approved,changes:approved.overview},configs());
    for(const replacement of approved.replacements){const row=getCatalog().find(r=>r.sourceId===replacement.sourceId);if(JSON.stringify(row)!==JSON.stringify(replacement))throw Error('配件资料已变化，请重新预览');}
    appliedLabel=server?'已保存到服务端':api.draftFirst?'已应用到本机草稿':'已保存';
-   await session.save(approved,server?{holdSales:$('#link-part-hold').checked}:undefined);plan=null;
+   const saved=await session.save(approved,server?{imageAction,holdSales:$('#link-part-hold').checked}:undefined);plan=null;
    if(!active())return;
-   if(server&&$('#batch-auto-images')?.checked){
+   if(server&&imageAction==='local'){
     showSavedScope();lock(false);await $('#link-part-export').onclick();return;
    }
-   toast(appliedLabel);if(api.exportImages)showSavedScope();status(`${appliedLabel} · ${approved.changes.length} 套配置。${api.exportImages?'请选择导出范围和图片类型。也可':''}继续调整任务并重新预览。`);
+   // 直存返回的逐链结果不能被普通成功提示覆盖。
+   const report=saved?.linkedBatch?.report?.map(r=>[r.spu,r.pid,r.status,r.reason].filter(Boolean).join(' · ')).join('；');
+   if(!report)toast(appliedLabel);
+   if(api.exportImages)showSavedScope();
+   status(report?appliedLabel+' · '+report:`${appliedLabel} · ${approved.changes.length} 套配置。${api.exportImages?'请选择导出范围和图片类型。也可':''}继续调整任务并重新预览。`);
   }catch(error){if(active()){invalidate();const message=api.errorText?.(error)||error.message;if(error.saved){$('#link-part-export-panel').classList.add('hidden');status(appliedLabel+'，导出范围未准备完成：'+message);}else status(message);}}
   finally{phase='';lock(false);if(active()&&!plan)enableApply(false);}
  }

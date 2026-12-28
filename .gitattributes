@@ -3,3 +3,5 @@
 *.rs text eol=lf
 *.py text eol=lf
 services/nas-api/sql/035-source-shared-global-tax.sql text eol=lf
+services/nas-api/sql/043-cost-sync-perf-and-parts-index.sql text eol=lf
+services/nas-api/sql/044-actor-directory-and-config-change-log.sql text eol=lf

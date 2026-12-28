@@ -192,3 +192,16 @@ test('底部加购仅使用页签独立文案与链接加购包，保留原文�
  model.posterAddonPacks=[{id:'pack',mode:'text',text:'页签链接文案'}];
  assert.deepEqual(posterAddonEntries(model,'addon').map(({entry})=>entry.text),['页签链接文案']);
 });
+
+test('确认回执只消费同一代草稿，重启或后写同文案均不会误删',()=>{
+ const items=new Map(),storage={get length(){return items.size;},key:i=>[...items.keys()][i],
+  getItem:k=>items.get(k),setItem:(k,v)=>items.set(k,v),removeItem:k=>items.delete(k)};
+ const open=()=>createAddonPackDrafts(storage,'isolated');
+ const a=open();a.set(pack.id,{pack,base:null});
+ const rev=a.revision(pack.id),b=open();
+ b.set(pack.id,{pack,base:null});
+ assert.equal(a.consume(pack.id,rev),false);
+ assert.equal(b.consume(pack.id,rev),false);
+ assert.equal(open().consume(pack.id,b.revision(pack.id)),true);
+ assert.equal(open().size,0);
+});

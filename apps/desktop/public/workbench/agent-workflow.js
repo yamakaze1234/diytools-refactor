@@ -85,7 +85,8 @@ export function createAgentWorkflow(api){
   }finally{try{release();}finally{running=false;}}
  };
  async function exportSnapshot(job,snapshot){
-  return exportAgentSnapshot({...snapshot,params:{...job.params,configIds:job.params.configIds??snapshot.configIds},
+  // 仅对实际渲染副本应用本店硬件资料，保存快照和报告正文仍用原值。
+  return exportAgentSnapshot({...snapshot,render:api.render,params:{...job.params,configIds:job.params.configIds??snapshot.configIds},
    progress:p=>api.native('progress',{id:job.id,...p}),
    writeFile:file=>api.native('export.write',{jobId:job.id,...file}),
    finish:result=>api.native('export.finish',{jobId:job.id,...result})});

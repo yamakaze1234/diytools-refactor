@@ -1,3 +1,4 @@
+import {imageChoice,takeChoice,imageReport} from './image-choice.js';
 import {exportOptionsHtml,readExportOptions,exportSourceImages} from './source-sync-export.js';
 import {salesHoldControl} from './pending-image-bar.js';
 const esc=value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -15,7 +16,7 @@ export function openSavedAddonDecision(api){
  <div class="sd-saved-sources"><span>本次已保存 <strong>${rows.length}</strong> 条含${label}修改的输出源：</span>${rows.map(row=>`<span class="sd-badge sd-cat">${esc(row.name||row.erpName||row.originalName||row.goodsId)}</span>`).join('')}</div>
  <div class="sd-split"><section class="sd-follow-card"><div><b>跟随输出源（可立即更新）</b><strong id="prompt-follow-cnt">${plan.followConfigCount} 套</strong></div><small>涉及 ${plan.followLinkCount} 个链接 · 同步更新为最新${label}。</small></section>
  <section class="sd-manual-card"><div><b>人工特殊文案（自动保护）</b><strong id="prompt-manual-cnt">${plan.manualConfigCount} 套</strong></div><small title="涉及 ${plan.manualLinkCount} 个链接">不会强制替换，留待「待确认差异」人工确认。</small></section></div>
- <div class="sd-saved-export"><label class="sd-export-intro"><input id="prompt-export-toggle" type="checkbox"${api.webLite?'':' checked'}><span><b>更新后同时导出对应配置的配置图与 SKU 图</b><small>若不勾选，更新后可在顶栏「本次变动」随时补导这批配置的图片；若点左下角「暂不更新」，则会留在「待确认差异」中稍后处理或导图。</small></span></label>
+ <div class="sd-saved-export">${imageChoice('prompt-export-toggle',{local:!api.webLite,replace:!api.webLite})}
  <div id="prompt-export-options">${exportOptionsHtml({prompt:true,count:plan.followConfigCount})}</div></div>
  ${api.holdSales?salesHoldControl('prompt-hold-sales'):''}
  <p data-prompt-status role="status" hidden></p></section>
@@ -23,10 +24,10 @@ export function openSavedAddonDecision(api){
  const $=selector=>dialog.querySelector(selector);
  let busy=false,updated=false;
  function refresh(){
-  const exportOn=$('#prompt-export-toggle').checked,options=readExportOptions(dialog);
+  const exportOn=$('#prompt-export-toggle').value==='local',options=readExportOptions(dialog);
   $('#prompt-export-options').hidden=!exportOn;
   $('#btn-update-now').disabled=busy||updated||!plan.followConfigCount;
-  $('#btn-update-now').textContent=exportOn&&options.layouts.length?`立即更新 ${plan.followConfigCount} 套${label}并导图`:`仅立即更新 ${plan.followConfigCount} 套${label}`;
+  $('#btn-update-now').textContent=exportOn&&options.layouts.length?`立即更新 ${plan.followConfigCount} 套${label}并导图`:`立即更新 ${plan.followConfigCount} 套${label}`;
  }
  function message(value){
   const status=$('[data-prompt-status]');status.hidden=!value;status.textContent=value;api.message?.(value);
@@ -39,17 +40,18 @@ export function openSavedAddonDecision(api){
  dialog.addEventListener('change',refresh);
  $('#btn-update-now').onclick=async()=>{
   if(busy||updated||!plan.followConfigCount)return;
-  const options=readExportOptions(dialog),withExport=!api.webLite&&$('#prompt-export-toggle').checked&&options.layouts.length>0;
+  const options=readExportOptions(dialog),imageAction=takeChoice($('#prompt-export-toggle')),withExport=!api.webLite&&imageAction==='local';
+  if(withExport&&!options.layouts.length){refresh();return message('请选择导出图型后再更新。');}
   busy=true;for(const el of dialog.querySelectorAll('button,input,select'))el.disabled=true;
   try{
    // 即使上游误传了人工项，也拒绝整批提交，避免把未确认内容写进配置。
    if(plan.changes.some(c=>c.details.some(d=>d.kind!=='follow'||!plan.fields.includes(d.field)||!['name','upgrade'].includes(d.field)||d.ignored)))throw Error('计划含需人工确认的差异，请重新查看待确认差异。');
-   await api.apply(plan,{holdSales:!!$('#prompt-hold-sales')?.checked});updated=true;
+   const result=await api.apply(plan,{imageAction,holdSales:!!$('#prompt-hold-sales')?.checked});updated=true;
    // 收到保存成功回执即登记补导，即使后续刷新角标失败也可找到这一批。
    if(!withExport)api.onUpdatedWithoutExport?.(plan.changes);
    await api.onChanged?.();
    if(withExport)await exportSourceImages(api,plan.changes,plan.shopId,options,text=>message('配置已更新。'+text));
-   else message(`已更新本店 ${plan.followConfigCount} 套跟随配置的${label}。`);
+   else message(`已更新本店 ${plan.followConfigCount} 套跟随配置的${label}。`+imageReport(result));
    dialog.close();
   }catch(error){
    // 配置已提交、导出任务可能尚未创建；沿用免导出的回执，补导时无需再次提交配置。

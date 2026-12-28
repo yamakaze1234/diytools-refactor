@@ -167,6 +167,11 @@ test('计划最多每批 100 套，只发送当批的配置，并给每条商品
  assert.deepEqual(first.hold_sales_products.products[1].batch_operation_ids,[ids[0]]);
  assert.equal(Object.hasOwn(buildNasOperationPlan('costs',[{id:'1'}],options).batches[0].body,'hold_sales_products'),false);
  assert.equal(Object.hasOwn(buildNasOperationPlan('configurations',changes).batches[0].body,'hold_sales_products'),false);
+ assert.equal(Object.hasOwn(buildNasOperationPlan('configurations',changes).batches[0].body,'change_source'),false);
+ const sourced=buildNasOperationPlan('configurations',[change(1)],{changeSource:'inventory_replace',changeSourceLabel:'库存检查批量换件'});
+ assert.equal(sourced.batches[0].body.change_source,'inventory_replace');
+ assert.equal(sourced.batches[0].body.change_source_label,'库存检查批量换件');
+ assert.equal(Object.hasOwn(buildNasOperationPlan('costs',[{id:'1'}],{changeSource:'inventory_replace'}).batches[0].body,'change_source'),false);
 
  const archive={id:'cfg-old',action:'archive',expected_version:'2'};
  const lightweight=buildNasOperationPlan('configurations',[archive],{holdSales:{products:[

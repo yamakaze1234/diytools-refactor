@@ -225,8 +225,13 @@ impl Bridge {
             })?;
         drop(self.check(key, end)?);
         // 只有隔离模式才访问旧目录，正式 lookup 与 ingest 共用一次 full 快照。
-        let (records,presets)=if let Some(remote)=&self.remote {
-            nas_index(remote.as_ref(),&actor).map_err(denied)?
+        // 权限已先核验。NAS 断联时不得退回本机旧索引或绕过待核队列。
+        let mut unavailable=false;
+        let (records,presets,uncertain)=if let Some(remote)=&self.remote {
+            nas_index(remote.as_ref(),&actor).unwrap_or_else(|_| {
+                unavailable=true;
+                (BTreeMap::new(),BTreeMap::new(),json!([]))
+            })
         }else{
             if !lookup {
                 ensure_local_store_dir(&self.root, shop, "maps").map_err(denied)?;
@@ -264,14 +269,17 @@ impl Bridge {
                     }
                 }
             }
-            (records,presets)
+            (records,presets,json!([]))
         };
         drop(self.check(key, end)?);
-        let mut decision = (self.decide)(
-            json!({"lookup":lookup,"shopId":shop,"payload":wrapped["payload"],"records":records,"presets":presets}),
+        let mut decision = if unavailable {
+            if lookup { json!({"status":"ambiguous"}) }
+            else { json!({"status":"pending_review","reason":"NAS 定位索引不可用，请核对归属"}) }
+        } else { (self.decide)(
+            json!({"lookup":lookup,"shopId":shop,"payload":wrapped["payload"],"records":records,"presets":presets,"uncertain":uncertain.as_array().cloned().unwrap_or_default()}),
             end,
         )
-        .map_err(|_| timeout())?;
+        .map_err(|_| timeout())? };
         drop(self.check(key, end)?);
         let op = (self.provider)(Some(shop)).map_err(|_| denied("权限已变化".into()))?;
         if op.active_shop_id != shop || !op.writable_shops.iter().any(|id| id == shop) {

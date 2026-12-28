@@ -693,6 +693,9 @@ dialog.dd-replace-dialog::backdrop{background:rgba(0,0,0,.52)}
 .dd-replace-more>summary:focus-visible{outline:2px solid var(--ef-trace);outline-offset:-2px}
 .dd-replace-more-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:20;min-width:252px;max-width:min(320px,calc(100vw - 48px));padding:6px;display:flex;flex-direction:column;gap:4px;background:var(--ef-panel);color:var(--ef-ink);border:1px solid var(--ef-rule);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.28)}
 .dd-replace-more-item{width:100%;justify-content:flex-start;text-align:left;white-space:normal;line-height:1.35;padding:7px 10px;font-size:12px;background:var(--ef-panel);color:var(--ef-ink);border:1px solid transparent;border-radius:7px}
+dialog.dd-replace-dialog>#ddr-batch-report{flex:none;box-sizing:border-box;border-bottom:1px solid var(--ef-rule)}
+dialog.dd-replace-dialog>#ddr-batch-report>div{max-height:14vh}
+#ddr-batch-report>div{max-height:28vh;overflow:auto;overflow-wrap:anywhere;white-space:pre-line;margin-top:6px;line-height:1.6;user-select:text}
 .dd-replace-more-item:hover:not(:disabled){background:var(--ef-chip);color:var(--ef-ink);border-color:var(--ef-rule)}
 .dd-replace-more-item.is-active{background:var(--dd-v1-soft);color:var(--dd-v1-soft-fg);border-color:var(--dd-v1-bd);font-weight:700}
 .dd-replace-more-sep{height:1px;background:var(--ef-rule);margin:2px 4px}

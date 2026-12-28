@@ -27,6 +27,10 @@ test('042 三店受限角色、定位与预设独立 CAS',async t=>{
  const migration=await readFile(new URL('../sql/042-detail-maps.sql',import.meta.url),'utf8');
  await api.db.exec(migration);await api.db.exec(migration);
  for(const shop of ['intel','gigabyte','jonsbo']){
+  // 脚本保存必须有同店在用配置，缺失成员不再用作有效身份。
+  await api.db.exec(`INSERT INTO ${shop}_live.products(shop_id,product_id) VALUES('${shop}','a'),('${shop}','b');
+   INSERT INTO ${shop}_live.configurations(configuration_id,shop_id,product_id,name,sku,spu,workspace_order,workbench_price_cents,fields,design)
+    SELECT id,'${shop}',id,id,'','888',100,0,'{}','{}' FROM unnest(ARRAY['a','b']) AS x(id)`);
   const request=(id='a',productId='100',expected_version=null)=>({expected_version,record_version:'digest',updated_by_name:'冒名',
    body:{schema:'doudian.detail-map.v1',shopId:shop,workbenchProductId:id,productId,spu:'888',confirmedAt:'test',
     detail:[1,2,3].map(n=>({url:'https://example.org/'+n})),start:2,counts:[1,0]}});

@@ -1,3 +1,5 @@
+import {captureBatchBasis,linkSavedBatch} from './detail-replace-batch-link.js';
+import {transferMap} from './detail-map-transfer.js';
 import {layout} from './detail-map-layout.js';
 import {bridgeLookup,bridgeDecision,buildDoudianEditUrl,createPendingReviewStore,extractNasVersion,formatDetailLabError,formatUpdatedMeta,NAS_META_KEYS,parseDetailLabError,products,stripNasMeta,validate,validatePreset,autoSkippedConfigIds,activeConfigs,activeCounts,activeVersionCounts,activeVersionRuns,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,gapOffsetsFromLayoutBands,hasInterleavedVersionRuns,isLayoutBandsInput,layoutBandsFromGapOffsets,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan,applyManualBindings,retainManualBindings,imageKey,externalId,targetId,detailChanged,requiresReview,ownerOf} from './detail-map-model.js';
 import {AUTO_LINK_BATCH_EDIT_TASKS,buildFrozenLinkPlan,computeRecordVersion,replaceImageKey} from './detail-replace-model.js';
@@ -114,7 +116,7 @@ export function clampBatchSize(value){
 export function selectBatch(rows,size,handled=new Set(),mock=false){
  return missing(rows,mock).filter(item=>!handled.has(item.workbenchProductId)).slice(0,clampBatchSize(size));
 }
-export function install({product,shop,account=()=>'',readIndex,readFullConfigs,readDirtyDraftIds,ensureLinkLoaded,readAddonSnapshot,renderReplaceAssets,exportManualReplaceImages,allowed,invoke,toast,cooldownMs=1200}){
+export function install({product,shop,account=()=>'',readIndex,readFullConfigs,readDirtyDraftIds,ensureLinkLoaded,readAddonSnapshot,settingsVersion,renderReplaceAssets,exportHistoryImages,exportManualReplaceImages,allowed,invoke,toast,cooldownMs=1200}){
  const anchor=document.querySelector('#edit-product');
  if(!anchor||document.getElementById('doudian-detail-map-open'))return;
  const currentAccount=()=>String(account?.()||'');
@@ -402,6 +404,10 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    btn.id='dd-conflict-refresh';btn.type='button';
    btn.onclick=guarded(()=>refreshLatestRecordAfterConflict());
    $('dd-alerts').append(btn);
+  }
+  if(parsed?.details?.pending_review&&preview&&p&&!saved&&!pendingMode&&!overview){
+   const btn=node('button','负责人核验接管','dd-conflict-refresh-btn');
+   btn.type='button';btn.onclick=guarded(()=>confirmMap(true));$('dd-alerts').append(btn);
   }
   const conflictOther=e?.other||(parsed?.code==='EXTERNAL_ID_CONFLICT'&&parsed.internalId?rows.find(r=>r.workbenchProductId===parsed.internalId):null);
   if(conflictOther){
@@ -1244,11 +1250,24 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    return {...local,...c,skuExportMode:local?.skuExportMode??c.skuExportMode,hiddenModules:local?.hiddenModules??c.hiddenModules};
   });
  };
+ // 预关联和执行前冻结校验共用同一份本店索引、整链详情与已存定位。
+ const readBatchLink=async(shopId,pid)=>{
+  const current=shop();
+  if(current?.id!==shopId||!allowed())throw Error('店铺或权限已变化');
+  const {summaries}=await readIndex(shopId,{forceFresh:true});
+  const identity={shopId,workbenchProductId:pid};
+  const relations=await call('relations',identity);
+  const product=products(summaries,current,relations).find(p=>p.workbenchProductId===pid);
+  if(!product||shop()?.id!==shopId)throw Error('链接已变化或已归档');
+  await ensureLinkLoaded?.(product.configs.map(c=>c.id));
+  const record=await call('read',identity);
+  return {product,record,full:mergeFullConfigs(summaries,product),addonSnapshot:readAddonSnapshot?.(shopId,pid)??null};
+ };
  const readLiveSnapshot=async link=>{
   try{
    const curShop=shop();
    if(!curShop||curShop.id!==link.shopId)return null;
-   const head=await readIndex();
+   const head=await readIndex(link.shopId,{forceFresh:true});
    const summaries=head?.summaries||[];
    const relations=await call('relations',{shopId:link.shopId,workbenchProductId:link.workbenchProductId});
    const latestItem=products(summaries,curShop,relations)
@@ -1328,10 +1347,11 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
  };
  replaceTasks=createReplaceTaskController({
   shop,mountRoot:root,readFullConfigs,readDirtyDraftIds,readLiveSnapshot,
-  ensureLinkLoaded,readAddonSnapshot,renderReplaceAssets,exportManualImages:exportManualReplaceImages,
+  ensureLinkLoaded,readAddonSnapshot,renderReplaceAssets,exportHistoryImages,exportManualImages:exportManualReplaceImages,
   readSavedRecord,saveDetailMapRecord,invoke,toast
  });
  window.detailReplaceTasks=replaceTasks;
+ replaceTasks.maintainHistory();
  async function openReplaceTasksDirectly(presetIds=[],options=null){
   if(!allowed()){toast?.('当前账号或模式不可使用自动换图任务');return;}
   const curShop=shop();
@@ -1387,7 +1407,17 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
  replaceSidebar.onclick=()=>openReplaceTasksDirectly([],null);
  window.detailReplaceAutoLinkBatchTasks=()=>AUTO_LINK_BATCH_EDIT_TASKS;
  if(AUTO_LINK_BATCH_EDIT_TASKS){
-  window.openDoudianReplaceTasks=(presetIds,options=null)=>openReplaceTasksDirectly(presetIds,options);
+  replaceTasks.captureBatchBasis=captureBatchBasis;
+  replaceTasks.linkSavedBatch=async plan=>{
+   const linked=await linkSavedBatch(plan,{shop,store:replaceTasks.batchStore(plan.replaceBasis.shopId),
+    readLink:readBatchLink,render:renderReplaceAssets,dirty:readDirtyDraftIds,canUse:allowed,settingsVersion});
+   replaceTasks.rememberBatchResult(linked);
+   return linked;
+  };
+  window.openDoudianReplaceTasks=(presetIds,options=null)=>{
+   if(options&&(!options.linkedJobId||options.shopId!==shop()?.id))return toast?.('缺少本店已确认的换图关联');
+   return openReplaceTasksDirectly(presetIds,options);
+  };
  }
  const overviewSelection=()=>{
   const btn=$('dd-overview-replace');
@@ -2290,7 +2320,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
  }
  $('dd-confirm-ok').onchange=()=>{markEdited();unlock();};
  $('dd-spu-backfill').onchange=markEdited;
- async function confirmMap(){
+ async function confirmMap(transfer=false){
   idle();if(!preview||preview.associationConflict||((pendingMode||requiresReview(p,preview,saved))&&!$('dd-confirm-ok').checked)||!equal(snapshot(),preview))throw Error('请重新确认预览');
   let snap=snapshotView();
   busyKind='save';stage();
@@ -2303,7 +2333,10 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    const wantsSpu=!preview.simulated&&!p.spu&&data.reviewedDifferences&&$('dd-spu-backfill').checked;
    const expectedVersion=saved?extractNasVersion(saved):null;
    const sourceKind=pendingMode?'script_bridge':'manual_ui';
-   const result=await call('save',p,{map:stripNasMeta(data),expectedVersion,sourceKind,includeBackfill:true,...(wantsSpu?{backfillSpu:true}:{})});
+   const actor=currentAccount();
+   if(transfer&&(pendingMode||saved||wantsSpu))throw Error('请在新链接的人工定位预览中单独核对，接管不补写商品资料');
+   const result=transfer?await transferMap(p,data,call,invoke,()=>sameDraft(snap)&&currentAccount()===actor&&allowed()):
+    await call('save',p,{map:stripNasMeta(data),expectedVersion,sourceKind,includeBackfill:true,...(wantsSpu?{backfillSpu:true}:{})});
    if(!sameDraft(snap))return;
    const read=await call('read');
    if(!sameDraft(snap))return;
@@ -2368,6 +2401,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   for(const other of rows){
    if(other===item||other.shopId!==item.shopId)continue;
    for(const key of [other.record?.productId,other.relation?.productId,other.doudianProductId,other.spu]){
+    if(item.record?.productId===key&&other.record?.productId!==key)continue;
     if(/^\d{1,40}$/.test(key??'')&&!taken.has(key))taken.set(key,other.name);
    }
   }
@@ -2573,9 +2607,9 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
  on('btn-open-login',openSession);
  // 主窗口接收事件与弹窗生命周期分离。页面只给匹配建议，不提前显示成功。
  window.detailLabBridgeEvents?.(async request=>{
-  let decision={status:'error'};
+  let decision=request.lookup?{status:'ambiguous'}:{status:'pending_review',reason:'目标店铺索引刷新失败，待核对'};
   try{
-   const head=await readIndex(request.shopId);
+   const head=await readIndex(request.shopId,{forceFresh:true});
    decision=(request.lookup?bridgeLookup:bridgeDecision)(request,head.summaries);
   }catch{if(!request.lookup)toast('未能读取目标店铺商品索引');}finally{
    await invoke({action:'bridge-reply',requestId:request.requestId,decision}).catch(()=>{});

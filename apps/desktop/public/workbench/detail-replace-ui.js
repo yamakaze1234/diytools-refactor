@@ -1,8 +1,10 @@
+import {intentKey,resolvedLink} from './detail-replace-store.js';
+import {verifyBatchAssets} from './detail-replace-batch-link.js';
 import {
  analyzeRelocateDrift,AUTO_LINK_BATCH_EDIT_TASKS,buildFrozenLinkPlan,buildRelocatedRecordDraft,classifyDetailBaselineDrift,classifyRelocateItems,
  collectManualExportTargets,collectReplaceCandidates,computeRecordVersion,createReplaceJob,evaluateExternalAutoPublishPolicy,
  formatTaskTime,isLiveBatchAllowed,LINK_STATES,matchExternalExportFolder,MAX_HISTORY_TASKS,MAX_RECENT_TASKS,mergeLinkCandidates,normalizeStoredTask,
- planCasDetailMapUpdate,pruneRecentTasks,reconcileUnknownOutcome,recordCommitIntent,replaceImageKey,stableDigest,
+ planCasDetailMapUpdate,projectTaskLists,sortReplaceTasks,reconcileUnknownOutcome,recordCommitIntent,replaceImageKey,stableDigest,
  summarizeHistoryTask,summarizeLinkExceptions,summarizeTaskCard,TASK_SOURCES,transitionLinkState,validateRenderedAsset,verifyFrozenLinkPlan
 } from './detail-replace-model.js';
 import {createMemoryReplaceStore,createReplaceStore} from './detail-replace-store.js';
@@ -55,7 +57,7 @@ export function createReplaceTaskController({
  readLiveSnapshot=null,
  ensureLinkLoaded=null,
  readAddonSnapshot=null,
- renderReplaceAssets=null,
+ renderReplaceAssets=null,exportHistoryImages=null,
  exportManualImages=null,
  readSavedRecord=null,
  saveDetailMapRecord=null,
@@ -64,7 +66,11 @@ export function createReplaceTaskController({
  storeFactory=createReplaceStore,
  runner=null
 }){
- const stores=new Map();
+ const stores=new Map(),settledIntents=new Set();
+ // 最近一次未建任务的逐项原因仅保留在本店窗口，已关联批次随原任务回读。
+ const batchResults=new Map();
+ // 默认展示本店最近一次关联结果。用户主动查看历史后，报告随所选任务切换。
+ let viewingHistory=false;
  let dialog=null,demoModal=null,relocateModal=null,batchRelocateModal=null,currentJob=null,running=false,exportingManual=false,paused=false,runEpoch=0,lockedShopId=null;
  let backgrounded=false;
  let floatingHost=null,floatingRoot=null,floatingBar=null,floatingThemeObserver=null;
@@ -86,7 +92,12 @@ export function createReplaceTaskController({
  let activeRunExternalSnapshot=null;
  let latestProductsById=new Map();
  let sandboxState=null;
- let recentTasks=[];
+ let recentTasks=[],recoveryTasks=[];
+ const refreshTaskLists=jobs=>{
+  const {history,recovery}=projectTaskLists(sortReplaceTasks(jobs));
+  recentTasks=history;
+  recoveryTasks=recovery;
+ };
  let activeTaskId=null;
  let isDraftNewTask=true;
  let activeMainView='current';
@@ -134,8 +145,8 @@ export function createReplaceTaskController({
   if(norm.source===TASK_SOURCES.externalFolder&&externalFolder&&externalFolder.shopId===sid){
    externalFolder.boundJobId=norm.jobId;
   }
-  const merged=[norm,...recentTasks.filter(t=>t.jobId!==norm.jobId)];
-  recentTasks=pruneRecentTasks(merged,MAX_HISTORY_TASKS).kept;
+  const merged=[norm,...[...recentTasks,...recoveryTasks].filter(t=>t.jobId!==norm.jobId)];
+  refreshTaskLists(merged);
   activeTaskId=norm.jobId;
   isDraftNewTask=false;
  };
@@ -674,6 +685,15 @@ export function createReplaceTaskController({
   return stores.get(id);
  };
 
+ // 首次启动补做逾期清理，常驻窗口分段计时，避免浏览器 32 位定时上限。
+ let cleanupTimer;
+ function maintainHistory(){
+  clearTimeout(cleanupTimer);
+  const sid=shop()?.id;
+  if(sid)getStore(sid).sweep?.().catch(err=>console.warn('换图历史将在下次检查时重试',err));
+  cleanupTimer=setTimeout(maintainHistory,24*60*60*1000);
+ }
+
  async function recordSavedReceipt(receipt){
   try{
    const incoming=collectReplaceCandidates(receipt);
@@ -1016,7 +1036,7 @@ export function createReplaceTaskController({
   pendingExternalRetryContext=null;
   leftCollapsed=false;
   leftSearchQuery='';
-  recentTasks=[];
+  recentTasks=[];recoveryTasks=[];
   activeTaskId=null;
   isDraftNewTask=true;
   renderLinkPickerFn=null;
@@ -1062,13 +1082,40 @@ export function createReplaceTaskController({
   if(!dialog)return;
   const strip=dialog.querySelector('#ddr-task-strip');
   if(!strip)return;
+  const outcome=dialog.querySelector('#ddr-batch-report');
+  const last=batchResults.get(shop()?.id);
+  // 同批补跑会复用任务 ID；主动选历史卡或接续项时始终读取该任务的原报告。
+  const latest=last&&!viewingHistory;
+  const rows=latest?last.report:currentJob?.shopId===shop()?.id?currentJob.batchReport:null;
+  outcome.hidden=isDemoMode()||!rows?.length;
+  // 没有新关联可点时，直接展示逐条原因；历史报告仍从“更多”查看。
+  const inline=latest&&!outcome.hidden&&!rows.some(row=>row.status==='关联');
+  if(inline&&outcome.parentElement===dialog.querySelector('.dd-replace-more-pop')){
+   strip.after(outcome);outcome.open=true;
+  }else if(!inline&&outcome.parentElement===strip.parentElement){
+   dialog.querySelector('#ddr-recovery').before(outcome);outcome.open=false;
+  }
+  outcome.querySelector('summary').textContent=latest||!currentJob?.batchReport?'最近一次换图关联结果':'本批换图关联结果';
+  outcome.querySelector('div').textContent=outcome.hidden?'':rows.map(r=>[r.spu,r.pid,r.status,r.reason].join(' · ')).join('\n');
   if(isDemoMode()){
+   dialog.querySelector('#ddr-recovery').hidden=true;
    strip.hidden=true;
    strip.replaceChildren();
    return;
   }
   strip.hidden=false;
   const busy=running||exportingManual;
+  const recovery=dialog.querySelector('#ddr-recovery');
+  recovery.hidden=!recoveryTasks.length;
+  recovery.disabled=busy;
+  recovery.replaceChildren(new Option('接续较早未完成任务（'+recoveryTasks.length+'）',''),
+   ...recoveryTasks.map(t=>new Option(formatTaskTime(t.createdAt)+' · '+t.title+' · '+summarizeTaskCard(t).badge.label,t.jobId)));
+  recovery.onchange=()=>{
+   if(!recovery.value||running||exportingManual)return;
+   activeMainView='current';
+   dialog.querySelector('#ddr-more-menu').open=false;
+   selectRecentTaskFn?.(recovery.value);
+  };
   const shown=recentTasks.slice(0,MAX_RECENT_TASKS);
   strip.dataset.taskCount=String(shown.length);
   const nodes=[];
@@ -1382,6 +1429,8 @@ export function createReplaceTaskController({
       <button type="button" id="ddr-mode-demo" class="dd-replace-more-item">模拟演示（4 条示例）</button>
       <button type="button" id="ddr-mode-check" class="dd-replace-more-item">仅检查不上传</button>
       <div class="dd-replace-more-sep" id="ddr-more-sep"></div>
+      <details id="ddr-batch-report" class="dd-replace-more-item" hidden><summary>换图关联结果</summary><div></div></details>
+      <select id="ddr-recovery" class="dd-replace-more-item" aria-label="接续较早未完成任务" hidden></select>
       <button type="button" id="ddr-clear-candidates" class="dd-replace-more-item">清空待换清单</button>
      </div>
     </details>
@@ -1404,6 +1453,8 @@ export function createReplaceTaskController({
     </label>
    </div>
    <div class="dd-replace-actions">
+    <div id="ddr-history-export" hidden><select aria-label="本任务补导图型"><option value="both">配置图和 SKU 图</option><option value="detail">配置图</option><option value="sku">SKU 图</option></select>
+     <button type="button">按任务补导</button><span role="status"></span></div>
     <button type="button" id="ddr-export-manual-all" class="dd-replace-export-btn" hidden>导出本任务异常图</button>
     <button type="button" id="ddr-retry-failed" hidden>重试失败项</button>
     <button type="button" id="ddr-back-live" class="dd-replace-back-live" hidden>返回正式换图</button>
@@ -1678,9 +1729,11 @@ export function createReplaceTaskController({
  }
 
  async function clearIntentAfterPersist(job,idx,link,clearParams){
-  job.links[idx]=link;
-  job.updatedAt=Date.now();
-  await activeStore(job.shopId).saveJob(job);
+  const settle=clearParams?.manual&&!isDemoMode()?intentKey(job.shopId,link.workbenchProductId,clearParams.jobId):null;
+  const next={...job,links:job.links.with(idx,link),updatedAt:Date.now()};
+  await activeStore(job.shopId).saveJob(next,{settle});
+  if(settle)settledIntents.add(settle);
+  Object.assign(job,next);
   syncRecentTasksInMemory(job);
   if(isDemoMode()||!invoke)return job.links[idx];
   const {shopId,jobId='',workbenchProductId='',clearOlderThan=''}=clearParams||{};
@@ -1802,6 +1855,12 @@ export function createReplaceTaskController({
   const pauseBtn=dialog.querySelector('#ddr-pause');
   const retryBtn=dialog.querySelector('#ddr-retry-failed');
   const exportAllBtn=dialog.querySelector('#ddr-export-manual-all');
+  const historyExport=dialog.querySelector('#ddr-history-export');
+  historyExport.hidden=!currentJob?.jobId||!exportHistoryImages||isDemoMode()||isDraftNewTask;
+  if(historyExport.dataset.job!==currentJob?.jobId){
+   historyExport.dataset.job=currentJob?.jobId||'';historyExport.querySelector('span').textContent='';
+  }
+  historyExport.querySelector('button').disabled=running||exportingManual||historyExport.dataset.busy==='1';
   const backLiveBtn=dialog.querySelector('#ddr-back-live');
   const resetDemoBtn=dialog.querySelector('#ddr-demo-reset');
   const clearCandBtn=dialog.querySelector('#ddr-clear-candidates');
@@ -1838,7 +1897,7 @@ export function createReplaceTaskController({
   if(shopPill){
    if(!isDemo&&curShop?.name){
     shopPill.hidden=false;
-    shopPill.textContent=`${curShop.name} · 保留最近 ${MAX_HISTORY_TASKS} 条记录`;
+    shopPill.textContent=`${curShop.name} · 显示最近 ${MAX_HISTORY_TASKS} 条记录`;
    }else{
     shopPill.hidden=true;
     shopPill.textContent='';
@@ -2617,7 +2676,7 @@ export function createReplaceTaskController({
       shopId:cur.shopId,
       jobId:cur.commitIntent?.operationId||'',
       workbenchProductId:cur.workbenchProductId,
-      clearOlderThan:cur.commitIntent?.exposedAt||''
+      manual:true
      };
      const nextLink={
       ...cur,
@@ -2645,7 +2704,7 @@ export function createReplaceTaskController({
       shopId:cur.shopId,
       jobId:cur.commitIntent?.operationId||'',
       workbenchProductId:cur.workbenchProductId,
-      clearOlderThan:cur.commitIntent?.exposedAt||''
+      manual:true
      };
      const nextLink={
       ...cur,
@@ -4323,9 +4382,11 @@ export function createReplaceTaskController({
       shopId:link.shopId,
       workbenchProductId:link.workbenchProductId,
       targets:link.targets,
-      skuMode:link.skuMode||'saved'
+      skuMode:link.skuMode||'saved',batchId:job.batchId
      });
      if(!stillActive())return link;
+     // 批量关联执行前先整链重验两种图，不能先暂存半套再检查另一种。
+     if(job.batchId)verifyBatchAssets(link,rendered,job.batchId,link.batchProof||[]);
      if(paused)return {...link,status:LINK_STATES.queued,updatedAt:Date.now()};
      let prepDone=0;
      for(const target of link.targets){
@@ -4803,7 +4864,8 @@ export function createReplaceTaskController({
    }
    return out;
   };
-  activeBatchContext=batchOptions&&typeof batchOptions==='object'?{
+  const linkedId=batchOptions?.linkedJobId;
+  activeBatchContext=!linkedId&&batchOptions&&typeof batchOptions==='object'?{
    exportScope:batchOptions.exportScope==='changed'?'changed':'all',
    changedConfigIds:Array.isArray(batchOptions.changedConfigIds)?[...new Set(batchOptions.changedConfigIds.filter(Boolean))]:[],
    changedConfigIdsByProduct:normalizeChangedByProduct(batchOptions.changedConfigIdsByProduct),
@@ -4825,38 +4887,39 @@ export function createReplaceTaskController({
   latestProductsById=byId;
   const st=getStore(s.id);
 
-  // 加载本店全部换图记录（最多保留 50 条，顶部快捷条展示最新 3 条，自动兼容迁移旧版单任务记录）
+  // 先读取本店完整记录用于锁恢复，再投影最近五条。
   let savedJobs=[];
   try{
+   await st.sweep?.().catch(err=>console.warn('换图历史稍后重试清理',err));
    savedJobs=(await st.listJobs(s.id)||[]).map(j=>normalizeStoredTask(j,s.id)).filter(Boolean);
-   savedJobs=pruneRecentTasks(savedJobs,MAX_HISTORY_TASKS).kept;
   }catch{
-   savedJobs=[];
+   throw Error('无法核对本店历史任务和发布锁，请重新打开换图任务');
   }
-  recentTasks=savedJobs;
+  if(shop()?.id!==s.id)return;
+  refreshTaskLists(savedJobs);
 
   // 按最新更新时间优先恢复同店未收敛的锁死态链接（unknown_outcome / reconcile_only / under_review 等），已在新任务收敛的链接不被旧记录复活。
   const persistedLocked=new Map();
-  const seenProducts=new Set();
+  const lockCandidates=[];
+  for(const key of await st.settled?.()||[])settledIntents.add(key);
   const collectLocked=job=>{
-   if(!job||job.mode==='sandbox-demo'||job.shopId!==s.id||!Array.isArray(job.links))return;
-   for(const l of job.links){
-    if(!l?.workbenchProductId||seenProducts.has(l.workbenchProductId))continue;
-    seenProducts.add(l.workbenchProductId);
-    if(isLockedLink(l))persistedLocked.set(l.workbenchProductId,l);
+   if(!job||job.mode==='sandbox-demo'||job.shopId!==s.id)return;
+   for(const l of job.links||[]){
+    const key=intentKey(s.id,l.workbenchProductId,l.commitIntent?.operationId);
+    if(key&&l.status===LINK_STATES.committed)settledIntents.add(key);
+    if(isLockedLink(l))lockCandidates.push(l);
    }
   };
   collectLocked(currentJob);
   for(const sj of [...savedJobs].sort((a,b)=>(b?.updatedAt||0)-(a?.updatedAt||0)))collectLocked(sj);
-
-  // 崩溃恢复：若主窗崩溃前已有暴露发布窗口的本机磁盘防重记录，恢复为 unknown_outcome 强制只读核验
+  const diskIntents=[];
   const diskOnlyLocked=new Map();
   if(invoke){
    try{
     const diskRes=await invoke({action:'replace-read-intents',shopId:s.id});
     for(const di of diskRes?.intents||[]){
      const pid=String(di?.workbenchProductId||'').trim();
-     if(!pid||persistedLocked.has(pid))continue;
+     if(!pid||di.shopId&&di.shopId!==s.id)continue;
      const prod=byId.get(pid);
      const rec=prod?.record||null;
      const recovered={
@@ -4897,25 +4960,32 @@ export function createReplaceTaskController({
       salesReadyForManualSync:false,
       updatedAt:Date.now()
      };
-     persistedLocked.set(pid,recovered);
-     diskOnlyLocked.set(pid,recovered);
+     diskIntents.push(recovered);
     }
    }catch{}
   }
+  // 解锁后重新从全部候选选出仍有效的操作，不能让另一个编号被同链接遮蔽。
   const currentLockedMap=()=>{
-   const map=new Map(persistedLocked);
-   if(currentJob&&currentJob.mode!=='sandbox-demo'&&currentJob.shopId===s.id){
-    for(const l of currentJob.links||[]){
-     if(isLockedLink(l))map.set(l.workbenchProductId,l);
-     else map.delete(l.workbenchProductId);
-    }
+   persistedLocked.clear();diskOnlyLocked.clear();
+   const live=currentJob?.shopId===s.id&&currentJob.mode!=='sandbox-demo'?currentJob.links:[];
+   for(const l of live||[]){
+    const key=intentKey(s.id,l.workbenchProductId,l.commitIntent?.operationId);
+    if(key&&l.status===LINK_STATES.committed)settledIntents.add(key);
    }
-   return map;
+   for(const l of [...live||[],...lockCandidates,...diskIntents]){
+    const pid=l.workbenchProductId;
+    if(!pid||persistedLocked.has(pid)||!isLockedLink(resolvedLink(l,s.id,settledIntents)))continue;
+    persistedLocked.set(pid,l);
+    if(diskIntents.includes(l))diskOnlyLocked.set(pid,l);
+   }
+   return new Map(persistedLocked);
   };
+  currentLockedMap();
   const taskLockedMap=()=>{
+   currentLockedMap();
    if(isDemoMode())return new Map();
    if(!isDraftNewTask&&currentJob&&currentJob.mode!=='sandbox-demo'){
-    const map=new Map();
+    const map=new Map(persistedLocked);
     for(const l of currentJob.links||[]){
      if(isLockedLink(l))map.set(l.workbenchProductId,l);
     }
@@ -5111,22 +5181,31 @@ export function createReplaceTaskController({
   renderLinkPickerFn=renderLinkPicker;
 
   const hydrateTaskForView=task=>{
+   currentLockedMap();
    const clone=normalizeStoredTask(task,s.id);
    if(!clone)return null;
    clone.links=(clone.links||[]).map(l=>{
-    const copy=structuredClone(l);
+    const copy=resolvedLink(structuredClone(l),s.id,settledIntents);
+    const locked=persistedLocked.get(copy.workbenchProductId);
+    if(locked&&!isLockedLink(copy)&&![LINK_STATES.committed,LINK_STATES.manualDone].includes(copy.status))return structuredClone(locked);
+    // 恢复中断的任务仅开放人工核验或显式重试；已有发布意图必须沿原锁只读对账。
+    if([LINK_STATES.preflight,LINK_STATES.replacing].includes(copy.status)){
+     if(diskOnlyLocked.has(copy.workbenchProductId))return structuredClone(diskOnlyLocked.get(copy.workbenchProductId));
+     copy.status=copy.commitIntent?LINK_STATES.unknownOutcome:LINK_STATES.blocked;
+     copy.blockers=['上次执行中断，请核实后再处理'];
+    }
     if(!Array.isArray(copy.allTargets))copy.allTargets=[...(copy.targets||[])];
     return copy;
    });
    return clone;
   };
 
-  const selectRecentTask=taskId=>{
+  const selectRecentTask=(taskId,explicit=true)=>{
    if(running||exportingManual){
     toast?.('队列执行中，请先暂停再切换任务');
     return;
    }
-   const found=recentTasks.find(t=>t.jobId===taskId);
+   const found=[...recentTasks,...recoveryTasks].find(t=>t.jobId===taskId);
    if(!found)return;
    const hydrated=hydrateTaskForView(found);
    if(!hydrated)return;
@@ -5158,6 +5237,7 @@ export function createReplaceTaskController({
    realSelectedIds.clear();
    for(const pid of hydrated.selectedProductIds||[])realSelectedIds.add(pid);
    for(const l of hydrated.links||[])if(l.workbenchProductId)realSelectedIds.add(l.workbenchProductId);
+   viewingHistory=explicit;
    currentJob=hydrated;
    renderJob();
   };
@@ -5187,6 +5267,12 @@ export function createReplaceTaskController({
 
   const rebuild=({forceNewTask=false,persistNow=false,preserveTaskMeta=true}={})=>{
    if(running||exportingManual)return;
+   if(currentJob?.batchId&&!isDraftNewTask&&!forceNewTask&&preserveTaskMeta&&!isDemoMode()){
+    // 已核对的范围不可借历史任务重建扩大。手选范围仍可从新建入口发起。
+    selectRecentTask(currentJob.jobId,viewingHistory);
+    toast?.('本批仅关联已核验的变动配置，如需调整范围请新建任务');
+    return;
+   }
    const d=dlg.querySelector('#ddr-want-detail').checked;
    const sk=dlg.querySelector('#ddr-want-sku').checked;
    if(isDemoMode()){
@@ -5412,7 +5498,7 @@ export function createReplaceTaskController({
    if(wasDemo&&!isDemoMode()){
     // 从模拟演示返回正式/仅检查模式时，若有活跃历史任务则平滑恢复，严禁把演示锁死态渗入真店
     if(!isDraftNewTask&&activeTaskId&&recentTasks.some(t=>t.jobId===activeTaskId)){
-     selectRecentTask(activeTaskId);
+     selectRecentTask(activeTaskId,viewingHistory);
      return;
     }
    }
@@ -5583,6 +5669,49 @@ export function createReplaceTaskController({
    renderJob();
    executeQueue();
   };
+  const historyBox=dlg.querySelector('#ddr-history-export');
+  historyBox.querySelector('button').onclick=async()=>{
+   if(running||exportingManual||isDemoMode()||isDraftNewTask||historyBox.dataset.busy==='1')return;
+   const sid=shop()?.id,id=currentJob?.jobId,kind=historyBox.querySelector('select').value;
+   const active=()=>sid===shop()?.id&&id===currentJob?.jobId&&dlg.open;
+   const status=text=>{if(active())historyBox.querySelector('span').textContent=text;};
+   historyBox.dataset.busy='1';historyBox.querySelector('button').disabled=true;
+   try{
+    const job=await getStore(sid).getJob(id);
+    if(!active()||!job||job.jobId!==id||job.shopId!==sid)throw Error('原任务或店铺已变化');
+    const entries=[],issues=[];
+    for(const link of job.links){
+     const targets=link.targets||[];
+     const same=link.shopId===sid&&link.workbenchProductId&&/^\d+$/.test(link.expectedSpu);
+     const live=same?await readLiveSnapshot(link):null;
+     // 完成换图后，定位版本和原图 URL 会正常前移。只有具备逐图摘要时才允许这种差异，
+     // 仍逐项复核店、链接、配置版本、顺序、保护范围，写文件前再对 PNG 做字节校验。
+     const snapshot=live?.frozenBasis&&link.batchProof?.length&&link.frozenBasis?
+      {...live,frozenBasis:{...live.frozenBasis,recordVersion:link.frozenBasis.recordVersion,recordDetailKeys:link.frozenBasis.recordDetailKeys}}:live;
+     const check=verifyFrozenLinkPlan(link,snapshot);
+     if(!targets.length)issues.push([link.productName||link.workbenchProductId,kind==='both'?'配置图、SKU 图':kind==='sku'?'SKU 图':'配置图','缺少原目标'].join(' · '));
+     for(const target of targets)for(const type of kind==='both'?['detail','sku']:[kind]){
+      const proof=link.batchProof?.filter(p=>p.configId===target.configId&&p.skuId===target.skuId);
+      const hash=proof?.length===1?proof[0][type]:null;
+      const frozen=link.frozenBasis?.configOrder?.find(c=>c.id===target.configId&&c.skuId===target.skuId);
+      // 只处理原目标。外部文件不能用当前工作台渲染结果代替。
+      const reason=!(type==='detail'?target.wantDetail:target.wantSku)?'原任务未选择或已保护':
+       job.source===TASK_SOURCES.externalFolder?'缺少原外部图片':
+       !same?'原店或链接不一致':!link.frozenBasis?'缺少原任务冻结版本':
+       !check.ok||link.frozenDigest!==stableDigest(link.frozenBasis)?check.reason||'归属待核':
+       !/^\d+$/.test(frozen?.nasVersion||'')?'缺少原配置版本':
+       (job.batchId||link.batchProof)&&!/^[a-f0-9]{64}$/.test(hash||'')?'原图片摘要不完整':'';
+      if(reason)issues.push([target.configId,type==='detail'?'配置图':'SKU 图',reason].join(' · '));
+      else entries.push({link,target,kind:type,hash});
+     }
+    }
+    if(!active()||running||exportingManual)return;
+    const task=entries.length?await exportHistoryImages(sid,entries,status):null;
+    for(const item of task?.items||[])if(item.error)issues.push(item.name+' · '+item.error);
+    status([task?.message,...issues].filter(Boolean).join('；')||'没有可补导的原目标');
+   }catch(error){status('补导未完成，'+error.message);}
+   finally{historyBox.dataset.busy='';historyBox.querySelector('button').disabled=running||exportingManual;}
+  };
   dlg.querySelector('#ddr-export-manual-all').onclick=()=>{
    const catCode=dlg.querySelector('#ddr-export-manual-all')?.dataset.exportCategory||null;
    exportManualTargets(currentJob,null,catCode);
@@ -5596,13 +5725,20 @@ export function createReplaceTaskController({
   };
 
   // 初始化打开态：有明确传入批次/勾选商品则创建新任务；否则有历史任务默认直切最新一条，无历史任务进入新建草稿态
+  viewingHistory=false;
   const hasExplicitNewTask=Boolean(activeBatchContext||selectedProductIds.length>0);
-  if(hasExplicitNewTask){
+  if(linkedId){
+   const linked=savedJobs.find(j=>j.jobId===linkedId&&j.batchId===linkedId&&j.shopId===s.id);
+   if(!linked||batchOptions.shopId!==s.id)throw Error('未找到本店已关联换图任务，请核对保存结果');
+   if(![...recentTasks,...recoveryTasks].some(j=>j.jobId===linkedId))recoveryTasks.push(linked);
+   // 保存后自动打开本轮关联任务时保留最新回执，旧入口不能借用另一批的结果。
+   selectRecentTask(linkedId,batchResults.get(s.id)?.jobId!==linkedId);
+  }else if(hasExplicitNewTask){
    isDraftNewTask=false;
    activeTaskId=null;
    rebuild({forceNewTask:true,persistNow:true});
   }else if(recentTasks.length>0&&savedCandidates.length===0){
-   selectRecentTask(recentTasks[0].jobId);
+   selectRecentTask(recentTasks[0].jobId,false);
   }else{
    isDraftNewTask=true;
    activeTaskId=null;
@@ -5616,6 +5752,7 @@ export function createReplaceTaskController({
  }
 
  function dispose(){
+  clearTimeout(cleanupTimer);
   closeForShopChange();
   unregisterFloat?.();
   unregisterFloat=null;
@@ -5628,6 +5765,12 @@ export function createReplaceTaskController({
  }
 
  return {
+  maintainHistory,
+  batchStore:getStore,
+  rememberBatchResult(result){
+   batchResults.set(result.shopId,result);
+   if(shop()?.id===result.shopId){viewingHistory=false;if(dialog?.open)renderTaskStrip();}
+  },
   recordSavedReceipt,
   loadPendingCandidates,
   openDialog,

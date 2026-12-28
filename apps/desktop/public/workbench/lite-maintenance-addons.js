@@ -83,7 +83,7 @@ function publicAddons(config,actual,byGoods,parts,inspect,goodsCode){
     // 配件行未填升级文案时，仍按两根内存规则过滤未手动确认的双条加购项。
     if(!a.choices&&!memoryConfirmed&&doubleMemoryUpgrade({...part,upgrade:description}))continue;
     const rawChoices=a.choices===undefined?[display]:a.choices.filter(c=>c.enabled===true&&
-      (hardwareUpgradeSelected(a,config)||!upgradeHiddenReason(c,config,slot))).map(c=>({...choiceAddon(c,a.sourceId),
+      (hardwareUpgradeSelected(a,config)||!upgradeHiddenReason(c,config,slot,a))).map(c=>({...choiceAddon(c,a.sourceId),
        choiceId:c.id,customText:c.customText,label:c.label,mode:c.mode??a.mode,originalQty:c.originalQty}));
     const choices=a.choices===undefined?rawChoices:rawChoices.filter(option=>
       memoryConfirmed||!doubleMemoryUpgrade({...part,upgrade:str(option.text)||str(option.label)}));

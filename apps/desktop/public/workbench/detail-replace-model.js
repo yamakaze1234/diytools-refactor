@@ -39,11 +39,11 @@ export const LINK_STATES=Object.freeze({
 
 /** 顶部快捷切换条最多展示的最近换图任务数。 */
 export const MAX_RECENT_TASKS=3;
-/** 单店本机 IndexedDB 换图记录最多保留条数（含文件夹换图与自选商品换图，含待确认锁定任务永久保护不淘汰）。 */
-export const MAX_HISTORY_TASKS=50;
+/** 仅限制单店历史视图，不参与持久化和恢复。 */
+export const MAX_HISTORY_TASKS=5;
 
-/** 暂不自动关联批量改件/替换任务，主流程统一先走「手动选择导出图片文件夹 → 开始换图」；稳定后改回 true 即可 1 行恢复。 */
-export const AUTO_LINK_BATCH_EDIT_TASKS=false;
+/** 仅在详情工具已安装且保存和导图回执通过验证时关联，不触发上传。 */
+export const AUTO_LINK_BATCH_EDIT_TASKS=true;
 
 export const TASK_SOURCES=Object.freeze({
  batchParts:'batch-parts',
@@ -133,9 +133,8 @@ export function normalizeStoredTask(rawJob,fallbackShopId=''){
  };
 }
 
-/** 按创建时间倒序去重并裁剪至最近 N 次任务；淘汰最早记录时优先保留含待确认发布锁定的任务。 */
-export function pruneRecentTasks(jobs,maxTasks=MAX_RECENT_TASKS){
- const limit=Math.max(1,Number(maxTasks)||MAX_RECENT_TASKS);
+/** 先按任务键去重，避免旧锁或置顶逻辑改变历史顺序。 */
+export function sortReplaceTasks(jobs){
  const byId=new Map();
  for(const raw of jobs||[]){
   const norm=normalizeStoredTask(raw);
@@ -144,17 +143,23 @@ export function pruneRecentTasks(jobs,maxTasks=MAX_RECENT_TASKS){
   if(!prev||(norm.updatedAt>=prev.updatedAt))byId.set(norm.jobId,norm);
  }
  const list=[...byId.values()].sort((a,b)=>(b.createdAt-a.createdAt)||(b.updatedAt-a.updatedAt)||String(b.jobId).localeCompare(String(a.jobId)));
- const evictedIds=[];
- while(list.length>limit){
-  let evictIdx=-1;
-  for(let i=list.length-1;i>=0;i--){
-   if(!hasLockedUnknownLink(list[i])){evictIdx=i;break;}
-  }
-  if(evictIdx<0)break;
-  const [removed]=list.splice(evictIdx,1);
-  if(removed?.jobId)evictedIds.push(removed.jobId);
- }
- return {kept:list,evictedIds};
+ return list;
+}
+
+const closedStates=new Set([LINK_STATES.committed,LINK_STATES.manualDone]);
+export function closedReplaceTask(job){
+ return !job?.paused&&(!job?.status||job.status==='idle'||job.status==='done')&&
+  Array.isArray(job?.links)&&job.links.length>0&&job.links.every(l=>closedStates.has(l?.status)&&
+   !(l.status===LINK_STATES.manualDone&&l.commitIntent)&&
+   !(l.status===LINK_STATES.committed&&l.skippedItems?.length&&!l.manualDoneForSkipped));
+}
+export function needsTaskRecovery(job){
+ return !closedReplaceTask(job);
+}
+
+/** 异常与待执行任务在单独入口接续，不挤占最近五条。 */
+export function projectTaskLists(sorted){
+ return {history:sorted.slice(0,MAX_HISTORY_TASKS),recovery:sorted.slice(MAX_HISTORY_TASKS).filter(needsTaskRecovery)};
 }
 
 /** 生成顶部任务切换卡所需的状态徽章与简明进度文案。 */

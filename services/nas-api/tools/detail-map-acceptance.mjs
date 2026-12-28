@@ -1,3 +1,4 @@
+import {isDeepStrictEqual} from 'node:util';
 // 仅在本机验收服务中装配。正式库没有此表，也不增加网页可访问的读写端点。
 import {createInterface} from 'node:readline';
 import {PGlite} from '@electric-sql/pglite';
@@ -10,26 +11,27 @@ const digits=value=>typeof value==='string'&&value.length>=1&&value.length<=40&&
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 
 // 只通过注入的管道收发，默认仍由验收主进程独占；测试使用内存流。
-export async function attach({db,underRole,relations=[],input=process.stdin,output=process.stdout}){
+export async function attach({db,underRole,relations=[],input=process.stdin,output=process.stdout,trial=null}){
  if(!(db instanceof PGlite))throw Error('定位仅限 PGlite');
  await underRole(()=>db.exec(`CREATE TABLE IF NOT EXISTS public.detail_maps(
   shop_id text NOT NULL,internal_id text NOT NULL,external_id text NOT NULL,body text NOT NULL,
   PRIMARY KEY(shop_id,internal_id),UNIQUE(shop_id,external_id));
   CREATE TABLE IF NOT EXISTS public.detail_map_presets(
    shop_id text NOT NULL,internal_id text NOT NULL,body text NOT NULL,PRIMARY KEY(shop_id,internal_id))`));
- async function execute({action,shopId,workbenchProductId:key,map,preset,backfillSpu,includeBackfill,expectedRecordVersion}){
+ async function execute({action,shopId,workbenchProductId:key,map,preset,backfillSpu,includeBackfill,expectedRecordVersion,review}){
   const shop=shops.find(x=>x.id===shopId);
   if(!shop||typeof key!=='string'||!key.trim()||key.length>=256)throw Error('店铺或工作台链接无效');
   if(action==='relations')return relations.filter(r=>r.shopId===shopId);
-  const read=async()=>JSON.parse((await db.query('SELECT body FROM public.detail_maps WHERE shop_id=$1 AND internal_id=$2',[shopId,key])).rows[0]?.body??'null');
+  const read=async()=>trial?(await trial.trialMap(db,shopId,key))?.body??null:JSON.parse((await db.query('SELECT body FROM public.detail_maps WHERE shop_id=$1 AND internal_id=$2',[shopId,key])).rows[0]?.body??'null');
   if(action==='read')return read();
-  if(!['save','read-preset','save-preset'].includes(action))throw Error('未知操作');
+  const mode=trial&&['transfer-inspect','transfer-approve','transfer-takeover'].includes(action)?action.slice(9):null;
+  if(!mode&&!['save','read-preset','save-preset'].includes(action))throw Error('未知操作');
   // 定位和工作台字段共用一个提交。整个事务在工作台服务的同一条队列中执行。
   await db.exec('BEGIN');
   try{
-   const result=action==='save'?await save():await presetAction();
+   const result=mode?await trial.trialMap(db,shopId,key,map,null,mode,review):action==='save'?await save():await presetAction();
    await db.exec('COMMIT');
-   return result;
+   return mode==='takeover'?result.body:result;
   }catch(error){
    await db.exec('ROLLBACK');
    throw error;
@@ -49,6 +51,11 @@ export async function attach({db,underRole,relations=[],input=process.stdin,outp
    const saving=action==='save-preset';
    const item=products(await currentRows(true,saving),shop)[0];
    if(!item)throw Error('当前商品已归档或不存在');
+   if(trial){
+    const current=await trial.trialMap(db,shopId,key,null,null,null,null,true);
+    const row=saving?await trial.trialMap(db,shopId,key,validatePreset(item,preset),current?.version??null,null,null,true):current;
+    return row?validatePreset(item,row.body):null;
+   }
    if(saving){
     const data=validatePreset(item,preset);
     await db.query(`INSERT INTO public.detail_map_presets(shop_id,internal_id,body) VALUES($1,$2,$3)
@@ -58,8 +65,8 @@ export async function attach({db,underRole,relations=[],input=process.stdin,outp
    return rows.length?validatePreset(item,JSON.parse(rows[0].body)):null;
   }
   async function save(){
-   const savedRow=(await db.query('SELECT body FROM public.detail_maps WHERE shop_id=$1 AND internal_id=$2 FOR UPDATE',[shopId,key])).rows[0];
-   const saved=JSON.parse(savedRow?.body??'null');
+   const savedRow=trial?await trial.trialMap(db,shopId,key):(await db.query('SELECT body FROM public.detail_maps WHERE shop_id=$1 AND internal_id=$2 FOR UPDATE',[shopId,key])).rows[0];
+   const saved=trial?savedRow?.body??null:JSON.parse(savedRow?.body??'null');
    if(typeof expectedRecordVersion==='string'&&expectedRecordVersion.trim()){
     const currentVersion=saved?computeRecordVersion(saved):'';
     if(!currentVersion||currentVersion!==expectedRecordVersion.trim()){
@@ -85,16 +92,19 @@ export async function attach({db,underRole,relations=[],input=process.stdin,outp
    const confirmedEmptySpu=includeBackfill===true&&backfillSpu===true&&map.actualSpu===''&&spuAlreadySet&&
     equal(map.differences,validate({...item,spu:''},supplied,saved).differences);
    if(requiresReview(item,data,saved)&&(map.reviewedDifferences!==true||!equal(map.differences,data.differences)&&!confirmedEmptySpu))throw Error('请重新核对双方差异');
+   if(trial)item.record=saved;
    if(ownerOf(items,item,data.productId))throw Error('抖店 ID 已被本店其他链接使用');
    if(!data.confirmedAt||data.workbenchProductId!==map.workbenchProductId||data.shopId!==map.shopId||
       data.doudianProductId!==map.doudianProductId)throw Error('请重新核验绑定与预览');
    try{
-    await db.query(`INSERT INTO public.detail_maps VALUES($1,$2,$3,$4)
+    if(trial)await trial.trialMap(db,shopId,key,data,savedRow?.version??null);
+    else await db.query(`INSERT INTO public.detail_maps VALUES($1,$2,$3,$4)
      ON CONFLICT(shop_id,internal_id) DO UPDATE SET body=excluded.body WHERE detail_maps.external_id=excluded.external_id`,
      [shopId,key,data.productId,JSON.stringify(data)]);
    }catch(e){if(e.code==='23505')throw Error('同店抖店 ID 已绑定其他商品');throw e;}
    const stored=await read();
-   if(!equal(stored,data))throw Error('测试库回读不一致');
+   // 042 使用 JSONB，读回时对象键顺序可改变；数组顺序和所有落库值仍须完全一致。
+   if(!(trial?isDeepStrictEqual(stored,JSON.parse(JSON.stringify(data))):equal(stored,data)))throw Error('测试库回读不一致');
    const backfill={urlUpdated:false,spuUpdated:false,urlSkipped:null,spuSkipped:null};
    if(data.simulated){
     backfill.urlSkipped=backfill.spuSkipped='simulated';
@@ -107,8 +117,9 @@ export async function attach({db,underRole,relations=[],input=process.stdin,outp
     else if(!digits(map.spu)||data.spu!==map.spu)backfill.spuSkipped='invalid-spu';
     else if(ownerOf(items,item,data.spu)||rows.some(r=>r.productId!==key&&
      [r.spu?.trim(),editorLink(r.productUrl).id].includes(data.spu))||
-     (await db.query('SELECT 1 FROM public.detail_maps WHERE shop_id=$1 AND internal_id<>$2 AND external_id=$3',
-      [shopId,key,data.spu])).rows.length)backfill.spuSkipped='conflict';
+     (trial?await trial.trialSpuTaken(db,shopId,key,data.spu):
+      (await db.query('SELECT 1 FROM public.detail_maps WHERE shop_id=$1 AND internal_id<>$2 AND external_id=$3',
+       [shopId,key,data.spu])).rows.length))backfill.spuSkipped='conflict';
    }
    const url=backfill.urlSkipped===null?'https://fxg.jinritemai.com/ffa/g/create?product_id='+data.productId:null;
    const spu=backfill.spuSkipped===null?data.spu:null;
@@ -136,6 +147,6 @@ export async function attach({db,underRole,relations=[],input=process.stdin,outp
  const lines=createInterface({input,crlfDelay:Infinity});
  lines.on('line',line=>underRole(async()=>{
   try{const value=await execute(JSON.parse(line));output.write(JSON.stringify({ok:true,value})+'\n');}
-  catch(e){output.write(JSON.stringify({ok:false,error:e.code?'测试库操作失败':e.message})+'\n');}
+  catch(e){output.write(JSON.stringify({ok:false,error:trial&&e.status?JSON.stringify({code:e.code,status:e.status,details:e.details}):e.code?'测试库操作失败':e.message})+'\n');}
  }));
 }

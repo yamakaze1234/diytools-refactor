@@ -45,11 +45,13 @@ test('操作记录巡检独立于回收站；缺迁移跳过，其他失败仍�
  const calls=[],logs=[];
  const stop=startRetention([
   ['intel',{purgeExpiredRetention:async()=>{calls.push('intel recycle');throw Error('fixture');},
-   purgeExpiredActivity:async workspace=>{calls.push(workspace+' intel activity');return null;}}],
+   purgeExpiredActivity:async workspace=>{calls.push(workspace+' intel activity');return null;},
+   purgeExpiredConfigurationChanges:async workspace=>{calls.push(workspace+' intel changes');return {purged_changes:2,has_more:false};}}],
   ['jonsbo',{purgeExpiredRetention:async()=>calls.push('jonsbo recycle'),
-   purgeExpiredActivity:async workspace=>{calls.push(workspace+' jonsbo activity');throw Error('fixture');}}],
+   purgeExpiredActivity:async workspace=>{calls.push(workspace+' jonsbo activity');throw Error('fixture');},
+   purgeExpiredConfigurationChanges:async workspace=>{calls.push(workspace+' jonsbo changes');throw Error('fixture');}}],
  ],{workspaceId:'shop-ws',initialDelayMs:0,intervalMs:100},text=>logs.push(text));
  t.mock.timers.tick(0);await setImmediate();await stop();
- assert.deepEqual(calls,['intel recycle','shop-ws intel activity','jonsbo recycle','shop-ws jonsbo activity']);
- assert.deepEqual(logs,['回收站定时清理失败（intel），下次巡检将重试','操作记录定时清理失败（jonsbo），下次巡检将重试']);
+ assert.deepEqual(calls,['intel recycle','shop-ws intel activity','shop-ws intel changes','jonsbo recycle','shop-ws jonsbo activity','shop-ws jonsbo changes']);
+ assert.deepEqual(logs,['回收站定时清理失败（intel），下次巡检将重试','操作记录定时清理失败（jonsbo），下次巡检将重试','配置变更日志定时清理失败（jonsbo），下次巡检将重试']);
 });

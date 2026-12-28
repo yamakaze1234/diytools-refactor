@@ -5,7 +5,7 @@ import {isProductDraft} from './product-drafts.js';
 import {previewActual,readActual,applyRematch,previewRemoval,readRemovals,previewBound,applyBound} from './agent-actual.js';
 import {buildAgentPlan} from './agent-changes.js';
 import {exportAgentSnapshot} from './agent-export.js';
-import {receiptNotFound} from './nas-api-client.js';
+import {receiptNotFound,retryReadOnlyGet} from './nas-api-client.js';
 import {moneyCents} from './pricing.js';
 import {nasDependencies} from './nas-draft-controller.js';
 import {checkInventory,inventoryCounts} from './inventory-check-data.js';
@@ -29,26 +29,42 @@ async function agentRevision(indexes,withCoupon=false){
  return Number.parseInt([...digest.slice(0,7)].map(byte=>byte.toString(16).padStart(2,'0')).join('').slice(0,13),16);
 }
 
-async function readDocuments(client,shop,ids,head,project=row=>row){
+// 分批只读拉取详情：每批 ≤12 套、并发 ≤3，并对只读 GET 的 503/超时做有限次数指数退避重试。
+async function readDocuments(client,shop,ids,head,project=row=>row,{batchSize=12,concurrency=3,retryDelayMs=300,sleep}={}){
  const summaries=new Map(head.summaries.map(row=>[row.id,row]));
  const rows=[];
- for(let i=0;i<ids.length;i+=6){
-  rows.push(...await Promise.all(ids.slice(i,i+6).map(async id=>{
-   if(!summaries.has(id))fail('NOT_FOUND','配置已删除或不属于该店');
-   const row=await client.detail(id);
-   if(row?.document?.id!==id||row.document.shopId!==shop||!goodVersion(row.version))
-    fail('INVALID_API_RESPONSE','服务端返回的配置身份或版本无效');
-   const version=summaries.get(id).nasVersion;
-   if(version&&version!==row.version)stale();
-   return project(row);
-  })));
+ const step=Math.max(1,Math.min(12,batchSize));
+ const width=Math.max(1,Math.min(4,concurrency));
+ for(let start=0;start<ids.length;start+=step){
+  const batch=ids.slice(start,start+step);
+  for(let i=0;i<batch.length;i+=width){
+   rows.push(...await Promise.all(batch.slice(i,i+width).map(async id=>{
+    if(!summaries.has(id))fail('NOT_FOUND','配置已删除或不属于该店');
+    const row=await retryReadOnlyGet(()=>client.detail(id),{maxRetries:3,baseDelayMs:retryDelayMs,sleep});
+    if(row?.document?.id!==id||row.document.shopId!==shop||!goodVersion(row.version))
+     fail('INVALID_API_RESPONSE','服务端返回的配置身份或版本无效');
+    const version=summaries.get(id).nasVersion;
+    if(version&&version!==row.version)stale();
+    return project(row);
+   })));
+  }
  }
  return rows;
 }
 
-function linkMembers(head,ids){
- const products=new Set(head.summaries.filter(c=>ids.includes(c.id)).map(c=>c.productId));
- return [...new Set([...ids,...head.summaries.filter(c=>products.has(c.productId)).map(c=>c.id)])];
+// 仅从轻量索引取出同链接未变动兄弟配置的占位信息用于整链编号，不再全量拉取 200+ 套详情。
+function mergeLinkOrderConfigs(head,shop,presented){
+ const byId=new Map(presented.map(c=>[c.id,c]));
+ const products=new Set(presented.map(c=>c.productId));
+ const ordered=[];
+ for(const summary of head.summaries){
+  if(!products.has(summary.productId))continue;
+  if(byId.has(summary.id)){ordered.push(byId.get(summary.id));byId.delete(summary.id);}
+  else ordered.push({id:summary.id,shopId:summary.shopId??shop,productId:summary.productId,
+   product:summary.product??'',spu:summary.spu??'',name:summary.name??'',workspaceOrder:summary.workspaceOrder});
+ }
+ for(const extra of byId.values())ordered.push(extra);
+ return ordered;
 }
 
 function verifiedReceipt(receipt,shop,operationId,changes){
@@ -227,10 +243,12 @@ export function createNasAgentWorkflow(api){
   }
   const versions=new Map(source?.versions??[]);
   if(source&&!versions.size&&source.revision!==revision)stale();
-  const [rows,catalog]=await Promise.all([readDocuments(client,shop,linkMembers(head,ids),head),client.workspaceCatalog()]);
+  // 先拉目录再按需分批拉取实际待导出配置详情，不再把整链 200+ 套未变动配置全部拉完整详情。
+  const catalog=await retryReadOnlyGet(()=>client.workspaceCatalog(),{maxRetries:3,baseDelayMs:api.retryDelayMs??300,sleep:api.sleep});
+  const rows=await readDocuments(client,shop,ids,head,row=>row,{batchSize:12,concurrency:3,retryDelayMs:api.retryDelayMs??300,sleep:api.sleep});
   if(rows.some(row=>versions.has(row.document.id)&&versions.get(row.document.id)!==row.version))stale();
   if((await readRevision()).revision!==head.revision)stale();
-  const configs=api.present(rows,catalog,shop);
+  const configs=mergeLinkOrderConfigs(head,shop,api.present(rows,catalog,shop));
   return exportAgentSnapshot({configs,revision,snapshotKind:'nasSaved',params:{...opts,configIds:ids},render:api.render,
    progress:p=>api.native('progress',{id:job.id,...p}),
    writeFile:file=>api.native('export.write',{jobId:job.id,shopId:shop,...file}),

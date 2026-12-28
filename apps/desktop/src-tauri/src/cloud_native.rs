@@ -580,6 +580,9 @@ pub(crate) fn nas_route(base: &reqwest::Url, method: &str, route: &str) -> Optio
         url.query_pairs().any(|(k,v)|k=="shop_id"&&matches!(v.as_ref(),"intel"|"gigabyte"|"jonsbo")) &&
         match (method,parts.as_slice()){
             ("GET",["operations","workspace","detail-maps"])=>true,
+            // 只开放同源的人工核验三步，仍由 NAS 每次核权。
+            ("PUT",["operations","workspace","detail-maps",id,"inspect"|"approve"|"takeover"])=>
+                !id.is_empty() && id.len()<=128 && id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),
             ("GET"|"PUT",["operations","workspace","detail-maps",id] | ["operations","workspace","detail-maps",id,"preset"])=>
                 id.len()<=128 && id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),
             _=>false,

@@ -59,7 +59,18 @@ export function settings(env=process.env){
   const parsed=new URL(entry);
   requireValue(entry==='tauri://localhost'||(parsed.origin===entry&&!parsed.username&&!parsed.password&&['http:','https:'].includes(parsed.protocol)),'INVALID_CLIENT_ORIGIN');
  }
- const pg={host:env.PGHOST||'postgres',port:Number(env.PGPORT||5432),database:env.PGDATABASE,user:env.PGUSER,password,max:4,connectionTimeoutMillis:5000,statement_timeout:10000,options:writable?'':'-c default_transaction_read_only=on'};
+ // 每店连接池默认提升至 8（三店总计 24，远低于 PG 默认连接上限），并支持环境变量覆盖。
+ const pgPoolMax=Number(env.NAS_PG_POOL_MAX??8);
+ requireValue(Number.isInteger(pgPoolMax)&&pgPoolMax>=1&&pgPoolMax<=20,'INVALID_PG_POOL_SETTINGS');
+ // 写超时阶梯：PG statement_timeout (15s) < NAS HTTP requestTimeout (25s) < 客户端写超时 (30s/35s)。
+ const pgStatementTimeoutMs=Number(env.NAS_PG_STATEMENT_TIMEOUT_MS??15000);
+ requireValue(Number.isInteger(pgStatementTimeoutMs)&&pgStatementTimeoutMs>=1000&&pgStatementTimeoutMs<=30000,'INVALID_PG_TIMEOUT_SETTINGS');
+ const httpRequestTimeoutMs=Number(env.NAS_HTTP_REQUEST_TIMEOUT_MS??25000);
+ requireValue(Number.isInteger(httpRequestTimeoutMs)&&httpRequestTimeoutMs>=pgStatementTimeoutMs+2000&&httpRequestTimeoutMs<=60000,'INVALID_HTTP_TIMEOUT_SETTINGS');
+ // 同一写请求刚完成入站 fresh 外网核权后的短复用窗口（默认 2s，0 表示总是二次外网复核）。
+ const beforeCommitAuthReuseMs=Number(env.NAS_BEFORE_COMMIT_AUTH_REUSE_MS??2000);
+ requireValue(Number.isInteger(beforeCommitAuthReuseMs)&&beforeCommitAuthReuseMs>=0&&beforeCommitAuthReuseMs<=5000,'INVALID_BEFORE_COMMIT_AUTH_REUSE');
+ const pg={host:env.PGHOST||'postgres',port:Number(env.PGPORT||5432),database:env.PGDATABASE,user:env.PGUSER,password,max:pgPoolMax,connectionTimeoutMillis:5000,statement_timeout:pgStatementTimeoutMs,options:writable?'':'-c default_transaction_read_only=on'};
  const additionalShops=[];
  for(const scope of [liveScopes.gigabyte,liveScopes.jonsbo]){
   const [batch,passwordFile,imagesRoot,imagesWriteRoot]=['BOOTSTRAP_BATCH_ID','PASSWORD_FILE','IMAGE_ROOT','IMAGE_WRITE_ROOT'].map(name=>env[scope.envPrefix+name]);
@@ -114,6 +125,6 @@ export function settings(env=process.env){
  return {authMode,workspace:env.WORKSPACE_ID,port,dataset,writable,clientOrigins,profile,deploymentId,batch,additionalShops,lanCaseGallery,lanSalesSnapshot,hostTaxToken,customPriceSync,sharedGallery,sharedSources,
   imagesRoot:env.NAS_IMAGE_ROOT||null,imagesWriteRoot:catalogWritable?env.NAS_IMAGE_WRITE_ROOT||null:null,catalogWritable,workspaceWritable,retention,
   companyAccess:companyAccess?readFileSync(companyAccess,'utf8'):null,
-  companyLegacyReadOnly,
+  companyLegacyReadOnly,beforeCommitAuthReuseMs,httpRequestTimeoutMs,
   host:env.LISTEN_HOST||'0.0.0.0',tls,pg};
 }

@@ -1,7 +1,47 @@
 import {categoryFromErp} from './component-category.js';
-import {boardType,boardCaseIssue,copyHardware} from './component-hardware.js';
+import {boardType,boardCaseIssue,copyHardware,caseSupport} from './component-hardware.js';
 import {choiceText} from './addon-data.js';
 import {createSourceIndex} from './component-index.js';
+
+// 仅识别普通延长线绑定的整套升级。缺报价键的旧文案只能改变展示，不能派生货号或报价。
+const cableTargets=new Map([['44360','113933'],['41283','113933'],['79908','113932'],['77086','113932']]);
+const fullSet=text=>{
+ const value=String(text??'').normalize('NFKC').replace(/\s/g,'');
+ return /(?:发光线|霓虹线|发光延长线)/.test(value)&&/全套|整套|主板[+＋和、与/]+显卡|显卡[+＋和、与/]+主板/.test(value);
+};
+function cableOwner(config,item,slot){
+ const rows=config?.parts?.filter(p=>item.sourceId?p.sourceId===item.sourceId:p.slot===(slot||item.displaySlot||item.slot))||[];
+ return rows.length===1&&cableTargets.has(String(rows[0].goodsId))?rows[0]:null;
+}
+function glowOption(option,part){
+ const target=cableTargets.get(String(part?.goodsId));
+ if(!target||option.mode==='add')return false;
+ const ids=[option.goodsId,...(option.items||[]).map(i=>i.goodsId)].filter(Boolean).map(String);
+ return ids.length?ids.includes(target):fullSet(option.label||option.text);
+}
+// 实际机箱优先；旧配置没有分离实际清单时才使用展示机箱，不能从所装主板推测机箱。
+function glowCase(config){
+ const actual=config?.actualParts?.filter(p=>p.slot==='机箱'&&(p.goodsId||p.name));
+ const cases=actual??config?.parts?.filter(p=>p.slot==='机箱');
+ if(cases?.length!==1)return {status:'unknown'};
+ const box=cases[0];
+ // 电源规格和否定描述不是机箱最高支持板型。
+ const clean=value=>String(value??'').replace(/(?:电源(?:规格|类型)?|PSU)\s*[：:]?\s*(?:E[- ]?)?ATX/gi,'')
+  .replace(/(?:不支持|不兼容|非)\s*(?:E[- ]?|M[- ]?)?(?:ATX|ITX)/gi,'');
+ const info=caseSupport({...box,...Object.fromEntries(['name','erpModel','erpSpec','erpName'].map(k=>[k,clean(box[k])]))});
+ const boards=(info.exact||[info.type]).map(v=>String(v).toUpperCase().replace(/[- ]/g,''));
+ const status=boards.some(b=>['ATX','EATX'].includes(b))?'large':
+  boards.length&&boards.every(b=>['MATX','ITX'].includes(b))?'small':'unknown';
+ return {box,status,boards};
+}
+function hasGlow(part,config){
+ return cableTargets.has(String(part?.goodsId))&&(fullSet(part.upgrade)||(config?.addons||[]).some(a=>
+  addonMatchesPart(a,part)&&(a.choices||[a]).some(c=>c.enabled!==false&&glowOption(c,part))));
+}
+export function glowCaseWarnings(config){
+ if(!config?.parts?.some(p=>!p.overviewAddonHidden&&hasGlow(p,config))||glowCase(config).status!=='unknown')return [];
+ return [{status:'unknown',label:'全套发光线',message:'实际机箱支持板型待核，暂保留升级展示'}];
+}
 
 const attachedFields=new Set(['hardwareName','hardwareOverrides','hardwareFacts','erpCategory','erpSpec','erpModel']);
 const ordered=value=>Array.isArray(value)?value.map(ordered):value&&typeof value==='object'
@@ -12,6 +52,15 @@ const confirmationKey=([sourceId,goodsId,upgrade,text,choices,items,chassis])=>
  JSON.stringify(ordered([sourceId,goodsId,upgrade,text,optionIdentity(choices),optionIdentity(items),chassis]));
 /** 手动展示只确认当前文案、选项与机箱；内容或机箱变化后重新提示。 */
 export function hardwareUpgradeKey(item,config){
+ const owner=cableOwner(config,item,item.slot);
+ if(owner&&hasGlow(owner,config)){
+  // 机箱、绑定或文案变化后作废旧确认，不影响既有主板确认键。
+  const {box,boards}=glowCase(config);
+  const bindings=(config.addons||[]).filter(a=>addonMatchesPart(a,owner)).map(a=>
+   [a.sourceId,a.goodsId,a.text,optionIdentity(a.choices),optionIdentity(a.items)]);
+  return confirmationKey([item.sourceId,item.goodsId,item.upgrade,item.text,item.choices,item.items,
+   ['glow',box?.goodsId,box?.sourceId,box?.name,boards,box?.hardwareOverrides?.caseBoards,owner.goodsId,owner.upgrade,bindings]]);
+ }
  const cases=config?.parts?.filter(p=>p.slot==='机箱');
  const actualCase=cases?.some(p=>p.goodsId)?null:config?.actualParts?.find(p=>p.slot==='机箱'&&p.goodsId);
  const chassis=(actualCase?[...(cases||[]),actualCase]:cases)?.map(p=>[p.goodsId,p.name,p.hardwareOverrides,p.hardwareFacts]);
@@ -43,7 +92,9 @@ function consistentHardwareSource(matches){
  return matches.find(row=>row.hardwareOverrides?.boardType||row.hardwareFacts?.boardType)||matches[0];
 }
 /** 只隐藏已知不兼容项；原始文案与用户勾选状态均不改变。 */
-export function upgradeHiddenReason(item,config,fallbackSlot){
+export function upgradeHiddenReason(item,config,fallbackSlot,binding=item){
+ const owner=cableOwner(config,binding,fallbackSlot);
+ if(owner&&glowOption(item,owner)&&glowCase(config).status==='small')return '小机箱默认隐藏全套发光线升级';
  const box=config?.parts?.find(p=>p.slot==='机箱'&&p.goodsId)||config?.actualParts?.find(p=>p.slot==='机箱'&&p.goodsId);if(!box)return '';
  const hasItemInfo=item.items?.some(p=>p.hardwareName||p.name||p.hardwareOverrides?.boardType||p.hardwareFacts?.boardType);
  const candidates=item.items?.length&&hasItemInfo?item.items:[item];
@@ -60,15 +111,17 @@ export function upgradeHiddenReason(item,config,fallbackSlot){
  }return '';
 }
 const splitUpgradeText=value=>String(value||'').split(/(【[^】]*】)/g);
-export function compatibleUpgradeText(value,config,slot){
+export function compatibleUpgradeText(value,config,slot,binding){
  // 每个【加购选项】独立过滤；没有分段的文字作为一个整体保留或隐藏。
- return splitUpgradeText(value).filter(segment=>!upgradeHiddenReason({text:segment,slot},config,slot)).join('');
+ return splitUpgradeText(value).filter(segment=>!upgradeHiddenReason({text:segment,slot},config,slot,binding)).join('');
 }
 export function displayedAddon(a,config,slot){
  const fallbackSlot=slot||a.displaySlot||a.slot;
  const selected=hardwareUpgradeSelected(a,config);
- if(a.choices){const choices=a.choices.filter(c=>c.enabled&&(selected||!upgradeHiddenReason(c,config,fallbackSlot)));return {...a,note:choices.length?a.note:'',text:choices.map(choiceText).join('')};}
- const text=selected?a.text:upgradeHiddenReason(a,config,fallbackSlot)?'':compatibleUpgradeText(a.text,config,fallbackSlot);return {...a,text,note:text?a.note:''};
+ if(a.choices){const choices=a.choices.filter(c=>c.enabled&&(selected||!upgradeHiddenReason(c,config,fallbackSlot,a)));return {...a,note:choices.length?a.note:'',text:choices.map(choiceText).join('')};}
+ const text=selected?a.text:!a.goodsId&&!a.items?.length&&cableOwner(config,a,fallbackSlot)
+  ?compatibleUpgradeText(a.text,config,fallbackSlot||cableOwner(config,a,fallbackSlot)?.slot,a)
+  :upgradeHiddenReason(a,config,fallbackSlot)?'':compatibleUpgradeText(a.text,config,fallbackSlot,a);return {...a,text,note:text?a.note:''};
 }
 export function attachAddonHardware(config,catalog,index){
  if(!config.addons?.length)return;
@@ -120,7 +173,7 @@ export function partUpgradeText(part,config){
   if(!addonMatchesPart(addon,part)||!addon.text||!value.includes(addon.text))continue;
   value=value.replace(addon.text,displayedAddon(addon,config,part.slot).text);
  }
- return compatibleUpgradeText(value,config,part.slot);
+ return compatibleUpgradeText(value,config,part.slot,part);
 }
 
 /** 按实际输出保留的片段做标记，兼容规则继续由 partUpgradeText 决定。 */

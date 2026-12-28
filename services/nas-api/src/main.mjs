@@ -1,4 +1,5 @@
 // 长期服务入口；启动前核对实际库和已批准的独立正式批次。
+import {trialMonitor} from './database-monitor.mjs';
 import pg from 'pg';
 import {realpath,stat} from 'node:fs/promises';
 import {relative,isAbsolute,sep} from 'node:path';
@@ -17,7 +18,7 @@ import {startRetention} from './retention.mjs';
 import {createFormalCompanyAccess,parseCompanyAccess} from './company-access.mjs';
 import {pathToFileURL} from 'node:url';
 
-export async function startNasService(config,{Pool=pg.Pool,verifyCompany}={}){
+export async function startNasService(config,{Pool=pg.Pool,verifyCompany,monitorTrial=false}={}){
 const pools=[];
 const servers=[];
 const listen=(server,port,host)=>new Promise((resolve,reject)=>{
@@ -62,6 +63,7 @@ try {
  const mapping=companyLogin?parseCompanyAccess(config.companyAccess):null;
  const companyAccess=config.companyLegacyReadOnly?createFormalCompanyAccess(mapping,{
   workspace:config.workspace,deploymentId:config.deploymentId,legacy,verify:verifyCompany,
+  beforeCommitReuseMs:config.beforeCommitAuthReuseMs??0,
   projectDb:()=>shopDatabases.get('intel'),storeFor:shop=>shopStores.get(shop)}):null;
  for(const profile of profiles){
   const pool=connect(profile.pg);
@@ -130,13 +132,15 @@ try {
    return combineImageHandlers(imageHandlers)(sha,ext,req,res,options);
   }
  }:null;
- const handlers={authenticate:companyAccess?.authenticate??legacy,localAuth,authMode:config.authMode,store,shopStores:live?shopStores:null,
+ const monitor=monitorTrial?trialMonitor(config,profiles,pools,connect):null;
+ const handlers={monitor,authenticate:companyAccess?.authenticate??legacy,localAuth,authMode:config.authMode,store,shopStores:live?shopStores:null,
   formalAccess:companyAccess,companyLogin,requestScope:companyAccess?.requestScope,scopedImage,clientOrigins:config.clientOrigins,deploymentId:config.deploymentId,
   serveImage:combineImageHandlers(imageHandlers),lanGallery:config.lanCaseGallery?createLanCaseGallery(shopDatabases):null,
   lanSalesSnapshot:config.lanSalesSnapshot?createLanSalesSnapshot(shopDatabases):null,
   internalHostTax:config.hostTaxToken?createInternalHostTax(shopDatabases,config.hostTaxToken,{readManual}):null};
- servers.push(serve(handlers,null,{healthOnly:!!config.tls}));
- if(config.tls)servers.push(serve(handlers,config.tls));
+ const requestTimeoutMs=config.httpRequestTimeoutMs??25000;
+ servers.push(serve(handlers,null,{healthOnly:!!config.tls,requestTimeoutMs}));
+ if(config.tls)servers.push(serve(handlers,config.tls,{requestTimeoutMs}));
  await Promise.all(servers.map((server,i)=>listen(server,i===0?config.port:config.tls.port,i===0?config.host:config.tls.host)));
  console.log(config.tls?'NAS business API ready · LAN TLS enabled':'NAS business API ready');
  customPriceSync?.start();

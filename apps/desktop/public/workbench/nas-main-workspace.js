@@ -752,7 +752,7 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
   const ctrl=controllers.get(id);
   return !!ctrl&&newer(serverVersion(id),ctrl.baseVersion());
  }
- async function submitDraft(id,{config=null,retry=false}={}){
+ async function submitDraft(id,{config=null,retry=false,onRequest=null}={}){
   ready();
   if(capability.viewer)throw new NasApiError('WRITES_DISABLED',405);
   if(openings.has(id))await openings.get(id);
@@ -773,7 +773,7 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
   }
   const submittedVisible=config&&dup(config);
   let result;
-  try{result=current.pending?await (retry?ctrl.retry():ctrl.receipt()):await ctrl.save();}
+  try{result=current.pending?await (retry?ctrl.retry():ctrl.receipt()):await ctrl.save(undefined,onRequest);}
   catch(error){
    if(error.code==='VERSION_CONFLICT'&&error.details?.current_version){
     observeVersion(id,error.details.current_version);
@@ -1119,6 +1119,16 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
    workspaceCatalog:options=>call(()=>reader.workspaceCatalog(member?.workspace_views===1?{...options,view:"shipment"}:options))
   };
  }
+ // 严格只读读取器：仅暴露 GET 索引与详情，供「仅重新导出图片（最新配置模式）」使用，绝不含任何写方法。
+ function readOnlyReader(shop=shopId){
+  const {workspace_id,uid}=ready();
+  const reader=shop===shopId?client:createClient({nativeRequest,shopId:shop});
+  if(reader!==client)reader.bindIdentity(workspace_id,uid);
+  return Object.freeze({
+   detail:(...args)=>call(()=>reader.detail(...args)),
+   workspaceIndex:options=>call(()=>reader.workspaceIndex(options)),
+  });
+ }
  // Agent 使用当前页面的部署和身份；跨店仍重新核对 NAS 授权，并使用各店原有草稿键。
  async function agentAccess(shop){
   const verified=await owned.me(),permissions=nasOperationsCapability(verified,shop);
@@ -1176,7 +1186,7 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
      !dependenciesCurrent({document:row.raw,dependencies:row.dependencies,source_archives:row.sourceArchives},meta))).map(([id])=>id);
   },
   assertEditable:ids=>Promise.all(ids.map(id=>lookup.assertEditable(id))),
-  maintenanceSnapshot,maintenanceDetail:id=>owned.detail(id),maintenanceDrafts:sourceSyncDraftIds,readTemplateSettings,
+  maintenanceSnapshot,maintenanceDetail:id=>owned.detail(id),maintenanceDrafts:sourceSyncDraftIds,readTemplateSettings,readOnlyReader,
   settleDrafts:()=>draftStorage?.settle()??Promise.resolve(),
   flushDrafts:()=>draftStorage?.flush()??Promise.resolve(),hasPendingDraftWrites:()=>!!draftStorage?.hasPendingWrites(),
   // 角标读取已确认 base，不能把飞行期间的新草稿当作保存回执。

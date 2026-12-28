@@ -5,6 +5,37 @@ import {isSpecialComponent} from './special-components.js';
 import {matchChoice,matchRecord,writable} from './batch-record-erp.js';
 import {imageExportTasks} from './image-export-tasks.js';
 
+// 批量修改任务记录保留 30 天；存在未知 ERP 回执或待确认 NAS 计划的记录受保护不被自动清理。
+export const BATCH_HISTORY_RETENTION_DAYS=30;
+
+// 重导只读当时的整链快照；缺行、摘要或身份冲突不能向当前编辑器补读。
+export function historyImageRange(record,snapshots,kind){
+ const rows=Array.isArray(snapshots)?snapshots:[],issues=[],configIds=[],index=new Map(),counts=new Map();
+ for(const c of rows)if(c?.id)index.set(c.id,index.has(c.id)?null:c);
+ for(const row of record.rows)counts.set(row.id,(counts.get(row.id)||0)+1);
+ const label=kind==='long'?'配置图':kind==='square'?'SKU 图':'配置图、SKU 图';
+ for(const item of record.rows){
+  const c=index.get(item.id);
+  let reason;
+  if(!c||!item.id)reason='缺少原配置快照';
+  else if(counts.get(item.id)!==1||c.shopId!==record.shopId||
+   !item.productId||c.productId!==item.productId||!record.links?.includes(c.productId)||!/^\d+$/.test(item.spu)||String(c.spu)!==String(item.spu)||
+   String(c.skuId??'')!==String(item.sku??''))reason='原店、链接或配置身份不符';
+  else if(c.deletedAt||c.productDraft||c.emptyLinkDraft||![c.parts,c.actualParts,c.modules].every(Array.isArray))reason='原配置详情不完整';
+  if(reason)issues.push([item.name,item.id,label,reason].join(' · '));
+  else configIds.push(item.id);
+ }
+ return {issues,configIds};
+}
+export const BATCH_HISTORY_RETENTION_MS=BATCH_HISTORY_RETENTION_DAYS*86400000;
+export const isProtectedBatchRecord=record=>Boolean(record?.pendingNasPlanId)||
+ (Array.isArray(record?.rows)&&record.rows.some(row=>row?.state==='unknown'));
+export const isExpiredBatchRecord=(record,now=Date.now())=>{
+ if(!record||isProtectedBatchRecord(record))return false;
+ const stamp=typeof record.time==='number'?record.time:Date.parse(record.savedAt??record.time);
+ return Number.isFinite(stamp)&&stamp<now-BATCH_HISTORY_RETENTION_MS;
+};
+
 // 导图快照独立存放，打开记录列表时不反序列化整店配置。
 export function database(shop){
  let opened;
@@ -58,7 +89,22 @@ export function database(shop){
    };
    return result;
   }),
-  save:(record,images)=>transaction(true,(r,i)=>{if(images)i.put(images,record.id);return r.put(record,record.id);})};
+  save:(record,images)=>transaction(true,(r,i)=>{if(images)i.put(images,record.id);return r.put(record,record.id);}),
+  // 清理超过 30 天且无未结案回执的批量记录及其关联配置快照/导图计划。
+  purgeExpired:(now=Date.now())=>transaction(true,(r,i)=>{
+   const all=r.getAll(),result={result:{deletedIds:[],protectedIds:[]}};
+   all.onsuccess=()=>{
+    for(const record of all.result??[]){
+     if(!record||record.shopId!==shop)continue;
+     if(isProtectedBatchRecord(record)){result.result.protectedIds.push(record.id);continue;}
+     if(isExpiredBatchRecord(record,now)){
+      r.delete(record.id);i.delete(record.id);i.delete(['export',record.id]);
+      result.result.deletedIds.push(record.id);
+     }
+    }
+   };
+   return result;
+  })};
 }
 const delivered=file=>['saved','downloaded'].includes(file.state);
 
@@ -99,7 +145,7 @@ export function recordImageTask(db,record,options,existingBatchId){
     const execute=async lock=>{
      if(!lock)throw Error('原记录的图片任务正在运行，请等待当前导出结束。');
      if(unsavedPlan){
-      // 先落盘固定计划，再允许打开保存目录。主动完整重导只能替换用户看到的上一批。
+      // 先落盘固定计划，再允许打开保存目录。主动按原快照重导只能替换用户看到的上一批。
       const files=unsavedPlan.entries.map(({key,name})=>({key,name,state:'pending'}));
       const saved=await db.startImages(id,shopId,expectedBatchId,{id:batchId,files},unsavedPlan,frozenOptions);
       if(!saved)throw Error('该记录已开始新的完整导出或不可用，请重新打开任务记录。');
@@ -212,7 +258,10 @@ export function mountRecords(api,host,diff){
   modal.oncancel=e=>{if(controller)e.preventDefault();};
   modal.onclose=()=>modal.remove();
   back.onclick=()=>modal.close();
-  const read=async()=>(await db.list()).filter(r=>r.shopId===shopId).sort((a,b)=>b.time-a.time);
+  const read=async()=>{
+   await db.purgeExpired().catch(()=>{});
+   return (await db.list()).filter(r=>r.shopId===shopId).sort((a,b)=>b.time-a.time);
+  };
   const description=r=>[r.product,r.name,'SPU '+r.spu,'SKU '+r.sku,'保存时可销 '+(r.stock??'未知'),labels[r.action],r.goodsId&&'#'+r.goodsId,r.reason,r.change,JSON.stringify(r.parts??[])].filter(Boolean).join(' · ');
   const detail=r=>esc([r.change,r.diffTotal>r.diff?.length?'ERP 差异共 '+r.diffTotal+' 项，仅显示前 '+r.diff.length+' 项':'',...(r.diff||[]).map(d=>'ERP #'+d.goodsId+' ×'+d.before+' → ×'+d.after)].filter(Boolean).join('\n'));
   const selectable=r=>r.rows.some(row=>row.state==='unknown')?row=>row.state==='unknown':writable;
@@ -241,9 +290,9 @@ export function mountRecords(api,host,diff){
      ${historyChanges(record,esc)}
      <div class="history-export-note"><span data-image></span><button class="wb-btn wb-btn-sm" data-options aria-expanded="false">重导设置 ▾</button></div>
      <div data-tools hidden><select data-kind aria-label="导图类型"><option value="both">配置图和 SKU 图</option><option value="long">配置图</option><option value="square">SKU 图</option></select>
-      <select data-range aria-label="导图范围"><option value="changed">仅变动配置</option><option value="all">所选链接全部配置</option></select>
+      <span>仅原变动配置</span>
       <select data-style aria-label="SKU 图样式"><option value="saved">按链接样式</option><option value="dedicated">专用 SKU 排版</option><option value="padded">详情补白</option></select>
-      <button class="wb-btn" data-export>完整重导</button><button class="wb-btn" data-fill-images hidden>仅补缺图</button></div>
+      <button class="wb-btn" data-export>按原快照重导</button><button class="wb-btn" data-fill-images hidden>仅补缺图</button></div>
      <details data-links><summary class="history-links-toggle">涉及链接与配置 <span data-erp></span></summary>
       <div class="record-erp"><button class="wb-btn wb-btn-sm" data-all>全选可处理项</button><button class="wb-btn wb-btn-sm" data-clear>清空</button></div>
       <div data-rows></div></details>
@@ -252,8 +301,8 @@ export function mountRecords(api,host,diff){
     </div>`;
    const match=$('[data-match]'),stop=$('[data-stop]'),msg=text=>$('[role=status]').textContent=text;
    function restoreOptions(){
-    $('[data-style]').value=record.options.skuMode;$('[data-kind]').value=record.options.imageKind;
-    $('[data-range]').value=record.options.configIds?'changed':'all';
+    $('[data-style]').value=record.options?.skuMode||'saved';$('[data-kind]').value=record.options?.imageKind||'both';
+
    }
    restoreOptions();
    $('[data-options]').onclick=e=>{
@@ -327,13 +376,15 @@ export function mountRecords(api,host,diff){
         if(!missing.size){msg('图片已全部交付。');return;}
         const entries=plan.entries.filter(entry=>missing.has(entry.key));
         if(entries.length!==missing.size)throw Error('原导图计划缺少文件，请核对任务记录。');
-        await history.export(current.links,msg,{signal,preparedImages:{...plan,entries},
-         prepareImageTask:images(current,current.options,record.imageBatch.id)});
+        await history.export(current.links,msg,{signal,preparedImages:{...plan,entries}});
        }else{
         const snapshots=await db.images(current.id);
-        if(!snapshots?.length||snapshots.some(c=>c.shopId!==shopId))throw Error('原图配置快照不完整。');
-        const options={imageKind:$('[data-kind]').value,skuMode:$('[data-style]').value,configIds:$('[data-range]').value==='changed'?current.rows.map(r=>r.id):null};
-        await history.export(current.links,msg,{...options,snapshots,signal,prepareImageTask:images(current,options)});
+        const imageKind=$('[data-kind]').value,{configIds,issues}=historyImageRange(current,snapshots,imageKind);
+        if(!configIds.length)throw Error(issues.join('；')||'没有可证明的原变动配置。');
+        const result=await history.export(current.links,msg,{imageKind,skuMode:$('[data-style]').value,configIds,signal,
+         snapshots:snapshots.filter(c=>c?.shopId===shopId&&current.links.includes(c.productId))});
+        for(const item of result?.items??[])if(item.error)issues.push(item.name+' · '+item.error);
+        if(issues.length)msg([result?.message,...issues].filter(Boolean).join('；'));
        }
       }else{
        if(!current.rows.some(r=>r.state==='unknown')&&records.some(r=>r.rows.some(row=>row.state==='unknown')))

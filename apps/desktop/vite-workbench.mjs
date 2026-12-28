@@ -26,7 +26,7 @@ export function workbenchPreview() {
       }
       // 正式包剔除加载入口、保存后的通知和退出检查。测试包只移除构建标记。
       const lab=process.env.VITE_DETAIL_LAB==='1';
-      for(const name of ['app.js','nas-main-workspace.js','global-batch.js']){
+      for(const name of ['app.js','nas-main-workspace.js','global-batch.js','image-choice.js']){
         const file=path.join(options.dir,'workbench',name);
         const code=await readFile(file,'utf8');
         const clean=lab?code.replace(/\/\* (?:END_)?DETAIL_LAB_ONLY \*\//g,''):code

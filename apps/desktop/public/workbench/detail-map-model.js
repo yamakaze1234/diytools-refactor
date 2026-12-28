@@ -46,6 +46,9 @@ export function requiresReview(p,m,saved,verifiedBridge=false){
 }
 // 上新回传无预设 ID，绑定选择不得覆盖其他链接的已存身份。
 export function ownerOf(rows,item,id){
+ // 已有唯一有效占主优先。旧链恢复时残留的 URL 和 SPU 不能冒充有效定位。
+ const owners=rows.filter(x=>x.shopId===item.shopId&&id&&[x.record?.productId,x.record?.doudianProductId].includes(id));
+ if(owners.length)return owners.find(x=>x!==item);
  return rows.find(x=>x!==item&&x.shopId===item.shopId&&id&&
   [x.record?.productId,x.relation?.productId,x.doudianProductId,x.spu].includes(id));
 }
@@ -812,7 +815,16 @@ export function createPendingReviewStore(){
 
 // 一次只处理已核验店铺的索引。返回建议，最终落盘和回执由原生层负责。
 // 只返回同店唯一且身份一致的配置摘要，不向网页传递 SKU 或旧图地址。
-export function bridgeLookup({shopId,payload:m,records={},presets={}},summaries){
+function activeOwners(rows,records,id,spu,uncertain){
+ const entries=Object.entries(records).filter(([,r])=>id?[r.productId,r.doudianProductId].includes(id):spu&&r.spu===spu);
+ if(!entries.length)return uncertain.some(c=>typeof c==='object'&&c&&
+  (id&&(c.external===id||c.spu===id)||spu&&c.spu===spu))?[]:null;
+ const hits=rows.filter(r=>entries.some(([key])=>key===r.workbenchProductId));
+ // 已有占用但配置不可见（草稿、冻结、部分归档或未知）不能降级走同号候选。
+ if(hits.length!==entries.length||entries.some(([k])=>uncertain.includes(k)))return [];
+ return hits;
+}
+export function bridgeLookup({shopId,payload:m,records={},presets={},uncertain=[]},summaries){
  const none={status:'unmatched'},many={status:'ambiguous'};
  const {productId:id='',spu=''}=m;
  if(!shopId||!m.shop||(m.shopId&&m.shopId!==shopId)||(!id&&!spu)||
@@ -821,7 +833,9 @@ export function bridgeLookup({shopId,payload:m,records={},presets={}},summaries)
  for(const p of rows)p.record=Object.hasOwn(records,p.workbenchProductId)?records[p.workbenchProductId]:null;
  // 优先按抖店链接商品 ID（m.productId）精确匹配本店商品；仅当 id 为空或未命中时才回退按 m.spu 匹配。
  const idHits=id?rows.filter(p=>[p.doudianProductId,p.record?.productId,p.workbenchProductId,p.spu].includes(id)):[];
- const hits=idHits.length?idHits:(spu?rows.filter(p=>p.spu===spu):[]);
+ const owners=activeOwners(rows,records,id,spu,uncertain);
+ if(owners&&!owners.length)return many;
+ const hits=owners??(idHits.length?idHits:(spu?rows.filter(p=>p.spu===spu):[]));
  if(hits.length!==1)return hits.length?many:none;
  const p=hits[0],saved=p.record,key=p.workbenchProductId;
  const ids=[p.doudianProductId,saved?.productId,saved?.doudianProductId,digits(key)?key:''].filter(Boolean);
@@ -863,12 +877,14 @@ function canonicalSlotSignature(rec){
   prot:Boolean(r?.protected)
  })));
 }
-export function bridgeDecision({shopId,payload:m,records,presets={}},summaries){
+export function bridgeDecision({shopId,payload:m,records,presets={},uncertain=[]},summaries){
  const rows=products(summaries,{id:shopId,name:m.shop});
  for(const p of rows)p.record=Object.hasOwn(records,p.workbenchProductId)?records[p.workbenchProductId]:null;
  // 优先按链接商品 ID（m.productId）精确匹配本店商品；仅当 productId 未命中时才回退 m.spu。
  const idHits=digits(m.productId)?rows.filter(p=>[p.doudianProductId,p.record?.productId,p.workbenchProductId,p.spu].includes(m.productId)):[];
- const hits=idHits.length?idHits:(digits(m.spu)?rows.filter(p=>p.spu===m.spu):[]);
+ const owners=activeOwners(rows,records,m.productId,m.spu,uncertain);
+ if(owners&&!owners.length)return {status:'pending_review',reason:'同店定位归属或配置状态未核清，请人工核对'};
+ const hits=owners??(idHits.length?idHits:(digits(m.spu)?rows.filter(p=>p.spu===m.spu):[]));
  if(!hits.length)return {status:'unmatched',reason:'工作台未找到该抖店 ID，可手动指定对应商品'};
  const p=hits[0],saved=p.record;
  const base={id:p.workbenchProductId,matchedProductName:hits.map(x=>x.name).join('、'),configCount:p.configs.length};
@@ -1084,8 +1100,12 @@ export function formatDetailLabError(err,fallback=null){
    return '该商品定位版本已变化或已被删除，为防覆盖已拦截本次保存';
   }
   if(parsed.code==='EXTERNAL_ID_CONFLICT'){
-   return '该抖店商品编号已被本店另一条链接占用，请核对后再试';
+   const owner=parsed.details?.product_name||parsed.internalId;
+   if(parsed.details?.pending_review)return '同店历史归属或任务尚待核对'+(owner?'（'+owner+'）':'')+'，已拦截保存';
+   return '该抖店商品编号已被本店另一条链接占用'+(owner?'（'+owner+'）':'')+'，请核对后再试';
   }
+  if(parsed.code==='DETAIL_REVIEW_CHANGED'||parsed.code==='DETAIL_REVIEW_REQUIRED')return '确认已过期或归属、配置、选区发生变化，请重新核对';
+  if(parsed.code==='FORBIDDEN')return '无本店操作或核验权限，请联系负责人';
   if(parsed.code==='EXTERNAL_ID_MISMATCH'){
    return '当前链接已绑定原有抖店商品编号，不可直接跨商品编号覆盖';
   }

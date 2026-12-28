@@ -132,7 +132,7 @@ pub(crate) fn nas_tls_client(pem:&[u8])->Result<Client,String>{
     if pem.is_empty()||pem.len()>16*1024{return Err("服务端局域网根证书无效".into());}
     let ca=reqwest::Certificate::from_pem(pem).map_err(|_|"服务端局域网根证书无效")?;
     Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy()
-        .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(35))
         .tls_built_in_root_certs(false).add_root_certificate(ca)
         .build().map_err(|_|"无法初始化服务端局域网 HTTPS 信任".into())
 }
@@ -140,7 +140,7 @@ pub(crate) fn nas_tls_client(pem:&[u8])->Result<Client,String>{
 // 未选择自定义 CA 时仍使用 HTTPS 标准信任，不放宽主机名或证书验证。
 pub(crate) fn nas_system_tls_client()->Result<Client,String>{
     Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy()
-        .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(35))
         .build().map_err(|_|"无法初始化 HTTPS 信任".into())
 }
 
@@ -923,11 +923,12 @@ impl CloudTransport {
         } else {None};
         let (epoch, access, apikey) = self.nas_access(expected.or_else(||identity.clone()))?;
         let limit=nas_response_limit(&method,endpoint.path());
+        let timeout=nas_request_timeout(&method);
         let mut request = self.nas_client.as_ref().unwrap_or(&self.client).request(method, endpoint)
             .header(AUTHORIZATION, secret_header(&format!("Bearer {access}"))
                 .ok_or((401, "UNAUTHENTICATED"))?)
             .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(Duration::from_secs(14));
+            .timeout(timeout);
         if let Some(apikey)=apikey { request=request.header("apikey",secret_header(&apikey).ok_or((401,"UNAUTHENTICATED"))?); }
         if let Some(deployment)=&self.nas_deployment { request=request.header("x-workbench-deployment",deployment); }
         if let Some((_,uid))=identity {
@@ -1225,6 +1226,15 @@ fn status(member: Option<Value>) -> Value {
     match member {
         Some(member) => json!({"configured":true,"authenticated":true,"member":member}),
         None => json!({"configured":true,"authenticated":false,"member":null}),
+    }
+}
+
+// 读请求保持 15s 快速失败；写请求 30s 严高于服务端 25s HTTP 超时，减少服务端已落盘但客户端先断的假 unknown。
+pub(crate) fn nas_request_timeout(method: &reqwest::Method) -> Duration {
+    if method == reqwest::Method::GET || method == reqwest::Method::HEAD {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(30)
     }
 }
 

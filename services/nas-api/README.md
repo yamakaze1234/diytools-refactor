@@ -213,6 +213,18 @@ Windows 独立包使用 `tauri.nas-intel-production.conf.json` 和 `--features f
 
 三店共用输出源首次建源时可随 `create` 提交精确货号的 `erpObservation`。先在已安装 035 的三店库执行 `sql/040-source-creation-erp.sql`，再部署 NAS API 和桌面端。迁移只更新函数与授权，不回填历史配件。新 API 在缺少迁移时会回滚带观察值的创建并返回 `NAS_SOURCE_CREATION_NOT_INSTALLED`。旧客户端未提交观察值时沿用原流程。
 
+性能优化迁移 `sql/043-cost-sync-perf-and-parts-index.sql` 为三店 `parts` 补齐 `part_kind = 'actual'` 货号部分索引，并将 `apply_cost_sync` 的价格历史上下文改为按「分」级过滤浮点微波动、空变动短路且仅聚合 `priceHistorySnapshot` 实际消费的轻量字段（剥离 `design`、展示配件与 `addons`）。该迁移幂等可重放。
+
+### 每店账号姓名映射与配置配件变更日志（044）
+
+迁移 `sql/044-actor-directory-and-config-change-log.sql` 幂等可重放，兼容三店正式库（`diy_workbench`：`intel_live`、`gigabyte_live`、`jonsbo_live`）与试验库（`diy_workbench_trial`：`intel_live`）：
+
+- **每店独立账号姓名映射（`{shop}_live.actor_directory`）**：各自独立保存本店出现过的 CQ360 员工号（`cq360:<uuid>`）、本地账号及系统主体展示名，并自动回填既有 `nas_auth.accounts`；`GET /api/v1/me` 保持纯只读无写库副作用，姓名映射仅在真实配置写事务内随 `record_configuration_changes` 幂等更新（姓名未变时跳过堆写，写锁内零额外外网请求），未映射账号保留 `actor_name_at_save = NULL` 绝不伪造。
+- **配置保存同事务变更日志（`{shop}_live.configuration_change_logs`）**：单条保存、批量修改、库存检查批量替换、删除/恢复、链接区操作、模板套用与自动编号在同一 PostgreSQL 事务内于本店排他写锁（`814518`）下分配单调递增提交可见序 `event_seq` / `event_id`（`{shop}_live.configuration_change_stream_state`），通过单条 `jsonb_to_recordset` 原子落盘实际与展示配件前后货号/数量/稳定槽位键轻量清单（严禁写入 `design`）、操作来源（`source` / `source_label`，兼容未传来源字段的旧客户端）、保存瞬间 `actor_name_at_save`、`spu`/`sku`、`saved_at` 及前后配置版本；显式拆分 `has_actual_bom_change`（仅实质 BOM 货号/数量/增删/特殊件变化置 `true`，纯改名/排序/展示改动不污染）、`has_display_part_change` 与 `change_kinds[]`。同 `operation_id` 重放不重复写也不推进 `event_seq`，回滚同步回滚。
+- **30 天严格连续前缀清理与留存水位线**：`purge_expired_configuration_changes` 使用独立非阻塞锁（`814522`）与独立水位表 `{shop}_live.configuration_change_retention_state`，仅清理严格小于首条未过期 `event_seq` 的连续前缀（杜绝时钟回拨撕出空洞），由 `startRetention` 巡检自动触发；`configuration_change_watermark` 与 `query_configuration_changes` 为后续只读审计与增量同步接口预留统一入口。
+
+隔离验证：`node --test test/config-change-log.test.mjs`。
+
 迁移 `027-quotation-identity-invalidation.sql`、`028-cross-shop-cost-sync.sql`、`029-manual-tax-protection.sql` 与 `030-incoming-stock.sql` 要在三店 NAS 库由管理员依次安装，随后部署支持相应接口的 API，再更新客户端。重复执行只更新函数及授权。旧库的配置换码仍沿用原报价保护，缺少三店同步函数时新 API 返回 `NAS_COST_SYNC_NOT_INSTALLED`。
 
 ERP 商品类别上线顺序：
@@ -268,3 +280,19 @@ ERP 商品类别上线顺序：
 断线恢复需要配套桌面端。NAS API 启用 `sql/039-sales-batch-recovery.sql` 后，目录返回 `salesBatchVersion: 3`。同一账号按店铺和原操作号 GET `/api/v1/operations/workspace/sales-recovery/<uuid>?shop_id=...` 查看状态。POST 同一路径并传空对象可撤销已登记的待收尾操作，与收尾共享操作锁。已提交或已被拒绝的终态保持幂等。找不到操作、权限错误或超时时需保留本机恢复记录。旧版协议可按确切的历史回执恢复，升级或回退 API 前应先核对尚未结清的操作。回退至 0.2.67 前还须确认三店均无 `pending_image` 记录。
 
 三店回归使用隔离 SQL 和测试 TLS 证书，运行 `node test/sales-link-freeze.integration.mjs <合成SQL目录> <key> <cert> <CA>`。发布前按销售机实际解压上限核验最新三店整包。
+
+## 按店权限只读审计接口（`/api/v1/operations/audit/*`）
+
+依赖 `sql/044-actor-directory-and-config-change-log.sql`，面向单店运营数据同步与核算核对开放只读 `GET` 接口（非 `GET` 返回 `405`）。全部接口要求显式传单个合法 `shop_id`（缺失/多值/非法返回 `400`），沿用既有用户会话或 CQ360 短票鉴权（未登录 `401`），首版统一要求目标店 `operations` 权限（`viewer` 或无本店运营权限返回 `403`）。输出统一 `snake_case`，ID/货号/版本/分金额/序号为字符串，所有时间字段为带时区 ISO 8601 字符串或 `null`，剥离 `design` 且绝不查 `configuration_documents` 重型视图。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/v1/operations/audit/actors` | 查询本店账号→姓名目录（可选 `actor_uids`） |
+| `GET /api/v1/operations/audit/configurations/snapshot` | 按 `configuration_id ASC` Keyset 分页（默认 100/最大 200），首页锁低水位 `sync_cursor` 供增量无缝接续 |
+| `GET /api/v1/operations/audit/configurations/by-ids` / `/:id` | 按 ID（最多 100 个）轻量补读配置，缺失或已彻底删除项列出于 `missing_ids` |
+| `GET /api/v1/operations/audit/configuration-changes` | 按提交可见序 `event_seq` 增量分页；游标落后已清理水位或 `since` 早于留存下界返回 `410 CURSOR_EXPIRED` 与当前 `watermark` |
+| `GET /api/v1/operations/audit/effective-costs` | 分页或按 `goodsid`（最多 200 个）查询最终生效核算价/来源、ERP 成本、现货/待入库存与源时间 |
+| `GET /api/v1/operations/audit/profit-alerts` | 严格复用 `overview-cost-rate-v1` 公式输出双利润（`tax_metric` / `erp_metric` 严格缺价 + 桌面回退并列明示）、双可比规则指纹与人工覆盖明细 |
+| `GET /api/v1/operations/audit/inventory-capacity` | 按实际 BOM 同货号合并用量输出可装套数、全部并列瓶颈、全部缺货与未知库存配件（不截 Top-N）及全套源时间 |
+
+上述快照、补读、成本、利润与库存接口顶层均附带单店轻量水位摘要 `source_watermarks`（配置最新/清理水位、成本与库存含 `globalTax` 全量指纹 `effective_digest`、店铺设置版本与规则指纹）。隔离单测运行 `node --test test/audit-readonly-api.test.mjs`。
