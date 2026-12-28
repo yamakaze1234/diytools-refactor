@@ -1,6 +1,7 @@
 /** 编号回执离线验收，保留用户文案、样式和未确认请求。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createNasMainWorkspace} from '../../public/workbench/nas-main-workspace.js';
 import {createNasDraftController} from '../../public/workbench/nas-draft-controller.js';
 import {applyNasRenumber} from '../../public/workbench/nas-renumber-receipt.js';
 import {NasApiError} from '../../public/workbench/nas-api-client.js';
@@ -70,4 +71,43 @@ test('分批删除引起的编号同步到未发送的替换正文，同时保�
  const [later]=sent[1].changes;assert.equal(later.expected_version,'2');assert.equal(later.document.shortName,'配置2 A');
  assert.equal(Object.hasOwn(later.document,'posterSubtitle'),false);
  assert.equal(later.document.textStyles[long].text,'第二套长图');assert.equal(later.document.skuTextStyles[long].text,'本批自定义');
+});
+
+// 连续删除时同一编号会反复指向不同 ID。只按服务端确认的 ID 清理并接续剩余草稿。
+test('两次归档配置13后，14份在用草稿可独立重验，旧选择不会提交新输入',async()=>{
+ const docs=Array.from({length:16},(_,i)=>({id:'item-'+(i+1),name:'配置'+(i+1),skuId:'sku-'+i,
+  productId:'link',shopId:'jonsbo',parts:[],actualParts:[],addons:[]}));
+ const values=new Map(),storage={get length(){return values.size;},key:i=>[...values.keys()][i],
+  getItem:key=>values.get(key)??null,setItem:(k,v)=>values.set(k,v),removeItem:key=>values.delete(key)};
+ const versions=new Map(docs.map(doc=>[doc.id,'1']));
+ const client={me:async()=>({workspace_id:'test',uid:'user',shops:[{shop_id:'jonsbo',role:'operations'}],
+  shop_capabilities:{jonsbo:{data_source:'jonsbo_live',configuration_writes:true}}}),bindIdentity(){},
+  workspaceIndex:async()=>({revision:'1',summaries:docs}),
+  workspaceCatalog:async()=>({sourceCatalog:[],costSource:[],costVersions:{},shopSettings:{jonsbo:{}}}),
+  detail:async id=>({document:structuredClone(docs.find(doc=>doc.id===id)),version:versions.get(id),dependencies:{sources:{},costs:{}}})};
+ const w=createNasMainWorkspace({storage,createClient:()=>client,detailCache:null,
+  nativeRequest:async()=>Response.json({configured:true,main_editor:true,endpoint_id:'test'})});
+ const index=await w.request('/api/workspace/index');
+ const {configs}=await w.request('/api/configs/load',{method:'POST',body:JSON.stringify({ids:docs.map(doc=>doc.id),revision:index.revision})});
+ for(const c of configs){w.attach(c);c.price=1200;w.stage(c);}
+ await assert.rejects(w.checkLinkDrafts(docs.map(doc=>doc.id)),{code:'UNSAVED_DRAFT'});
+ for(const i of [13,14]){
+  const rows=docs.slice(i).map((doc,k)=>({configuration_id:doc.id,before:doc.name,name:'配置'+(13+k),
+   previous_version:versions.get(doc.id),version:String(i-11)}));
+  assert.deepEqual(await w.acceptRenumber(rows),rows.map(row=>row.configuration_id));
+  for(const row of rows){
+   versions.set(row.configuration_id,row.version);
+   docs.find(doc=>doc.id===row.configuration_id).name=row.name;
+  }
+  await w.discardArchivedDrafts([{configuration_id:'item-'+i,version:String(i-11)}]);
+  assert.equal(w.drafts().length,28-i);
+ }
+ const {changes}=await w.draftBatchChanges(w.drafts());
+ assert.equal(changes.length,14);
+ assert.deepEqual(changes.slice(-2).map(c=>[c.id,c.document.name,c.document.skuId,c.expected_version]),
+  [['item-15','配置13','sku-14','3'],['item-16','配置14','sku-15','3']]);
+ const [first]=w.drafts(),reviewed=JSON.parse([...values.values()][0]);
+ configs[0].price=1500;w.stage(configs[0]);
+ await assert.rejects(w.draftBatchChanges([{...first,reviewed}]),{code:'DRAFT_CHANGED'});
+ assert.equal(JSON.parse([...values.values()][0]).document.price,1500);
 });

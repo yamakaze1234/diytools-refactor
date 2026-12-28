@@ -19,7 +19,7 @@ import {clearNasDetailCache} from './nas-detail-cache.js';
 import {createNasMainWorkspace,nasMainMode,nasErrorText,nasTimeStamp,projectNasEdits,sameNasDocument,submitNasDraftSet,visibleNasAddons} from './nas-main-workspace.js';
 import {createNasUpdateHint,watchNasUpdates} from './nas-update-hint.js';
 import {applyNasRenumber} from './nas-renumber-receipt.js';
-import {nasConfigConflictHtml} from './nas-conflict-view.js';
+import {nasConfigConflictHtml,nasDraftBackup,nasReviewHtml,nasReviewDiff} from './nas-conflict-view.js';
 import {buildNasOperationPlan,buildNasLinkPlan,nasPlanProgress,lastSharedErpSync,shouldReloadCostPlanScope,summarizeNasPlanBatches} from './nas-operation-plan.js';
 import {readLatestSavedConfigsBatched} from './inventory-stock-export.js';
 import {prepareLegacyNasImport} from './nas-legacy-import.js';
@@ -5460,7 +5460,52 @@ function nasSaveReport(results){
   ['unchanged','无新改动'],['failed','未保存'],['pending','待查回执'],['unsent','本次未处理']
  ].filter(([status])=>count(status)).map(([status,label])=>`${label} ${count(status)} 套`)].join(' · ');
 }
-function showNasSaveResults(results,{preflight=false}={}){
+// 结果只对当前店铺、当前身份和当时的原文生效。选中后走原保存队列，不在弹窗里直接发写请求。
+function showNasDraftReview(results,{fromPricePage=false}={}){
+ const owner=nasWorkspace.serverDisplayScope(),shop=activeShopId;
+ const sameScope=()=>shop===activeShopId&&owner===nasWorkspace.serverDisplayScope();
+ openDialog('保存配置结果',nasReviewHtml(results,esc,mayExport()));
+ const root=$('#dialog-body .draft-review');
+ for(const details of root.querySelectorAll('[data-review-diff]'))details.ontoggle=()=>{
+  if(details.open&&!details.querySelector('div'))details.insertAdjacentHTML('beforeend',nasReviewDiff(results[Number(details.dataset.reviewDiff)],esc));
+ };
+ for(const button of root.querySelectorAll('[data-compare]'))button.onclick=async()=>{
+  if(nasBusy||!sameScope())return;
+  await compareNasConfig(button.dataset.nasSaveLocate,()=>showNasDraftReview(results,{fromPricePage}));
+ };
+ const backup=root.querySelector('#nas-backup-drafts');
+ if(backup)backup.onclick=async()=>{
+  try{
+   await checkExport();
+   if(!root.isConnected||!sameScope())return;
+   const data=nasDraftBackup(results);
+   downloadBlob(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}),
+    '配置草稿保全_'+shop+'_'+Date.now()+'.json');
+  }catch(error){toast(nasErrorText(error));}
+ };
+ const save=root.querySelector('#nas-save-selected');
+ if(!save)return;
+ const all=root.querySelector('#nas-select-passed'),items=[...root.querySelectorAll('[data-review-item]')];
+ const selected=()=>items.filter(box=>box.checked).map(box=>results[Number(box.dataset.reviewItem)]);
+ function update(){
+  const count=selected().length;
+  all.checked=count===items.length;all.indeterminate=count>0&&!all.checked;
+  save.disabled=!count;save.textContent='重新核对并保存所选（'+count+' 套）';
+ }
+ all.onchange=()=>{for(const box of items)box.checked=all.checked;update();};
+ for(const box of items)box.onchange=update;
+ let submitting=false;
+ save.onclick=async()=>{
+  if(submitting||nasBusy||!sameScope()||!root.isConnected)return;
+  const rows=selected().map(({id,name,version,record})=>({id,name,version,reviewed:record}));
+  if(!rows.length)return;
+  submitting=true;save.disabled=true;
+  closeDialog();
+  await saveAllNasConfigurations({fromPricePage,selection:rows});
+ };
+}
+function showNasSaveResults(results,{preflight=false,fromPricePage=false}={}){
+ if(preflight)return showNasDraftReview(results,{fromPricePage});
  const compareCodes=['VERSION_CONFLICT','OPERATION_REUSED'];
  const detail=row=>row.status==='saved'?`已保存 · 版本 ${row.receipt.version}`:row.status==='unchanged'?'没有新改动':
   row.status==='unsent'?(row.pending?'原提交待核对，本次未查询':'本次未发送，草稿保留'):
@@ -5469,7 +5514,6 @@ function showNasSaveResults(results,{preflight=false}={}){
  const versions=row=>row.error?.code==='VERSION_CONFLICT'?
   `<small>配置 ID ${esc(row.id)} · 草稿基线 v${esc(row.version??row.error.details?.expected_version??'未知')} · 服务器 v${esc(row.error.details?.current_version??'待读取')}</small>`:'';
  openDialog('保存配置结果',`<p class="hint">${esc(nasSaveReport(results))}</p>
- ${preflight?`<p class="hint">保存前发现 ${results.filter(row=>row.status==='failed').length} 套配置的服务器版本已更新。本次没有发送保存请求，${results.length} 套草稿均已保留。请逐套点击「处理冲突」。</p>`:''}
  ${results.map(row=>`<div class="list-card">
   <div><strong>${esc(row.name||row.id)}</strong>${versions(row)}<small>${esc(detail(row))}</small></div>
   ${row.status==='pending'||row.status==='unsent'&&row.pending?`<div><button type="button" data-nas-save-query="${esc(row.id)}">查询原回执</button> <button type="button" data-nas-save-retry="${esc(row.id)}">重试原提交</button></div>`:
@@ -5486,9 +5530,8 @@ function showNasSaveResults(results,{preflight=false}={}){
  };
 }
 function nasPreflightSaveResults(rows,error){
- if(!error.draftVersionConflicts?.length)return;
- const conflicts=new Map(error.draftVersionConflicts.map(row=>[row.id,row.error]));
- return rows.map(row=>conflicts.has(row.id)?{...row,status:'failed',error:conflicts.get(row.id)}:{...row,status:'unsent'});
+ if(!error.draftChecks)return;
+ return error.draftChecks.map((item,i)=>({...rows[i],...item,status:item.error?'failed':'unsent'}));
 }
 function previousImageConfig(raw){
  if(!raw)return null;
@@ -5536,7 +5579,7 @@ async function runNasDraftSaves(rows,{retry=false,automatic=false,fromPricePage=
   }
  }catch(error){
   results=nasPreflightSaveResults(rows,error)??results;
-  preflight=Boolean(error.draftVersionConflicts?.length);
+  preflight=Boolean(error.draftChecks);
   const first=preflight&&results.find(row=>row.status==='failed');
   nasSaveSummary=first?nasSaveReport(results)+'。'+nasErrorText(first.error,listConfigs(),
    {draft:true,subject:`配置「${first.name||first.id}」`}):nasErrorText(error);
@@ -5576,31 +5619,37 @@ async function runNasDraftSaves(rows,{retry=false,automatic=false,fromPricePage=
   if(!fromPricePage)refreshPriceSaveMarkers();
  }
  if(results?.some(row=>row.status==='saved'||row.error?.code==='VERSION_CONFLICT'))void refreshNasDataTime();
- if(!automatic&&results?.some(row=>!['saved','unchanged'].includes(row.status)))showNasSaveResults(results,{preflight});
+ if(!automatic&&results?.some(row=>!['saved','unchanged'].includes(row.status)))showNasSaveResults(results,{preflight,fromPricePage});
  return results||[];
 }
 // 普通保存始终按全店草稿提交，逐套或队列回执均不携带图片选择。
-async function saveAllNasConfigurations({fromPricePage=false}={}){
+async function saveAllNasConfigurations({fromPricePage=false,selection=null}={}){
  if(nasBusy||!nasWorkspace.canWrite())return;
  let rows;
  try{
   if(!webLite&&nasWorkspace.canPlan()){
    const previous=await nasWorkspace.queue().read();
+   if(selection&&previous)return toast('已有批量计划，请先核对原计划。');
+   if(nasBusy)return;
    if(previous?.batches.some(batch=>batch.status==='unknown'))
     return toast('本店有未确认的批量保存结果。请先打开「服务端批量操作」查询原回执。');
   }
   rows=nasWorkspace.drafts();
+  if(selection){
+   if(nasStageFailures.size||rows.some(row=>row.pending))return toast('有草稿写入失败或回执待查，请先核对。');
+   rows=selection;
+  }
  }catch(error){return toast(nasErrorText(error));}
  const persisted=new Set(rows.map(row=>row.id));
  for(const id of nasStageFailures.keys())if(!persisted.has(id))rows.push({id,name:state.configs.find(row=>row.id===id)?.name,pending:false});
  if(!rows.length)return toast('没有需要保存的配置修改。');
- if(rows.length>10&&nasWorkspace.canPlan()&&!rows.some(row=>row.pending)&&!nasStageFailures.size){
+ if((selection||rows.length>10)&&nasWorkspace.canPlan()&&!rows.some(row=>row.pending)&&!nasStageFailures.size){
   try{
    await runNasQueue('submit',{prepare:async queue=>{
     if((await queue.read())?.batches.some(batch=>batch.status==='unknown'))throw Object.assign(Error(),{code:'WORKSPACE_PLAN_PENDING'});
     // 先锁住工作区再组装草稿快照，确认后只消费本次已保存的草稿。
     const {changes,draftDocuments}=await nasWorkspace.draftBatchChanges(rows);
-    const plan=buildNasOperationPlan('configurations',changes,{title:'批量保存本店配置草稿',changeSource:'draft_batch_save',changeSourceLabel:'批量保存配置草稿'});
+    const plan=buildNasOperationPlan('configurations',changes,{title:selection?'保存所选配置草稿':'批量保存本店配置草稿',changeSource:'draft_batch_save',changeSourceLabel:'批量保存配置草稿'});
     if(plan.batches.length>1&&!confirm(`将分 ${plan.batches.length} 批保存 ${plan.total} 套配置草稿。某批失败或待确认时，后续批次会暂停。继续？`))return null;
     // 预检失败时，原队列和回执也原样保留。
     await ensureNasPlanAvailable(queue);
@@ -5610,7 +5659,7 @@ async function saveAllNasConfigurations({fromPricePage=false}={}){
    }});
   }catch(error){
    const results=nasPreflightSaveResults(rows,error);
-   if(results){nasSaveSummary=nasSaveReport(results);syncNasControls();showNasSaveResults(results,{preflight:true});return;}
+   if(results){nasSaveSummary=nasSaveReport(results);syncNasControls();showNasSaveResults(results,{preflight:true,fromPricePage});return;}
    const pendingDrafts=error.code==='NAS_PLAN_CLEANUP_FAILED'?nasWorkspace.drafts().filter(row=>persisted.has(row.id)).length:undefined;
    toast(nasErrorText(error,listConfigs(),{draft:true,subject:`本次 ${rows.length} 套配置草稿`,pendingDrafts}));
   }

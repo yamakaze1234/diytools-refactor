@@ -26,10 +26,16 @@ const app=(await code('app.js'))+`
   blockConsume(){nasWorkspace.acceptBatchDrafts=async()=>{throw Object.assign(Error(),{code:'NAS_PLAN_CLEANUP_FAILED'});};},
   blockClear(){nasWorkspace.queue().clear=async()=>{throw Object.assign(Error(),{code:'NAS_PLAN_CLEANUP_FAILED'});};},
   complete:()=>!nasRefreshJob,
+  settled:count=>!nasBusy&&nasWorkspace.drafts().length===count,
   conflict:()=>nasWorkspace.conflict('case-0'),
   async verify(ids){
    await loadNasScope(ids);
    return ids.filter(id=>nasWorkspace.configurationVersion(id)==='2'&&state.configs.find(c=>c.id===id)?.price===1001).length;
+  },
+  async changeCost(){
+   const part=state.configs.find(c=>c.id==='case-0').actualParts[0];
+   Object.assign(part,{tax:777,taxOverride:{goodsId:part.goodsId,base:555,value:777},qty:2});
+   changed('模拟手工核算价',['case-0']);await flushConfigDrafts();
   },
   async stage(ids){await loadNasScope(ids);await activate(ids[0]);for(const id of ids)state.configs.find(c=>c.id===id).price+=1;
    changed('隔离改价',ids);await flushConfigDrafts();syncNasControls();},
@@ -50,6 +56,11 @@ async function run(mode){
   ...blankConfig(null,{id:'link',shopId:'intel',name:'模拟主机',spu:'123'},'配置'+(i+1)),
   footer:mode==='partial'?'x'.repeat(78000):'',id:'case-'+i,skuId:'101'+i,price:1000,workspaceOrder:i,parts:[],actualParts:[],addons:mode==='addon'&&!i?[{text:'模拟加购',followPolicy:'follow',sourceId:'fixture'}]:[],
  }));
+ let reviewActive=false;
+ if(['review','single'].includes(mode)){
+  const part={lineId:'a',slot:'硬盘',name:'测试',goodsId:'',qty:1,tax:555};
+  configs[0].actualParts=[part];configs[0].parts=[{...part}];
+ }
  const versions=new Map(configs.map(c=>[c.id,'1']));
  page.on('pageerror',e=>errors.push(e.message));
  page.on('dialog',d=>d.accept());
@@ -69,6 +80,10 @@ async function run(mode){
   if(path==='/settings')return route.fulfill({json:{configured:true,main_editor:true,endpoint_id:'isolated-save'}});
   if(path==='/api/v1/me')return route.fulfill({json:{ok:true,uid:'test',workspace_id:'test',data_source:'intel_live',
    shop_capabilities:Object.fromEntries(['intel','jonsbo'].map(id=>[id,{data_source:id+'_live',configuration_writes:true,workspace_writes:true}])),shops:['intel','jonsbo'].map(shop_id=>({shop_id,role:'operations'}))}});
+  if(mode==='single'&&path.endsWith('/configurations/case-0')&&req.method()==='PUT'){
+   const body=req.postDataJSON();writes.push(body);
+   return ok({shop_id:'intel',configuration_id:'case-0',version:'2',archived:false,operation_id:body.operation_id});
+  }
   if(path.endsWith('/workspace/configurations')&&req.method()==='POST'){
    const body=req.postDataJSON();writes.push(body);
    const receipt={shop_id:'intel',kind:'configurations',operation_id:body.operation_id,changes:body.changes.map(change=>{
@@ -102,8 +117,14 @@ async function run(mode){
   }
   if(after&&kind==='workspace-index'&&mode==='conflict')versions.set('case-0','3');
   if(kind==='workspace-index')return ok({revision:String(writes.length+1),updatedAt:null,summaries:configs.map(c=>({...summaryOf(c),shopId:shop,nasVersion:shop==='jonsbo'?'7':versions.get(c.id)}))});
-  if(kind==='workspace-catalog')return ok({sourceCatalog:[],sourceVersions:{fixture:'1'},costSource:[],shopSettings:{[shop]:{coupon:0}},costVersions:{},settingsVersion:'1'});
+  if(kind==='workspace-catalog')return ok({addonPacksSupported:mode==='single',sourceCatalog:[],sourceVersions:{fixture:'1'},costSource:[],shopSettings:{[shop]:{coupon:0}},costVersions:{},settingsVersion:'1'});
   const config=configs.find(c=>path.endsWith('/configurations/'+c.id));
+  if(reviewActive&&config){
+   const archived=url.searchParams.get('archived')==='true';
+   if(config.id==='case-14')return fail();
+   if(config.id==='case-12'||config.id==='case-11'&&!archived)return route.fulfill({status:404,json:{ok:false,error:'NOT_FOUND'}});
+   if(config.id==='case-11'&&archived)return ok({document:config,version:'2',archived:true});
+  }
   if(config)return ok({document:{...config,shopId:shop},version:shop==='jonsbo'?'7':versions.get(config.id),dependencies:{sources:config.addons.length?{fixture:'1'}:{},costs:{}},
    effective_addons:config.addons.map(addon=>({addon,available:true}))});
   return ok([]);
@@ -111,16 +132,71 @@ async function run(mode){
  await page.goto(base+'/workbench/test-save?workspace=nas');
  await page.waitForFunction(()=>window.workbenchReady===true).catch(err=>{console.log(mode,errors);throw err;});
  await page.evaluate(ids=>probe.stage(ids),configs.map(c=>c.id));
+ if(['review','single'].includes(mode)){
+  await page.evaluate(()=>probe.changeCost());
+  versions.set('case-13','2');reviewActive=true;
+ }
  const read=()=>page.evaluate(()=>probe.read());
  if(mode==='checkpoint')await page.evaluate(()=>probe.blockConsume());
  if(mode==='restart')await page.evaluate(()=>probe.blockClear());
  before.length=0;
+ if(mode==='single'){
+  // 其余草稿中存在异常时，福利点入口只应处理正在查看的一套，不创建图片任务。
+  await page.locator('[data-tab="benefits"]').click();
+  await page.locator('#save-benefits').click();
+  await page.waitForFunction(()=>probe.settled(14));
+  assert.equal(writes.length,1);assert.equal(writes[0].document.id,'case-0');
+  assert.equal(writes[0].document.actualParts[0].taxOverride.value,777);
+  assert.equal(writes[0].document.skuId,'1010');
+  assert.equal(before.some(id=>['case-11','case-12','case-13','case-14'].includes(id)),false);
+  assert.ok((await read()).drafts.every(d=>d.id!=='case-0'));assert.deepEqual(errors,[]);
+  console.log('通过：福利点单套保存保留核算价和 SKU，未提交其他 14 套');await page.close();return;
+ }
  const start=Date.now();
  await page.evaluate(()=>{const b=document.querySelector('#save'),save=b.onclick;b.onclick=async()=>{try{await save();}finally{window.finished=true;}};});
  await page.locator('#save').click();
  await page.waitForFunction(()=>window.finished&&!document.querySelector('.workspace').inert);
  const elapsed=Date.now()-start,tail=Date.now()-after;
  const result=await read();
+ // 只在草稿落盘后改变模拟 NAS，重现原端仍持有旧基线、同名配置已归档等情况。
+ if(mode==='review'){
+  const dialog=page.locator('.draft-review');
+  assert.equal(writes.length,0);assert.equal(result.drafts.length,15);assert.deepEqual(result.plan,[]);
+  const message=await dialog.innerText();
+  for(const value of ['已归档','找不到','版本冲突','未能完成检查','异常 4 套','可选 11 套','SKU 10111'])assert.ok(message.includes(value),value);
+  assert.equal(await dialog.locator('[data-review-item]:checked').count(),0);
+  assert.equal(await dialog.locator('#nas-save-selected').isDisabled(),true);
+  await dialog.locator('[data-review-diff="11"] summary').click();
+  await dialog.locator('[data-review-diff="11"] table').waitFor();
+  assert.match(await dialog.locator('[data-review-diff="11"]').innerText(),/1000[\s\S]*1001/);
+  const download=page.waitForEvent('download');
+  await dialog.locator('#nas-backup-drafts').click();
+  const backup=JSON.parse(await readFile(await (await download).path(),'utf8'));
+  assert.deepEqual(backup.drafts.map(d=>d.id).sort(),['case-11','case-12','case-13','case-14']);
+  for(const {base,document,id,pending} of backup.drafts){
+   assert.equal(base.id,id);assert.equal(document.id,id);assert.equal(base.price,1000);assert.equal(document.price,1001);assert.equal(pending,false);
+  }
+  // 勾选后服务端推进版本，本次仍须整组停止；不得偷偷提交另一套。
+  await dialog.locator('[data-review-item="0"]').check();await dialog.locator('[data-review-item="1"]').check();
+  versions.set('case-1','2');
+  await dialog.locator('#nas-save-selected').click();
+  await dialog.getByText(/异常 1 套，可选 1 套/).waitFor();
+  assert.equal(writes.length,0);
+  await dialog.locator('#nas-select-passed').check();
+  await dialog.locator('#nas-save-selected').evaluate(button=>{button.click();button.click();});
+  await page.waitForFunction(()=>probe.settled(14));
+  assert.equal(writes.length,1);assert.deepEqual(writes[0].changes.map(c=>c.id),['case-0']);
+  assert.equal(configs[0].price,1001);assert.equal(configs[0].skuId,'1010');
+  assert.equal(configs[0].actualParts[0].taxOverride.value,777);
+  assert.equal(configs[0].actualParts[0].qty,2);
+  await page.waitForFunction(()=>probe.complete());
+  reviewActive=false;
+  await page.reload();await page.waitForFunction(()=>window.workbenchReady===true);
+  assert.deepEqual((await read()).drafts.map(d=>d.id).sort(),configs.slice(1).map(c=>c.id).sort());
+  assert.equal(writes.length,1);assert.deepEqual(errors,[]);
+  console.log('通过：15 套混合预检、异常备份回读、重验冲突、重复点击防护、单项提交和重开保留其余草稿');
+  await page.close();return;
+ }
  assert.equal(writes.length,mode==='partial'?2:1);
  assert.equal(new Set(writes.flatMap(b=>b.changes.map(c=>c.id))).size,15);
  assert.equal(writes.flatMap(b=>b.changes).length,15);
@@ -196,5 +272,5 @@ async function run(mode){
  assert.deepEqual(errors,[]);
  await page.close();
 }
-try{for(const mode of process.argv.slice(2).length?process.argv.slice(2):['delay','retry','exhaust','own','edit','conflict','unknown','partial','restart','checkpoint','switch','invalid','repeat','addon','activity'])await run(mode);}
+try{for(const mode of process.argv.slice(2).length?process.argv.slice(2):['review','single','delay','retry','exhaust','own','edit','conflict','unknown','partial','restart','checkpoint','switch','invalid','repeat','addon','activity'])await run(mode);}
 finally{await browser.close();await vite.close();}

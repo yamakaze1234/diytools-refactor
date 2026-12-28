@@ -622,3 +622,12 @@ dialog.memory-review::before{content: ''; display: block; flex: none; width: 100
 }
 @media(max-height:560px){.memory-review .mr-list{min-height:90px}dialog.memory-review[open]{overflow:auto}}
 @media(prefers-reduced-motion:reduce){.memory-review *{transition:none!important}}
+
+/* 草稿预检按配置展开，避免长 ID 或配件内容撑出弹窗。 */
+.draft-review .list-card{flex-wrap:wrap;gap:10px;align-items:center}
+.draft-review .list-card>div{flex:1 1 320px;min-width:0;overflow-wrap:anywhere}
+.draft-review .list-card small{display:block;margin:4px 0}
+.draft-review details{flex-basis:100%;min-width:0;overflow:auto}
+.draft-review summary{cursor:pointer}
+.draft-review .actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.draft-review td,.draft-review th{white-space:pre-wrap;overflow-wrap:anywhere}

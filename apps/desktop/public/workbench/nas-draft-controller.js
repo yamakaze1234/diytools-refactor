@@ -129,6 +129,15 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   foreign=isForeign(saved);
   record=!foreign&&saved&&saved.id===id&&saved.document?.id===id&&saved.document?.shopId===shopId&&saved.format===1?saved:null;
  }
+ // 预检读取当前窗口见过的原文。不能用另一窗口刚写入的正文代替用户选择的草稿。
+ function cachedDraft(id){
+  const name=prefix()+JSON.stringify(id);
+  const text=draftStorage?draftStorage.getCached(name):storage.getItem(name);
+  const value=JSON.parse(text??'null');
+  if(isForeign(value))throw new NasApiError('DRAFT_OTHER_WINDOW',409,{configuration_id:id});
+  if(value?.format!==1||value.id!==id||value.document?.id!==id||value.document.shopId!==shopId)return null;
+  return value;
+ }
  function draftText(id){
   const name=prefix()+JSON.stringify(id);
   return draftStorage?draftStorage.getFresh(name):storage.getItem(name);
@@ -446,6 +455,8 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
    const value=JSON.parse(text||'null');
    return !!value&&!isForeign(value)&&!value.pending&&value.version===change.expected_version&&same(value.document,original);
   };
+  // 内存里已有新编辑时即使落盘还没完成，也不能删掉它的存储基线。
+  if(key===name&&(working||!matches(serialized)))return false;
   const before=record;
   if(draftStorage){
    if(!await draftStorage.discardIf(name,matches))return false;
@@ -482,5 +493,5 @@ export function createNasDraftController({client,storage,draftStorage=null,edito
   // 只替换当前窗口的依赖映射，保留配置原文和其他窗口的持久草稿。
   record={...record,dependencies};return true;
  }
- return {pendingState:()=>record?!!record.pending:null,verify,open,openVerified,assertEditable,draftText,snapshotDrafts,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,hasEdits,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies,acceptBatchDraft};
+ return {pendingState:()=>record?!!record.pending:null,verify,open,openVerified,assertEditable,draftText,cachedDraft,snapshotDrafts,resume,create,edit,compare,abandonForRemote,save,receipt,retry,read,baseRef,baseVersion,hasEdits,drafts,draftsFresh,flush:()=>draftStorage?.flush()??Promise.resolve(),isWorking:()=>working,needsRetry:()=>!!draftStorage?.hasFailure(key),discardArchived,discardLocalDrafts,acceptRenumber,acceptSourceVersions,acceptObservedDependencies,acceptBatchDraft};
 }
