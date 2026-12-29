@@ -9,7 +9,8 @@ import {restoreConfigOrder} from './config-order.js';
 import {REPAIRED_HOST_COST} from './maintenance-workbook.js';
 import {maintenanceShortName} from './short-name-poster.js';
 import {overviewTableTotals} from './overview-table-model.js';
-export const slots=['CPU','散热','主板','内存','硬盘','显卡','电源','机箱','风扇','配件1','配件2','配件3','配件4','配件5','配件6','配件7'];
+import {CANONICAL_SLOTS,sortPartsBySlot} from './part-slot-order.js';
+export const slots=[...CANONICAL_SLOTS];
 export const clone=x=>structuredClone(x);
 export const cents=x=>x===''||x==null?null:Math.round(Number(x)*100);
 // 单独改价优先；ERP 缺价时明确标记使用核算价的回退。
@@ -115,7 +116,9 @@ export function keepsCorePartPlaceholders(config){
 }
 export function posterParts(config){
  const placeholders=keepsCorePartPlaceholders(config)?slots.slice(0,8):[];
- return config.parts.filter(p=>p.posterVisible!==false&&(String(p.displayName||p.name||'').trim()||placeholders.includes(p.slot)))
+ // 按与左侧总表一致的规范槽位稳定排序，不改原数组；隐藏规则、占位与未知槽位均按原口径保留。
+ return sortPartsBySlot(config.parts||[])
+  .filter(p=>p.posterVisible!==false&&(String(p.displayName||p.name||'').trim()||placeholders.includes(p.slot)))
   .map(p=>p.displayName?{...p,name:p.displayName}:p);
 }
 // Copy presentation only. Content and per-component visibility belong to each configuration.

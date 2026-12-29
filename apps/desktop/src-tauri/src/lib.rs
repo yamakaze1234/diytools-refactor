@@ -14,6 +14,7 @@ mod nas_connection;
 mod erp_environment;
 mod erp_runtime;
 mod erp_session;
+mod component_policy;
 mod sql_sync;
 mod workbench_store;
 pub mod lite_maintenance;

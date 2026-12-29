@@ -73,7 +73,7 @@ test('分别校验展示和实际板型，资料不足仍可保存；不接受�
 
 test('拒绝未保存虚拟来源、跨店来源、已归档或带星商品以及超过限制的实际提交正文',async()=>{
  const blocked=fixture([ram,source('deleted','1','已删除',{deletedAt:'2026-01-01'}),source('foreign','2','外店',{shopId:'jonsbo'}),source('star','3','禁用')]);
- blocked.costs.find(c=>c.goodsId==='3').name='禁用*!';
+ blocked.costs.find(c=>c.goodsId==='3').name='禁用*';
  const one=id=>input([{name:'配置',parts:[part('配件1',id)]}]);
  await assert.rejects(blocked.preview(one('special:intel:1')),{code:'UNSAVED_SOURCE'});
  for(const id of ['deleted','foreign','star'])await assert.rejects(blocked.preview(one(id)),{code:'INVALID_DEPENDENCY'});

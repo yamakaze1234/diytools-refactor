@@ -54,6 +54,8 @@ export function validateCloudRecord(type,id,data){
   if(type==='settings'&&data.serviceText!==undefined&&(typeof data.serviceText!=='string'||data.serviceText.length>1000))throw Error('默认服务承诺无效');
   if(type==='settings'&&data.erpShopId!==undefined&&(typeof data.erpShopId!=='string'||data.erpShopId&&!/^\d{1,30}$/.test(data.erpShopId)))throw Error('ERP 店铺 ID 无效');
   if(type==='settings'&&data.erpShopName!==undefined&&(typeof data.erpShopName!=='string'||data.erpShopName.length>200))throw Error('ERP 店铺名称无效');
+  if(type==='settings'&&data.posterShopName!==undefined&&(typeof data.posterShopName!=='string'||data.posterShopName.length>60))throw Error('图片显示店名无效');
+  if(type==='settings'&&data.posterTemplate!==undefined&&(!data.posterTemplate||typeof data.posterTemplate!=='object'||Array.isArray(data.posterTemplate)))throw Error('本店默认图片样式无效');
   if(type==='settings'&&(!['intel','gigabyte','jonsbo'].includes(id)||!safeInteger(data.couponCents)))throw Error('云端店设置格式无效');
   if(['template','gallery'].includes(type)&&data.id!==id)throw Error('云端记录 ID 不一致');
   if(type==='workspace_meta'&&(id!=='root'||data.format!==2))throw Error('云端工作区标记无效');

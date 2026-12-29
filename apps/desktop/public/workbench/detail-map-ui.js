@@ -1,7 +1,7 @@
 import {captureBatchBasis,linkSavedBatch} from './detail-replace-batch-link.js';
 import {transferMap} from './detail-map-transfer.js';
 import {layout} from './detail-map-layout.js';
-import {bridgeLookup,bridgeDecision,buildDoudianEditUrl,createPendingReviewStore,extractNasVersion,formatDetailLabError,formatUpdatedMeta,NAS_META_KEYS,parseDetailLabError,products,stripNasMeta,validate,validatePreset,autoSkippedConfigIds,activeConfigs,activeCounts,activeVersionCounts,activeVersionRuns,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,gapOffsetsFromLayoutBands,hasInterleavedVersionRuns,isLayoutBandsInput,layoutBandsFromGapOffsets,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan,applyManualBindings,retainManualBindings,imageKey,externalId,targetId,detailChanged,requiresReview,ownerOf} from './detail-map-model.js';
+import {bridgeLookup,bridgeDecision,buildDoudianEditUrl,createPendingReviewStore,extractNasVersion,formatDetailLabError,formatUpdatedMeta,NAS_META_KEYS,parseDetailLabError,products,stripNasMeta,validate,validatePreset,autoSkippedConfigIds,activeConfigs,activeCounts,activeVersionCounts,activeVersionRuns,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,gapOffsetsFromLayoutBands,hasInterleavedVersionRuns,isLayoutBandsInput,layoutBandsFromGapOffsets,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan,applyManualBindings,retainedCaptureBindings,bindingDiff,rebindRequired,imageKey,externalId,targetId,detailChanged,requiresReview,ownerOf} from './detail-map-model.js';
 import {AUTO_LINK_BATCH_EDIT_TASKS,buildFrozenLinkPlan,computeRecordVersion,replaceImageKey} from './detail-replace-model.js';
 import {createReplaceTaskController} from './detail-replace-ui.js';
 import {nasErrorText} from './nas-main-workspace.js';
@@ -405,8 +405,8 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    btn.onclick=guarded(()=>refreshLatestRecordAfterConflict());
    $('dd-alerts').append(btn);
   }
-  if(parsed?.details?.pending_review&&preview&&p&&!saved&&!pendingMode&&!overview){
-   const btn=node('button','负责人核验接管','dd-conflict-refresh-btn');
+  if(allowed()&&parsed?.details?.pending_review&&preview&&p&&!saved&&!pendingMode&&!overview){
+   const btn=node('button','核验接管','dd-conflict-refresh-btn');
    btn.type='button';btn.onclick=guarded(()=>confirmMap(true));$('dd-alerts').append(btn);
   }
   const conflictOther=e?.other||(parsed?.code==='EXTERNAL_ID_CONFLICT'&&parsed.internalId?rows.find(r=>r.workbenchProductId===parsed.internalId):null);
@@ -907,7 +907,8 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
  };
  function applyConfigSettings(value){
   const settings=value??defaultConfigSettings();
-  skippedConfigIds=settings.skippedConfigIds??[];
+  skippedConfigIds=(settings.skippedConfigIds??[]).filter(id=>p.configs.some(c=>c.id===id));
+  if(skippedConfigIds.length===p.configs.length)skippedConfigIds=[];
   const bands=value?layoutBandsOf(value):defaultLayoutBands(p,skippedConfigIds);
   if(bands.length){
    totalCount=bandsTotal(bands);
@@ -1302,7 +1303,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   const curShop=shop();
   if(!curShop||curShop.id!==link.shopId)throw Error('店铺已变化，取消回写定位');
   const item={shopId:link.shopId,workbenchProductId:link.workbenchProductId};
-  const head=await readIndex();
+  const head=await readIndex(item.shopId,{forceFresh:true});
   const relations=await call('relations',item);
   const latestItem=products(head?.summaries||[],curShop,relations)
    .find(r=>r.workbenchProductId===link.workbenchProductId&&r.shopId===link.shopId);
@@ -1315,6 +1316,8 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   }
   const nasExpectedVersion=expectedVersion!==undefined?expectedVersion:extractNasVersion(latestSaved);
   // 经 validate 规范化 differences，确保满足测试库与 NAS save 的严格契约（兼容历史补空 SPU 记录）
+  const drift=bindingDiff(latestItem,latestSaved);
+  if(drift.issues.length)throw Error(drift.issues.join('；')+'，请在详情图定位中人工重绑');
   const normalized=validate(latestItem,{...stripNasMeta(nextRecord),reviewedDifferences:true},latestSaved);
   normalized.reviewedDifferences=true;
   let saveResp;
@@ -1730,7 +1733,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    dirty=false;
    txt('dd-alerts','');
    render();
-   if(preview?.associationConflict)txt('dd-alerts',preview.differences.join(' · '));
+   if(preview?.associationConflict)txt('dd-alerts',[...bindingDiff(p,saved,preview).issues,...preview.differences].join(' · '));
    txt('dd-pending-preview-title',start>0?`详情图预览（已按脚本自动定位第 ${start} 张起）`:'详情图预览（请点击下方第 1 张配置图）');
    status(`正在核对「${p.name}」· 核对无误后勾选右侧确认并保存`,'待确认保存');
   }catch(e){
@@ -2141,6 +2144,13 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   clearPreview();
   const other=value?.shop===p.shop&&ownerOf(rows,p,value.productId);
   if(other)throw Object.assign(Error('同店唯一 · 抖店 '+value.productId+' 已归属 '+other.name+'（'+other.workbenchProductId+'）'),{other});
+  // 恢复时不以当前顺序重建历史归属，旧定位只用作对比，等待用户重新采集。
+  if(restored&&saved&&(saved.bindingConfigs||saved.mappedConfigs)&&bindingDiff(p,saved).issues.length){
+   render();
+   txt('dd-alerts',bindingDiff(p,saved).issues.join('；')+'，请重新采集并核对绑定');
+   status('旧定位与当前配置不符，请重新采集','待核对');
+   return;
+  }
   const next=raw?validateCapture(value):validate(p,value,saved,false,true);
   // 实际 SPU 只是导航默认值，不能把它当作已绑定 ID 阻断外部脚本首次采回。
   const requested=externalId($('dd-product-id').value);
@@ -2158,8 +2168,8 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   if(restored){saved=p.record=m;applyConfigSettings(saved);manualBindings=Array.isArray(saved.manualBindings)?structuredClone(saved.manualBindings):[];}
   else if(!raw&&Object.hasOwn(m,'skippedConfigIds')){applyConfigSettings(m);manualBindings=Array.isArray(m.manualBindings)?structuredClone(m.manualBindings):[];}
   else if(!raw){manualBindings=Array.isArray(m.manualBindings)?structuredClone(m.manualBindings):[];}
-  else if(saved?.manualBindings?.length&&!m.pending){
-   const retained=retainManualBindings(saved,m.detail,p,skippedConfigIds);
+  else if(saved&&!m.pending){
+   const retained=retainedCaptureBindings(p,saved,m.detail,skippedConfigIds);
    manualBindings=retained.bindings;
    if(retained.retainedCount>0){
     txt('dd-alerts',[$('dd-alerts').textContent,`已智能保留 ${retained.retainedCount} 处原有手工绑定，可核对或点「恢复自动顺位」`].filter(Boolean).join(' · '));
@@ -2223,6 +2233,7 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
    warnings:source.warnings.filter(w=>w!=='已人工调整版本划分，请核对'),
    ...(skippedConfigIds.length?{skippedConfigIds}:{}),
    ...(plannedManualBindings.length?{manualBindings:plannedManualBindings}:{})},saved,false,true);
+  if(rebindRequired(p,saved,data).length)data.associationConflict=true;
   if(rows.some(x=>x!==p&&x.spu===data.productId)){data.associationConflict=true;data.differences.unshift('商品 ID 对应本店其他实际 SPU，请切换后核对');}
   return data;
  }
@@ -2237,8 +2248,11 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   txt('dd-url-backfill',$('dd-backfill-notes').hidden?'':(nasStorage?'部门 NAS 共享库 · 全员同步（不改写商品链接或 SPU）':localOnlyStorage?'本机测试版存储：仅保存在本机独立目录，不直接改写服务端商品链接或 SPU':'保存时自动补全空白商品链接'));
   // 确认提示按实际原因显示，待核对页签始终要求明确勾选差异确认护栏。
   const hasManual=Boolean(preview.manualBindings?.length);
-  const risk=pendingMode?'已核对以上图序与张数差异，确认保存本次定位':
+  const changes=bindingDiff(p,saved,preview).issues;
+  const missing=rebindRequired(p,saved,preview);
+  const risk=missing.length?'请手工绑定或跳过：'+missing.join('、'):pendingMode?'已核对以上图序与张数差异，确认保存本次定位':
    detailChanged(saved,preview)?'图序、数量或采集来源已变化，请确认新图序':
+   changes.length?'已逐项核对配置、SKU 和图位变化，确认更新定位':
    preview.manual?'图片链接已手工校正，请确认图序和编号':
    preview.differences.length?'请确认编号及核对栏差异':
    hasManual&&!equal(saved?.manualBindings??[],preview.manualBindings??[])?'手工指定绑定已调整，请确认每张配置图归属':
@@ -2306,8 +2320,8 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
   }));
   $('dd-warn-list').replaceChildren(...[...preview.differences,...preview.warnings].map(w=>node('li',w)));
   $('dd-preview-empty').hidden=true;$('dd-preview-content').hidden=false;
-  if(preview.differences.length)txt('dd-alerts',preview.differences.join(' · '));
-  if(preview.associationConflict){status('SKU 关联冲突，保留预览，禁止绑定','已拦截');return;}
+  if(changes.length||preview.differences.length)txt('dd-alerts',[...changes,...preview.differences].join(' · '));
+  if(preview.associationConflict){status(missing.length?'请手工绑定或跳过：'+missing.join('、'):'SKU 关联冲突，保留预览，禁止绑定','已拦截');unlock();return;}
   unlock();
  }
  function unlock(){
@@ -2627,8 +2641,14 @@ export function install({product,shop,account=()=>'',readIndex,readFullConfigs,r
     if(item&&(item!==p||!dirty&&!busyKind))item.record=local.map;
     if(dialog.open&&lockedShop?.id===local.shopId){
      updatePendingTabBadge();
+     if(res.removed&&$('dd-pending-notice').dataset.targetKey===local.map?.productId)hidePendingNotice();
      if(overview)drawOverview();
-     else if(pendingMode){
+     else if(local.map&&item&&item===p&&!pendingMode&&!dirty&&!busyKind&&!publishing){
+      // 主动脚本保存已回读，清掉旧选区及提示。正在编辑的内容仍交给版本冲突保护。
+      reset(item);
+      if(bindingDiff(item,local.map).issues.length)void refreshLatestProductConfig();
+      else try{accept(local.map,'脚本回读',false,true);}catch(e){issue(e);}
+     }else if(pendingMode){
       if(res.removed&&!pendingStore.get(acct,lockedShop.id,activePendingKey)){
        void selectPendingItem(res.nextKey,{force:true});
       }else renderPendingRail();

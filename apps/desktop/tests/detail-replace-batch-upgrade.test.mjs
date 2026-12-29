@@ -223,6 +223,9 @@ test('实机 Playwright · 需求 1：独立异常批量重新定位区、全选
 
    const ctrl=createReplaceTaskController({
     mountRoot:root,shop:()=>shop,readFullConfigs:()=>allRows,readDirtyDraftIds:()=>[],
+    // 外部导出任务同样需要从夹具最新状态重算定位归属。
+    readLiveSnapshot:async l=>buildFrozenLinkPlan({product:prodById.get(l.workbenchProductId),fullConfigs:allRows,
+     savedRecord:savedRecords.get(l.workbenchProductId),candidate:{allConfigs:true},wantDetail:l.wantDetail,wantSku:l.wantSku}),
     readSavedRecord:async link=>structuredClone(savedRecords.get(link.workbenchProductId)),
     saveDetailMapRecord:async(link,next,{expectedRecordVersion=''}={})=>{
      const cur=savedRecords.get(link.workbenchProductId);
@@ -513,7 +516,7 @@ test('实机 Playwright · 需求 2 + 3 + 4：外部文件夹未匹配/局部覆
    const {plan:planSlots,products,validate}=await import('https://test.invalid/detail-map-model.js');
    const {createReplaceTaskController}=await import('https://test.invalid/detail-replace-ui.js');
    const {createMemoryReplaceStore}=await import('https://test.invalid/detail-replace-store.js');
-   const {replaceImageKey}=await import('https://test.invalid/detail-replace-model.js');
+   const {buildFrozenLinkPlan,replaceImageKey}=await import('https://test.invalid/detail-replace-model.js');
 
    const host=document.getElementById('host');
    host.dataset.workbenchTheme='light';
@@ -561,6 +564,8 @@ test('实机 Playwright · 需求 2 + 3 + 4：外部文件夹未匹配/局部覆
 
    const ctrl=createReplaceTaskController({
     mountRoot:root,shop:()=>shop,readFullConfigs:()=>allRows,readDirtyDraftIds:()=>[],
+    readLiveSnapshot:async l=>buildFrozenLinkPlan({product:products(allRows,shop).find(x=>x.workbenchProductId===l.workbenchProductId),
+     fullConfigs:allRows,savedRecord:recById.get(l.workbenchProductId),candidate:{allConfigs:true},wantDetail:l.wantDetail,wantSku:l.wantSku}),
     readSavedRecord:async l=>structuredClone(recById.get(l.workbenchProductId)),
     saveDetailMapRecord:async(_l,next)=>{saveRecordCalls++;return structuredClone(next);},
     renderReplaceAssets:async()=>new Map(),

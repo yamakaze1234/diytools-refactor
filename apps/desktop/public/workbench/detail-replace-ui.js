@@ -434,7 +434,7 @@ export function createReplaceTaskController({
     workspaceOrder:(i+1)*100
    }));
    const rawDetail=Array.from({length:total},(_,i)=>({position:i+1,url:makeUrl(tag,i+1),pending:false}));
-   const slotted=planDetailSlots(rawDetail,start,counts).map((s,i)=>({...rawDetail[i],role:s.role,number:s.number}));
+   const slotted=planDetailSlots(rawDetail,start,counts).map((s,i)=>({...rawDetail[i],role:s.role,number:s.number,configId:s.number?configs[s.number-1].id:null}));
    const record={
     schema:'doudian.detail-map.v1',
     shop:sname,
@@ -450,7 +450,7 @@ export function createReplaceTaskController({
     confirmedAt:'2026-12-21T02:00:00.000Z',
     reviewedDifferences:true,
     skus:configs.map(c=>({skuId:c.skuId,name:c.shortName,img:makeSkuUrl(tag,c.name.replace(/\D/g,''))})),
-    detail:slotted
+    bindingConfigs:configs.map(({id,skuId})=>({id,skuId})),detail:slotted
    };
    const product={
     shop:sname,
@@ -1785,7 +1785,7 @@ export function createReplaceTaskController({
    // 若需要更新本地定位记录，按复合版本指纹做条件回写，冲突时仅提示核对、绝不重传线上。
    if(link.wantDetail&&readerFn&&saverFn){
     const latestSaved=await readerFn(link);
-    const cas=planCasDetailMapUpdate(latestSaved,outcome.verifiedDetail,link.recordVersion);
+    const cas=planCasDetailMapUpdate(latestSaved,outcome.verifiedDetail,link.recordVersion,{targets:link.targets});
     if(!cas.ok){
      link=transitionLinkState(link,{type:'cas-conflict',reason:cas.reason});
     }else{
@@ -2870,7 +2870,7 @@ export function createReplaceTaskController({
     return {ok:false,reason:msg};
    }
    const verifiedDetail=candidate.liveDetailItems.map((x,i)=>({position:i+1,url:x.url,pending:false}));
-   const cas=planCasDetailMapUpdate(latestSaved,verifiedDetail,curLink.recordVersion);
+   const cas=planCasDetailMapUpdate(latestSaved,verifiedDetail,curLink.recordVersion,{targets:curLink.targets});
    if(!cas.ok){
     return {ok:false,reason:cas.reason};
    }
@@ -4286,7 +4286,9 @@ export function createReplaceTaskController({
       }
      }
     }
-   }else{
+   }
+   {
+    // 外部文件夹也要复查当前配置和图位，文件摘要无法代替绑定校验。
     const live1=readLiveSnapshot?await readLiveSnapshot(link):null;
     const check1=verifyFrozenLinkPlan(link,live1,'before-render');
     if(!check1.ok)return transitionLinkState(link,{type:'block',reasons:[check1.reason]});
@@ -4453,7 +4455,9 @@ export function createReplaceTaskController({
        return transitionLinkState(link,{type:'block',reasons:['本地详情图定位在准备期间已变更，已中止写入']});
       }
      }
-    }else{
+    }
+    {
+     // 外部文件夹也要复查当前配置和图位，文件摘要无法代替绑定校验。
      const live2=readLiveSnapshot?await readLiveSnapshot(link):null;
      const check2=verifyFrozenLinkPlan(link,live2,'before-first-write');
      if(!check2.ok)return transitionLinkState(link,{type:'block',reasons:[check2.reason]});
@@ -4463,7 +4467,7 @@ export function createReplaceTaskController({
     job.links[idx]=link;await st.saveJob(job);if(stillActive())renderJob();
 
     // 调起 DoudianLab 模式 A 可见接管：自动检查+逐张换图+终审+暴露窗口前先落盘防丢凭证，再由主人人工点「发布商品」
-    const expectedSkuIds=[...new Set((link.allTargets?.length?link.allTargets:link.targets).map(t=>t.skuId).filter(Boolean))];
+    const expectedSkuIds=[...new Set((link.frozenBasis?.configOrder??link.allTargets??link.targets).map(t=>t.skuId).filter(Boolean))];
     activeTakeoverKey=progressKey(link.shopId,link.workbenchProductId);
     activeTakeoverJobId=stageJobId;
     setLiveProgress(link.shopId,link.workbenchProductId,{
@@ -5529,9 +5533,13 @@ export function createReplaceTaskController({
     if(matched.totals.links===0){
      const diag=matched.diagnostics||{};
      const scanned=Number(diag.scannedImages||0);
+     // 含自定义配置编号缺少有效导出清单时优先透出明确重导提示，不被通用目录/编号错误吞掉
+     const customBlock=(matched.blockedItems||[]).find(b=>b?.code==='custom_name_requires_manifest');
      let msg='';
      if(scanned===0){
       msg='所选文件夹内未扫到有效 PNG/JPG 图片（共 0 张）';
+     }else if(customBlock){
+      msg=customBlock.reason||'所选链接包含自定义配置编号，缺少有效导出清单，请携带新版完整『导出清单.json』重新导入，或直接使用工作台内置出图';
      }else if(matched.warnings.length){
       msg=`已扫到 ${scanned} 张图，但均未通过校验：${matched.warnings[0]}`;
      }else if(matched.unmatchedFolders.length){

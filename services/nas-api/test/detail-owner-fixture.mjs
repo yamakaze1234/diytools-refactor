@@ -16,12 +16,10 @@ export async function prepareTrial(db){
 export async function trialMap(db,shopId,id,map,expected=null,mode,review,preset=false){
  const scoped=scopedDatabase(db,shopId);
  const store={shopId,workspaceWritable:true,catalog:{bind:async()=>{}},tx:(_,use)=>use(scoped)};
- // 该名单仅存在于隔离管道，正式 HTTP 不加载此文件。
  const member={uid:'fixture_existing01',workspaceId:'workbench-main',name:'合成验收'};
- const policy={enabled:true,reviewers:[{...member,shop:'intel'}]};
  if(map)await scoped.query('SELECT pg_advisory_xact_lock(814518,$1::integer)',[liveScopes[shopId].writeLock]);
  const row=await detailMaps(store,member,shopId,[null,id,preset?'/preset':null,mode],map?'PUT':'GET',
-  new URLSearchParams({shop_id:shopId}),()=>({body:map,expected_version:expected,record_version:'trial-v1',source_kind:'manual_ui',review}),policy);
+  new URLSearchParams({shop_id:shopId}),()=>({body:map,expected_version:expected,record_version:'trial-v1',source_kind:'manual_ui',review}));
  return row;
 }
 

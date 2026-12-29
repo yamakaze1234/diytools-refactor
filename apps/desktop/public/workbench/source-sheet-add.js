@@ -58,6 +58,8 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
  let revision=0,timer,special=false,normalName='',specialName='',manualGoodsId='',manualName=false,manualTax=false,candidate=null,blocked=false,loading=false,saving=false,info='',miss=false,currentCat='',choices=[],index=-1;
  let defaultTax={tax:null};
  const current=token=>isCurrent()&&host.isConnected&&revision===token;
+ // 共用目录中其他店的同号行只用于防重复，不能跳转为本店记录。
+ const canLocate=row=>!!row&&row.base.deletedAt==null&&!row.otherShopOnly;
  const duplicate=()=>sourceGoodsId(id.value.trim())&&findExisting(id.value.trim());
  function closeResults(){
   choices=[];index=-1;results.hidden=true;results.replaceChildren();id.setAttribute('aria-expanded','false');id.removeAttribute('aria-activedescendant');
@@ -93,10 +95,10 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
    try{sheetTaxInput(tax.value);readHardwareFields(specs);readCapacityFields(specs);}catch(e){error=e.message;}
    if(goodsId&&!valid&&!api.erpSearch)error='请输入 1–20 位有效 ERP 货号，首位不能为 0';
   }
-  if(excludedComponent({name:display}))error='展示名称含禁用字符，不能加入输出源';
-  const warning=existing?(existing.base.deletedAt!=null?'该货号在已删除列表中，请前往左侧「已删除」恢复':'该货号已存在输出源'):!special&&(miss||blocked)?info:'';
+  if(excludedComponent({name:display}))error='展示名称末尾有禁用星号，不能加入输出源';
+  const warning=existing?(existing.otherShopOnly?'该货号已在其他店铺建源，本店暂无可定位记录':existing.base.deletedAt!=null?'该货号在已删除列表中，请前往左侧「已删除」恢复':'该货号已存在输出源'):!special&&(miss||blocked)?info:'';
   $('.ss-part-feedback').hidden=!warning;$('[data-feedback]').textContent=warning;
-  jump.hidden=!existing||existing.base.deletedAt!=null;
+  jump.hidden=!canLocate(existing);
   lookup.disabled=!(api.companyInventory?exactStockId(goodsId):valid)||!!existing||loading||saving;
   add.disabled=!display||!!error||saving||(!special&&(!valid||!!existing||blocked||loading||(adoptOnly&&!candidate)));
   $('[role=status]').textContent=error||(api.companyInventory&&candidate&&!valid?'已按完整货号查到库存。输出源只接受非前导零的 ERP 货号。':'')||(warning?'请核对 ERP 商品定位':info)||
@@ -218,7 +220,7 @@ export function mountAddPart(host,{api,shared,adoptOnly,shops,findExisting,locat
  specs.oninput=category.onchange=update;
  $('[data-reset-name]').onclick=()=>{if(candidate){manualName=false;name.value=splitErpName(candidate.erpName).main;update();}};
  $('[data-reset-tax]').onclick=()=>{manualTax=false;tax.value=defaultTax.tax??'';update();};
- jump.onclick=()=>{const row=duplicate();if(row&&row.base.deletedAt==null){api.closeDialog();locate(row.id);}};
+ jump.onclick=()=>{const row=duplicate();if(canLocate(row)){api.closeDialog();locate(row.id);}};
  $('[data-cancel]').onclick=$('[data-close]').onclick=()=>{if(!saving)api.closeDialog();};
  add.onclick=async()=>{
   update();if(add.disabled)return;

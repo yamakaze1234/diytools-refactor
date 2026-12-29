@@ -42,6 +42,7 @@ sealed class WorkbenchReader : Form
     string? takeoverSpaSuccessUrl;
     bool takeoverPublishClickObserved;
     DateTime? takeoverPublishClickUtc;
+    DateTime? takeoverAutoPublishFallbackUtc;
     string takeoverReadyHint = "";
     [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr h,int key,ref int value,int size);
@@ -238,7 +239,7 @@ sealed class WorkbenchReader : Form
 
     const string TakeoverPublishStateProbeScript = """
         ((expectedProductId) => {
-          const fallback = { clicked: false, clickedAgeMs: -1, clickedProductId: '', spaSuccess: false, strongResultPage: false, hasPublishBtn: false, hasEditForm: false, hasFormError: false, cueCount: 0 };
+          const fallback = { clicked: false, clickedAgeMs: -1, clickedProductId: '', spaSuccess: false, strongResultPage: false, hasPublishBtn: false, hasEditForm: false, hasFormError: false, hasBlockingModal: false, modalHint: '', cueCount: 0, targetProductVerified: false, targetProductMismatch: false, observedProductId: '' };
           try {
             if (window !== window.top || location.protocol !== 'https:' || location.port || location.hostname !== 'fxg.jinritemai.com') return fallback;
             const visible = el => {
@@ -249,6 +250,7 @@ sealed class WorkbenchReader : Form
               const r = el.getBoundingClientRect();
               return r.width >= 4 && r.height >= 4 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
             };
+            const expectedId = String(expectedProductId || '').trim();
             const pubState = window.__ddTakeoverPublishState;
             const clicked = Boolean(pubState && typeof pubState.clickedAt === 'number' && typeof pubState.productId === 'string' && pubState.productId.length > 0);
             const clickedAgeMs = clicked ? Math.max(0, Date.now() - pubState.clickedAt) : -1;
@@ -319,11 +321,68 @@ sealed class WorkbenchReader : Form
               }
             }
 
-            // 3. 检测抖店真实商品提交/发布结果页（兼容 CSS Module 匿名 div/p，避免受类名混淆影响；仍禁止裸匹配泛化「提交成功」）
+            // 3. 检测抖店真实商品提交/发布结果页并严格核验目标商品归属（兼容 CSS Module 匿名 div/p，避免受类名混淆影响；仍禁止裸匹配泛化「提交成功」）
             const successRe = /(?:商品提交成功|商品发布成功|商品修改成功|发布成功|提交审核成功|已提交审核)/;
             const negRe = /失败|报错|异常|未能|不可|无法/;
             const auditNoticeRe = /(?:变更商品信息需审核通过后生效|审核通过后生效|审核周期为?\d|商品管理[-—]审核记录|审核进度|审核中)/;
             const videoPromptRe = /(?:继续发布商品视频|分享到抖音)/;
+            const idParamKeys = ['product_id', 'productId', 'spu_id', 'spuId', 'item_id', 'itemId', 'goods_id', 'goodsId'];
+            const hrefIdRe = /[?&](?:product_id|productId|spu_id|spuId|item_id|itemId|goods_id|goodsId)=(\d{6,40})(?!\d)/gi;
+            // 统一正文商品 ID 匹配：兼容半角/全角空格、制表符、换行、常见中英文分隔符及同标签多 ID 列举，全程按字符串精确比对防长 ID 精度丢失
+            const textIdGroupRe = /(?:商品\s*(?:ID|编号)|产品\s*(?:ID|编号)|(?<![A-Za-z0-9])SPU(?:\s*(?:ID|编号))?|(?<![A-Za-z0-9])(?:product|spu|item|goods)[\s_-]*id)[\s:：=—\-]*((?<!\d)\d{6,40}(?!\d)(?:\s*(?:[/、,，|]|和|与)\s*(?<!\d)\d{6,40}(?!\d))*)/gi;
+
+            // 3a. 收集 URL 查询参数与 hash 查询参数中的商品 ID
+            const observedIds = new Set();
+            const extractIdsFromText = raw => {
+              const s = String(raw || '');
+              if (!s) return;
+              hrefIdRe.lastIndex = 0;
+              let m;
+              while ((m = hrefIdRe.exec(s)) !== null) observedIds.add(m[1]);
+              textIdGroupRe.lastIndex = 0;
+              while ((m = textIdGroupRe.exec(s)) !== null) {
+                const ids = m[1].match(/\d{6,40}/g);
+                if (ids) {
+                  for (const item of ids) observedIds.add(item);
+                }
+              }
+            };
+            const collectQueryIds = searchStr => {
+              if (!searchStr) return;
+              try {
+                const sp = new URLSearchParams(searchStr);
+                for (const k of idParamKeys) {
+                  for (const v of sp.getAll(k)) {
+                    const s = String(v || '').trim();
+                    if (/^\d{1,40}$/.test(s)) observedIds.add(s);
+                  }
+                }
+              } catch {}
+            };
+            collectQueryIds(location.search);
+            const hashStr = String(location.hash || '');
+            const hashQ = hashStr.indexOf('?');
+            if (hashQ >= 0) collectQueryIds(hashStr.slice(hashQ + 1));
+
+            // 3b. 收集结果页可见链接、data-* 商品属性及可见文本中显式出现的商品 ID
+            for (const a of document.querySelectorAll('a[href]')) {
+              if (!visible(a)) continue;
+              const rawHref = String(a.getAttribute('href') || '');
+              const fullHref = String(a.href || '');
+              for (const href of [rawHref, fullHref]) {
+                hrefIdRe.lastIndex = 0;
+                let m;
+                while ((m = hrefIdRe.exec(href)) !== null) observedIds.add(m[1]);
+              }
+            }
+            for (const el of document.querySelectorAll('[data-product-id],[data-spu-id],[data-item-id],[data-goods-id]')) {
+              if (!visible(el)) continue;
+              for (const attr of ['data-product-id', 'data-spu-id', 'data-item-id', 'data-goods-id']) {
+                const v = String(el.getAttribute(attr) || '').trim();
+                if (/^\d{1,40}$/.test(v)) observedIds.add(v);
+              }
+            }
+
             let hasSuccessHint = false;
             const resultCueKeys = new Set();
             const inspectText = raw => {
@@ -334,6 +393,9 @@ sealed class WorkbenchReader : Form
               if (videoPromptRe.test(txt)) resultCueKeys.add('video_prompt');
             };
             if (document.body) {
+              // 仅以全页完整可见正文 document.body.innerText 为正文商品 ID 唯一来源（不设 260 字截断），
+              // 既覆盖跨兄弟元素/换行/长段落，又避免局部文本节点重复抽取拆分数字的前缀造成误报
+              extractIdsFromText(document.body.innerText || '');
               const seenParents = new Set();
               const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
               let node;
@@ -359,28 +421,43 @@ sealed class WorkbenchReader : Form
               if (/复制链接/.test(txt)) resultCueKeys.add('copy_link');
             }
 
-            const clickValid = clicked && clickedProductId === expectedProductId && clickedAgeMs >= 0 && clickedAgeMs <= 120000;
-            // 强结果页组合证据：原编辑表单与发布按钮均已消失、无表单报错、可见正文命中商品提交/发布成功，且同时命中 >= 2 项抖店结果页专属特征
-            const strongResultPage = Boolean(!hasPublishBtn && !hasEditForm && !hasFormError && hasSuccessHint && resultCueKeys.size >= 2);
-            const spaSuccess = Boolean(!hasPublishBtn && !hasEditForm && !hasFormError && ((clickValid && hasSuccessHint && resultCueKeys.size >= 1) || strongResultPage));
+            // 3c. 目标商品归属核验：只要出现任何与 expectedProductId 不同的商品 ID 即标 mismatch；必须存在且仅匹配目标商品 ID 才可标 verified
+            let targetProductMismatch = false;
+            let matchedExpectedId = false;
+            let observedProductId = '';
+            for (const oid of observedIds) {
+              if (!observedProductId) observedProductId = oid;
+              if (expectedId && oid !== expectedId) {
+                targetProductMismatch = true;
+                observedProductId = oid;
+              } else if (expectedId && oid === expectedId) {
+                matchedExpectedId = true;
+              }
+            }
+            const targetProductVerified = Boolean(expectedId && !targetProductMismatch && matchedExpectedId);
 
-            // 4. 检测阻塞型二次确认弹窗/对话框/滑块遮罩（自动发布模式下只要出现此类可见弹窗，严禁点击其中任何按钮，立刻切人工接管）
+            const clickValid = clicked && clickedProductId === expectedId && clickedAgeMs >= 0 && clickedAgeMs <= 120000;
+            // 强结果页组合证据：严格绑定目标商品归属，原编辑表单与发布按钮均已消失、无表单报错、可见正文命中商品提交/发布成功，且同时命中 >= 2 项抖店结果页专属特征
+            const strongResultPage = Boolean(targetProductVerified && !targetProductMismatch && !hasPublishBtn && !hasEditForm && !hasFormError && hasSuccessHint && resultCueKeys.size >= 2);
+            const spaSuccess = Boolean(targetProductVerified && !targetProductMismatch && !hasPublishBtn && !hasEditForm && !hasFormError && ((clickValid && hasSuccessHint && resultCueKeys.size >= 1) || strongResultPage));
+
+            // 4. 检测阻塞型二次确认弹窗/对话框/滑块遮罩（自动发布模式下仅允许按严格白名单确认允许的价格风险提醒，其余一律切人工接管）
             let hasBlockingModal = false;
             let modalHint = '';
-            const modalSelectors = '.ecom-modal,.ant-modal,.arco-modal,.ecom-modal-content,.ant-modal-content,.arco-modal-content,[role="dialog"],[role="alertdialog"],[class*="captcha"],[class*="verify-modal"]';
+            const modalSelectors = '.ecom-g-modal,.ecom-g-modal-content,.ecom-modal,.ant-modal,.arco-modal,.ecom-modal-content,.ant-modal-content,.arco-modal-content,[role="dialog"],[role="alertdialog"],[class*="captcha"],[class*="verify-modal"]';
             for (const m of document.querySelectorAll(modalSelectors)) {
               if (!visible(m)) continue;
               const r = m.getBoundingClientRect();
               if (r.width < 120 || r.height < 60) continue;
               const txt = (m.innerText || '').replace(/\s+/g, ' ').trim();
               if (!txt) continue;
-              // 若弹窗本身呈现完整提交成功页而非确认拦截弹窗，不视为阻塞
+              // 若弹窗本身呈现目标商品完整提交成功页而非确认拦截弹窗，不视为阻塞
               if (strongResultPage && successRe.test(txt) && !negRe.test(txt)) continue;
               hasBlockingModal = true;
               modalHint = txt.slice(0, 60);
               break;
             }
-            return { clicked, clickedAgeMs, clickedProductId, spaSuccess, strongResultPage, hasPublishBtn, hasEditForm, hasFormError, hasBlockingModal, modalHint, cueCount: resultCueKeys.size };
+            return { clicked, clickedAgeMs, clickedProductId, spaSuccess, strongResultPage, hasPublishBtn, hasEditForm, hasFormError, hasBlockingModal, modalHint, cueCount: resultCueKeys.size, targetProductVerified, targetProductMismatch, observedProductId };
           } catch {
             return fallback;
           }
@@ -446,7 +523,7 @@ sealed class WorkbenchReader : Form
               }
             }
             // 2. 可见弹窗/对话框/验证码遮罩检查
-            const modalSelectors = '.ecom-modal,.ant-modal,.arco-modal,.ecom-modal-content,.ant-modal-content,.arco-modal-content,[role="dialog"],[role="alertdialog"],[class*="captcha"],[class*="verify-modal"]';
+            const modalSelectors = '.ecom-g-modal,.ecom-g-modal-content,.ecom-modal,.ant-modal,.arco-modal,.ecom-modal-content,.ant-modal-content,.arco-modal-content,[role="dialog"],[role="alertdialog"],[class*="captcha"],[class*="verify-modal"]';
             for (const m of document.querySelectorAll(modalSelectors)) {
               if (!visible(m)) continue;
               const r = m.getBoundingClientRect();
@@ -526,8 +603,443 @@ sealed class WorkbenchReader : Form
         })
         """;
 
+    const string AutoPublishConfirmDiscountRiskModalOnceScript = """
+        ((expectedProductId, inspectOnly = false) => {
+          const fail = reason => ({ confirmed: false, matched: false, matchedKind: '', reason, buttonText: '' });
+          try {
+            // 1. 页面与顶层窗口前置守卫：仅允许在当前商品的抖店编辑页顶层窗口执行
+            if (window !== window.top || location.protocol !== 'https:' || location.port || location.hostname !== 'fxg.jinritemai.com')
+              return fail('当前不在抖店商品编辑页');
+            const normPath = (location.pathname || '').replace(/\/+$/, '');
+            const pid = (new URLSearchParams(location.search).get('product_id') || '').trim();
+            if (normPath !== '/ffa/g/create' || pid !== expectedProductId)
+              return fail('页面商品地址已变化');
+
+            // 2. 必须已由本轮自动发布发起过「发布商品」点击，且同一商品最多只允许自动确认 1 次
+            if (window.__ddAutoPublishClickDone !== expectedProductId)
+              return fail('尚未在本轮自动发布中触发「发布商品」点击');
+            if (!inspectOnly && window.__ddAutoPublishDiscountConfirmDone === expectedProductId)
+              return fail('本次已自动确认过价格风险发布提醒，禁止重复确认');
+
+            const visible = el => {
+              if (!el || !el.isConnected || el.closest('[hidden],[inert],[aria-hidden="true"],template')) return false;
+              if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
+              const st = getComputedStyle(el);
+              if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+              const r = el.getBoundingClientRect();
+              return r.width >= 4 && r.height >= 4 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+            };
+
+            // 3. 表单校验红字报错检查（DOM + React Fiber）
+            for (const el of document.querySelectorAll('.ecom-form-item-explain-error,.ant-form-item-explain-error,[class*="form-item-explain-error"]')) {
+              if (visible(el) && (el.innerText || '').trim().length > 0) return fail('页面存在表单校验红字提示');
+            }
+            const getFiber = el => {
+              if (!el) return null;
+              const k = Object.getOwnPropertyNames(el).find(s => s.startsWith('__reactFiber$'));
+              return k ? el[k] : null;
+            };
+            const hasFiberErr = err => {
+              if (!err) return false;
+              if (typeof err === 'string') return err.trim().length > 0;
+              if (Array.isArray(err)) return err.some(hasFiberErr);
+              if (typeof err === 'object') {
+                const st = String(err.status || err.validateStatus || '').trim().toLowerCase();
+                if (st === 'success' || st === 'valid' || st === 'validating' || st === 'normal' || st === 'warning') return false;
+                if (Array.isArray(err.help) && err.help.some(hasFiberErr)) return true;
+                if (typeof err.help === 'string' && err.help.trim()) return true;
+                if (String(err.message || err.msg || err.text || '').trim()) return true;
+                return Boolean(st);
+              }
+              return false;
+            };
+            for (const el of document.querySelectorAll('[id^="skuValue-"]')) {
+              if (!el.isConnected || !el.getClientRects().length) continue;
+              let f = getFiber(el), editor = null;
+              for (let i = 0; f && i < 150 && !editor; i++, f = f.return) {
+                let h = f.memoizedState;
+                for (let j = 0; h && j < 150; j++, h = h.next) {
+                  const cand = h.memoizedState?.[1]?.[1];
+                  if (cand?.form?.getAllChildren && cand.originData?.sku_detail) { editor = cand; break; }
+                }
+              }
+              if (editor) {
+                for (const n of Array.from(editor.form.getAllChildren() || [])) {
+                  if (hasFiberErr(n?.state?.error)) return fail('编辑页表单存在未通过的校验项');
+                }
+                break;
+              }
+            }
+
+            // 4. 验证码 / 安全验证遮罩检查
+            const captchaSelectors = '[class*="captcha"],[class*="verify-modal"],[class*="secsdk"],[id*="captcha"],iframe[src*="captcha"],iframe[src*="verify"]';
+            for (const c of document.querySelectorAll(captchaSelectors)) {
+              if (visible(c)) return fail('检测到验证码或安全验证遮罩');
+            }
+
+            // 5. 查找当前全部独立可见弹窗根容器（兼容 ecom-g-modal/ecom-modal/ant/arco/dialog，父子去重，独立弹窗必须恰好 1 个）
+            const modalSelectors = '.ecom-g-modal,.ecom-g-modal-content,.ecom-modal,.ant-modal,.arco-modal,.ecom-modal-content,.ant-modal-content,.arco-modal-content,[role="dialog"],[role="alertdialog"],[class*="captcha"],[class*="verify-modal"]';
+            const rawModals = [];
+            for (const m of document.querySelectorAll(modalSelectors)) {
+              if (!visible(m)) continue;
+              const r = m.getBoundingClientRect();
+              if (r.width < 120 || r.height < 60) continue;
+              if (!(m.innerText || '').trim()) continue;
+              rawModals.push(m);
+            }
+            const modalRoots = rawModals.filter(el => !rawModals.some(other => other !== el && other.contains(el)));
+            if (modalRoots.length === 0) return fail('未检测到可见弹窗');
+            if (modalRoots.length !== 1) return fail('检测到多个独立可见弹窗');
+            const modal = modalRoots[0];
+
+            // 仅允许空白规范化与全角/半角括号、逗号、冒号、人民币符号兼容，严禁放宽任何文字语义或阈值
+            const normalizePunct = s => String(s || '')
+              .replace(/（/g, '(')
+              .replace(/）/g, ')')
+              .replace(/，/g, ',')
+              .replace(/：/g, ':')
+              .replace(/￥/g, '¥');
+            const compact = s => normalizePunct(s).replace(/\s+/g, '').trim();
+
+            // 6. 校验弹窗标题必须精确为「发布提醒」（优先 aria-labelledby，其次 modal-title/header 与首行标题）
+            const labelledBy = (modal.getAttribute('aria-labelledby') || '').trim();
+            const labelledEl = labelledBy ? document.getElementById(labelledBy) : null;
+            if (labelledEl && visible(labelledEl)) {
+              if (compact(labelledEl.innerText || labelledEl.textContent || '') !== '发布提醒')
+                return fail('弹窗标题不是「发布提醒」');
+            } else {
+              const titleEls = Array.from(modal.querySelectorAll('.ecom-g-modal-title,.ecom-modal-title,.ant-modal-title,.arco-modal-title,[class*="modal-title"]')).filter(visible);
+              const uniqueTitleEls = titleEls.filter(el => !titleEls.some(other => other !== el && other.contains(el)));
+              if (uniqueTitleEls.length > 1) return fail('检测到多个弹窗标题');
+              if (uniqueTitleEls.length === 1) {
+                if (compact(uniqueTitleEls[0].innerText || uniqueTitleEls[0].textContent || '') !== '发布提醒')
+                  return fail('弹窗标题不是「发布提醒」');
+              } else {
+                const headerEls = Array.from(modal.querySelectorAll('.ecom-g-modal-header,.ecom-modal-header,.ant-modal-header,.arco-modal-header,[class*="modal-header"]')).filter(visible);
+                const uniqueHeaderEls = headerEls.filter(el => !headerEls.some(other => other !== el && other.contains(el)));
+                if (uniqueHeaderEls.length > 1) return fail('检测到多个弹窗标题栏');
+                if (uniqueHeaderEls.length === 1) {
+                  const headerTxt = compact(uniqueHeaderEls[0].innerText || uniqueHeaderEls[0].textContent || '').replace(/[×✕]/g, '');
+                  if (headerTxt !== '发布提醒') return fail('弹窗标题栏不是「发布提醒」');
+                }
+              }
+            }
+            const visibleLines = String(modal.innerText || '').split(/\r?\n/).map(l => compact(l)).filter(Boolean);
+            const firstNonCloseVisible = visibleLines.find(l => !/^[×✕]+$/.test(l)) || '';
+            if (firstNonCloseVisible.replace(/^[×✕]+|[×✕]+$/g, '') !== '发布提醒')
+              return fail('弹窗首行标题不是「发布提醒」');
+
+            // 7. 结构防混合核验：禁止多张提醒卡片、多个警告图标或多个「去确认」/「返回确认」按钮
+            const alertContainers = Array.from(modal.querySelectorAll('.ecom-g-alert,.ecom-alert,.ant-alert,.arco-alert,[role="alert"]')).filter(visible);
+            const uniqueAlertContainers = alertContainers.filter(el => !alertContainers.some(other => other !== el && other.contains(el)));
+            if (uniqueAlertContainers.length > 1) return fail('弹窗内存在多张提醒卡片');
+
+            const warnIcons = Array.from(modal.querySelectorAll('[data-icon*="exclamation"],[data-icon*="warning"],.ecom-g-alert-icon,.ecom-alert-icon,.ant-alert-icon,.arco-alert-icon,[class*="warnIcon"],[class*="warningIcon"]')).filter(visible);
+            const uniqueWarnIcons = warnIcons.filter(el => !warnIcons.some(other => other !== el && other.contains(el)));
+            if (uniqueWarnIcons.length > 1) return fail('弹窗内存在多个警告图标');
+
+            const modalActionEls = Array.from(modal.querySelectorAll('a,button,[role="button"],.ecom-g-btn,.ecom-btn,.ant-btn,.arco-btn')).filter(visible);
+            const uniqueActionEls = modalActionEls.filter(el => !modalActionEls.some(other => other !== el && other.contains(el)));
+            let goConfirmBtnCount = 0;
+            let backConfirmBtnCount = 0;
+            for (const el of uniqueActionEls) {
+              const t = compact(el.innerText || el.textContent || el.value || '');
+              if (t === '去确认') goConfirmBtnCount++;
+              if (t === '返回确认') backConfirmBtnCount++;
+            }
+            if (goConfirmBtnCount > 1) return fail('弹窗内存在多个「去确认」按钮');
+            if (backConfirmBtnCount > 1) return fail('弹窗内存在多个「返回确认」按钮');
+
+            // 8. 逐行全量 DOM 语法校验（覆盖可见文本与折叠隐藏容器内的全部 DOM 文本，绝不因折叠隐藏而漏检）
+            const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
+            const BLOCK_TAGS = new Set([
+              'DIV', 'P', 'LI', 'UL', 'OL', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'ASIDE',
+              'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TR', 'TD', 'TH', 'TABLE', 'TBODY', 'THEAD', 'TFOOT',
+              'DT', 'DD', 'DL', 'BLOCKQUOTE', 'PRE', 'FORM', 'FIELDSET', 'HR', 'BR', 'BUTTON'
+            ]);
+            const rawDomLines = [];
+            let curBuf = '';
+            const flushBuf = () => {
+              const parts = curBuf.split(/\r?\n/);
+              for (const p of parts) {
+                const t = p.trim();
+                if (t) rawDomLines.push(t);
+              }
+              curBuf = '';
+            };
+            const walkDom = node => {
+              if (!node) return;
+              if (node.nodeType === 3) {
+                curBuf += node.nodeValue || '';
+                return;
+              }
+              if (node.nodeType !== 1) return;
+              const tag = (node.tagName || '').toUpperCase();
+              if (SKIP_TAGS.has(tag)) return;
+              const isBoundary = BLOCK_TAGS.has(tag) || node.getAttribute('role') === 'button';
+              if (isBoundary) flushBuf();
+              for (let child = node.firstChild; child; child = child.nextSibling) {
+                walkDom(child);
+              }
+              if (isBoundary) flushBuf();
+            };
+            walkDom(modal);
+            flushBuf();
+
+            // 两种白名单精确正文（允许单独出现，也允许同窗按任意顺序共存，各自最多 1 次）
+            const EXACT_HIGH_PRICE_BODY = '系统识别到商品价格超出近30日最低成交价20%以上,价格过高,将影响商品的曝光转化,建议设置更合理的价格';
+            const EXACT_LOW_DISCOUNT_BODY = '优惠后到手折扣价格(到手价/原价)低于风险折扣价,可能存在资损风险,建议修改后提交';
+
+            // 拆分极少数与正文/标题同行的关闭符或折叠词，避免误伤正常内联排版
+            const domLines = [];
+            for (const rawLine of rawDomLines) {
+              const c = compact(rawLine);
+              if (!c) continue;
+              if (c === '发布提醒×' || c === '发布提醒✕') {
+                domLines.push('发布提醒', c.slice(-1));
+                continue;
+              }
+              if (c === '×发布提醒' || c === '✕发布提醒') {
+                domLines.push(c[0], '发布提醒');
+                continue;
+              }
+              if (c === EXACT_HIGH_PRICE_BODY + '展开' || c === EXACT_HIGH_PRICE_BODY + '收起') {
+                domLines.push(EXACT_HIGH_PRICE_BODY, c.slice(-2));
+                continue;
+              }
+              if (c === EXACT_LOW_DISCOUNT_BODY + '展开' || c === EXACT_LOW_DISCOUNT_BODY + '收起') {
+                domLines.push(EXACT_LOW_DISCOUNT_BODY, c.slice(-2));
+                continue;
+              }
+              domLines.push(rawLine);
+            }
+
+            // 严禁在规格或算价行中混入任何异常/违规/非价格提醒关键词
+            const FORBIDDEN_DETAIL_RE = /(?:异常|违规|风险|提示|提醒|库存|类目|主图|详情图|标题|资质|合规|审核|报错|失败|错误|禁售|侵权|假货|违禁|敏感词|下架|拦截|限流|处罚|扣分|保证金|售后|退货|请确认|建议修改|去确认|低于历史|价格波动|超出近\d+日)/;
+            const HIGH_PRICE_METRIC_RE = /^SKU价格¥\d[\d,]*(?:\.\d+)?比近30日最低成交价¥\d[\d,]*(?:\.\d+)?高出比例\d+(?:\.\d+)?%$/;
+            const LOW_DISCOUNT_METRIC_RE = /^预估到手折扣:\d+(?:\.\d+)?折低于风险折扣:\d+(?:\.\d+)?折$/;
+            const CURRENCY_LINE_RE = /^[+-]?¥\d[\d,]*(?:\.\d+)?$/;
+            const INLINE_PRICE_LABEL_RE = /^(?:SKU最低到手价|SKU原价)¥\d[\d,]*(?:\.\d+)?$/;
+            const PROMO_LABEL_RE = /(?:限时限量购|秒杀|立减|直降|直减|折扣|满减|满折|券|优惠|补贴|红包|促销|拼团|定金|预售|新人价|会员价|粉丝价|百亿补贴|平台补贴|大促|活动价|单品直降|官方立减|跨店满减)/;
+            const PROMO_VALUE_RE = /(?:¥\d|满\d|(?:直减|立减|立省|减|省)\d|\d+(?:\.\d+)?(?:元|折|%|件))/;
+
+            let modalTitleCount = 0;
+            let priceTitleCount = 0;
+            let goConfirmTextCount = 0;
+            let backConfirmTextCount = 0;
+            let continueTextCount = 0;
+            let foldCount = 0;
+            let closeCharCount = 0;
+            let highPriceCount = 0;
+            let lowDiscountCount = 0;
+
+            let section = ''; // '' | 'high_price_30d' | 'discount_risk'
+            let expectHighPriceMetric = false;
+            let expectDiscountMetric = false;
+            let allowCalcDetailStart = false;
+            let inCalcDetail = false;
+            let currentDiscountSpec = '';
+
+            for (const rawLine of domLines) {
+              const normLine = normalizePunct(rawLine).trim();
+              const c = compact(rawLine);
+              if (!c) continue;
+
+              // 结构固定词
+              if (c === '发布提醒') {
+                modalTitleCount++;
+                if (modalTitleCount > 1) return fail('弹窗内出现多个「发布提醒」标题');
+                continue;
+              }
+              if (c === '×' || c === '✕') {
+                closeCharCount++;
+                if (closeCharCount > 1) return fail('弹窗内出现多个关闭符号');
+                continue;
+              }
+              if (c === '请确认价格') {
+                priceTitleCount++;
+                if (priceTitleCount > 1) return fail('弹窗内出现多个「请确认价格」提醒项');
+                continue;
+              }
+              if (c === '去确认') {
+                goConfirmTextCount++;
+                if (goConfirmTextCount > 1) return fail('弹窗内出现多个「去确认」');
+                continue;
+              }
+              if (c === '返回确认') {
+                if (expectHighPriceMetric || expectDiscountMetric) return fail('SKU 明细结构不完整');
+                backConfirmTextCount++;
+                if (backConfirmTextCount > 1) return fail('弹窗内出现多个「返回确认」');
+                section = '';
+                inCalcDetail = false;
+                allowCalcDetailStart = false;
+                continue;
+              }
+              if (c === '不修改,继续发布') {
+                if (expectHighPriceMetric || expectDiscountMetric) return fail('SKU 明细结构不完整');
+                continueTextCount++;
+                if (continueTextCount > 1) return fail('弹窗内出现多个「不修改，继续发布」');
+                section = '';
+                inCalcDetail = false;
+                allowCalcDetailStart = false;
+                continue;
+              }
+              if (c === '展开' || c === '收起') {
+                if (expectHighPriceMetric || expectDiscountMetric) return fail('SKU 明细结构不完整');
+                foldCount++;
+                if (foldCount > 2) return fail('弹窗内出现过多展开/收起折叠项');
+                continue;
+              }
+
+              // 两种允许的精确提醒正文
+              if (c === EXACT_HIGH_PRICE_BODY) {
+                if (expectHighPriceMetric || expectDiscountMetric) return fail('前序价格提醒 SKU 明细不完整');
+                highPriceCount++;
+                if (highPriceCount > 1) return fail('弹窗内重复出现高价提醒正文');
+                section = 'high_price_30d';
+                inCalcDetail = false;
+                allowCalcDetailStart = false;
+                currentDiscountSpec = '';
+                continue;
+              }
+              if (c === EXACT_LOW_DISCOUNT_BODY) {
+                if (expectHighPriceMetric || expectDiscountMetric) return fail('前序价格提醒 SKU 明细不完整');
+                lowDiscountCount++;
+                if (lowDiscountCount > 1) return fail('弹窗内重复出现低折扣提醒正文');
+                section = 'discount_risk';
+                inCalcDetail = false;
+                allowCalcDetailStart = false;
+                currentDiscountSpec = '';
+                continue;
+              }
+
+              // 高价段合法 SKU 明细行
+              if (section === 'high_price_30d') {
+                if (!expectHighPriceMetric && /^规格\(.{1,160}\)$/.test(normLine)) {
+                  const specInner = normLine.slice(3, -1).trim();
+                  if (!specInner || FORBIDDEN_DETAIL_RE.test(specInner))
+                    return fail('高价明细规格行包含异常文本：' + normLine.slice(0, 40));
+                  expectHighPriceMetric = true;
+                  continue;
+                }
+                if (expectHighPriceMetric && HIGH_PRICE_METRIC_RE.test(c)) {
+                  expectHighPriceMetric = false;
+                  continue;
+                }
+                return fail('高价提醒折叠明细包含未知或非法行：' + normLine.slice(0, 40));
+              }
+
+              // 低折扣段合法 SKU 明细行与计算明细子块
+              if (section === 'discount_risk') {
+                if (!expectDiscountMetric && /^规格\(.{1,160}\)$/.test(normLine)) {
+                  const specInner = normLine.slice(3, -1).trim();
+                  if (!specInner || FORBIDDEN_DETAIL_RE.test(specInner))
+                    return fail('低折扣明细规格行包含异常文本：' + normLine.slice(0, 40));
+                  currentDiscountSpec = specInner;
+                  expectDiscountMetric = true;
+                  allowCalcDetailStart = false;
+                  inCalcDetail = false;
+                  continue;
+                }
+                if (expectDiscountMetric && LOW_DISCOUNT_METRIC_RE.test(c)) {
+                  expectDiscountMetric = false;
+                  allowCalcDetailStart = true;
+                  continue;
+                }
+                if (!expectDiscountMetric && allowCalcDetailStart && c === '计算明细') {
+                  allowCalcDetailStart = false;
+                  inCalcDetail = true;
+                  continue;
+                }
+                if (inCalcDetail) {
+                  if (normLine.startsWith('规格:')) {
+                    const detailSpec = normLine.slice(3).trim();
+                    if (!detailSpec || FORBIDDEN_DETAIL_RE.test(detailSpec))
+                      return fail('计算明细规格行包含异常文本：' + normLine.slice(0, 40));
+                    if (currentDiscountSpec && compact(detailSpec) !== compact(currentDiscountSpec))
+                      return fail('计算明细规格与当前 SKU 规格不一致');
+                    continue;
+                  }
+                  if (c === 'SKU最低到手价' || c === 'SKU原价' || CURRENCY_LINE_RE.test(c) || INLINE_PRICE_LABEL_RE.test(c)) {
+                    continue;
+                  }
+                  // 明确优惠券/活动算价行（必须包含促销标签+数字金额/门槛，且绝不含任何异常/非价格关键词）
+                  const colonIdx = normLine.indexOf(':');
+                  if (colonIdx > 0 && colonIdx < normLine.length - 1 && normLine.length <= 80 && !FORBIDDEN_DETAIL_RE.test(normLine)) {
+                    const promoLabel = normLine.slice(0, colonIdx).trim();
+                    const promoVal = normLine.slice(colonIdx + 1).trim();
+                    if (PROMO_LABEL_RE.test(promoLabel) && PROMO_VALUE_RE.test(promoVal)) {
+                      continue;
+                    }
+                  }
+                }
+                return fail('低折扣提醒折叠明细包含未知或非法行：' + normLine.slice(0, 40));
+              }
+
+              // 其余任何无法识别的文本行一律拦截
+              return fail('弹窗包含未在白名单内的提醒或未知内容：' + normLine.slice(0, 40));
+            }
+
+            if (expectHighPriceMetric || expectDiscountMetric)
+              return fail('弹窗 SKU 价格明细未完整配对');
+            if (modalTitleCount !== 1) return fail('弹窗缺少唯一「发布提醒」标题');
+            if (priceTitleCount !== 1) return fail('弹窗缺少唯一「请确认价格」提醒标题');
+            if (continueTextCount !== 1) return fail('弹窗内「不修改，继续发布」文本数量不为 1');
+            const totalBodies = highPriceCount + lowDiscountCount;
+            if (totalBodies < 1 || totalBodies > 2) return fail('弹窗正文未精确命中允许的价格风险提醒');
+            if (foldCount > totalBodies) return fail('弹窗内折叠项数量超出允许范围');
+
+            const matchedKind = (highPriceCount === 1 && lowDiscountCount === 1)
+              ? 'both_price_alerts'
+              : (highPriceCount === 1 ? 'high_price_30d' : 'discount_risk');
+
+            // 9. 精准按钮作用域：优先在页脚容器内唯一锁定可见可用的「不修改，继续发布」按钮，严禁点击「去确认」或「返回确认」（含 d21434）
+            const allModalContinueBtns = [];
+            for (const b of modal.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"],.ecom-g-btn,.ecom-btn,.ant-btn,.arco-btn')) {
+              if (!visible(b)) continue;
+              if (allModalContinueBtns.some(prev => prev.contains(b))) continue;
+              const txt = compact(b.innerText || b.textContent || b.value || '');
+              if (!txt || txt === '去确认' || txt === '返回确认') continue;
+              if (txt !== '不修改,继续发布') continue;
+              allModalContinueBtns.push(b);
+            }
+            if (allModalContinueBtns.length === 0) return fail('弹窗内未找到「不修改，继续发布」按钮');
+            if (allModalContinueBtns.length > 1) return fail('弹窗内检测到多个「不修改，继续发布」按钮');
+
+            const footerContainers = Array.from(modal.querySelectorAll('.ecom-g-modal-footer,.ecom-modal-footer,.ant-modal-footer,.arco-modal-footer')).filter(visible);
+            const targetBtn = allModalContinueBtns[0];
+            if (footerContainers.length > 0 && !footerContainers.some(f => f.contains(targetBtn))) {
+              return fail('「不修改，继续发布」按钮不在弹窗页脚区域内');
+            }
+            const dataBtm = (targetBtn.getAttribute('data-btm') || '').trim();
+            if (dataBtm === 'd21434') {
+              return fail('检测到按钮 data-btm 为「返回确认」标识 d21434，禁止点击');
+            }
+            const disabled = Boolean(targetBtn.disabled) || targetBtn.getAttribute('aria-disabled') === 'true' ||
+              targetBtn.classList.contains('ecom-g-btn-disabled') || targetBtn.classList.contains('ecom-btn-disabled') ||
+              targetBtn.classList.contains('ant-btn-disabled') || targetBtn.classList.contains('arco-btn-disabled');
+            if (!inspectOnly && disabled) return fail('弹窗内「不修改，继续发布」按钮当前不可用');
+
+            const btnText = (targetBtn.innerText || targetBtn.textContent || targetBtn.value || '').replace(/\s+/g, '').trim();
+            if (inspectOnly) {
+              return { confirmed: false, matched: true, matchedKind, reason: '', buttonText: btnText };
+            }
+
+            // 10. 锁定单次确认标记并刷新发布点击态，仅触发 1 次点击
+            window.__ddAutoPublishDiscountConfirmDone = expectedProductId;
+            window.__ddTakeoverPublishState = { clickedAt: Date.now(), productId: expectedProductId };
+            targetBtn.scrollIntoView({ block: 'center', inline: 'nearest' });
+            targetBtn.click();
+            return { confirmed: true, matched: true, matchedKind, reason: '', buttonText: btnText };
+          } catch (e) {
+            return fail('检查或确认价格风险发布提醒弹窗异常：' + String(e?.message || e));
+          }
+        })
+        """;
+
     sealed record AutoPublishPrecheckResult(bool Ok, string Reason, string ButtonText);
     sealed record AutoPublishClickResult(bool Clicked, string Reason, string ButtonText);
+    sealed record AutoPublishDiscountRiskConfirmResult(bool Confirmed, bool Matched, string MatchedKind, string Reason, string ButtonText);
 
     sealed record TakeoverPublishProbe(
         bool Clicked,
@@ -540,8 +1052,59 @@ sealed class WorkbenchReader : Form
         bool HasFormError,
         bool HasBlockingModal,
         string ModalHint,
-        int CueCount
+        int CueCount,
+        bool TargetProductVerified = false,
+        bool TargetProductMismatch = false,
+        string ObservedProductId = ""
     );
+
+    // 核查 URL query/hash 中携带的商品标识，若出现与当前目标商品 ID 不同的数字 ID 则判定为错商品
+    static readonly HashSet<string> UrlProductIdParamKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "product_id", "productId", "spu_id", "spuId", "item_id", "itemId", "goods_id", "goodsId"
+    };
+
+    static bool TryGetConflictingUrlProductId(Uri? u, string expectedProductId, out string conflictingProductId)
+    {
+        conflictingProductId = "";
+        if (u == null || string.IsNullOrEmpty(expectedProductId)) return false;
+
+        static bool ScanQuery(string rawQuery, string expectedId, out string conflict)
+        {
+            conflict = "";
+            if (string.IsNullOrEmpty(rawQuery)) return false;
+            var q = rawQuery.TrimStart('?');
+            foreach (var pair in q.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var eq = pair.IndexOf('=');
+                if (eq <= 0) continue;
+                string key, val;
+                try
+                {
+                    key = Uri.UnescapeDataString(pair[..eq]).Trim();
+                    val = Uri.UnescapeDataString(pair[(eq + 1)..]).Trim();
+                }
+                catch (UriFormatException)
+                {
+                    continue;
+                }
+                if (!UrlProductIdParamKeys.Contains(key)) continue;
+                if (val.Length is >= 1 and <= 40 && val.All(char.IsAsciiDigit)
+                    && !string.Equals(val, expectedId, StringComparison.Ordinal))
+                {
+                    conflict = val;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (ScanQuery(u.Query, expectedProductId, out conflictingProductId)) return true;
+        var frag = u.Fragment ?? "";
+        var hashQ = frag.IndexOf('?');
+        if (hashQ >= 0 && ScanQuery(frag[(hashQ + 1)..], expectedProductId, out conflictingProductId)) return true;
+        return false;
+    }
 
     static bool IsBlockedAuthOrVerifyPath(Uri u)
     {
@@ -655,8 +1218,20 @@ sealed class WorkbenchReader : Form
 
     async Task RunGuardedAutoPublishAsync(int detailTotal, int skuTotal, Action<string, int, int, int, int, string> emitProgress)
     {
-        void FallbackManual(string reason)
+        async Task FallbackManualAsync(string reason)
         {
+            if (takeoverAutoTriggered || closing || releasing || IsDisposed) return;
+            // 切回人工接管前清空自动发布产生的点击态，防止人工监听定时器读到旧点击态后在列表页误判关窗（保留 __ddAutoPublishClickDone 防止重发）
+            takeoverAutoPublishFallbackUtc = DateTime.UtcNow;
+            takeoverPublishClickObserved = false;
+            takeoverPublishClickUtc = null;
+            ResetTakeoverPublishCounters();
+            if (core != null)
+            {
+                try { await core.ExecuteScriptAsync("(() => { try { window.__ddTakeoverPublishState = null; } catch {} })()"); }
+                catch (System.Runtime.InteropServices.COMException) { }
+                catch (InvalidOperationException) { }
+            }
             if (takeoverAutoTriggered || closing || releasing || IsDisposed) return;
             EnterVisibleTakeover($"自动发布已暂停：{reason}。请人工核对后点击底部「发布商品」，或点右上角 × 关闭。");
             note.ForeColor = Color.Khaki;
@@ -664,7 +1239,7 @@ sealed class WorkbenchReader : Form
 
         if (core == null || releasing || IsDisposed || closing) return;
         var sessionBlock = await SessionBlock(fast: false, strict: true);
-        if (sessionBlock != null) { FallbackManual(SessionMessage(sessionBlock)); return; }
+        if (sessionBlock != null) { await FallbackManualAsync(SessionMessage(sessionBlock)); return; }
         await InstallTakeoverPublishObserverAsync(core);
 
         var preRaw = await core.ExecuteScriptAsync($"({AutoPublishPrecheckScript})({JsonSerializer.Serialize(id)})");
@@ -673,7 +1248,7 @@ sealed class WorkbenchReader : Form
             : JsonSerializer.Deserialize<AutoPublishPrecheckResult>(preRaw, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
         if (pre == null || !pre.Ok)
         {
-            FallbackManual(string.IsNullOrWhiteSpace(pre?.Reason) ? "检测到页面提醒或状态异常" : pre.Reason);
+            await FallbackManualAsync(string.IsNullOrWhiteSpace(pre?.Reason) ? "检测到页面提醒或状态异常" : pre.Reason);
             return;
         }
 
@@ -684,13 +1259,19 @@ sealed class WorkbenchReader : Form
             : JsonSerializer.Deserialize<AutoPublishClickResult>(clickRaw, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
         if (clickRes == null || !clickRes.Clicked)
         {
-            FallbackManual(string.IsNullOrWhiteSpace(clickRes?.Reason) ? "未能安全触发发布按钮" : clickRes.Reason);
+            await FallbackManualAsync(string.IsNullOrWhiteSpace(clickRes?.Reason) ? "未能安全触发发布按钮" : clickRes.Reason);
             return;
         }
 
         takeoverPublishClickObserved = true;
         takeoverPublishClickUtc = DateTime.UtcNow;
         var deadline = DateTime.UtcNow.AddSeconds(12);
+        // 同一商品本轮自动发布流程内，最多允许自动确认 1 次白名单价格风险发布提醒弹窗（C# 侧状态锁）
+        bool discountRiskConfirmAttempted = false;
+        bool discountRiskModalClosedObserved = false;
+        string? confirmedPriceAlertKind = null;
+        DateTime? discountRiskModalClosingGraceUntilUtc = null;
+        const int DiscountRiskModalClosingGraceMs = 1000;
         DateTime? successFirstUtc = null;
         string? successUrl = null;
         DateTime? navAwayFirstUtc = null;
@@ -708,7 +1289,12 @@ sealed class WorkbenchReader : Form
             if (takeoverAutoTriggered || closing || releasing || IsDisposed || core == null) return;
             if (!isFxg || authPath || fastBlock != null)
             {
-                FallbackManual(fastBlock != null ? SessionMessage(fastBlock) : "检测到登录或安全验证页面");
+                await FallbackManualAsync(fastBlock != null ? SessionMessage(fastBlock) : "检测到登录或安全验证页面");
+                return;
+            }
+            if (TryGetConflictingUrlProductId(u, id, out _))
+            {
+                await FallbackManualAsync("当前页面已切换到其他商品，未核实目标商品发布结果，请人工核对");
                 return;
             }
 
@@ -716,19 +1302,93 @@ sealed class WorkbenchReader : Form
             if (takeoverAutoTriggered || closing || releasing || IsDisposed || core == null) return;
             if (probeState == null) continue;
 
+            if (probeState.TargetProductMismatch)
+            {
+                await FallbackManualAsync("当前页面已切换到其他商品，未核实目标商品发布结果，请人工核对");
+                return;
+            }
             if (probeState.HasFormError)
             {
-                FallbackManual("检测到表单校验红字提示，请人工核对修正");
+                await FallbackManualAsync("检测到表单校验红字提示，请人工核对修正");
                 return;
             }
             if (probeState.HasBlockingModal)
             {
-                // 严禁点击抖店弹出的任何二次确认/警告弹窗按钮，立即交还人工处理
-                FallbackManual("抖店弹出提示或确认框，已自动停手，请人工查看后处理");
+                // 仅在点击「发布商品」后的等待阶段，且本轮尚未尝试自动确认时，按严格白名单检查价格风险提醒弹窗
+                if (!discountRiskConfirmAttempted)
+                {
+                    discountRiskConfirmAttempted = true;
+                    var confirmRaw = await core.ExecuteScriptAsync($"({AutoPublishConfirmDiscountRiskModalOnceScript})({JsonSerializer.Serialize(id)}, false)");
+                    if (takeoverAutoTriggered || closing || releasing || IsDisposed || core == null) return;
+                    var confirmRes = string.IsNullOrWhiteSpace(confirmRaw) || confirmRaw == "null"
+                        ? null
+                        : JsonSerializer.Deserialize<AutoPublishDiscountRiskConfirmResult>(confirmRaw, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                    if (confirmRes != null && confirmRes.Confirmed)
+                    {
+                        // 绝不把点击「不修改，继续发布」当作发布成功：刷新等待窗口与短暂关闭宽限期，继续走完整发布结果核验
+                        var confirmedAt = DateTime.UtcNow;
+                        takeoverPublishClickUtc = confirmedAt;
+                        deadline = confirmedAt.AddSeconds(12);
+                        discountRiskModalClosedObserved = false;
+                        confirmedPriceAlertKind = confirmRes.MatchedKind;
+                        discountRiskModalClosingGraceUntilUtc = confirmedAt.AddMilliseconds(DiscountRiskModalClosingGraceMs);
+                        successFirstUtc = null;
+                        successUrl = null;
+                        navAwayFirstUtc = null;
+                        navAwayPath = null;
+                        var progressMsg = confirmRes.MatchedKind switch
+                        {
+                            "both_price_alerts" => "已自动确认价格偏高与低折扣风险发布提醒，正在继续等待抖店发布结果核验…",
+                            "high_price_30d" => "已自动确认单一价格偏高发布提醒，正在继续等待抖店发布结果核验…",
+                            _ => "已自动确认单一折扣风险发布提醒，正在继续等待抖店发布结果核验…"
+                        };
+                        emitProgress("publish", takeoverDetailReplaced.Count, detailTotal, takeoverSkuReplaced.Count, skuTotal, progressMsg);
+                        continue;
+                    }
+                    // 非白名单价格风险弹窗、混合提醒、其他价格提示或按钮异常：严禁盲点，立即交还人工处理
+                    var rejectReason = string.IsNullOrWhiteSpace(confirmRes?.Reason)
+                        ? "抖店弹出提示或确认框，已自动停手，请人工查看后处理"
+                        : $"抖店弹出提示或确认框（{confirmRes.Reason}），已自动停手，请人工查看后处理";
+                    await FallbackManualAsync(rejectReason);
+                    return;
+                }
+
+                // 已自动确认过 1 次：仅在原弹窗尚未关闭且处于短暂关闭宽限期内，复核其仍为同一种白名单价格风险弹窗时允许等待；
+                // 宽限期内若出现其他/换型/混合弹窗，或宽限期后仍未关闭/重复弹出，一律立即交还人工处理
+                if (!discountRiskModalClosedObserved
+                    && discountRiskModalClosingGraceUntilUtc.HasValue
+                    && DateTime.UtcNow < discountRiskModalClosingGraceUntilUtc.Value)
+                {
+                    var inspectRaw = await core.ExecuteScriptAsync($"({AutoPublishConfirmDiscountRiskModalOnceScript})({JsonSerializer.Serialize(id)}, true)");
+                    if (takeoverAutoTriggered || closing || releasing || IsDisposed || core == null) return;
+                    var inspectRes = string.IsNullOrWhiteSpace(inspectRaw) || inspectRaw == "null"
+                        ? null
+                        : JsonSerializer.Deserialize<AutoPublishDiscountRiskConfirmResult>(inspectRaw, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                    if (inspectRes != null && inspectRes.Matched
+                        && !string.IsNullOrEmpty(confirmedPriceAlertKind)
+                        && string.Equals(inspectRes.MatchedKind, confirmedPriceAlertKind, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    await FallbackManualAsync("自动确认价格风险提醒后检测到新的或异常弹窗，已自动停手，请人工查看后处理");
+                    return;
+                }
+
+                await FallbackManualAsync(discountRiskModalClosedObserved
+                    ? "抖店再次弹出提示或确认框，已自动停手，请人工查看后处理"
+                    : "自动确认价格风险提醒后弹窗未关闭，已自动停手，请人工查看后处理");
                 return;
             }
+            if (discountRiskConfirmAttempted && !discountRiskModalClosedObserved)
+            {
+                // 观测到原价格风险提醒弹窗已关闭，此后若再次出现任何阻塞弹窗一律立即转人工
+                discountRiskModalClosedObserved = true;
+            }
 
-            if (probeState.StrongResultPage || probeState.SpaSuccess)
+            // 必须同时核实目标商品归属且命中结果页成功证据，稳定 550ms 后再做二次归属与会话复核，才允许自动完成关窗
+            if (probeState.TargetProductVerified
+                && !probeState.TargetProductMismatch
+                && (probeState.StrongResultPage || probeState.SpaSuccess))
             {
                 if (successFirstUtc == null || !string.Equals(successUrl, src, StringComparison.Ordinal))
                 {
@@ -739,12 +1399,29 @@ sealed class WorkbenchReader : Form
                 {
                     var fullBlock = await SessionBlock(fast: false, strict: true);
                     if (takeoverAutoTriggered || closing || releasing || IsDisposed || core == null) return;
-                    if (fullBlock == null && string.Equals(core.Source ?? "", successUrl, StringComparison.Ordinal))
+                    var confirmSrc = core.Source ?? "";
+                    bool confirmFxg = TryParseFxgUri(confirmSrc, out var confirmUri);
+                    if (fullBlock == null
+                        && confirmFxg
+                        && !IsBlockedAuthOrVerifyPath(confirmUri!)
+                        && !TryGetConflictingUrlProductId(confirmUri, id, out _)
+                        && string.Equals(confirmSrc, successUrl, StringComparison.Ordinal))
                     {
-                        await CompleteTakeoverSubmittedAuto();
-                        return;
+                        // 二次实测结果页，确保稳定窗口结束时仍为目标商品可核实的提交成功页
+                        var confirmProbe = await ProbeTakeoverPublishStateAsync(core, id);
+                        if (takeoverAutoTriggered || closing || releasing || IsDisposed || core == null) return;
+                        if (confirmProbe != null
+                            && confirmProbe.TargetProductVerified
+                            && !confirmProbe.TargetProductMismatch
+                            && !confirmProbe.HasFormError
+                            && !confirmProbe.HasBlockingModal
+                            && (confirmProbe.StrongResultPage || confirmProbe.SpaSuccess))
+                        {
+                            await CompleteTakeoverSubmittedAuto();
+                            return;
+                        }
                     }
-                    FallbackManual(fullBlock != null ? SessionMessage(fullBlock) : "发布确认状态不稳定，请人工查看");
+                    await FallbackManualAsync(fullBlock != null ? SessionMessage(fullBlock) : "发布确认状态不稳定或未能核实目标商品归属，请人工查看");
                     return;
                 }
                 continue;
@@ -754,6 +1431,8 @@ sealed class WorkbenchReader : Form
             successUrl = null;
             if (IsSafeLeftEditPage(u))
             {
+                // 仅离开编辑页（如跳回商品列表）且无目标商品可核实提交成功证据时，严禁判为发布成功或自动关窗；
+                // 等待短暂过渡（800ms）后仍无目标成功证据即立即转人工核对
                 var pathNorm = u!.AbsolutePath.TrimEnd('/');
                 if (navAwayFirstUtc == null || !string.Equals(navAwayPath, pathNorm, StringComparison.OrdinalIgnoreCase))
                 {
@@ -762,14 +1441,8 @@ sealed class WorkbenchReader : Form
                 }
                 else if ((DateTime.UtcNow - navAwayFirstUtc.Value).TotalMilliseconds >= 800)
                 {
-                    var fullBlock = await SessionBlock(fast: false, strict: true);
-                    if (takeoverAutoTriggered || closing || releasing || IsDisposed || core == null) return;
-                    if (fullBlock == null && TryParseFxgUri(core.Source ?? "", out var u2) && IsSafeLeftEditPage(u2) &&
-                        string.Equals(u2!.AbsolutePath.TrimEnd('/'), navAwayPath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        await CompleteTakeoverSubmittedAuto();
-                        return;
-                    }
+                    await FallbackManualAsync("页面已离开编辑页且未检测到目标商品提交成功证据，请人工核对发布结果");
+                    return;
                 }
             }
             else
@@ -781,7 +1454,7 @@ sealed class WorkbenchReader : Form
 
         if (!takeoverAutoTriggered && !closing && !releasing && !IsDisposed)
         {
-            FallbackManual("等待抖店提交确认超时（12 秒），请人工查看页面状态");
+            await FallbackManualAsync("等待抖店提交确认超时（12 秒），请人工查看页面状态");
         }
     }
 
@@ -832,10 +1505,20 @@ sealed class WorkbenchReader : Form
                 ResetTakeoverPublishCounters();
                 return;
             }
+            // 检测到切换到其他商品时严禁自动关闭，立即清空计数并提示人工确认
+            if (probeState.TargetProductMismatch || TryGetConflictingUrlProductId(u, id, out _))
+            {
+                ResetTakeoverPublishCounters();
+                note.ForeColor = Color.Khaki;
+                note.Text = "检测到当前页面已切换到其他商品，不会自动关闭；请确认目标商品发布状态后手动关闭。";
+                return;
+            }
             if (probeState.Clicked && probeState.ClickedProductId == id && probeState.ClickedAgeMs is >= 0 and <= 120000)
             {
                 var clickedUtc = DateTime.UtcNow.AddMilliseconds(-probeState.ClickedAgeMs);
-                if (!takeoverPublishClickObserved || !takeoverPublishClickUtc.HasValue || clickedUtc > takeoverPublishClickUtc.Value)
+                // 忽略自动发布转人工之前的旧点击态，防止转人工后在列表页误触条件 A 自动关窗
+                bool isAfterAutoFallback = !takeoverAutoPublishFallbackUtc.HasValue || clickedUtc > takeoverAutoPublishFallbackUtc.Value;
+                if (isAfterAutoFallback && (!takeoverPublishClickObserved || !takeoverPublishClickUtc.HasValue || clickedUtc > takeoverPublishClickUtc.Value))
                 {
                     takeoverPublishClickObserved = true;
                     takeoverPublishClickUtc = clickedUtc;

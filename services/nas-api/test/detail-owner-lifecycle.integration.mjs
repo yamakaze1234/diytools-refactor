@@ -115,7 +115,7 @@ if(import.meta.url===pathToFileURL(process.argv[1]).href)test('定位归属只�
  const fixture=process.argv[2],member={uid:fixtureActor,name:'合成',workspaceId:fixtureWorkspace};
  let failed=false;
  const api=await startSourceAcceptance({fixture,root:join(fixture,'owner-test'),prepareAccess:prepareTrial,
-  authenticate:async()=>member,detailReview:{enabled:true,reviewers:[{shop,...member}]},
+  authenticate:async()=>member,
   beforeCommit:async()=>{if(failed)throw Error('合成事务中断');}});
  t.after(()=>api.close());
  await exercise({...api,store:api.stores.get(shop),fail:v=>failed=v,mirror:true});

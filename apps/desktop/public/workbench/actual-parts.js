@@ -1,4 +1,5 @@
 /** 维护展示配件与实际 BOM 的边界；成本核算读取实际配件，展示编辑按原基线同步。 */
+import {insertPartBySlot} from './part-slot-order.js';
 // Display parts drive posters; actualParts is the bill of materials for costing/export.
 const copy=value=>structuredClone(value);
 /** 兼容尚无 actualParts 的旧配置，统一提供实际 BOM 读取入口。 */
@@ -27,7 +28,8 @@ export function syncActualParts(config,beforeParts){
   // A quantity change also copies the display row. Keep the actual model name
   // when the underlying component is still the same.
   if(index>=0&&old&&identityKeys.every(key=>JSON.stringify(old[key])===JSON.stringify(part[key])&&JSON.stringify(rows[index][key])===JSON.stringify(part[key]))){next.name=rows[index].name;if(rows[index].taxOverride){next.taxOverride=copy(rows[index].taxOverride);next.tax=rows[index].tax;}}
-  if(index<0)config.actualParts.push(next);else config.actualParts[index]=next;
+  // 实际 BOM 缺失该槽位时按规范槽位顺序插入，不无序尾插。
+  if(index<0)insertPartBySlot(config.actualParts,next);else config.actualParts[index]=next;
  }
  return config.actualParts;
 }

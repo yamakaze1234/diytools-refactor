@@ -1,4 +1,4 @@
-import {activeConfigs,applyManualBindings,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,imageKey,imageUrl,isLayoutBandsInput,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan as planDetailSlots} from './detail-map-model.js';
+import {bindingDiff,activeConfigs,applyManualBindings,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,imageKey,imageUrl,isLayoutBandsInput,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan as planDetailSlots} from './detail-map-model.js';
 import {computeExportConfigDigest,normalizeManifestRelativePath} from './image-export-manifest.js';
 
 export const DETAIL_IMAGE_MAX_COUNT=50;
@@ -479,127 +479,64 @@ export function buildFrozenLinkPlan({
   try{
    // 严格保持工作台原顺序，绝不按版本名重排（避免穿插版本如「标准版主播推荐」错位）。
    const ordered=orderedActiveConfigs(product,skippedConfigIds);
-   const savedBands=layoutBandsOf(savedRecord);
-   const planArg=savedBands.length?savedBands:savedRecord.counts;
-   if(hasManualBindings){
-    const applied=applyManualBindings(product,savedRecord.detail,savedRecord.start||0,planArg,skippedConfigIds,savedRecord.manualBindings);
-    const slotByConfigId=new Map();
-    for(const slot of applied.detail){
-     if(slot.configId&&!slot.protected){
-      if(slotByConfigId.has(slot.configId)){
-       blockedReasons.push('定位记录中存在同一配置绑定多张详情图，请先重新定位');
-       break;
-      }
-      slotByConfigId.set(slot.configId,slot);
-     }
+   // 先查整链，再筛选本次变动项。手工记录的自动部分也只读取已确认的归属，不能用当前顺位重算。
+   const diff=bindingDiff(product,savedRecord);
+   if(diff.issues.length)blockedReasons.push(diff.issues.join('；')+'，请先重新定位');
+   const live=new Map(linkConfigs.map(c=>[c.id,c]));
+   const activeIds=new Set(ordered.map(c=>c.id));
+   const skus=linkConfigs.map(c=>cleanText(c.skuId)).filter(Boolean);
+   if(live.size!==linkConfigs.length||live.size!==product.configs.length||new Set(skus).size!==skus.length||
+      product.configs.some(c=>!live.has(c.id)||cleanText(c.skuId)!==cleanText(live.get(c.id).skuId))){
+    blockedReasons.push('整链配置 ID 或 SKU 重复、缺失或与最新配置不一致，请刷新后重新定位');
+   }
+   const slots=new Map(),keys=new Set();
+   for(const [i,row] of savedRecord.detail.entries()){
+    const key=replaceImageKey(row.url);
+    if(row.position!==i+1||!key||row.pending||row.conflict)throw Error('第 '+(i+1)+' 张图位或素材无效');
+    if(!row.configId){
+     if(row.role==='v1'||row.role==='v2')throw Error('第 '+(i+1)+' 张缺少配置 ID，请手工重新定位');
+     continue;
     }
-    if(!blockedReasons.length){
-     ordered.forEach((cfg,idx)=>{
-      const liveRow=linkConfigs.find(c=>c.id===cfg.id);
-      const slot=slotByConfigId.get(cfg.id)||null;
-      const base={
-       configId:cfg.id,
-       name:liveRow?.name||cfg.name||'',
-       shortName:liveRow?.shortName||cfg.shortName||'',
-       skuId:cleanText(liveRow?.skuId??cfg.skuId),
-       skuExportMode:liveRow?.skuExportMode==='dedicated'?'dedicated':'padded',
-       version:versionOf(liveRow||cfg),
-       nasVersion:cleanText(liveRow?.nasVersion)
-      };
-      if(slot){
-       mappedByConfigId.set(cfg.id,{
-        ...base,
-        position:slot.position,
-        role:slot.role,
-        number:slot.number??(idx+1),
-        manualBinding:slot.manualBinding||null,
-        detailProtected:false,
-        detailSkipReason:'',
-        expectedOldDetailUrl:savedRecord.detail[slot.position-1]?.url||'',
-        expectedOldDetailKey:savedRecord.detail[slot.position-1]?.url?replaceImageKey(savedRecord.detail[slot.position-1].url):''
-       });
-      }else{
-       mappedByConfigId.set(cfg.id,{
-        ...base,
-        position:null,
-        role:'protected',
-        number:idx+1,
-        manualBinding:null,
-        detailProtected:true,
-        detailSkipReason:'该配置未绑定独立详情图或已设固定保护，已跳过详情图替换',
-        expectedOldDetailUrl:'',
-        expectedOldDetailKey:''
-       });
-      }
-     });
-    }
-   }else{
-    // 优先使用已落盘的非保护 configId 槽位（支持任意 1/2/3/4+ 版、0 间隔与多间隔），旧记录无 configId 时回退到 layoutBands / counts 顺位规划。
-    const explicitSlotByConfigId=new Map();
-    let dupConfigId=false;
-    for(const [idx,rawSlot] of (savedRecord.detail||[]).entries()){
-     if(!rawSlot?.configId||rawSlot.protected||rawSlot.role==='protected'||rawSlot.role==='gap')continue;
-     if(explicitSlotByConfigId.has(rawSlot.configId)){dupConfigId=true;break;}
-     explicitSlotByConfigId.set(rawSlot.configId,{...rawSlot,position:rawSlot.position||idx+1});
-    }
-    if(dupConfigId){
-     blockedReasons.push('定位记录中存在同一配置绑定多张详情图，请先重新定位');
-    }else if(explicitSlotByConfigId.size>0&&explicitSlotByConfigId.size===ordered.length&&ordered.every(cfg=>explicitSlotByConfigId.has(cfg.id))){
-     ordered.forEach((cfg,idx)=>{
-      const liveRow=linkConfigs.find(c=>c.id===cfg.id);
-      const chosen=explicitSlotByConfigId.get(cfg.id);
-      mappedByConfigId.set(cfg.id,{
-       configId:cfg.id,
-       name:liveRow?.name||cfg.name||'',
-       shortName:liveRow?.shortName||cfg.shortName||'',
-       skuId:cleanText(liveRow?.skuId??cfg.skuId),
-       skuExportMode:liveRow?.skuExportMode==='dedicated'?'dedicated':'padded',
-       version:versionOf(liveRow||cfg),
-       nasVersion:cleanText(liveRow?.nasVersion),
-       position:chosen.position,
-       role:chosen.role||'v1',
-       number:chosen.number??(idx+1),
-       detailProtected:false,
-       detailSkipReason:'',
-       expectedOldDetailUrl:savedRecord.detail[chosen.position-1]?.url||'',
-       expectedOldDetailKey:savedRecord.detail[chosen.position-1]?.url?replaceImageKey(savedRecord.detail[chosen.position-1].url):''
-      });
-     });
-    }else{
-     const canonical=planDetailSlots(savedRecord.detail,savedRecord.start,planArg);
-     const slots=canonical.filter(r=>r.number!==null);
-     if(slots.length!==ordered.length){
-      blockedReasons.push(`参与配置数量（${ordered.length}）与定位配置图槽位（${slots.length}）不一致，请先重新定位`);
-     }else{
-      for(const slot of slots){
-       const cfg=ordered[slot.number-1];
-       const liveRow=linkConfigs.find(c=>c.id===cfg.id);
-       const chosen=explicitSlotByConfigId.get(cfg.id)||slot;
-       mappedByConfigId.set(cfg.id,{
-        configId:cfg.id,
-        name:liveRow?.name||cfg.name||'',
-        shortName:liveRow?.shortName||cfg.shortName||'',
-        skuId:cleanText(liveRow?.skuId??cfg.skuId),
-        skuExportMode:liveRow?.skuExportMode==='dedicated'?'dedicated':'padded',
-        version:versionOf(liveRow||cfg),
-        nasVersion:cleanText(liveRow?.nasVersion),
-        position:chosen.position,
-        role:savedRecord.detail[chosen.position-1]?.role||chosen.role||slot.role,
-        number:chosen.number??slot.number,
-        detailProtected:false,
-        detailSkipReason:'',
-        expectedOldDetailUrl:savedRecord.detail[chosen.position-1]?.url||'',
-        expectedOldDetailKey:savedRecord.detail[chosen.position-1]?.url?replaceImageKey(savedRecord.detail[chosen.position-1].url):''
-       });
-      }
-     }
-    }
+    if(!activeIds.has(row.configId)||row.protected||!['v1','v2'].includes(row.role))
+     throw Error('第 '+row.position+' 张配置已删除、跳过或保护，请重新定位');
+    if(slots.has(row.configId)||keys.has(key))throw Error('配置 ID 或配置图素材重复，请重新定位');
+    slots.set(row.configId,row);
+    keys.add(key);
+   }
+   // 同一张配置图不能有两套冲突的身份记录，不能以数组次序解释冲突。
+   for(const mapped of savedRecord.mappedConfigs||[]){
+    if(slots.get(mapped.id)?.position!==mapped.position||cleanText(live.get(mapped.id)?.skuId)!==cleanText(mapped.skuId))
+     throw Error('第 '+mapped.position+' 张配置或 SKU 快照不一致，请重新定位');
+   }
+   const manualPositions=new Set();
+   for(const mb of savedRecord.manualBindings||[]){
+    if(manualPositions.has(mb.position))throw Error('手工图位重复，请重新定位');
+    manualPositions.add(mb.position);
+    const row=savedRecord.detail[mb.position-1];
+    if(!row||row.manualBinding!==mb.mode||(mb.mode==='config'?row.configId!==mb.configId:row.configId||!!row.protected!==(mb.mode==='protect')))
+     throw Error('第 '+mb.position+' 张手工绑定或保护信息不一致，请重新定位');
+   }
+   if(!hasManualBindings&&slots.size!==ordered.length)
+    throw Error('参与配置数量与定位配置图槽位不一致，请先重新定位');
+   for(const [idx,cfg] of ordered.entries()){
+    const c=live.get(cfg.id),slot=slots.get(cfg.id);
+    if(!c)continue;
+    mappedByConfigId.set(cfg.id,{
+     configId:cfg.id,name:c.name||cfg.name||'',shortName:c.shortName||cfg.shortName||'',
+     skuId:cleanText(c.skuId),skuExportMode:c.skuExportMode==='dedicated'?'dedicated':'padded',
+     version:versionOf(c),nasVersion:cleanText(c.nasVersion),
+     position:slot?.position??null,role:slot?.role||'protected',number:slot?.number??idx+1,
+     manualBinding:slot?.manualBinding||null,detailProtected:!slot,
+     detailSkipReason:slot?'':'该配置未绑定独立详情图或已设固定保护，已跳过详情图替换',
+     expectedOldDetailUrl:slot?.url||'',expectedOldDetailKey:slot?replaceImageKey(slot.url):''
+    });
    }
   }catch(e){
    blockedReasons.push('定位槽位校验失败：'+(e?.message||String(e)));
   }
  }
 
+ const bindingIssues=[...blockedReasons];
  const wantedConfigIds=candidate?.allConfigs
   ? [...mappedByConfigId.keys()]
   : unique(candidate?.configIds||[]).filter(id=>!skippedSet.has(id));
@@ -666,6 +603,9 @@ export function buildFrozenLinkPlan({
   addonDigest:stableDigest(addonSnapshot),
   templateDigest:cleanText(templateDigest),
   recordVersion,
+  // 老任务没有身份快照，摘要自然失效。换图回写只更新素材键，配置归属保持不变。
+  bindingOwners:(savedRecord?.detail||[]).map(r=>r.configId||null),
+  bindingIssues,
   recordDetailKeys:(savedRecord?.detail||[]).map(r=>r.url?replaceImageKey(r.url):'')
  };
 
@@ -700,7 +640,16 @@ export function verifyFrozenLinkPlan(frozenPlan,currentSnapshot,stage='before-re
  if(!frozenPlan?.frozenDigest)return {ok:false,stage,reason:'缺少冻结摘要'};
  if(!currentSnapshot||(!currentSnapshot.frozenBasis&&!currentSnapshot.shopId))return {ok:false,stage,reason:`[${stage}] 缺少实时状态快照，已拦截`};
  if(currentSnapshot.hasDirtyDraft)return {ok:false,stage,reason:`[${stage}] 检测到未保存本机草稿，已停止执行`};
- const currentDigest=stableDigest(currentSnapshot.frozenBasis??currentSnapshot);
+ const basis=currentSnapshot.frozenBasis??currentSnapshot;
+ if(!basis.bindingOwners||basis.bindingIssues?.length)
+  return {ok:false,stage,reason:basis.bindingIssues?.join('；')||'旧任务缺少图位归属，请重新生成换图任务'};
+ for(const t of frozenPlan.targets||[]){
+  const c=basis.configOrder.find(c=>c.id===t.configId);
+  if(!c||c.skuId!==t.skuId||(t.wantDetail&&(basis.bindingOwners[t.position-1]!==t.configId||
+     basis.recordDetailKeys[t.position-1]!==t.expectedOldDetailKey)))
+   return {ok:false,stage,reason:'配置、SKU 或图位归属已变化，请重新生成换图任务'};
+ }
+ const currentDigest=stableDigest(basis);
  if(currentDigest!==frozenPlan.frozenDigest){
   return {ok:false,stage,reason:`[${stage}] 工作台配置版本、加购方案、顺序、模板或定位记录已变化，请重新生成换图任务`};
  }
@@ -883,7 +832,7 @@ export function preflightDoudianPage(frozenPlan,pageProbe,{detailOps=[],skuOps=[
  }
  const formGroups=(pageProbe.formSpecGroups||[]).filter(g=>g&&!g.isDefault&&cleanText(g.name)!=='默认');
  const liveSkuSet=new Set(formSkusCanon.map(s=>s.skuId).filter(Boolean));
- const targetSkuIds=unique(frozenPlan.targets.map(t=>t.skuId));
+ const targetSkuIds=unique((frozenPlan.frozenBasis?.configOrder??frozenPlan.targets).map(t=>t.skuId).filter(Boolean));
  const missingSkus=targetSkuIds.filter(id=>!liveSkuSet.has(id));
  if(missingSkus.length){
   blockers.push(`目标链缺少工作台预期 SKU：${missingSkus.join('、')}，可能已翻新或主备错绑`);
@@ -1333,7 +1282,7 @@ export function reconcileUnknownOutcome(link,freshPageProbe){
  * 定位记录条件回写（CAS）：基于复合内容+时间戳版本指纹校验，防止旧记录重定位后绕过 CAS；
  * 单次取时间写入 version / updatedAt / confirmedAt / reviewedDifferences，对齐测试库 save 契约。
  */
-export function planCasDetailMapUpdate(savedRecord,verifiedDetail,expectedRecordVersion,{now=Date.now}={}){
+export function planCasDetailMapUpdate(savedRecord,verifiedDetail,expectedRecordVersion,{now=Date.now,targets}={}){
  if(!savedRecord)return {ok:false,conflict:true,reason:'缺少原定位记录'};
  const currentVersion=computeRecordVersion(savedRecord);
  if(!expectedRecordVersion||currentVersion!==expectedRecordVersion){
@@ -1341,6 +1290,19 @@ export function planCasDetailMapUpdate(savedRecord,verifiedDetail,expectedRecord
  }
  if(!Array.isArray(verifiedDetail)||verifiedDetail.length!==savedRecord.detail.length){
   return {ok:false,conflict:true,reason:'线上详情图总数与原定位长度不一致，禁止直接覆盖定位'};
+ }
+ // 自动换件只允许回写本次选中的图位；其他位置即使 URL 转码不同也保留原始记录。
+ if(targets){
+  const selected=new Map(targets.filter(t=>t.wantDetail).map(t=>[t.position,t.configId]));
+  const original=savedRecord.detail;
+  for(const [i,row] of verifiedDetail.entries()){
+   const position=i+1;
+   if(!row||row.position!==position||!replaceImageKey(row.url)||
+     (selected.has(position)?original[i].configId!==selected.get(position):
+      replaceImageKey(row.url)!==replaceImageKey(original[i].url)))
+    return {ok:false,conflict:true,reason:'第 '+position+' 张不符合本次目标归属或非目标图片已变化，请重新定位'};
+  }
+  verifiedDetail=verifiedDetail.map((r,i)=>selected.has(i+1)?r:original[i]);
  }
  const hasManualBindings=Boolean(Array.isArray(savedRecord.manualBindings)&&savedRecord.manualBindings.length>0);
  const ts=now();
@@ -2095,6 +2057,8 @@ export function classifyLinkException(link){
  if(UNMAPPED_RE.test(text)||unmappedFallback){
   return exceptionCategoryOf('unmapped');
  }
+ // 定位归属异常应引导重绑，避免被“配置已变化”或“已跳过”归为普通数据异常。
+ if(/请先重新定位|请重新定位|图位归属|请手工重新定位/.test(text))return exceptionCategoryOf('position_changed');
  if(dataInvalid){
   return exceptionCategoryOf('data_invalid');
  }
@@ -2346,7 +2310,8 @@ function resolveExternalImageFolderMeta(relPath,folderName){
     linkLabel:suffixed.linkLabel,
     kind:suffixed.kind,
     fileName,
-    wrapperSegs:parentSegs.slice(0,i)
+    wrapperSegs:parentSegs.slice(0,i),
+    hasSubdirLinkLabel:true
    };
   }
   const pureKind=parsePureKindSegment(parentSegs[i]);
@@ -2358,7 +2323,8 @@ function resolveExternalImageFolderMeta(relPath,folderName){
      linkLabel,
      kind:pureKind,
      fileName,
-     wrapperSegs:i>0?parentSegs.slice(0,i-1):[]
+     wrapperSegs:i>0?parentSegs.slice(0,i-1):[],
+     hasSubdirLinkLabel:i>0
     };
    }
   }
@@ -2370,7 +2336,8 @@ function resolveExternalImageFolderMeta(relPath,folderName){
     linkLabel:rootSuffixed.linkLabel,
     kind:rootSuffixed.kind,
     fileName,
-    wrapperSegs:[]
+    wrapperSegs:[],
+    hasSubdirLinkLabel:false
    };
   }
  }
@@ -2447,10 +2414,14 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
   const byNumber=new Map();
   const numberCounts=new Map();
   const skippedNumbers=new Set();
+  // 有效参与配置（已排除跳过的升级页/颜值包）中存在任意非「配置N」自定义编号时，标记该链接禁止散图回退
+  let hasCustomConfigName=false;
   for(const [idx,c] of active.entries()){
    const cid=cleanText(c.id);
    if(!cid)continue;
-   const num=parseConfigNumberFromName(c.name)??(idx+1);
+   const parsedNum=parseConfigNumberFromName(c.name);
+   if(parsedNum===null)hasCustomConfigName=true;
+   const num=parsedNum??(idx+1);
    numberCounts.set(num,(numberCounts.get(num)||0)+1);
    const rawFull=fullConfigById.get(cid);
    const liveCfg=rawFull
@@ -2497,6 +2468,7 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
    byNumber,
    duplicateNumbers,
    skippedNumbers,
+   hasCustomConfigName,
    activeCount:byConfigId.size
   });
  }
@@ -2571,6 +2543,19 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
  const consumedRels=new Set();
  const matchedMap=new Map();
  const conflictedSlots=new Set();
+ // 主卡 507 散图保护：含自定义编号的链接一旦缺失有效 v2 清单、收到损坏/旧版清单或混入未登记散图，整链停止匹配
+ const customBlockedProducts=new Set();
+ const customBlockReason=productName=>`链接『${productName}』包含自定义配置编号，缺少有效导出清单，已停止散图回退匹配，请携带新版完整『导出清单.json』重新导入，或直接使用工作台内置出图`;
+ const blockCustomNameLink=(lp,relPath)=>{
+  if(!lp)return;
+  customBlockedProducts.add(lp.workbenchProductId);
+  // 清理该链接已累积的部分匹配结果，杜绝放行半残匹配
+  matchedMap.delete(lp.workbenchProductId);
+  pushBlocked('custom_name_requires_manifest',relPath,customBlockReason(lp.productName),{
+   workbenchProductId:lp.workbenchProductId,
+   productName:lp.productName
+  });
+ };
  let unrecognizedStructureCount=0;
  let unmatchedConfigCount=0;
  let invalidImageCount=0;
@@ -2640,13 +2625,49 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
 
  // 1. 优先解析「导出清单*.json」中的结构化 entries（按 shopId + 稳定商品 ID/SPU + 完整 configId + 规范图种严格校验）
  const v2ManifestDirs=new Set();
+ const v2ManifestProductsByDir=new Map();
+ const invalidManifestByDir=new Map();
+ const recordV2Product=(mfDir,lp)=>{
+  if(!lp)return;
+  if(!v2ManifestProductsByDir.has(mfDir))v2ManifestProductsByDir.set(mfDir,new Set());
+  v2ManifestProductsByDir.get(mfDir).add(lp);
+ };
+ // 供清单项提前失败分支（kind_invalid/path_collision 等）识别归属链接，以便对含自定义编号链接触发整链阻断
+ const resolveEntryLink=(ent,relPath)=>{
+  const cid=cleanText(ent?.id);
+  if(cid&&globalConfigIdMap.has(cid)){
+   const cfg=globalConfigIdMap.get(cid);
+   return locatedProducts.find(x=>x.workbenchProductId===cleanText(cfg.product.workbenchProductId))||null;
+  }
+  if(cid&&globalSkippedIdMap.has(cid)){
+   const sk=globalSkippedIdMap.get(cid);
+   return locatedProducts.find(x=>x.workbenchProductId===cleanText(sk.product.workbenchProductId))||null;
+  }
+  let pm=matchProductByLabel(ent?.product);
+  if(pm.kind==='none'&&relPath){
+   const fm=resolveExternalImageFolderMeta(relPath,folderName);
+   if(fm)pm=matchProductByLabel(fm.linkLabel);
+  }
+  return pm.kind==='matched'?pm.item:null;
+ };
  for(const mf of manifestList){
-  const entries=Array.isArray(mf?.data?.entries)?mf.data.entries:[];
-  if(!entries.length)continue;
-  const mfSchema=Number(mf?.data?.schemaVersion||1);
   const mfDir=dirOfRelPath(mf?.relPath||'');
+  const dataObj=mf?.data;
+  const malformed=Boolean(mf?.error||mf?.parseError)||!dataObj||typeof dataObj!=='object'||Array.isArray(dataObj);
+  if(malformed){
+   invalidManifestByDir.set(mfDir,String(mf?.relPath||'导出清单.json'));
+   continue;
+  }
+  const entries=Array.isArray(dataObj.entries)?dataObj.entries:[];
+  if(!entries.length){
+   if(Object.hasOwn(dataObj,'entries')||Number(dataObj.schemaVersion||0)>=2){
+    invalidManifestByDir.set(mfDir,String(mf?.relPath||'导出清单.json'));
+   }
+   continue;
+  }
+  const mfSchema=Number(dataObj.schemaVersion||1);
   if(mfSchema>=2)v2ManifestDirs.add(mfDir);
-  const rawSuccess=Array.isArray(mf?.data?.success)?mf.data.success:null;
+  const rawSuccess=Array.isArray(dataObj.success)?dataObj.success:null;
   const successLower=rawSuccess?new Set(rawSuccess.map(x=>normalizeManifestRelativePath(x)?.toLowerCase()).filter(Boolean)):null;
   const seenManifestLower=new Set();
   for(const ent of entries){
@@ -2654,17 +2675,32 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
    const normEntryFile=normalizeManifestRelativePath(rawFile);
    if(!normEntryFile){
     pushBlocked('path_invalid',rawFile,`导出清单包含越界或非法路径「${rawFile}」，已拒绝`);
+    const badLp=resolveEntryLink(ent,'');
+    if(badLp){
+     if(mfSchema>=2)recordV2Product(mfDir,badLp);
+     if(badLp.hasCustomConfigName)blockCustomNameLink(badLp,rawFile);
+    }
     continue;
    }
    const fullRel=joinRelPath(mf?.relPath||'',normEntryFile);
    if(!fullRel){
     pushBlocked('path_invalid',rawFile,`导出清单路径「${rawFile}」超出所选目录范围，已拒绝`);
+    const badLp=resolveEntryLink(ent,'');
+    if(badLp){
+     if(mfSchema>=2)recordV2Product(mfDir,badLp);
+     if(badLp.hasCustomConfigName)blockCustomNameLink(badLp,rawFile);
+    }
     continue;
    }
    const fullLower=fullRel.toLowerCase();
    if(seenManifestLower.has(fullLower)||collidedLowerPaths.has(fullLower)){
     pushBlocked('path_collision',fullRel,`导出清单存在重复或大小写冲突路径「${fullRel}」，已拦截`);
     consumedRels.add(fullRel);
+    const badLp=resolveEntryLink(ent,fullRel);
+    if(badLp){
+     if(mfSchema>=2)recordV2Product(mfDir,badLp);
+     if(badLp.hasCustomConfigName)blockCustomNameLink(badLp,fullRel);
+    }
     continue;
    }
    seenManifestLower.add(fullLower);
@@ -2676,11 +2712,19 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
    const kind=(ent.kind==='sku'||ent.layout==='square')?'sku':(ent.kind==='config'||ent.layout==='long')?'detail':null;
    if(!kind){
     pushBlocked('kind_invalid',im.relPath,`导出清单中「${im.relPath}」缺少有效图种标识，已拦截`);
+    const badLp=resolveEntryLink(ent,im.relPath);
+    if(badLp){
+     if(mfSchema>=2)recordV2Product(mfDir,badLp);
+     // 含自定义编号链接任一清单项图种无效时，整链归零停止匹配
+     if(badLp.hasCustomConfigName)blockCustomNameLink(badLp,im.relPath);
+    }
     continue;
    }
    const cid=cleanText(ent.id);
    if(cid&&globalSkippedIdMap.has(cid)){
     const sk=globalSkippedIdMap.get(cid);
+    const skLp=locatedProducts.find(x=>x.workbenchProductId===cleanText(sk.product.workbenchProductId))||null;
+    if(mfSchema>=2&&skLp)recordV2Product(mfDir,skLp);
     skippedConfigCount++;
     warnings.push(`${sk.product.name} 的 ${sk.name} 在定位中已设为跳过，保持原图不变`);
     continue;
@@ -2689,12 +2733,15 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
    if(cid&&globalConfigIdMap.has(cid)){
     cfgEntry=globalConfigIdMap.get(cid);
     lp=locatedProducts.find(x=>x.workbenchProductId===cleanText(cfgEntry.product.workbenchProductId))||null;
+    if(mfSchema>=2&&lp)recordV2Product(mfDir,lp);
     // 核验清单声明的商品标识/SPU 与当前配置所属商品一致，防张冠李戴
     const entProdId=cleanText(ent.productId);
     const entSpu=cleanText(ent.spu);
     const entProdKey=cleanText(ent.productKey);
     if(lp&&((entProdId&&entProdId!==lp.workbenchProductId)||(entSpu&&lp.spus.size>0&&!lp.spus.has(entSpu))||(entProdKey&&entProdKey!==lp.workbenchProductId&&!lp.spus.has(entProdKey)))){
      pushBlocked('ownership_conflict',im.relPath,`「${im.relPath}」清单中的商品身份与当前工作台配置归属不一致，已拦截`,{workbenchProductId:lp.workbenchProductId,productName:lp.productName,configName:cfgEntry.name});
+     // 含自定义编号链接归属冲突时同步整链阻断，杜绝保留部分匹配
+     if(lp.hasCustomConfigName)blockCustomNameLink(lp,im.relPath);
      continue;
     }
    }else if(cid){
@@ -2702,9 +2749,19 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
     unmatchedFolders.add(prodLabel);
     continue;
    }else{
-    const pm=matchProductByLabel(ent.product);
+    // 旧清单缺少配置 ID（!ent.id）时，先尝试按商品标签或目录名定位链接；命中含自定义编号链接立即整链阻断，绝不猜编号
+    let pm=matchProductByLabel(ent.product);
+    if(pm.kind==='none'){
+     const fm=resolveExternalImageFolderMeta(im.relPath,folderName);
+     if(fm)pm=matchProductByLabel(fm.linkLabel);
+    }
     if(pm.kind==='matched'){
      lp=pm.item;
+     if(mfSchema>=2)recordV2Product(mfDir,lp);
+     if(lp.hasCustomConfigName){
+      blockCustomNameLink(lp,im.relPath);
+      continue;
+     }
      const num=parseConfigNumberFromName(ent.config)||parseConfigNumberFromName(normEntryFile.split('/').at(-1));
      if(num!==null){
       if(lp.duplicateNumbers.has(num)){
@@ -2730,6 +2787,8 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
    if(expectedSha){
     if(!im.sha256||im.sha256!==expectedSha){
      pushBlocked('sha256_mismatch',im.relPath,`${lp.productName} / ${cfgEntry.name} 图片内容与导出清单不一致（可能已被修改或覆盖），已拦截`,{workbenchProductId:lp.workbenchProductId,productName:lp.productName,configName:cfgEntry.name});
+     // 含自定义编号链接任一清单项哈希不符时，清单不再完整有效，同步清理已累积项并整链阻断
+     if(lp.hasCustomConfigName)blockCustomNameLink(lp,im.relPath);
      continue;
     }
    }
@@ -2738,17 +2797,40 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
    if(expectedCfgDigest){
     if(cfgEntry.configDigest&&cfgEntry.configDigest!==expectedCfgDigest){
      pushBlocked('config_digest_mismatch',im.relPath,`${lp.productName} / ${cfgEntry.name} 在导出后已被修改，请重新导出或直接使用内置出图`,{workbenchProductId:lp.workbenchProductId,productName:lp.productName,configName:cfgEntry.name});
+     // 含自定义编号链接任一清单项配置摘要不符时，同步清理已累积项并整链阻断
+     if(lp.hasCustomConfigName)blockCustomNameLink(lp,im.relPath);
      continue;
     }
    }
    const isFullV2=mfSchema>=2&&Boolean(expectedSha)&&Boolean(expectedCfgDigest);
-   if(isFullV2)usedV2Manifest=true;
-   else usedLegacyV1Manifest=true;
+   if(lp.hasCustomConfigName&&!isFullV2){
+    // 含自定义编号链接禁止接受旧版 v1 或缺失完整校验字段（sha256/configDigest）的清单
+    blockCustomNameLink(lp,im.relPath);
+    continue;
+   }
+   if(isFullV2){
+    usedV2Manifest=true;
+    recordV2Product(mfDir,lp);
+   }else{
+    usedLegacyV1Manifest=true;
+   }
+   if(customBlockedProducts.has(lp.workbenchProductId))continue;
    registerMatched(lp,cfgEntry,kind,im,{configDigest:expectedCfgDigest,fromManifest:true,manifestSchemaVersion:isFullV2?mfSchema:1});
   }
  }
 
- // 2. 仅在无 v2 清单覆盖的目录下走回退规则：兼容旧目录与旧版 success-only 清单，绝不对双版同名重号猜测
+ // 同目录下若同时存在损坏/无效清单，覆盖到的自定义编号链接整链停止匹配，避免放行半残结果
+ for(const [badDir,badRel] of invalidManifestByDir.entries()){
+  for(const [mDir,lps] of v2ManifestProductsByDir.entries()){
+   if(badDir===''||mDir===badDir||mDir.startsWith(badDir+'/')){
+    for(const lp of lps){
+     if(lp.hasCustomConfigName)blockCustomNameLink(lp,badRel);
+    }
+   }
+  }
+ }
+
+ // 2. 仅在无 v2 清单覆盖的目录下走回退规则：兼容旧目录与旧版 success-only 清单，绝不对双版同名重号或含自定义编号链接猜测
  const isUnderV2ManifestDir=rel=>{
   if(!v2ManifestDirs.size)return false;
   if(v2ManifestDirs.has(''))return true;
@@ -2758,13 +2840,53 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
   }
   return false;
  };
+ // 收集覆盖某图片所在目录的全部 v2 清单涉及链接，用于区分「已覆盖链接的残留旧图」与「未覆盖的标准编号链接子目录」
+ const coveringV2ProductsOf=rel=>{
+  const imgDir=dirOfRelPath(rel);
+  const all=new Set(),custom=new Set();
+  for(const [mDir,lps] of v2ManifestProductsByDir.entries()){
+   if(mDir===''||imgDir===mDir||imgDir.startsWith(mDir+'/')){
+    for(const item of lps){
+     all.add(item);
+     if(item.hasCustomConfigName)custom.add(item);
+    }
+   }
+  }
+  return {all,custom};
+ };
 
  for(const im of imageByRel.values()){
   if(consumedRels.has(im.relPath))continue;
   if(isUnderV2ManifestDir(im.relPath)){
-   // v2 清单所在目录中多出的未登记旧图/残留图严禁猜测匹配
-   pushBlocked('unlisted_in_v2_manifest',im.relPath,`「${im.relPath}」未登记在新版导出清单中（可能是同目录残留旧图），已忽略`);
-   continue;
+   const fm=resolveExternalImageFolderMeta(im.relPath,folderName);
+   const pm=fm?matchProductByLabel(fm.linkLabel):{kind:'none'};
+   const {all:coveringAll,custom:coveringCustom}=coveringV2ProductsOf(im.relPath);
+   if(pm.kind==='matched'){
+    if(pm.item.hasCustomConfigName){
+     // v2 清单目录下混入属于含自定义编号链接的未登记散图，视为部分清单污染，整链停止匹配
+     blockCustomNameLink(pm.item,im.relPath);
+     continue;
+    }
+    if(fm?.hasSubdirLinkLabel&&!coveringAll.has(pm.item)){
+     // 独立子目录明确归属未被任何覆盖 v2 清单登记过的标准编号链接：放行进入下方标准编号回退扫描，确保逐链接隔离
+    }else{
+     // 已被该 v2 清单覆盖的同一链接目录内多出的未登记旧图/残留图，仍维持 unlisted_in_v2_manifest 阻断
+     pushBlocked('unlisted_in_v2_manifest',im.relPath,`「${im.relPath}」未登记在新版导出清单中（可能是同目录残留旧图），已忽略`,{
+      workbenchProductId:pm.item.workbenchProductId,
+      productName:pm.item.productName
+     });
+     continue;
+    }
+   }else{
+    if(pm.kind==='none'&&coveringAll.size===1&&coveringCustom.size===1){
+     // 单链自定义编号目录中出现未登记散图（目录名未带链接名时），同样判定为部分清单污染并整链阻断
+     blockCustomNameLink([...coveringCustom][0],im.relPath);
+     continue;
+    }
+    // 无法唯一识别为未覆盖标准链接的未登记图片，继续维持 unlisted_in_v2_manifest 阻断
+    pushBlocked('unlisted_in_v2_manifest',im.relPath,`「${im.relPath}」未登记在新版导出清单中（可能是同目录残留旧图），已忽略`);
+    continue;
+   }
   }
   const folderMeta=resolveExternalImageFolderMeta(im.relPath,folderName);
   if(!folderMeta){
@@ -2785,6 +2907,11 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
    continue;
   }
   const lp=pm.item;
+  if(lp.hasCustomConfigName){
+   // 含自定义编号链接禁止走散图按编号/位置回退匹配，立即整链阻断并提示携带完整导出清单重导
+   blockCustomNameLink(lp,im.relPath);
+   continue;
+  }
   const num=parseConfigNumberFromName(folderMeta.fileName);
   if(num===null){
    unmatchedConfigCount++;
@@ -2807,6 +2934,9 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
   usedFallbackScan=true;
   registerMatched(lp,cfgEntry,folderMeta.kind,im,{fromManifest:false,manifestSchemaVersion:0});
  }
+
+ // 兜底清理任何已触发自定义编号散图保护的整链桶，绝不输出半残匹配
+ for(const pid of customBlockedProducts)matchedMap.delete(pid);
 
  const GLOBAL_HARD_BLOCK_CODES=new Set(['path_invalid','path_collision']);
  const globalHardBlockedItems=blockedItems.filter(b=>GLOBAL_HARD_BLOCK_CODES.has(b.code));

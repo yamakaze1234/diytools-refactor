@@ -158,3 +158,37 @@ test('ERP 跨店建源立即继承共用属性，保留各店 ERP 信息与临�
   assert.deepEqual(await existing(),before);
  }finally{await api.close();}
 });
+
+test('末尾星号迁移可重复执行，单店及共用建源保留分辨率并可回读',async()=>{
+ const api=await startSourceAcceptance({fixture,root:join(fixture,'terminal-star-uploads'),authenticate});
+ try{
+  // 模拟正式库已安装的价格、分类与 ERP 扩展，再重放本次迁移。
+  for(const file of ['026-erp-adoption-shared-fields','027-quotation-identity-invalidation','028-cross-shop-cost-sync','029-manual-tax-protection',
+   '030-incoming-stock','031-erp-category','033-source-default-tax-and-erp-name','035-source-shared-global-tax',
+   '040-source-creation-erp','045-source-terminal-star','045-source-terminal-star']){
+   await api.db.exec(await readFile(new URL('../sql/'+file+'.sql',import.meta.url),'utf8'));
+  }
+  const client=connect(api,'intel'),name='技嘉 C201 副屏 9.16寸 黑色 其他设备(1920*462分辨率/USB接口/内嵌方案)';
+  const id='194329',body=request(id,125,{name,stockIncomingAvailable:0});
+  body.document.name=name;
+  const saved=await create(client,id,body);
+  assert.equal((await client.resource('sources',saved.document.sourceId)).document.erpName,name);
+  assert.deepEqual(Object.keys((await client.catalog('shared-sources',id)).document.stores),['intel']);
+  const shared='194330',title='＊副屏 1920＊462';
+  const document={id:shared,erpName:title,edits:{shared:{values:{name:title},restore:[]}},
+   erpObservation:{goodsId:shared,sku:'S',erp:125,stockAvailable:0,stockIncomingAvailable:0}};
+  await create(client,shared,{operation_id:randomUUID(),document});
+  for(const shop of ['intel','gigabyte','jonsbo']){
+   const other=connect(api,shop);
+   assert.equal((await other.resource('sources','shared-src:'+shared)).document.name,title);
+   assert.equal((await cost(other,shared)).document.erpName,title);
+  }
+  // 绕过 API 直接测数据库防线，展示名和原名都必须拦截。
+  await api.db.exec('SET ROLE diy_api_intel_production');
+  for(const suffix of ['*','＊　','* \t'])for(const display of [true,false]){
+   await assert.rejects(api.db.query('SELECT workbench_sources.adopt_erp($1,$2,$3,$4,$5,$6::jsonb)',
+    ['intel',fixtureWorkspace,fixtureActor,'194331',display?name+suffix:name,
+     JSON.stringify({...body.document.erpAdoption,name:display?name:name+suffix})]),/VALIDATION_FAILED/);
+  }
+ }finally{await api.close();}
+});

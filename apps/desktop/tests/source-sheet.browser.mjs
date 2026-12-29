@@ -47,7 +47,7 @@ const errors=[],verified=[];
 const product={goodsId:'9900931',name:'缺货 WD 合成 NVMe SSD (2TB)',erp:458,stockAvailable:0,stockIncomingAvailable:4,sku:'SYNTHETIC-SSD',erpCategory:'固态硬盘'};
 const formPart={...product,goodsId:'9900934',name:'缺货 表单测试 SSD（1TB）'};
 const direct={...product,name:'合成 SSD',goodsId:'41403',erp:630,stockAvailable:550,stockIncomingAvailable:550};
-const excluded={goodsId:'9900932',name:'排除商品 NVMe *!',erp:414,stockAvailable:9};
+const excluded={goodsId:'9900932',name:'排除商品 NVMe *',erp:414,stockAvailable:9};
 const cpuPart={goodsId:'9900937',name:'Intel 酷睿 i5-14600KF 散片（14核20线程）',erpCategory:'处理器',erp:1401.41,sku:'TEST-CPU',stockAvailable:42,stockIncomingAvailable:60};
 const single={goodsId:'9900933',name:'仅本店合成 SSD',erp:153,stockAvailable:6,erpCategory:'固态硬盘'};
 const headers={'x-workbench-deployment':fixtureDeployment,'content-type':'application/json'};
@@ -670,7 +670,12 @@ try{
  await form.locator('[data-locate]').click();
  assert.equal(await target.evaluate(el=>el.classList.contains('is-marked')),true);
  // 同货号重查保留人工名称与核算价；换了货号必须使用新商品的资料。
- await begin(cpuPart.goodsId);
+ // 真实主题曾覆盖 hidden，必须在反馈条可见时核对按钮的计算样式。
+ await begin(excluded.goodsId);
+ await form.locator('[data-lookup]').click();
+ await form.locator('.ss-part-feedback').waitFor();
+ assert.equal(await form.locator('[data-locate]').isVisible(),false);
+ await form.locator('#ss-part-id').fill(cpuPart.goodsId);
  await form.locator('[data-lookup]').click();await form.getByText('已查到 ERP 商品。').waitFor();
  await form.locator('#ss-part-name').fill('旧 CPU 专属名称');await form.locator('#ss-part-tax').fill('540');
  await form.locator('[data-lookup]').click();await form.getByText('已查到 ERP 商品。').waitFor();

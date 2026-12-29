@@ -1,4 +1,5 @@
 import {memoryConsistencyHint} from './memory-consistency-dialog.js';
+import {applyShortNameEdit,applyVersionEdit,syncPosterHeaderVersion} from './short-name-poster.js';
 import {resetConfigCost} from './config-cost.js';
 import {configHardwareIssues} from './component-hardware.js';
 import {createSourceIndex} from './component-index.js';
@@ -23,8 +24,10 @@ import {visibleNasCosts} from './nas-cost-overlay.js';
 import {taxOverrideLines} from './tax-override-model.js';
 import {changeOverviewTax,differentTax,overviewTableTotals,overviewTaxDifferenceCount,readOverviewFeeRate} from './overview-table-model.js';
 import {detachInlineAddon,detectInlinePriceShift,inspectPartAddonStatus,overviewAddonContext,specialAddonEditKey,summarizeConfigAddonAlerts} from './overview-special-addon.js';
+import {insertPartBySlot} from './part-slot-order.js';
 const blank=(slot,lineId)=>({slot,lineId:lineId||crypto.randomUUID(),name:'',goodsId:'',qty:1,erp:null,tax:null,upgrade:''});
-const ensure=(c,slot,actual)=>{const key=actual?'actualParts':'parts';c[key]??=actual?structuredClone(actualParts(c)):[];let i=c[key].findIndex(p=>p.slot===slot);if(i<0){i=c[key].length;c[key].push(blank(slot));}return i;};
+// 缺失槽位按规范槽位顺序插入，避免编辑或补填后落到数组末尾。
+const ensure=(c,slot,actual)=>{const key=actual?'actualParts':'parts';c[key]??=actual?structuredClone(actualParts(c)):[];let i=c[key].findIndex(p=>p.slot===slot);if(i<0)i=insertPartBySlot(c[key],blank(slot));return i;};
 // 空白展示行和同型号展示行随实际型号变动，独立选择的展示配件保留。
 function sameModel(a,b){
  if(a.sourceId&&b.sourceId)return a.sourceId===b.sourceId;
@@ -200,7 +203,7 @@ export function createContinuousWorkbench(api){
    }
   }
   // 总表模式隐藏了基本信息面板，卡片复用相同的非阻断提示和已有投影缓存。
-  const value={...view,memoryHint:memoryConsistencyHint(config),hardwareIssues:[...configHardwareIssues(hardwareView),...glowCaseWarnings(hardwareView)],rows,addonAlerts:summarizeConfigAddonAlerts(rows),extras:rows.extras,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
+  const value={...view,memoryHint:memoryConsistencyHint(config),hardwareIssues:[...configHardwareIssues(hardwareView),...glowCaseWarnings(hardwareView)],rows,addonAlerts:summarizeConfigAddonAlerts(rows),extras:rows.extras,slotIssues:rows.slotIssues,raw,totals:overviewTableTotals(view,raw,quote),pricing:quote,selected};
   projections.set(config.id,{version,value});
   return value;
  }
@@ -292,7 +295,21 @@ export function createContinuousWorkbench(api){
  price99On:details.length>0&&details.every(c=>c.overviewPrice99===true),
  // 版本失焦已写入配置，React 投影可能尚未刷新。按 ID 取同一行的实时简称。
  readShortName:id=>{const c=find(id);return c&&(c.shortName||c.name);},
- field:(id,key,value)=>safe(()=>{if(!['name','shortName','version','price'].includes(key))throw Error('不支持的配置字段');let next=key==='price'?parseArrival(String(value).replace(/[,，]/g,'')):value;if(key==='price'&&next!=null&&find(id)?.overviewPrice99&&Number.isFinite(Number(next)))next=snap99(Number(next));if(find(id)?.[key]!==next)api.update(id,c=>{c[key]=next;if(key==='shortName')c.shortNameAuto=false;},'连续编辑配置');}),
+ field:(id,key,value)=>safe(()=>{
+  if(!['name','shortName','version','price'].includes(key))throw Error('不支持的配置字段');
+  let next=key==='price'?parseArrival(String(value).replace(/[,，]/g,'')):value;
+  if(key==='price'&&next!=null&&find(id)?.overviewPrice99&&Number.isFinite(Number(next)))next=snap99(Number(next));
+  if(find(id)?.[key]!==next){
+   const clearPosterOverride=api.clearPosterOverride!==false;
+   // 黑色简称栏与黄色版本下拉的同步写入同一笔 api.update，保证单次 checkpointConfig 支持一步 Ctrl+Z 回退。
+   api.update(id,c=>{
+    if(key==='shortName'){applyShortNameEdit(c,next,{clearPosterOverride});return;}
+    if(key==='version'){applyVersionEdit(c,next,{clearPosterOverride});return;}
+    if(key==='name'){const oldName=c.name;c.name=next;if(clearPosterOverride)syncPosterHeaderVersion(c,oldName,c.version);return;}
+    c[key]=next;
+   },'连续编辑配置');
+  }
+ }),
  partField:(id,slot,actual,key,value)=>safe(()=>{
   const config=find(id);
   if(!config||!continuousSlotsFor(config).includes(slot)||!['qty','displayName','upgrade','posterVisible','overviewAddonHidden'].includes(key))throw Error('不支持的配件字段');

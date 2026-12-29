@@ -64,6 +64,8 @@ html.dark :is(#dialog .ss-add-part, #dialog.source-quick-dialog, #source-sheet-p
 /* 覆盖工作台 Endfield 层的通用控件外观。作用域限定为这三个编辑入口。 */
 @layer workbench-interaction {
 :is(#dialog .ss-add-part, #dialog.source-quick-dialog, #source-sheet-page .ss-drawer, .addon-choices-editor, .ac-note, [data-addon-merged]) {
+/* 与按钮处于同一层，避免强制布局覆盖定位按钮的 hidden。 */
+& .wb-btn[data-locate][hidden] { display:none !important; }
 & .wb-btn {
   display: inline-flex !important;
   align-items: center !important;

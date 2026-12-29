@@ -42,7 +42,7 @@ test('out of range and cross shop reject entire operation',()=>{
 });
 
 test('missing, deleted, mismatched and excluded sources reject without partial write',()=>{
- for(const invalid of [catalog.filter(r=>r.sourceId!=='gpu'),catalog.map(r=>r.sourceId==='gpu'?{...r,deletedAt:'today'}:r),catalog.map(r=>r.sourceId==='gpu'?{...r,goodsId:'different'}:r),catalog.map(r=>r.sourceId==='gpu'?{...r,name:'* excluded'}:r)]){
+ for(const invalid of [catalog.filter(r=>r.sourceId!=='gpu'),catalog.map(r=>r.sourceId==='gpu'?{...r,deletedAt:'today'}:r),catalog.map(r=>r.sourceId==='gpu'?{...r,goodsId:'different'}:r),catalog.map(r=>r.sourceId==='gpu'?{...r,name:'excluded *'}:r)]){
   const c=config(),before=structuredClone(c);
   assert.throws(()=>planPasteRows(c,7,copyRows(c,[0,5]),invalid));assert.deepEqual(c,before);
  }
@@ -66,10 +66,13 @@ test('粘贴保留手动隐藏和硬件确认，机箱不同则重新判定',()=
  const payload=copyRows(source,[index]);
  const paste=box=>planPasteRows({...source,parts:[box]},index,payload,catalog);
  const same=paste(chassis),different=paste({...chassis,goodsId:'new-box'});
- assert.equal(same.parts[1].overviewAddonHidden,true);
- assert.equal(same.parts[1].hardwareUpgradeConfirmed,board.hardwareUpgradeConfirmed);
- assert.equal(hardwareUpgradeSelected(same.parts[1],same),true);
- assert.equal(hardwareUpgradeSelected(different.parts[1],different),false);
+ // 粘贴缺失槽位按规范槽位插入，主板应位于机箱之前。
+ assert.deepEqual(same.parts.map(p=>p.slot),['主板','机箱']);
+ const sameBoard=same.parts.find(p=>p.slot==='主板'),differentBoard=different.parts.find(p=>p.slot==='主板');
+ assert.equal(sameBoard.overviewAddonHidden,true);
+ assert.equal(sameBoard.hardwareUpgradeConfirmed,board.hardwareUpgradeConfirmed);
+ assert.equal(hardwareUpgradeSelected(sameBoard,same),true);
+ assert.equal(hardwareUpgradeSelected(differentBoard,different),false);
 });
 
 test('legacy actual fallback is cloned before display edits and full fourteen-row transfer works',()=>{

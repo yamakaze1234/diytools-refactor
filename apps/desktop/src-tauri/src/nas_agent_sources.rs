@@ -67,7 +67,7 @@ fn slot(s: &str) -> Option<&str> {
 fn excluded(doc: &Value) -> bool {
     ["erpName", "name", "originalName"]
         .iter()
-        .any(|key| strval(doc, key).contains(['*', '＊']))
+        .any(|key| crate::component_policy::disabled_name(strval(doc, key)))
 }
 fn id_valid(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())

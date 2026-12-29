@@ -96,10 +96,10 @@ test('删除配置、未完整加载与跨店/星号/删除/重复输出源均�
   const state=fixture();Object.assign(state.configs[0],patch);assert.throws(()=>buildAgentPlan(state,request({type:'quantity',quantity:2})));
  }
  for(const sourceId of ['foreign','missing'])assert.throws(()=>buildAgentPlan(fixture(),request({type:'replace',sourceId})));
- for(const patch of [{name:'禁止*商品'},{deletedAt:'deleted'}]){
+ for(const patch of [{name:'禁止商品*'},{deletedAt:'deleted'}]){
   const state=fixture();Object.assign(state.sourceCatalog[0],patch);assert.throws(()=>buildAgentPlan(state,request({type:'replace',sourceId:'new'})));
  }
- const state=fixture();state.costSource=[{goodsId:'002',name:'被禁*ERP'}];assert.throws(()=>buildAgentPlan(state,request({type:'replace',sourceId:'new'})));
+ const state=fixture();state.costSource=[{goodsId:'002',name:'被禁ERP*'}];assert.throws(()=>buildAgentPlan(state,request({type:'replace',sourceId:'new'})));
  const dup=fixture();dup.sourceCatalog.push(copy(dup.sourceCatalog[0]));assert.throws(()=>buildAgentPlan(dup,request({type:'replace',sourceId:'new'})));
 });
 

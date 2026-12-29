@@ -1,6 +1,7 @@
 import {categoryFromErp} from './component-category.js';
 /** 主机模板在已有配置文档上编辑，保存和生成各自使用原工作台路径。 */
 import {blankConfig,clone} from './core.js';
+import {insertPartBySlot} from './part-slot-order.js';
 import {partCapacity,capacityText} from './component-capacity.js';
 import {shortCpu} from './legacy-names.js';
 import {replaceSourcePart,sourceUpgradeDescription} from './source.js';
@@ -198,7 +199,8 @@ export function setTemplatePart(config,slot,source,quantity){
  const index=config.parts.findIndex(p=>p.slot===slot),aIndex=config.actualParts.findIndex(p=>p.slot===slot);
  const previous=config.parts[index]?.sourceId,previousGoods=config.parts[index]?.goodsId;
  function apply(parts,position,document){
-  if(position<0){position=parts.length;parts.push({slot,lineId:crypto.randomUUID(),name:'',goodsId:'',qty:1});}
+  // 模板补缺槽位按规范顺序插入，保持与总表及清单图顺序一致。
+  if(position<0)position=insertPartBySlot(parts,{slot,lineId:crypto.randomUUID(),name:'',goodsId:'',qty:1});
   const old=parts[position],qty=quantity??old.qty??1;
   if(source?.sourceId){
    if(old.sourceId!==source.sourceId||old.goodsId!==source.goodsId)replaceSourcePart(document,position,source,{syncAddons:false});

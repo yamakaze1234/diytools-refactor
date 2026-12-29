@@ -108,7 +108,11 @@ fn normalized_rows(rows: Value) -> Result<Value> {
 fn excluded(row: &Value) -> bool {
     ["name", "originalName", "erpName"]
         .iter()
-        .any(|key| row[*key].as_str().is_some_and(|s| s.contains(['*', '＊'])))
+        .any(|key| {
+            row[*key]
+                .as_str()
+                .is_some_and(crate::component_policy::disabled_name)
+        })
 }
 
 // JS parses Python's 345.0 as the same numeric value as 345. Preserve that

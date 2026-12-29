@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {exerciseOperatorTransfer} from './detail-operator-transfer.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -86,6 +87,10 @@ revokeAt=calls+2;
 assert.equal((await call('intel',op)).status,403);
 assert.equal((await db.query('SELECT 1 FROM intel_live.workspace_receipts WHERE operation_id=$1',[op])).rowCount,0);
 assert.equal((await call('intel')).status,200);
+await t.test('GT502白 · 当前本店运营核验接管，拒绝只读、跨店和提交前撤权',()=>exerciseOperatorTransfer({
+ db,base:'http://127.0.0.1:'+open.servers[0].address().port,deploymentId,uid:me.body.uid,
+ setIntel:enabled=>{stores=enabled?names:[names[1]];},revokeOnCommit:()=>{revokeAt=calls+2;}
+}));
 stores=[names[1]];
 assert.equal((await call('intel')).status,403);
 assert.equal((await call()).status,200);

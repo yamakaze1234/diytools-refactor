@@ -5,11 +5,10 @@ const digest=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const uuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const changed=()=>new Fault('DETAIL_REVIEW_CHANGED',409);
 
-// 服务端逐店名单与当前运营权取交集，不使用客户端传入的身份、姓名或“空锁”结论。
-export async function checkReviewer(db,member,shop,policy){
+// 与定位保存共用 HTTP 鉴权。每个接管阶段在事务内复查当前成员的本店运营权限，身份只取自服务端。
+export async function checkOperator(db,member,shop){
  const {workspaceId,uid}=member;
- requireValue(policy?.enabled===true&&workspaceId&&uid&&policy.reviewers?.some(r=>
-  r.shop===shop&&r.workspaceId===workspaceId&&r.uid===uid),'FORBIDDEN',403);
+ requireValue(workspaceId&&uid,'FORBIDDEN',403);
  const {rows}=await db.query(`SELECT 1 FROM nas_business.members m JOIN nas_business.shop_roles r USING(workspace_id,uid)
   WHERE m.workspace_id=$1 AND m.uid=$2 AND m.enabled AND r.shop_id=$3 AND r.role='operations'`,[workspaceId,uid,shop]);
  requireValue(rows.length===1,'FORBIDDEN',403);

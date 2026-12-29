@@ -1254,10 +1254,832 @@ test('WorkbenchReader 自动发布安全闸门：体检通过单次点击识别�
     assert.equal(modalProbe.strongResultPage, false);
     assert.equal(await page.evaluate(() => window.__modalConfirmClicks), 0, '绝不得自动点击二次确认弹窗内任何按钮');
 
-    // 5. 核对 C# 看门狗具备 12 秒超时、弹窗/红字立即转人工接管与绝不盲点弹窗护栏
+    // 5. 核对 C# 看门狗具备 12 秒超时、弹窗严格白名单与转人工兜底、红字立即转人工接管护栏
     assert.match(cs, /DateTime\.UtcNow\.AddSeconds\(12\)/);
-    assert.match(cs, /if\s*\(probeState\.HasBlockingModal\)[\s\S]{0,200}FallbackManual/);
+    assert.match(cs, /if\s*\(probeState\.HasBlockingModal\)[\s\S]{0,800}AutoPublishConfirmDiscountRiskModalOnceScript[\s\S]{0,2400}FallbackManual/);
     assert.match(cs, /if\s*\(probeState\.HasFormError\)[\s\S]{0,160}FallbackManual/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('主卡 509：自动发布严格校验折叠明细并放行白名单价格风险提醒（单提醒/双提醒共存正例 + 全量反例 + C# 状态机护栏）', async () => {
+  const cs = await readFile(new URL('WorkbenchReader.cs', import.meta.url), 'utf8');
+  const extractRawScript = name => {
+    const m = new RegExp(`const string ${name}\\s*=\\s*"""\\r?\\n([\\s\\S]*?)\\r?\\n\\s*""";`).exec(cs);
+    assert.ok(m, `未能从 WorkbenchReader.cs 提取 ${name}`);
+    return m[1];
+  };
+  const precheckScript = extractRawScript('AutoPublishPrecheckScript');
+  const clickOnceScript = extractRawScript('AutoPublishClickOnceScript');
+  const confirmModalScript = extractRawScript('AutoPublishConfirmDiscountRiskModalOnceScript');
+  const probeScript = extractRawScript('TakeoverPublishStateProbeScript');
+
+  // 完全脱敏合成商品 ID（严禁使用任何真实店铺 SPU/SKU 数据）
+  const pid = '9900112233445566778';
+  const BODY_DISCOUNT_RISK = '优惠后到手折扣价格（到手价/原价)低于风险折扣价，可能存在资损风险，建议修改后提交';
+  const BODY_HIGH_PRICE_30D = '系统识别到商品价格超出近30日最低成交价20%以上，价格过高，将影响商品的曝光转化，建议设置更合理的价格';
+
+  // 生成脱敏合成高价段 SKU 折叠明细 HTML
+  const buildHighPriceFoldHtml = (count, { hideMode = 'display-none', extraLine = '' } = {}) => {
+    const style = hideMode === 'max-height'
+      ? 'max-height:0;overflow:hidden'
+      : (hideMode === 'visible' ? '' : 'display:none');
+    const items = Array.from({ length: count }, (_, idx) => {
+      const no = String(idx + 1).padStart(2, '0');
+      const spec = `示例配置${no}：标准机型A${no}/分期版`;
+      const low30 = 4000 + idx * 300;
+      const pct = (((15000 - low30) / low30) * 100).toFixed(2);
+      return `<div class="sku-row"><div>规格（${spec}）</div><div>SKU价格￥15000.00比近30日最低成交价￥${low30}.00高出比例${pct}%</div></div>`;
+    }).join('');
+    return `<div class="fold-detail" style="${style}">${items}${extraLine ? `<div>${extraLine}</div>` : ''}</div>`;
+  };
+
+  // 生成脱敏合成低折扣段 SKU 折叠与计算明细 HTML（支持店铺直减券与店铺满减券两种真实扣减格式）
+  const buildLowDiscountFoldHtml = (count, {
+    hideMode = 'display-none',
+    couponMode = 'direct', // 'direct' | 'full_reduce'
+    extraCalcLine = '',
+    extraTailLine = '',
+    mismatchCalcSpec = false
+  } = {}) => {
+    const style = hideMode === 'max-height'
+      ? 'max-height:0;overflow:hidden'
+      : (hideMode === 'visible' ? '' : 'display:none');
+    const items = Array.from({ length: count }, (_, idx) => {
+      const no = String(idx + 1).padStart(2, '0');
+      const spec = `示例配置${no}：进阶主机B${no}`;
+      const calcSpec = mismatchCalcSpec && idx === 0 ? `示例配置${no}：不一致规格` : spec;
+      const origPrice = couponMode === 'direct' ? 35000 : 15000;
+      const estPrice = couponMode === 'direct' ? 10500 + idx * 900 : 4400 + idx * 350;
+      const promoPrice = estPrice + 500;
+      const diff = origPrice - promoPrice;
+      const discount = ((estPrice / origPrice) * 10).toFixed(1);
+      const couponText = couponMode === 'direct'
+        ? '店铺直减券：直减500'
+        : '店铺满减券：满4000减500';
+      return `<div class="sku-row">
+        <div>规格（${spec}）</div>
+        <div>预估到手折扣:${discount}折 低于风险折扣:8.0折</div>
+        <div class="calc-box">
+          <div>计算明细</div>
+          <div>规格：${calcSpec}</div>
+          <div>SKU最低到手价</div>
+          <div>¥${estPrice}</div>
+          <div>SKU原价</div>
+          <div>¥${origPrice}</div>
+          <div>¥${diff}</div>
+          <div>限时限量购：￥${promoPrice.toLocaleString('en-US')}.00</div>
+          <div>¥500</div>
+          <div>${couponText}</div>
+          ${extraCalcLine && idx === 0 ? `<div>${extraCalcLine}</div>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+    return `<div class="fold-detail" style="${style}">${items}${extraTailLine ? `<div>${extraTailLine}</div>` : ''}</div>`;
+  };
+
+  // 构造离线抖店编辑页与贴近真实 .ecom-g-modal 结构的脱敏弹窗夹具（零外网访问）
+  const buildModalHtml = ({
+    modalTitle = '发布提醒',
+    useAriaLabelledBy = true,
+    closeChar = '',
+    sections = [
+      { body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(3) }
+    ],
+    extraCardsHtml = '',
+    goButtons = [{ text: '去确认' }],
+    foldText = '展开',
+    footerButtons = [
+      { id: 'btn-continue', text: '不修改，继续发布', disabled: false, dataBtm: 'd48384' },
+      { id: 'btn-back', text: '返回确认', disabled: false, dataBtm: 'd21434' }
+    ],
+    useFooterContainer = true,
+    extraBodyBtnHtml = '',
+    secondModalHtml = '',
+    outsideContinueBtn = false,
+    domFormError = '',
+    fiberFormError = false,
+    captchaMask = false,
+    showModalBeforeClick = false
+  } = {}) => {
+    const sectionsHtml = sections.map(s => `<div class="price-sec"><div>${s.body}</div>${s.detailHtml || ''}</div>`).join('');
+    const goHtml = goButtons.map(g => `<button type="button" class="ecom-g-btn btn-go" onclick="window.__goClicks++">${g.text}</button>`).join('');
+    const footerBtnHtml = footerButtons.map(b => `
+      <button id="${b.id}" type="button" class="ecom-g-btn${b.disabled ? ' ecom-g-btn-disabled' : ''}"${b.disabled ? ' disabled' : ''}${b.dataBtm ? ` data-btm="${b.dataBtm}"` : ''}>${b.text}</button>`).join('');
+    const modalMarkup = `
+      <div class="ecom-g-modal" role="dialog"${useAriaLabelledBy ? ' aria-labelledby="dd-modal-title-509"' : ''} style="width:480px;min-height:240px">
+        <div class="ecom-g-modal-content">
+          <div class="ecom-g-modal-header">
+            <div id="dd-modal-title-509" class="ecom-g-modal-title">${modalTitle}</div>
+            ${closeChar ? `<button type="button" class="ecom-g-modal-close">${closeChar}</button>` : ''}
+          </div>
+          <div class="ecom-g-modal-body">
+            <div class="ecom-g-alert">
+              <div class="remind-head"><span>请确认价格</span>${goHtml}</div>
+              ${sectionsHtml}
+              ${foldText ? `<div class="fold-toggle">${foldText}</div>` : ''}
+            </div>
+            ${extraCardsHtml}
+            ${extraBodyBtnHtml}
+          </div>
+          ${useFooterContainer ? `<div class="ecom-g-modal-footer">${footerBtnHtml}</div>` : `<div class="plain-actions">${footerBtnHtml}</div>`}
+        </div>
+      </div>${secondModalHtml}`;
+
+    return `<!doctype html><meta charset="utf-8"><title>商品编辑</title>
+      <div id="app">
+        <div id="skuValue-配置"><input value="示例配置01"></div>
+        <div attr-field-id="售价"><input id="price-input" value="15000"></div>
+        ${domFormError ? `<div class="ecom-form-item-explain-error">${domFormError}</div>` : ''}
+        <button id="main-pub" type="button" class="ecom-btn">发布商品</button>
+        ${outsideContinueBtn ? '<button id="outside-continue" type="button" class="ecom-g-btn" onclick="window.__outsideContinueClicks++">不修改，继续发布</button>' : ''}
+      </div>
+      ${captchaMask ? '<div class="captcha-mask" style="width:320px;height:200px">请完成安全验证</div>' : ''}
+      <div id="modal-slot">${showModalBeforeClick ? modalMarkup : ''}</div>
+      <script>
+        window.__pubClicks = 0;
+        window.__continueClicks = 0;
+        window.__goClicks = 0;
+        window.__backClicks = 0;
+        window.__outsideContinueClicks = 0;
+        if (${Boolean(fiberFormError)}) {
+          const skuEl = document.getElementById('skuValue-配置');
+          const editor = {
+            originData: { sku_detail: [{ sku_id: '1' }] },
+            form: { getAllChildren: () => [{ field: 'price', state: { error: { status: 'error', help: ['价格字段校验失败'] } } }] }
+          };
+          skuEl['__reactFiber$mock'] = { memoizedState: { memoizedState: [null, [null, editor]], next: null }, return: null };
+        }
+        const modalMarkup = ${JSON.stringify(modalMarkup)};
+        const bindModalEvents = () => {
+          const backBtn = document.getElementById('btn-back');
+          if (backBtn) backBtn.addEventListener('click', () => { window.__backClicks++; });
+          const contBtn = document.getElementById('btn-continue');
+          if (contBtn) contBtn.addEventListener('click', () => {
+            window.__continueClicks++;
+            document.getElementById('modal-slot').innerHTML = '';
+          });
+        };
+        if (${Boolean(showModalBeforeClick)}) bindModalEvents();
+        document.getElementById('main-pub').addEventListener('click', () => {
+          window.__pubClicks++;
+          document.getElementById('modal-slot').innerHTML = modalMarkup;
+          bindModalEvents();
+        });
+      </script>`;
+  };
+
+  let currentHtml = '';
+  const browser = await chromium.launch(process.platform === 'win32' ? {channel: 'msedge'} : {});
+  try {
+    const context = await browser.newContext({serviceWorkers: 'block'});
+    await context.route('**/*', route => {
+      if (route.request().url().startsWith('https://fxg.jinritemai.com/')) {
+        return route.fulfill({body: currentHtml, contentType: 'text/html; charset=utf-8'});
+      }
+      return route.fulfill({body: '', contentType: 'text/plain'});
+    });
+    const page = await context.newPage();
+    const url = `https://fxg.jinritemai.com/ffa/g/create?product_id=${pid}`;
+
+    const switchToRealSuccessPage = () => page.evaluate(() => {
+      document.getElementById('app').innerHTML =
+        '<div class="index_title__1">商品提交成功，继续发布商品视频，分享到抖音</div>' +
+        '<div class="index_sub__2">商品提交成功，变更商品信息需审核通过后生效，审核周期为1-2个工作日。</div>' +
+        '<button class="ecom-btn">继续发布</button><button class="ecom-btn">返回商品列表</button>' +
+        '<button class="ecom-btn">编辑商品</button><button class="ecom-btn">复制链接</button>';
+    });
+
+    // 正例 A：脱敏版 14 套仅低折扣（含中英文混用括号、店铺直减券：直减500、展开、14 条折叠明细、无 20% 文字）
+    currentHtml = buildModalHtml({
+      sections: [{ body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(14, { hideMode: 'max-height', couponMode: 'direct' }) }]
+    });
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: precheckScript, id: pid})).ok, true);
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: pid})).clicked, true);
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: pid})).hasBlockingModal, true);
+
+    const okA = await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid});
+    assert.equal(okA.confirmed, true, okA.reason);
+    assert.equal(okA.matchedKind, 'discount_risk');
+    assert.equal(okA.buttonText, '不修改，继续发布');
+    assert.deepEqual(
+      await page.evaluate(() => ({ cont: window.__continueClicks, go: window.__goClicks, back: window.__backClicks, price: document.getElementById('price-input')?.value })),
+      { cont: 1, go: 0, back: 0, price: '15000' }
+    );
+    // 点完弹窗未切入成功页前绝不当作成功
+    const afterAEdit = await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: pid});
+    assert.equal(afterAEdit.hasBlockingModal, false);
+    assert.equal(afterAEdit.strongResultPage, false);
+    assert.equal(afterAEdit.spaSuccess, false);
+    await switchToRealSuccessPage();
+    const afterASuccess = await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: pid});
+    assert.equal(afterASuccess.strongResultPage, true);
+    assert.equal(afterASuccess.spaSuccess, true);
+
+    // 正例 B：脱敏版仅高于近 30 日最低成交价 20% 以上（含多条折叠 SKU 高价明细）
+    currentHtml = buildModalHtml({
+      sections: [{ body: BODY_HIGH_PRICE_30D, detailHtml: buildHighPriceFoldHtml(6, { hideMode: 'display-none' }) }]
+    });
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: pid})).clicked, true);
+    const okB = await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid});
+    assert.equal(okB.confirmed, true, okB.reason);
+    assert.equal(okB.matchedKind, 'high_price_30d');
+    assert.deepEqual(
+      await page.evaluate(() => ({ cont: window.__continueClicks, go: window.__goClicks, back: window.__backClicks, price: document.getElementById('price-input')?.value })),
+      { cont: 1, go: 0, back: 0, price: '15000' }
+    );
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: pid})).strongResultPage, false);
+    await switchToRealSuccessPage();
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: pid})).strongResultPage, true);
+
+    // 正例 C1：脱敏版 10 套双提醒同窗共存（高价在前 + 低折扣在后 + 店铺满减券 + data-btm="d48384" / "d21434"）
+    currentHtml = buildModalHtml({
+      sections: [
+        { body: BODY_HIGH_PRICE_30D, detailHtml: buildHighPriceFoldHtml(10, { hideMode: 'max-height' }) },
+        { body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(10, { hideMode: 'max-height', couponMode: 'full_reduce' }) }
+      ]
+    });
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: pid})).clicked, true);
+    const okC1 = await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid});
+    assert.equal(okC1.confirmed, true, okC1.reason);
+    assert.equal(okC1.matchedKind, 'both_price_alerts');
+    assert.deepEqual(
+      await page.evaluate(() => ({ cont: window.__continueClicks, go: window.__goClicks, back: window.__backClicks, price: document.getElementById('price-input')?.value })),
+      { cont: 1, go: 0, back: 0, price: '15000' }
+    );
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: pid})).spaSuccess, false);
+    await switchToRealSuccessPage();
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: pid})).strongResultPage, true);
+
+    // 正例 C2：两种提醒反向顺序共存（低折扣在前 + 高价在后）且按钮不含 data-btm 时同样兼容放行
+    currentHtml = buildModalHtml({
+      sections: [
+        { body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(2, { hideMode: 'display-none', couponMode: 'direct' }) },
+        { body: BODY_HIGH_PRICE_30D, detailHtml: buildHighPriceFoldHtml(2, { hideMode: 'display-none' }) }
+      ],
+      footerButtons: [
+        { id: 'btn-continue', text: '不修改，继续发布', disabled: false, dataBtm: '' },
+        { id: 'btn-back', text: '返回确认', disabled: false, dataBtm: '' }
+      ]
+    });
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: pid})).clicked, true);
+    const okC2 = await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid});
+    assert.equal(okC2.confirmed, true, okC2.reason);
+    assert.equal(okC2.matchedKind, 'both_price_alerts');
+    assert.equal(await page.evaluate(() => window.__continueClicks), 1);
+
+    // 反例 1：折叠区或计算明细内混入未知提醒 / 非价格提醒 / 第三种价格提醒 / 规格不匹配 -> 严格拦截（0 点击）
+    const hiddenPoisonCases = [
+      {
+        label: 'display:none 折叠区隐藏非价格提醒（库存不足）',
+        opts: {
+          sections: [{ body: BODY_HIGH_PRICE_30D, detailHtml: buildHighPriceFoldHtml(2, { hideMode: 'display-none', extraLine: '库存不足，请补充库存后再发布' }) }]
+        }
+      },
+      {
+        label: 'max-height:0 折叠区隐藏非价格提醒（主图不合规）',
+        opts: {
+          sections: [{ body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(2, { hideMode: 'max-height', extraTailLine: '主图不合规，请更换白底主图' }) }]
+        }
+      },
+      {
+        label: '折叠区混入第三种价格提示',
+        opts: {
+          sections: [
+            { body: BODY_HIGH_PRICE_30D, detailHtml: buildHighPriceFoldHtml(1, { hideMode: 'display-none', extraLine: '该商品价格波动较大，确认继续发布？' }) }
+          ]
+        }
+      },
+      {
+        label: '计算明细混入带异常关键词的算价行',
+        opts: {
+          sections: [{ body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(2, { hideMode: 'display-none', extraCalcLine: '店铺直减券异常风险：直减500' }) }]
+        }
+      },
+      {
+        label: '计算明细混入未知非促销字段行',
+        opts: {
+          sections: [{ body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(2, { hideMode: 'display-none', extraCalcLine: '类目资质核验：待补传' }) }]
+        }
+      },
+      {
+        label: '计算明细规格名与外层规格不一致',
+        opts: {
+          sections: [{ body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(2, { hideMode: 'display-none', mismatchCalcSpec: true }) }]
+        }
+      }
+    ];
+    for (const c of hiddenPoisonCases) {
+      currentHtml = buildModalHtml(c.opts);
+      await page.goto(url, {waitUntil: 'domcontentloaded'});
+      assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: pid})).clicked, true);
+      const res = await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid});
+      assert.equal(res.confirmed, false, `${c.label} 必须拦截`);
+      assert.equal(await page.evaluate(() => window.__continueClicks + window.__goClicks + window.__backClicks), 0, `${c.label} 必须 0 点击`);
+    }
+
+    // 反例 2：第二张提醒卡片 / 第二个「去确认」/ 非 20% 变体（30%、近60日、其他价格提示）-> 严格拦截（0 点击）
+    const cardAndVariantCases = [
+      {
+        label: '同弹窗存在第二张提醒卡片与第二个去确认',
+        opts: {
+          sections: [{ body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(1) }],
+          extraCardsHtml: '<div class="ecom-g-alert"><div>请确认库存</div><button class="ecom-g-btn" onclick="window.__goClicks++">去确认</button><div>部分 SKU 库存为 0</div></div>'
+        }
+      },
+      {
+        label: '同一卡片内出现第二个去确认按钮',
+        opts: {
+          sections: [{ body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(1) }],
+          goButtons: [{ text: '去确认' }, { text: '去确认' }]
+        }
+      },
+      {
+        label: '非 20% 变体（改为 30%）',
+        opts: {
+          sections: [{ body: '系统识别到商品价格超出近30日最低成交价30%以上，价格过高，将影响商品的曝光转化，建议设置更合理的价格', detailHtml: buildHighPriceFoldHtml(1) }]
+        }
+      },
+      {
+        label: '非近 30 日变体（改为近 60 日）',
+        opts: {
+          sections: [{ body: '系统识别到商品价格超出近60日最低成交价20%以上，价格过高，将影响商品的曝光转化，建议设置更合理的价格', detailHtml: buildHighPriceFoldHtml(1) }]
+        }
+      },
+      {
+        label: '其他价格提示（低于历史最低价）',
+        opts: {
+          sections: [{ body: '低于历史最低价，建议修改后再提交', detailHtml: '' }]
+        }
+      }
+    ];
+    for (const c of cardAndVariantCases) {
+      currentHtml = buildModalHtml(c.opts);
+      await page.goto(url, {waitUntil: 'domcontentloaded'});
+      assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: pid})).clicked, true);
+      const res = await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid});
+      assert.equal(res.confirmed, false, `${c.label} 必须拦截`);
+      assert.equal(await page.evaluate(() => window.__continueClicks + window.__goClicks + window.__backClicks), 0);
+    }
+
+    // 反例 3a：重复弹出 / 首次确认后再次弹出不同类型白名单 -> 第二次严格拦截（总点击恒为 1）
+    currentHtml = buildModalHtml({
+      sections: [{ body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(2) }]
+    });
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: pid})).clicked, true);
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid})).confirmed, true);
+    await page.evaluate(body => {
+      document.getElementById('modal-slot').innerHTML =
+        `<div class="ecom-g-modal" role="dialog" style="width:480px;min-height:220px"><div class="ecom-g-modal-content"><div class="ecom-g-modal-title">发布提醒</div><div>请确认价格</div><button class="ecom-g-btn" onclick="window.__goClicks++">去确认</button><div>${body}</div><div class="ecom-g-modal-footer"><button class="ecom-g-btn" data-btm="d48384" onclick="window.__continueClicks++">不修改，继续发布</button><button class="ecom-g-btn" data-btm="d21434" onclick="window.__backClicks++">返回确认</button></div></div></div>`;
+    }, BODY_HIGH_PRICE_30D);
+    const repeatRes = await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid});
+    assert.equal(repeatRes.confirmed, false, '同商品二次弹出必须拒绝点击');
+    assert.equal(await page.evaluate(() => window.__continueClicks), 1);
+    // 只读复核可检出弹窗类型已变为 high_price_30d（与首次 discount_risk 不符，C# 侧在宽限期内亦立即停手）
+    const inspectShift = await page.evaluate(({s, id}) => eval(s)(id, true), {s: confirmModalScript, id: pid});
+    assert.equal(inspectShift.confirmed, false);
+    assert.equal(inspectShift.matchedKind, 'high_price_30d');
+    assert.equal(await page.evaluate(() => window.__continueClicks), 1);
+
+    // 反例 3b：未先点「发布商品」/ 预检阶段已存在 .ecom-g-modal 弹窗 -> 严格拦截（0 点击）
+    currentHtml = buildModalHtml({
+      sections: [{ body: BODY_DISCOUNT_RISK, detailHtml: buildLowDiscountFoldHtml(2) }],
+      showModalBeforeClick: true
+    });
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: precheckScript, id: pid})).ok, false, '预检阶段已存在 .ecom-g-modal 必须拒绝');
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid})).confirmed, false, '未点击发布商品前绝不得确认弹窗');
+    assert.equal(await page.evaluate(() => window.__continueClicks + window.__goClicks + window.__backClicks), 0);
+
+    // 反例 3c：未知弹窗标题 / 多独立弹窗 / 验证码遮罩 / DOM 表单红字 / React Fiber 错误 / 按钮禁用、缺失、非 footer、d21434 伪装 -> 严格拦截（0 点击）
+    const envAndButtonCases = [
+      { label: '非发布提醒标题', opts: { modalTitle: '违规提示' } },
+      { label: '同时存在 2 个独立可见弹窗', opts: { secondModalHtml: '<div class="ecom-g-modal" role="dialog" style="width:320px;height:140px">另一个提醒弹窗</div>' } },
+      { label: '存在验证码遮罩', opts: { captchaMask: true } },
+      { label: '存在 DOM 表单红字', opts: { domFormError: '商品售价格式错误' } },
+      { label: '存在 React Fiber 表单错误', opts: { fiberFormError: true } },
+      {
+        label: '继续发布按钮禁用',
+        opts: {
+          footerButtons: [
+            { id: 'btn-continue', text: '不修改，继续发布', disabled: true, dataBtm: 'd48384' },
+            { id: 'btn-back', text: '返回确认', disabled: false, dataBtm: 'd21434' }
+          ]
+        }
+      },
+      {
+        label: '按钮缺失且弹窗外存在同名按钮',
+        opts: {
+          footerButtons: [{ id: 'btn-back', text: '返回确认', disabled: false, dataBtm: 'd21434' }],
+          outsideContinueBtn: true
+        }
+      },
+      {
+        label: '仅有去确认与返回确认',
+        opts: {
+          footerButtons: [{ id: 'btn-back', text: '返回确认', disabled: false, dataBtm: 'd21434' }]
+        }
+      },
+      {
+        label: '继续发布按钮错误标记为返回确认 data-btm="d21434"',
+        opts: {
+          footerButtons: [
+            { id: 'btn-continue', text: '不修改，继续发布', disabled: false, dataBtm: 'd21434' },
+            { id: 'btn-back', text: '返回确认', disabled: false, dataBtm: 'd21434' }
+          ]
+        }
+      },
+      {
+        label: '继续发布按钮位于非 footer 正文区而 footer 存在',
+        opts: {
+          extraBodyBtnHtml: '<button id="btn-continue" type="button" class="ecom-g-btn" onclick="window.__continueClicks++">不修改，继续发布</button>',
+          footerButtons: [{ id: 'btn-back', text: '返回确认', disabled: false, dataBtm: 'd21434' }]
+        }
+      }
+    ];
+    for (const c of envAndButtonCases) {
+      currentHtml = buildModalHtml(c.opts);
+      await page.goto(url, {waitUntil: 'domcontentloaded'});
+      assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: pid})).clicked, true);
+      const res = await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: pid});
+      assert.equal(res.confirmed, false, `${c.label} 必须拦截`);
+      assert.equal(
+        await page.evaluate(() => window.__continueClicks + window.__goClicks + window.__backClicks + window.__outsideContinueClicks),
+        0,
+        `${c.label} 严禁误点弹窗内外任何按钮`
+      );
+    }
+
+    // 反例 4：C# 状态机与护栏验证（单次上限、关闭宽限期、关后重弹/换型拦停、不把点击当成功、仍走完整结果核验）
+    const fnMatch = /async Task RunGuardedAutoPublishAsync[\s\S]*?\n    async Task CompleteTakeoverSubmittedAuto/.exec(cs);
+    assert.ok(fnMatch, '未找到 RunGuardedAutoPublishAsync 方法');
+    const fnBody = fnMatch[0];
+    assert.match(fnBody, /bool discountRiskConfirmAttempted = false;/);
+    assert.match(fnBody, /bool discountRiskModalClosedObserved = false;/);
+    assert.match(fnBody, /string\? confirmedPriceAlertKind = null;/);
+    assert.match(fnBody, /const int DiscountRiskModalClosingGraceMs = 1000;/);
+    assert.match(fnBody, /if \(!discountRiskConfirmAttempted\)/);
+    assert.match(fnBody, /discountRiskConfirmAttempted = true;/);
+    assert.match(fnBody, /if \(confirmRes != null && confirmRes\.Confirmed\)[\s\S]{0,1600}continue;/);
+    assert.match(fnBody, /string\.Equals\(inspectRes\.MatchedKind, confirmedPriceAlertKind, StringComparison\.Ordinal\)/);
+    assert.match(fnBody, /FallbackManualAsync\(/);
+    assert.match(fnBody, /if \(probeState\.TargetProductVerified[\s\S]{0,160}probeState\.StrongResultPage \|\| probeState\.SpaSuccess/);
+    assert.match(fnBody, /if \(IsSafeLeftEditPage\(u\)\)/);
+    assert.match(fnBody, /CompleteTakeoverSubmittedAuto\(\)/);
+    const modalBranchMatch = /if \(probeState\.HasBlockingModal\)[\s\S]*?if \(discountRiskConfirmAttempted && !discountRiskModalClosedObserved\)/.exec(fnBody);
+    assert.ok(modalBranchMatch, '未找到 HasBlockingModal 分支');
+    assert.doesNotMatch(modalBranchMatch[0], /CompleteTakeoverSubmittedAuto/, '点过弹窗绝不得直接当成发布成功');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('主卡 509 独验返修回归：无回执跳回列表不判成功、切错商品成功页严拦、仅目标商品可核实成功页通过', async () => {
+  const cs = await readFile(new URL('WorkbenchReader.cs', import.meta.url), 'utf8');
+  const extractRawScript = name => {
+    const m = new RegExp(`const string ${name}\\s*=\\s*"""\\r?\\n([\\s\\S]*?)\\r?\\n\\s*""";`).exec(cs);
+    assert.ok(m, `未能从 WorkbenchReader.cs 提取 ${name}`);
+    return m[1];
+  };
+  const clickOnceScript = extractRawScript('AutoPublishClickOnceScript');
+  const confirmModalScript = extractRawScript('AutoPublishConfirmDiscountRiskModalOnceScript');
+  const probeScript = extractRawScript('TakeoverPublishStateProbeScript');
+
+  // 完全脱敏合成目标商品 ID 与其他商品 ID（19 位长 ID，严禁出现任何真实 SPU/SKU）
+  const targetId = '9900000050900112233';
+  const otherId = '9900000050900332211';
+  const offByOneId = '9900000050900112234';
+  const BODY_LOW_DISCOUNT = '优惠后到手折扣价格（到手价/原价)低于风险折扣价，可能存在资损风险，建议修改后提交';
+  const BODY_HIGH_PRICE = '系统识别到商品价格超出近30日最低成交价20%以上，价格过高，将影响商品的曝光转化，建议设置更合理的价格';
+
+  const makeEditWithAlertHtml = body => `<!doctype html><meta charset="utf-8"><title>商品编辑</title>
+    <div id="app">
+      <div id="skuValue-配置"><input value="示例配置A"></div>
+      <button id="main-pub" type="button" class="ecom-btn">发布商品</button>
+    </div>
+    <div id="modal-slot"></div>
+    <script>
+      window.__continueClicks = 0;
+      const modalHtml = '<div class="ecom-g-modal" role="dialog" aria-labelledby="t509" style="width:480px;min-height:220px">' +
+        '<div class="ecom-g-modal-content"><div id="t509" class="ecom-g-modal-title">发布提醒</div>' +
+        '<div class="ecom-g-alert"><div>请确认价格</div><button class="ecom-g-btn">去确认</button><div>${body}</div></div>' +
+        '<div class="ecom-g-modal-footer"><button id="btn-cont" class="ecom-g-btn" data-btm="d48384">不修改，继续发布</button><button class="ecom-g-btn" data-btm="d21434">返回确认</button></div>' +
+        '</div></div>';
+      document.getElementById('main-pub').addEventListener('click', () => {
+        document.getElementById('modal-slot').innerHTML = modalHtml;
+        document.getElementById('btn-cont').addEventListener('click', () => {
+          window.__continueClicks++;
+          document.getElementById('modal-slot').innerHTML = '';
+        });
+      });
+    </script>`;
+
+  const makeStrongSuccessHtml = ({ extraLinkHtml = '', extraTextHtml = '', dataProductAttr = '' } = {}) =>
+    `<!doctype html><meta charset="utf-8"><title>商品提交结果</title>
+      <main ${dataProductAttr}>
+        <div class="index_title__1">商品提交成功，继续发布商品视频，分享到抖音</div>
+        <div class="index_sub__2">商品提交成功，变更商品信息需审核通过后生效，审核周期为1-2个工作日。</div>
+        ${extraTextHtml}
+        <button class="ecom-btn">继续发布</button>
+        <button class="ecom-btn">返回商品列表</button>
+        ${extraLinkHtml || '<button class="ecom-btn">编辑商品</button>'}
+        <button class="ecom-btn">复制链接</button>
+      </main>`;
+
+  const listNoReceiptHtml = `<!doctype html><meta charset="utf-8"><title>商品管理</title>
+    <main>
+      <h1>商品列表</h1>
+      <button type="button">创建商品</button>
+      <button type="button">编辑商品</button>
+      <div>共 18 个商品</div>
+    </main>`;
+
+  let routes = new Map();
+  const browser = await chromium.launch(process.platform === 'win32' ? {channel: 'msedge'} : {});
+  try {
+    const context = await browser.newContext({serviceWorkers: 'block'});
+    await context.route('**/*', route => {
+      const u = route.request().url();
+      if (routes.has(u)) {
+        return route.fulfill({body: routes.get(u), contentType: 'text/html; charset=utf-8'});
+      }
+      return route.fulfill({body: '', contentType: 'text/plain'});
+    });
+    const page = await context.newPage();
+
+    // 反例 1：自动点 1 次低折扣「不修改，继续发布」后直接跳回商品列表 /ffa/g/list 且无提交回执
+    const editUrl = `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`;
+    const listUrl = 'https://fxg.jinritemai.com/ffa/g/list';
+    routes.set(editUrl, makeEditWithAlertHtml(BODY_LOW_DISCOUNT));
+    routes.set(listUrl, listNoReceiptHtml);
+    await page.goto(editUrl, {waitUntil: 'domcontentloaded'});
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: targetId})).clicked, true);
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: targetId})).confirmed, true);
+    assert.equal(await page.evaluate(() => window.__continueClicks), 1);
+    await page.goto(listUrl, {waitUntil: 'domcontentloaded'});
+    const listProbe = await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: targetId});
+    assert.equal(listProbe.targetProductVerified, false);
+    assert.equal(listProbe.strongResultPage, false);
+    assert.equal(listProbe.spaSuccess, false);
+
+    // 反例 2：自动点 1 次高价「不修改，继续发布」后切换到其他合成商品 ID 强成功页，或无商品 ID 泛化结果页 -> 全部严拦
+    routes.set(editUrl, makeEditWithAlertHtml(BODY_HIGH_PRICE));
+    await page.goto(editUrl, {waitUntil: 'domcontentloaded'});
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: clickOnceScript, id: targetId})).clicked, true);
+    assert.equal((await page.evaluate(({s, id}) => eval(s)(id), {s: confirmModalScript, id: targetId})).confirmed, true);
+
+    const wrongResultCases = [
+      {
+        label: '同路径切到其他商品 ID 强成功页',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${otherId}`,
+        html: makeStrongSuccessHtml(),
+        expectMismatch: true
+      },
+      {
+        label: '其他路径带其他商品 ID 强成功页',
+        url: `https://fxg.jinritemai.com/ffa/g/success?product_id=${otherId}`,
+        html: makeStrongSuccessHtml(),
+        expectMismatch: true
+      },
+      {
+        label: '无参数结果页但可见链接指向其他商品 ID',
+        url: 'https://fxg.jinritemai.com/ffa/g/success',
+        html: makeStrongSuccessHtml({ extraLinkHtml: `<a href="/ffa/g/create?product_id=${otherId}">编辑商品</a>` }),
+        expectMismatch: true
+      },
+      {
+        label: '无参数结果页但正文与 data-product-id 属于其他商品',
+        url: 'https://fxg.jinritemai.com/ffa/g/success',
+        html: makeStrongSuccessHtml({ extraTextHtml: `<div>商品ID：${otherId}</div>`, dataProductAttr: `data-product-id="${otherId}"` }),
+        expectMismatch: true
+      },
+      {
+        label: 'URL 虽带目标 ID 但结果页链接暴露其他商品 ID（冲突）',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraLinkHtml: `<a href="/ffa/g/create?product_id=${otherId}">编辑商品</a>` }),
+        expectMismatch: true,
+        expectObserved: otherId
+      },
+      {
+        label: '目标 URL 正确但可见正文含半角空格「商品 ID：other」',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: `<p>商品 ID：${otherId}</p>` }),
+        expectMismatch: true,
+        expectObserved: otherId
+      },
+      {
+        label: '目标 URL 正确但可见正文含全角空格与英文冒号「商品　ID: other」',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: `<p>商品\u3000ID: ${otherId}</p>` }),
+        expectMismatch: true,
+        expectObserved: otherId
+      },
+      {
+        label: '目标 URL 正确但正文标签与 ID 换行分隔',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: `<dl><dt>商品 ID</dt><dd>${otherId}</dd></dl>` }),
+        expectMismatch: true,
+        expectObserved: otherId
+      },
+      {
+        label: '目标 URL 正确但标签与 ID 拆在相邻兄弟元素中',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: `<div><span>商品 ID：</span><strong>${otherId}</strong></div>` }),
+        expectMismatch: true,
+        expectObserved: otherId
+      },
+      {
+        label: '目标 URL 正确但超 260 字可见长段落末尾包含其他商品 ID',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: `<p>${'平台正在审核您的商品变更记录，请耐心等待审核结果通知。'.repeat(14)} 商品 ID：${otherId}</p>` }),
+        expectMismatch: true,
+        expectObserved: otherId
+      },
+      {
+        label: '19 位长 ID 末位差 1（严防 JS Number 精度丢失误判相等）',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: `<p>商品 ID：${offByOneId}</p>` }),
+        expectMismatch: true,
+        expectObserved: offByOneId
+      },
+      {
+        label: '同标签列举冲突多 ID（目标 ID / 另一 ID）',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: `<p>商品 ID：${targetId} / ${otherId}</p>` }),
+        expectMismatch: true,
+        expectObserved: otherId
+      },
+      {
+        label: '正文两处分别写目标 ID 与另一商品 ID（冲突）',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: `<div>商品 ID：${targetId}</div><div>SPU 编号：${otherId}</div>` }),
+        expectMismatch: true,
+        expectObserved: otherId
+      },
+      {
+        label: '相邻行内节点拆分错商品 ID（应还原完整错 ID 并拦截）',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: '<p><span>商品 ID：990000005090033</span><span>2211</span></p>' }),
+        expectMismatch: true,
+        expectObserved: otherId
+      },
+      {
+        label: '真实前缀冲突（独立短数字前缀不得误拼）',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: '<p>商品 ID：990000005090011</p>' }),
+        expectMismatch: true,
+        expectObserved: '990000005090011'
+      },
+      {
+        label: '块级分隔的前缀与尾数不得误拼成目标 ID',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: '<div>商品 ID：990000005090011</div><div>2233</div>' }),
+        expectMismatch: true,
+        expectObserved: '990000005090011'
+      },
+      {
+        label: '空格分隔的前缀与尾数不得误拼成目标 ID',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: '<p>商品 ID：990000005090011 2233</p>' }),
+        expectMismatch: true,
+        expectObserved: '990000005090011'
+      },
+      {
+        label: '隐藏尾数节点不得与可见前缀拼接成目标 ID',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: '<p><span>商品 ID：990000005090011</span><span style="display:none">2233</span></p>' }),
+        expectMismatch: true,
+        expectObserved: '990000005090011'
+      },
+      {
+        label: '无商品 ID 的泛化结果页（不可核实归属）',
+        url: 'https://fxg.jinritemai.com/ffa/g/success',
+        html: makeStrongSuccessHtml(),
+        expectMismatch: false
+      }
+    ];
+    for (const c of wrongResultCases) {
+      routes.set(c.url, c.html);
+      await page.goto(c.url, {waitUntil: 'domcontentloaded'});
+      const p = await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: targetId});
+      assert.equal(p.targetProductVerified, false, `${c.label} 不得判为目标归属已核实`);
+      assert.equal(p.targetProductMismatch, c.expectMismatch, `${c.label} mismatch 状态不符`);
+      assert.equal(p.strongResultPage, false, `${c.label} 绝不得判为 strongResultPage`);
+      assert.equal(p.spaSuccess, false, `${c.label} 绝不得判为 spaSuccess`);
+      if (c.expectMismatch) assert.equal(p.observedProductId, c.expectObserved || otherId);
+    }
+
+    // 40 位超长 ID 仅末位差 1 反例与完整匹配正例
+    const target40 = '9900000050900112233445566778899001122334';
+    const other40 = '9900000050900112233445566778899001122335';
+    const url40 = `https://fxg.jinritemai.com/ffa/g/create?product_id=${target40}`;
+    routes.set(url40, makeStrongSuccessHtml({ extraTextHtml: `<p>商品 ID：${other40}</p>` }));
+    await page.goto(url40, {waitUntil: 'domcontentloaded'});
+    const p40Mismatch = await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: target40});
+    assert.equal(p40Mismatch.targetProductVerified, false);
+    assert.equal(p40Mismatch.targetProductMismatch, true);
+    assert.equal(p40Mismatch.observedProductId, other40);
+    assert.equal(p40Mismatch.strongResultPage, false);
+    assert.equal(p40Mismatch.spaSuccess, false);
+
+    routes.set(url40, makeStrongSuccessHtml({ extraTextHtml: `<p>商品 ID：${target40}</p>` }));
+    await page.goto(url40, {waitUntil: 'domcontentloaded'});
+    const p40Ok = await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: target40});
+    assert.equal(p40Ok.targetProductVerified, true);
+    assert.equal(p40Ok.targetProductMismatch, false);
+    assert.equal(p40Ok.observedProductId, target40);
+    assert.equal(p40Ok.strongResultPage, true);
+    assert.equal(p40Ok.spaSuccess, true);
+
+    // 正例：目标商品自身可核实成功页（含相邻行内节点拆分同一目标 ID、带空格同 ID、跳转成功页带目标 ID、无参结果页跨兄弟标签含目标 ID）-> 全部通过核验
+    const validTargetSuccessCases = [
+      {
+        label: '同路径带目标商品 ID 强成功页',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml()
+      },
+      {
+        label: '同路径带目标商品 ID 且正文含带空格同 ID',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: `<p>商品 ID：${targetId}</p>` })
+      },
+      {
+        label: '同路径带目标商品 ID 且相邻两行内节点拆分渲染目标 ID',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: '<p><span>商品 ID：990000005090011</span><span>2233</span></p>' })
+      },
+      {
+        label: '同路径带目标商品 ID 且标签与拆分数字位于三个相邻行内节点',
+        url: `https://fxg.jinritemai.com/ffa/g/create?product_id=${targetId}`,
+        html: makeStrongSuccessHtml({ extraTextHtml: '<p><span>商品 ID：</span><span>990000005090011</span><span>2233</span></p>' })
+      },
+      {
+        label: '跳转成功页 URL 带目标商品 ID',
+        url: `https://fxg.jinritemai.com/ffa/g/success?product_id=${targetId}`,
+        html: makeStrongSuccessHtml()
+      },
+      {
+        label: '无参数结果页跨兄弟元素显式含目标商品 ID',
+        url: 'https://fxg.jinritemai.com/ffa/g/success',
+        html: makeStrongSuccessHtml({
+          extraTextHtml: `<div><span>商品 ID：</span><strong>${targetId}</strong></div>`
+        })
+      },
+      {
+        label: '无参数结果页 DOM 链接与正文显式含目标商品 ID',
+        url: 'https://fxg.jinritemai.com/ffa/g/success',
+        html: makeStrongSuccessHtml({
+          extraLinkHtml: `<a href="/ffa/g/create?product_id=${targetId}">编辑商品</a>`,
+          extraTextHtml: `<div>商品ID：${targetId}</div>`
+        })
+      }
+    ];
+    for (const c of validTargetSuccessCases) {
+      routes.set(c.url, c.html);
+      await page.goto(c.url, {waitUntil: 'domcontentloaded'});
+      const p = await page.evaluate(({s, id}) => eval(s)(id), {s: probeScript, id: targetId});
+      assert.equal(p.targetProductVerified, true, `${c.label} 应核实目标归属`);
+      assert.equal(p.targetProductMismatch, false, `${c.label} 不应报 mismatch`);
+      assert.equal(p.observedProductId, targetId);
+      assert.equal(p.strongResultPage, true, `${c.label} 应命中 strongResultPage`);
+      assert.equal(p.spaSuccess, true, `${c.label} 应命中 spaSuccess`);
+    }
+
+    // C# 状态机与防串扰护栏核查
+    const fnMatch = /async Task RunGuardedAutoPublishAsync[\s\S]*?\n    async Task CompleteTakeoverSubmittedAuto/.exec(cs);
+    assert.ok(fnMatch, '未找到 RunGuardedAutoPublishAsync');
+    const fnBody = fnMatch[0];
+
+    // 1. IsSafeLeftEditPage 分支绝不得调用 CompleteTakeoverSubmittedAuto()，必须转 FallbackManualAsync
+    const navAwayMatch = /if \(IsSafeLeftEditPage\(u\)\)[\s\S]*?else\s*\{\s*navAwayFirstUtc = null;/.exec(fnBody);
+    assert.ok(navAwayMatch, '未找到 RunGuardedAutoPublishAsync 的 IsSafeLeftEditPage 分支');
+    assert.doesNotMatch(navAwayMatch[0], /CompleteTakeoverSubmittedAuto/, '离开编辑页无目标成功回执绝不得自动判完成关窗');
+    assert.match(navAwayMatch[0], /FallbackManualAsync\("页面已离开编辑页且未检测到目标商品提交成功证据，请人工核对发布结果"\)/);
+
+    // 2. FallbackManualAsync 转人工前清理旧点击态防串扰（且绝不清理 __ddAutoPublishClickDone 防重发）
+    const fallbackMatch = /async Task FallbackManualAsync[\s\S]*?EnterVisibleTakeover/.exec(fnBody);
+    assert.ok(fallbackMatch, '未找到 FallbackManualAsync');
+    assert.match(fallbackMatch[0], /takeoverAutoPublishFallbackUtc = DateTime\.UtcNow;/);
+    assert.match(fallbackMatch[0], /takeoverPublishClickObserved = false;/);
+    assert.match(fallbackMatch[0], /window\.__ddTakeoverPublishState = null/);
+    assert.doesNotMatch(fallbackMatch[0], /__ddAutoPublishClickDone\s*=\s*null/);
+
+    // 3. 错商品立即停手转人工 + 550ms 稳定后二次实测归属复核
+    assert.match(fnBody, /if \(TryGetConflictingUrlProductId\(u, id, out _\)\)[\s\S]{0,180}FallbackManualAsync/);
+    assert.match(fnBody, /if \(probeState\.TargetProductMismatch\)[\s\S]{0,180}FallbackManualAsync/);
+    assert.match(fnBody, /var confirmProbe = await ProbeTakeoverPublishStateAsync\(core, id\);[\s\S]{0,420}confirmProbe\.TargetProductVerified[\s\S]{0,120}!confirmProbe\.TargetProductMismatch[\s\S]{0,360}CompleteTakeoverSubmittedAuto\(\)/);
+
+    // 4. 人工监听 CheckTakeoverPublishCompletionAsync 同步防御错商品与自动转人工前旧点击态
+    const manualWatcherMatch = /async Task CheckTakeoverPublishCompletionAsync[\s\S]*?finally\s*\{\s*takeoverAutoChecking = false;/.exec(cs);
+    assert.ok(manualWatcherMatch, '未找到 CheckTakeoverPublishCompletionAsync');
+    assert.match(manualWatcherMatch[0], /if \(probeState\.TargetProductMismatch \|\| TryGetConflictingUrlProductId\(u, id, out _\)\)/);
+    assert.match(manualWatcherMatch[0], /takeoverAutoPublishFallbackUtc/);
   } finally {
     await browser.close();
   }

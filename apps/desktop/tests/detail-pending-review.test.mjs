@@ -189,7 +189,7 @@ test('方案 1 · bridgeDecision：首次单版 16+0 命中双版自动保存、
  reorderedDetail.detail=[...reorderedDetail.detail].map((slot,i)=>i===0?{...slot,url:'https://p3-aio.ecombdimg.com/ecom-shop-material/new-head.png'}:slot);
  const imgChanged=bridgeDecision({shopId:'intel',payload:reorderedDetail,records:{'wb-217':savedDouble.map}},rowsTwoVer);
  assert.equal(imgChanged.status,'pending_review');
- assert.match(imgChanged.reason,/已有旧定位.*详情图张数或顺序已变化/);
+ assert.match(imgChanged.reason,/已有旧定位.*素材变化第.*张/);
 
  const savedWithManual={...savedDouble.map,manualBindings:[{position:1,mode:'protect'}]};
  const manualChanged=bridgeDecision({shopId:'intel',payload:payload10_6,records:{'wb-217':savedWithManual}},rowsTwoVer);

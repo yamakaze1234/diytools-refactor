@@ -68,7 +68,7 @@ async function openFixture(fixture,folder,sharedSources,approvedSample) {
 }
 
 export async function startSourceAcceptance({fixture,folder,root,authenticate,tls,verifyError=()=>{},onStartupRequest=null,sharedSources=true,erpAdoption=true,
- deploymentId=fixtureDeployment,localAuth=null,accessPolicy=null,prepareAccess=null,approvedSample=null,mountOnly=false,beforeCommit=null,detailReview=null}) {
+ deploymentId=fixtureDeployment,localAuth=null,accessPolicy=null,prepareAccess=null,approvedSample=null,mountOnly=false,beforeCommit=null}) {
  // 核权模式只导入传进来的店铺投影，并保留请求到提交前复核的上下文。
  const {db,fresh} = await openFixture(fixture,folder,sharedSources,approvedSample);
  const localRequest=beforeCommit?new AsyncLocalStorage():null;
@@ -83,6 +83,8 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
   if(folder)console.error('025-source-hardware-color: applied');
   if(erpAdoption){
    await db.exec(await readFile(new URL('../sql/026-erp-adoption-shared-fields.sql',import.meta.url),'utf8'));
+   // 026 会重新定义建源函数，重启已有验收库也要恢复尾星规则。
+   await db.exec(await readFile(new URL('../sql/045-source-terminal-star.sql',import.meta.url),'utf8'));
    if(folder)console.error('026-erp-adoption-shared-fields: applied');
   }
  }
@@ -151,7 +153,7 @@ export async function startSourceAcceptance({fixture,folder,root,authenticate,tl
   databases.set(shop,scoped);
   handlers.push(createImageHandler(scoped,original,upload));
  }
- const deps={detailReview,authenticate,shopStores:stores,deploymentId,localAuth,accessPolicy,authMode:localAuth?'local':'cloud',
+ const deps={authenticate,shopStores:stores,deploymentId,localAuth,accessPolicy,authMode:localAuth?'local':'cloud',
   serveImage:combineImageHandlers(handlers),lanGallery:accessPolicy?null:createLanCaseGallery(databases),
   ...(localRequest?{requestScope:(req,run)=>localRequest.run(req,run)}:{})};
  if(mountOnly)return {handle:scopedHandler(deps,tls),async close(){await pending;await db.close();}};

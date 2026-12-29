@@ -538,7 +538,8 @@ function ConfigNotices({c}:{c:Row}){
   if(old){old.labels.push(String(issue.label));if(text.length<old.text.length)old.text=text;}else merged.set(key,{status:String(issue.status),labels:[String(issue.label)],text});
  }
  const notes=[...merged.values()].map(n=>({tone:n.status==='error'?'error':'warn',text:(n.labels.length>1?'':n.labels[0]+'：')+n.text}));
- if(c.extras.parts.length+c.extras.actualParts.length)notes.push({tone:'info',text:'含额外或重复槽位，原配置数据保留'});
+ // 同一槽位两侧可能有不同问题，逐项给出定位信息。
+ for(const issue of c.slotIssues)notes.push({tone:'warn',text:issue+'，原配置数据保留'});
  if(!notes.length)return null;
  return <>{notes.map((note,index)=><span key={index} className={'ov-notice ov-notice-'+note.tone} title={note.text}>{note.tone==='error'?'✕ ':note.tone==='warn'?'⚠ ':''}{note.text}</span>)}</>;
 }

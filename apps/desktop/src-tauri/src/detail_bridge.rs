@@ -317,7 +317,21 @@ impl Bridge {
                         "map":map,"sourceKind":"script_bridge","expectedVersion":expected});
                     let result=nas_execute(remote.as_ref(),&op,&request);
                     match result {
-                        Ok(stored)=>decision["map"]=stored,
+                        Ok(stored)=>{
+                            // 只在同一身份、同一版本的定位正文回读一致后清理待核，回读失败绝不重发写入。
+                            let read = json!({"action":"read","shopId":shop,"workbenchProductId":id});
+                            let fresh = nas_execute(remote.as_ref(), &op, &read)
+                                .map_err(|_| denied("定位已提交，回读失败，请刷新定位检查结果".into()))?;
+                            if fresh != stored || map.as_object().is_none_or(|fields| {
+                                fields.iter().any(|(key, value)| {
+                                    !matches!(key.as_str(), "updatedAt" | "updatedByName" | "previousSnapshot" | "version" | "nasVersion" | "backfill")
+                                        && fresh.get(key) != Some(value)
+                                })
+                            }) {
+                                return Err(denied("定位已提交，回读结果有变化，请刷新定位检查结果".into()));
+                            }
+                            decision["map"] = fresh;
+                        },
                         Err(e)=>{
                             let conflict=detail_error(e.clone());
                             if conflict["status"]!=409{return Err(denied(e))}
@@ -481,6 +495,36 @@ mod tests {
  "confirmedAccountUid":"acceptance-operator","confirmedWorkbenchVersion":WORKBENCH_APP_VERSION,
  "minWorkbenchVersion":"0.2.90","schema":"doudian.detail-map.v1",
  "payload":{"shop":shop_display_name("intel"),"productId":"123","schema":"doudian.detail-map.v1"}})
+    }
+    // 模拟 NAS 写入与独立读取；防止成功响应掩盖随后读到的版本冲突。
+    #[test]
+    fn nas_ingest_checks_saved_record_before_success() {
+        for stale in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let map = json!({"workbenchProductId":"a","shopId":"intel","productId":"123",
+                "shop":shop_display_name("intel"),"detail":[{"position":1,"configId":"A"}]});
+            let expected = map.clone();
+            let (mut b, _) = bind(tmp.path().into(), Arc::new(|s| Ok(acceptance_operator(s))),
+                Arc::new(move |v,_| {
+                    assert_eq!(v["lookup"],false);
+                    Ok(json!({"status":"saved","id":"a","map":expected}))
+                })).unwrap();
+            Arc::get_mut(&mut b).unwrap().remote = Some(Arc::new(move |_,path,body| {
+                if path.ends_with("&view=full") {
+                    return Ok((200,json!({"ok":true,"data":{"records":[],"presets":[]}})));
+                }
+                let version = if stale && body.is_none() { "2" } else { "1" };
+                Ok((200,json!({"ok":true,"data":{"version":version,"body":map}})))
+            }));
+            let path = format!("/bridge/ingest/{}", b.token.lock().unwrap());
+            let result = b.process("POST",&path,&serde_json::to_vec(&envelope()).unwrap(),
+                Instant::now()+Duration::from_secs(5));
+            if stale {
+                assert!(result.unwrap_err().2.contains("回读"));
+            } else {
+                assert_eq!(result.unwrap()["status"],"saved");
+            }
+        }
     }
     #[test]
     fn nas_conflict_keeps_payload_in_review_without_local_save(){
@@ -698,7 +742,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(map["productId"], id);
-            assert_eq!(map["start"], 1);
+            assert_eq!(map["start"], if id == "111" { 2 } else { 1 });
             assert_eq!(map["counts"], json!([2, 0]));
             if id == "222" {
                 assert_eq!(map["skippedConfigIds"], json!(["extra"]));

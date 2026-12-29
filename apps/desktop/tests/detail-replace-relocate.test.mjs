@@ -798,6 +798,8 @@ test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 �
    const ctrl=createReplaceTaskController({
     mountRoot:root,shop:()=>shop,
     readFullConfigs:()=>rows,readDirtyDraftIds:()=>[],
+    readLiveSnapshot:async l=>buildFrozenLinkPlan({product:p,fullConfigs:rows,savedRecord:savedRec,
+     candidate:{allConfigs:true},wantDetail:l.wantDetail,wantSku:l.wantSku}),
     readSavedRecord:async()=>structuredClone(savedRec),
     saveDetailMapRecord:async(_l,next,{expectedRecordVersion=''}={})=>{
      if(expectedRecordVersion&&computeRecordVersion(savedRec)!==expectedRecordVersion)throw Error('CAS 冲突');

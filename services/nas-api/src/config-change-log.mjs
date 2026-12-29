@@ -4,6 +4,16 @@ import {Fault} from './config.mjs';
 const own=(o,k)=>o!==null&&typeof o==='object'&&Object.hasOwn(o,k);
 const goodText=(v,max=128)=>typeof v==='string'&&v.length<=max&&!/[\x00-\x1f\x7f]/.test(v);
 const sourceCodePattern=/^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ACTOR_CONTROL_CHAR_RE=/[\x00-\x1f\x7f]|\p{Cc}/u;
+const DEFAULT_ACTOR_SYNC_CACHE_MAX=3072;
+
+/** 规范化账号姓名目录字段：拒绝非字符串、空白、超长或含控制字符的值。 */
+export function normalizeActorDirectoryText(value,maxLength=128){
+ if(typeof value!=='string'||ACTOR_CONTROL_CHAR_RE.test(value))return null;
+ const trimmed=value.trim();
+ if(!trimmed||trimmed.length>maxLength)return null;
+ return trimmed;
+}
 
 export const CHANGE_SOURCE_LABELS=Object.freeze({
  config_edit:'单套配置编辑',
@@ -430,22 +440,213 @@ export async function changeLogInstalled(db){
  return row?.installed===true;
 }
 
-/** 幂等同步已验证的账号与姓名映射到本店目录；缺少 044 迁移时静默跳过，绝不发起任何外网请求。 */
+/** 幂等同步已验证的账号与姓名映射到本店目录；缺少 044 迁移（42883/42P01）或含非法字符时静默跳过，绝不发起任何外网请求。 */
 export async function syncActorDirectory(db,member){
- const name=typeof member?.name==='string'?member.name.trim():'';
- if(!member?.workspaceId||!member?.uid||!name)return false;
- const provider=member.uid.startsWith('cq360:')?'cq360':member.uid.startsWith('system:')?'system':'local';
- const username=typeof member.username==='string'?member.username.trim():'';
+ const workspaceId=normalizeActorDirectoryText(member?.workspaceId,128);
+ const uid=normalizeActorDirectoryText(member?.uid,256);
+ const name=normalizeActorDirectoryText(member?.name,128);
+ if(!workspaceId||!uid||!name)return false;
+ const provider=uid.startsWith('cq360:')?'cq360':uid.startsWith('system:')?'system':'local';
+ const rawUsername=typeof member?.username==='string'&&!ACTOR_CONTROL_CHAR_RE.test(member.username)?member.username.trim():'';
+ const username=rawUsername.length<=192?rawUsername:'';
  try{
   const {rows:[row]}=await db.query(
    'SELECT intel_live.upsert_actor_directory($1,$2,$3,$4,$5) AS ok',
-   [member.workspaceId,member.uid,name,provider,username]
+   [workspaceId,uid,name,provider,username]
   );
   return row?.ok===true;
  }catch(error){
-  if(error.code==='42883')return false;
+  if(error.code==='42883'||error.code==='42P01')return false;
   throw error;
  }
+}
+
+/**
+ * 只读检查指定主体在本店是否已有历史操作记录：
+ * 1) 若已安装 044，优先经 SECURITY DEFINER 函数 query_configuration_changes(..., limit=1) 检查 configuration_change_logs；
+ * 2) 仅对当前数据库运行角色拥有 SELECT 权限的审计/回执表执行单条 EXISTS 只读探测，
+ *    同时兼容生产最小权限（避免无权表触发 42501）与测试库直读审计表（audit_events/catalog_audit/workspace_audit）；
+ * 3) 若 044 缺失（42883/42P01）且未在可读审计表命中，返回 checked=false 以便安全降级且不写入跳过缓存。
+ */
+export async function hasActorActivity(db,shopId,workspaceId,actorUid){
+ const ws=normalizeActorDirectoryText(workspaceId,128);
+ const uid=normalizeActorDirectoryText(actorUid,256);
+ const shop=normalizeActorDirectoryText(shopId,64);
+ if(!ws||!uid||!shop)return {checked:false,hasActivity:false};
+
+ let missing044=false;
+ try{
+  const {rows}=await db.query(
+   `SELECT 1 FROM intel_live.query_configuration_changes(
+    $1::text,$2::text,NULL,NULL,NULL,NULL,$3::text,NULL,false,'desc',1
+   ) LIMIT 1`,
+   [ws,shop,uid]
+  );
+  if(rows.length>0)return {checked:true,hasActivity:true};
+ }catch(error){
+  if(error.code==='42883'||error.code==='42P01')missing044=true;
+  else throw error;
+ }
+
+ // 仅探测运行角色具备 SELECT 权限的表，避免生产最小权限角色对无权表产生 42501 权限错误。
+ const {rows:[priv]}=await db.query(
+  `SELECT
+   (to_regclass('intel_live.audit_events') IS NOT NULL AND has_table_privilege(current_user,'intel_live.audit_events','SELECT')) AS audit_events,
+   (to_regclass('intel_live.catalog_audit') IS NOT NULL AND has_table_privilege(current_user,'intel_live.catalog_audit','SELECT')) AS catalog_audit,
+   (to_regclass('intel_live.workspace_audit') IS NOT NULL AND has_table_privilege(current_user,'intel_live.workspace_audit','SELECT')) AS workspace_audit,
+   (to_regclass('intel_live.save_receipts') IS NOT NULL AND has_table_privilege(current_user,'intel_live.save_receipts','SELECT')) AS save_receipts,
+   (to_regclass('intel_live.catalog_receipts') IS NOT NULL AND has_table_privilege(current_user,'intel_live.catalog_receipts','SELECT')) AS catalog_receipts,
+   (to_regclass('intel_live.workspace_receipts') IS NOT NULL AND has_table_privilege(current_user,'intel_live.workspace_receipts','SELECT')) AS workspace_receipts`
+ );
+
+ const clauses=[];
+ if(priv?.audit_events){
+  clauses.push('EXISTS(SELECT 1 FROM intel_live.audit_events WHERE workspace_id=$1 AND actor_uid=$2 AND shop_id=$3)');
+ }else if(priv?.save_receipts){
+  clauses.push('EXISTS(SELECT 1 FROM intel_live.save_receipts WHERE workspace_id=$1 AND actor_uid=$2 AND shop_id=$3)');
+ }
+ if(priv?.catalog_audit){
+  clauses.push('EXISTS(SELECT 1 FROM intel_live.catalog_audit WHERE workspace_id=$1 AND actor_uid=$2)');
+ }else if(priv?.catalog_receipts){
+  clauses.push('EXISTS(SELECT 1 FROM intel_live.catalog_receipts WHERE workspace_id=$1 AND actor_uid=$2 AND shop_id=$3)');
+ }
+ if(priv?.workspace_audit){
+  clauses.push('EXISTS(SELECT 1 FROM intel_live.workspace_audit WHERE workspace_id=$1 AND actor_uid=$2)');
+ }else if(priv?.workspace_receipts){
+  clauses.push('EXISTS(SELECT 1 FROM intel_live.workspace_receipts WHERE workspace_id=$1 AND actor_uid=$2 AND shop_id=$3)');
+ }
+
+ if(clauses.length){
+  const needsShop=clauses.some(sql=>sql.includes('$3'));
+  const {rows:[row]}=await db.query(
+   `SELECT (${clauses.join(' OR ')}) AS found`,
+   needsShop?[ws,uid,shop]:[ws,uid]
+  );
+  if(row?.found===true)return {checked:true,hasActivity:true};
+ }
+
+ return {checked:!missing044,hasActivity:false};
+}
+
+/**
+ * 仅在公司身份通过 /api/v1/me 全部认证与准入门禁后，按店边界同步可信姓名至 actor_directory：
+ * 1) 本次已获授权限的店铺（grantedShopIds）直接同步姓名目录；
+ * 2) 未获授权的他店必须先经 hasActorActivity 只读核验存在本店历史操作记录才同步，无权限且无历史记录严禁写入；
+ * 3) 按 (workspaceId, uid, shopId) 维护实例级有界 LRU 缓存（默认上限 3072），记录 synced/no_activity 两种状态，
+ *    重复登录对已同步店和无记录他店均保持 0 查询、0 写入；后续新获授店权立即绕过 no_activity 补齐同步；
+ * 4) 任何检查/同步失败（含缺失 044 报 42883/42P01）安全降级不阻断登录，且不写入缓存以便下次重试。
+ */
+export function createLoginActorDirectorySync({shopStores=null,defaultStore=null,maxEntries=DEFAULT_ACTOR_SYNC_CACHE_MAX}={}){
+ const limit=Number.isSafeInteger(maxEntries)&&maxEntries>0?maxEntries:DEFAULT_ACTOR_SYNC_CACHE_MAX;
+ const cache=new Map();
+ const inFlight=new Map();
+ const generations=new Map();
+ const remember=(key,entry)=>{
+  if(cache.has(key))cache.delete(key);
+  cache.set(key,entry);
+  while(cache.size>limit){
+   const oldest=cache.keys().next().value;
+   if(oldest===undefined)break;
+   cache.delete(oldest);
+  }
+ };
+ return async(member,grantedShopIds=null)=>{
+  if(!member||typeof member!=='object')return {synced:false,cached:false,writes:0,checks:0,skipped:'invalid_member'};
+  const rights=member.companyRights;
+  if(!rights||typeof rights!=='object'||Array.isArray(rights)||!Object.keys(rights).length)
+   return {synced:false,cached:false,writes:0,checks:0,skipped:'not_company_member'};
+  const workspaceId=normalizeActorDirectoryText(member.workspaceId,128);
+  const uid=normalizeActorDirectoryText(member.uid,256);
+  if(!workspaceId||!uid||!uid.startsWith('cq360:'))
+   return {synced:false,cached:false,writes:0,checks:0,skipped:'not_cq360_uid'};
+  const name=normalizeActorDirectoryText(member.name,128);
+  if(!name)return {synced:false,cached:false,writes:0,checks:0,skipped:'invalid_name'};
+  const targets=(shopStores?[...shopStores.entries()]:defaultStore?[[defaultStore.shopId??'intel',defaultStore]]:[])
+   .filter(([,target])=>typeof target?.syncActorDirectory==='function');
+  if(!targets.length)return {synced:false,cached:false,writes:0,checks:0,skipped:'no_targets'};
+  const grantedShops=new Set(
+   Array.isArray(grantedShopIds)||grantedShopIds instanceof Set
+    ?[...grantedShopIds].map(shopId=>String(shopId))
+    :[]
+  );
+  const payload={workspaceId,uid,name};
+
+  const syncOne=async(shopId,target)=>{
+   const shopKey=String(shopId);
+   const granted=grantedShops.has(shopKey);
+   const cacheKey=JSON.stringify([workspaceId,uid,shopKey]);
+   const cached=cache.get(cacheKey);
+
+   // 命中已同步同名缓存，或未获权他店已确认无历史记录（未获权前不会在本店产生新写入），直接跳过全部数据库调用。
+   if(cached?.status==='synced'&&cached.name===name){
+    remember(cacheKey,cached);
+    return {ok:true,cached:true,writes:0,checks:0};
+   }
+   if(!granted&&cached?.status==='no_activity'){
+    remember(cacheKey,cached);
+    return {ok:true,cached:true,writes:0,checks:0};
+   }
+
+   const flightKey=JSON.stringify([cacheKey,granted,name]);
+   if(inFlight.has(flightKey))return inFlight.get(flightKey);
+   const generation=(generations.get(cacheKey)??0)+1;
+   generations.set(cacheKey,generation);
+
+   const run=(async()=>{
+    let checks=0,writes=0;
+    const isLatest=()=>generations.get(cacheKey)===generation;
+    // 他店未获权且此前未在本店同步过：先核验本店是否存在历史操作记录，无记录严禁写入本店目录。
+    if(!granted&&cached?.status!=='synced'){
+     if(typeof target.hasActorActivity!=='function'){
+      return {ok:true,cached:false,writes:0,checks:0};
+     }
+     checks=1;
+     let activity;
+     try{
+      activity=await target.hasActorActivity(workspaceId,uid);
+     }catch{
+      if(isLatest())cache.delete(cacheKey);
+      return {ok:false,cached:false,writes:0,checks};
+     }
+     const hasActivity=activity===true||activity?.hasActivity===true;
+     const checked=activity===true||activity===false||activity?.checked===true;
+     if(!hasActivity){
+      // 仅当只读核验可靠完成时写入 no_activity 缓存；缺 044 或异常降级不缓存以便下次重试。
+      if(checked&&isLatest())remember(cacheKey,{status:'no_activity'});
+      else if(isLatest())cache.delete(cacheKey);
+      return {ok:checked,cached:false,writes:0,checks};
+     }
+    }
+
+    writes=1;
+    let ok=false;
+    try{
+     ok=await target.syncActorDirectory(payload)===true;
+    }catch{
+     ok=false;
+    }
+    if(ok&&isLatest())remember(cacheKey,{status:'synced',name});
+    else cache.delete(cacheKey);
+    return {ok,cached:false,writes,checks};
+   })();
+
+   inFlight.set(flightKey,run);
+   try{
+    return await run;
+   }finally{
+    inFlight.delete(flightKey);
+    if(generations.get(cacheKey)===generation)generations.delete(cacheKey);
+   }
+  };
+
+  const results=await Promise.all(targets.map(([shopId,target])=>syncOne(shopId,target)));
+  return {
+   synced:results.every(r=>r.ok),
+   cached:results.every(r=>r.cached),
+   writes:results.reduce((sum,r)=>sum+r.writes,0),
+   checks:results.reduce((sum,r)=>sum+r.checks,0),
+  };
+ };
 }
 
 /** 只读查询本店账号姓名映射（未安装 044 时返回空数组）。 */
@@ -457,7 +658,7 @@ export async function listActorDirectory(db,workspaceId,actorUids=null){
   );
   return rows;
  }catch(error){
-  if(error.code==='42883')return [];
+  if(error.code==='42883'||error.code==='42P01')return [];
   throw error;
  }
 }

@@ -20,12 +20,13 @@ const fixture=(from='44360',to='113933',shopId='intel')=>{
  return {id:'c',shopId,productId:'link',product:'合成测试',spu:'3825756206690075040',skuId:'1188123456789100001',
   name:'配置1',price:1000,workspaceOrder:1,parts,actualParts:structuredClone(parts),addons:[{sourceId:'wire',text,choices,followPolicy:'snapshot'}]};
 };
-const visible=c=>displayUpgrade(posterParts(c)[0],c);
+// 按规范槽位排序后主板、机箱会排在配件1前，按行标识定位测试用的延长线行。
+const visible=c=>displayUpgrade(posterParts(c).find(p=>p.lineId==='wire'),c);
 const project=c=>{
  const [sale]=projectShop(c.shopId,[{configuration_id:c.id,document:c,workspace_order:1,spu:c.spu,version:'7',workbench_price_cents:'100000'}],[],[]);
  const lite=createLiteMaintenanceAddonProjection(c.shopId,[],[])(c);
  assert.deepEqual(lite.addons,sale.addons);
- assert.equal(sale.display_parts[0].upgrade_text,visible(c));
+ assert.equal(sale.display_parts.find(p=>p.slot==='配件1')?.upgrade_text,visible(c));
  return sale;
 };
 test('黑白延长线仅过滤绑定升级，三店销售与轻量投影一致，原文、实际配件和勾选不变',()=>{

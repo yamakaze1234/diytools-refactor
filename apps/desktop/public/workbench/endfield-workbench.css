@@ -192,21 +192,21 @@ html[data-workbench-design][data-workbench-theme=dark] { color-scheme: dark; }
   }
   html[data-workbench-design] body { background: var(--ef-paper) !important; color: var(--ef-ink) !important; }
   /* 启动更新提醒采用独立的圆角卡片和按钮配色。 */
-  html[data-workbench-design] :is(button, input, textarea, select, summary, dialog, [data-slot], .continuous-sheet, .config-item, .gallery-card, .source-item, .app-more-menu, .update-dialog, .login-card):not(:where(.memory-review,.memory-review *,.startup-update-notice, .startup-update-notice *, #inventory-check-page *)) {
+  html[data-workbench-design] :is(button, input, textarea, select, summary, dialog, [data-slot], .continuous-sheet, .config-item, .gallery-card, .source-item, .app-more-menu, .update-dialog, .login-card):not(:where(.memory-review,.memory-review *,.startup-update-notice, .startup-update-notice *, #inventory-check-page *, #shop-settings, #dialog.shop-settings-v2-dialog, #dialog.shop-settings-v2-dialog *, #shop-batch-export-dialog, #shop-batch-export-dialog *)) {
     border-radius: 0 !important; box-shadow: none !important;
   }
-  html[data-workbench-design] :is(input:not([type=checkbox]):not([type=radio]):not([type=color]), select, textarea):not(:where(#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *)) {
+  html[data-workbench-design] :is(input:not([type=checkbox]):not([type=radio]):not([type=color]), select, textarea):not(:where(#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *,#dialog.shop-settings-v2-dialog *,#shop-batch-export-dialog *)) {
     background-color: var(--ef-panel) !important; color: var(--ef-ink) !important; border-color: var(--ef-rule) !important;
   }
-  html[data-workbench-design] :is(input,select,textarea):not(:where(#source-sheet-page *,#inventory-check-page *,#lite-maintenance-dialog *))::placeholder { color: var(--ef-ink-2) !important; opacity: .8; }
-  html[data-workbench-design] :is(input,select,textarea):focus:not(:where(#source-sheet-page *,#inventory-check-page *,#lite-maintenance-dialog *)) { outline-color: var(--ef-trace) !important; border-color: var(--ef-trace) !important; }
+  html[data-workbench-design] :is(input,select,textarea):not(:where(#source-sheet-page *,#inventory-check-page *,#lite-maintenance-dialog *,#dialog.shop-settings-v2-dialog *,#shop-batch-export-dialog *))::placeholder { color: var(--ef-ink-2) !important; opacity: .8; }
+  html[data-workbench-design] :is(input,select,textarea):focus:not(:where(#source-sheet-page *,#inventory-check-page *,#lite-maintenance-dialog *,#dialog.shop-settings-v2-dialog *,#shop-batch-export-dialog *)) { outline-color: var(--ef-trace) !important; border-color: var(--ef-trace) !important; }
   html[data-workbench-design] [aria-invalid=true] { border-color: var(--ef-trace) !important; outline: 2px solid var(--ef-trace) !important; background-color: var(--ef-signal) !important; color: var(--ef-on-signal) !important; }
-  html[data-workbench-design] :where(button:not(.color-swatch):not(.poster-resize-handle):not([data-slot=checkbox]):not([data-slot=autocomplete-trigger]):not([data-slot=autocomplete-clear]):not([role=checkbox])):not(:where(.memory-review,.memory-review *,#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *,.startup-update-notice *)) {
+  html[data-workbench-design] :where(button:not(.color-swatch):not(.poster-resize-handle):not([data-slot=checkbox]):not([data-slot=autocomplete-trigger]):not([data-slot=autocomplete-clear]):not([role=checkbox])):not(:where(.memory-review,.memory-review *,#continuous-workbench *,.saved-template-editor section[data-pp-card] *,#price-profit-page *,#lite-maintenance-dialog *,#source-sheet-page *,#inventory-check-page *,.startup-update-notice *,#shop-settings,#dialog.shop-settings-v2-dialog *,#shop-batch-export-dialog *)) {
     clip-path: polygon(0 0,100% 0,100% calc(100% - 5px),calc(100% - 5px) 100%,0 100%);
     background-color: var(--ef-chip) !important; color: var(--ef-ink) !important; border-color: transparent !important;
     transition: background-color 100ms var(--ef-mech),color 100ms var(--ef-mech) !important;
   }
-  html[data-workbench-design] :is(button.primary,button[data-ui-primary=true],button[data-slot=button].bg-primary):not(:where(#source-sheet-page *,#inventory-check-page *)) {
+  html[data-workbench-design] :is(button.primary,button[data-ui-primary=true],button[data-slot=button].bg-primary):not(:where(#source-sheet-page *,#inventory-check-page *,#dialog.shop-settings-v2-dialog *,#shop-batch-export-dialog *)) {
     background-color: var(--ef-ink) !important; color: var(--ef-panel) !important;
   }
   /* 主机模板沿用原型的蓝红平台、黑白配色与黑黄主操作。 */

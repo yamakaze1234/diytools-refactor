@@ -1,12 +1,13 @@
 /** Continuous editor projection and atomic row transfer; no persistence or source writes. */
 import {slots} from './core.js';
 import {actualParts} from './actual-parts.js';
+import {accessorySlotNumber,insertPartBySlot} from './part-slot-order.js';
 import {sourcePart} from './source.js';
 
 export const continuousSlots=Object.freeze(slots.slice(0,14));
 const clone=value=>structuredClone(value);
 const occupied=part=>part&&Boolean(part.sourceId||part.goodsId||String(part.name||part.displayName||part.upgrade||'').trim()||Number(part.qty)>1);
-const accessoryNumber=slot=>/^配件[1-9]\d*$/.test(slot)?Number(slot.slice(2)):0;
+const accessoryNumber=accessorySlotNumber;
 const blank=slot=>({slot,name:'',goodsId:'',qty:1,erp:null,tax:null,upgrade:''});
 
 /** 默认14栏，后续编号配件按序展示；空行也保留，便于保存后继续编辑。 */
@@ -31,9 +32,9 @@ export function appendAccessoryRow(config){
  const next=Math.max(5,...continuousSlotsFor(config).map(accessoryNumber))+1;
  if(!Number.isSafeInteger(next))throw Error('配件编号超出有效范围');
  const slot=`配件${next}`;
- // 先复制旧版实际配件回退值，保证展示与实际列仍独立。
+ // 先复制旧版实际配件回退值，保证展示与实际列仍独立，并按规范槽位插入新行。
  config.actualParts=clone(actualParts(config));config.parts??=[];
- config.parts.push(blank(slot));config.actualParts.push(blank(slot));return slot;
+ insertPartBySlot(config.parts,blank(slot));insertPartBySlot(config.actualParts,blank(slot));return slot;
 }
 
 /** 11-19：减少配件——去掉最后一个空的配件行；有内容时不动，避免误删。 */
@@ -50,11 +51,13 @@ export function removeLastAccessoryRow(config){
 /** 11-29：批量设定配件数——配件行（风扇之后的配件1…N）调到 n 行；多的从最后一行起删掉（展示和实际一起删，可撤销）。 */
 export const accessoryRowCount=config=>continuousSlotsFor(config).filter(slot=>accessoryNumber(slot)>0).length;
 export function filledAccessoryRowsBeyond(config,n){
+ assertAccessoryReduction(config,n);
  return continuousSlotsFor(config).filter(slot=>accessoryNumber(slot)>0).slice(n)
   .filter(slot=>[...(config.parts||[]),...actualParts(config)].some(p=>p.slot===slot&&occupied(p))).length;
 }
 export function setAccessoryRowCount(config,n){
  if(!Number.isInteger(n)||n<0||n>20)throw Error('配件数须为 0–20');
+ assertAccessoryReduction(config,n);
  for(let guard=0;guard<60;guard++){
   const rows=continuousSlotsFor(config).filter(slot=>accessoryNumber(slot)>0);
   if(rows.length===n)return config;
@@ -78,7 +81,24 @@ export function planRemoveRow(config,slot){
  return after;
 }
 
-/** Missing rows are view placeholders. Duplicate and extra slots remain in storage. */
+// 批量确认前预检所有目标，单独调用调整函数时也不能逐次删掉同槽的隐藏副本。
+function assertAccessoryReduction(config,n){
+ if(accessoryRowCount(config)<=n)return;
+ const issues=projectedRows(config).slotIssues;
+ if(issues.length)throw Error((config.name||'当前配置')+'存在'+issues.join('、')+'，请先核对，未减少配件');
+}
+
+// 只认可编辑器生成的空白字段。行标识用于保存对齐，零价、跟随关系及未知字段都不能当作空。
+function purePlaceholder(part){
+ return Object.entries(part).every(([key,value])=>{
+  if(key==='slot'||key==='lineId')return true;
+  if(key==='qty')return value===1||value==='1';
+  if(key==='erp'||key==='tax')return value==null;
+  return ['name','goodsId','sourceId','displayName','upgrade'].includes(key)&&(value==null||value==='');
+ });
+}
+
+/** 两列各自按槽位核对，不将同一行的展示和实际算作重复，也不改变存储顺序。 */
 export function projectedRows(config){
  const parts=config.parts||[],actual=actualParts(config),usedParts=new Set(),usedActual=new Set();
  const rows=continuousSlotsFor(config).map((slot,index)=>{
@@ -86,7 +106,24 @@ export function projectedRows(config){
   if(partIndex>=0)usedParts.add(partIndex);if(actualIndex>=0)usedActual.add(actualIndex);
   return {slot,index,part:parts[partIndex]??null,actual:actual[actualIndex]??null,partIndex,actualIndex};
  });
- rows.extras={parts:parts.filter((_,i)=>!usedParts.has(i)),actualParts:actual.filter((_,i)=>!usedActual.has(i))};
+ const issues=new Set();
+ function inspect(list,used,side){
+  const counts=new Map();
+  for(const {slot} of list)counts.set(slot,(counts.get(slot)||0)+1);
+  return list.filter((part,i)=>{
+   const {slot}=part,n=accessoryNumber(slot),label=side+'「'+(slot||'未命名')+'」';
+   const duplicate=counts.get(slot)>1;
+   if(duplicate)issues.add(label+'重复');
+   if(!n&&!continuousSlots.includes(slot))issues.add(label+'未知槽位');
+   else if(n&&(!occupied(part)||(!part.name&&!part.goodsId&&part.sourceId))){
+    if(!purePlaceholder(part))issues.add(label+'留有绑定或其他数据');
+    else if(!used.has(i)&&!duplicate&&n<=5)return false;
+   }
+   return !used.has(i);
+  });
+ }
+ rows.extras={parts:inspect(parts,usedParts,'展示'),actualParts:inspect(actual,usedActual,'实际')};
+ rows.slotIssues=[...issues];
  return rows;
 }
 
@@ -133,16 +170,18 @@ export function planPasteRows(config,start,payload,catalog){
   if(row.addons.some(addon=>!addon||!sources.has(addon.sourceId)))throw Error('加购内容与复制配件不一致');
   return {part,actual,addons:clone(row.addons),target:before[start+offset]};
  });
- // Replace existing rows in place, then remove cleared rows by original index.
- const removedParts=new Set(),removedActual=new Set(),oldSources=new Set();
+ // 先按原索引就地替换或标记删除，过滤后再按规范槽位插入缺失行，避免中途插入引起索引错位。
+ const removedParts=new Set(),removedActual=new Set(),addedParts=[],addedActual=[],oldSources=new Set();
  for(const {part,actual,target} of transfers){
   for(const old of [target.part,target.actual])if(old?.sourceId)oldSources.add(old.sourceId);
-  for(const [key,index,value,removed] of [['parts',target.partIndex,part,removedParts],['actualParts',target.actualIndex,actual,removedActual]]){
-   if(index>=0){if(value)after[key][index]=value;else removed.add(index);}else if(value)after[key].push(value);
+  for(const [key,index,value,removed,added] of [['parts',target.partIndex,part,removedParts,addedParts],['actualParts',target.actualIndex,actual,removedActual,addedActual]]){
+   if(index>=0){if(value)after[key][index]=value;else removed.add(index);}else if(value)added.push(value);
   }
  }
  after.parts=after.parts.filter((_,i)=>!removedParts.has(i));
  after.actualParts=after.actualParts.filter((_,i)=>!removedActual.has(i));
+ for(const value of addedParts)insertPartBySlot(after.parts,value);
+ for(const value of addedActual)insertPartBySlot(after.actualParts,value);
  const remainingSources=new Set([...after.parts,...after.actualParts].map(part=>part.sourceId).filter(Boolean));
  after.addons=after.addons.filter(addon=>!oldSources.has(addon.sourceId)||remainingSources.has(addon.sourceId));
  // Addons are source-scoped in the existing model, so shared sources stay one group.

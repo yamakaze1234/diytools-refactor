@@ -1,5 +1,7 @@
 /** 根据持久化顺序恢复列表，兼容旧配置缺少排序字段的情况。 */
 /** 配置持久顺序规则：恢复 workspaceOrder，并在复制配置时插入相邻位置。 */
+import {syncPosterHeaderVersion} from './short-name-poster.js';
+
 export function restoreConfigOrder(configs){
  const groups=new Map();for(const c of configs){const key=JSON.stringify([c.shopId,c.productId||c.product||c.spu]);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(c);}
  for(const group of groups.values()){
@@ -123,6 +125,85 @@ export function applyConfigRenumber(config,row,autoShortName=null){
   if(typeof styles?.['header.subtitle']?.text==='string'){
    if(shortNameUpdated&&styles['header.subtitle'].text===oldShortName)delete styles['header.subtitle'].text;
    else styles['header.subtitle'].text=renumberConfigPrefix(styles['header.subtitle'].text,row.ordinal);
+  }
+ }
+ return config;
+}
+
+const RESTORE_PREFIX_SEPARATORS=new Set(['：',':',' ','·','丨','|']);
+
+/**
+ * 恢复自动编号时的前缀替换：
+ * 仅当文本开头精确匹配「原配置名 + 分隔符（：/:/ /·/丨/|）」或「配置N」前缀时替换为「配置{ordinal}」，
+ * 完整保留中间手写正文；纯无前缀手写文案原样保留。
+ */
+function replaceLeadingConfigPrefix(text,oldName,ordinal){
+ const raw=String(text??'');
+ if(!raw||!Number.isInteger(ordinal)||ordinal<1)return raw;
+ const prev=String(oldName??'').trim();
+ if(prev&&raw.startsWith(prev)&&RESTORE_PREFIX_SEPARATORS.has(raw[prev.length])){
+  return `配置${ordinal}${raw.slice(prev.length)}`;
+ }
+ return renumberConfigPrefix(raw,ordinal);
+}
+
+/**
+ * 规划「恢复自动编号」：按当前链接现有顺序（workspaceOrder，不受勾选和搜索影响），
+ * 跳过升级展示页（isUpgradePage），将其余全部未删除配置（含手改名与非连续编号）从配置1起连续恢复为配置1..N。
+ */
+export function planConfigRestoreAutoNumber(configs){
+ let ordinal=0;
+ return configs.filter(c=>!c.deletedAt).map(c=>{
+  const before=String(c.name||'');
+  const skipped=isUpgradePage(c);
+  const nextOrdinal=skipped?null:++ordinal;
+  const after=nextOrdinal?`配置${nextOrdinal}`:before;
+  const shortNameBefore=String(c.shortName||'');
+  const shortNameAfter=nextOrdinal?replaceLeadingConfigPrefix(shortNameBefore,before,nextOrdinal):shortNameBefore;
+  return {
+   id:c.id,
+   ordinal:nextOrdinal,
+   before,
+   after,
+   shortNameBefore,
+   shortNameAfter,
+   shortNameChanged:shortNameBefore!==shortNameAfter,
+   skipped,
+  };
+ });
+}
+
+/**
+ * 应用「恢复自动编号」到单套完整配置：
+ * - 自动简称（shortNameAuto === true）按新编号重算；
+ * - 手写/历史简称仅在开头匹配原配置名+分隔符或配置N前缀时替换开头编号，保留手写正文；
+ * - 同步清理旧默认 header.version.text 及匹配旧简称的 posterSubtitle/header.subtitle.text，保护自定义画布标题与样式。
+ */
+export function applyConfigRestoreAutoNumber(config,row,autoShortName=null){
+ if(!config||!row||row.skipped||!Number.isInteger(row.ordinal)||row.ordinal<1)return config;
+ const oldName=String(config.name??'');
+ const oldVersion=String(config.version??'');
+ const oldShortName=config.shortName;
+ config.name=row.after;
+
+ if(config.shortNameAuto===true&&typeof autoShortName==='function'){
+  config.shortName=autoShortName(config,config.nameFormat||'compact');
+ }else if(typeof config.shortName==='string'&&config.shortName){
+  config.shortName=replaceLeadingConfigPrefix(config.shortName,oldName,row.ordinal);
+ }
+
+ const shortNameUpdated=config.shortName!==oldShortName;
+ // 仅当画布顶部标题保存的是改前默认拼接串时清除覆盖，自由编辑自定义标题原样保护
+ syncPosterHeaderVersion(config,oldName,oldVersion);
+
+ if(typeof config.posterSubtitle==='string'){
+  if(shortNameUpdated&&config.posterSubtitle===oldShortName)delete config.posterSubtitle;
+  else config.posterSubtitle=replaceLeadingConfigPrefix(config.posterSubtitle,oldName,row.ordinal);
+ }
+ for(const styles of [config.textStyles,config.skuTextStyles]){
+  if(typeof styles?.['header.subtitle']?.text==='string'){
+   if(shortNameUpdated&&styles['header.subtitle'].text===oldShortName)delete styles['header.subtitle'].text;
+   else styles['header.subtitle'].text=replaceLeadingConfigPrefix(styles['header.subtitle'].text,oldName,row.ordinal);
   }
  }
  return config;

@@ -1,4 +1,4 @@
-import {applyManualBindings,autoSkippedConfigIds,layoutBandsOf} from './detail-map-model.js';
+import {autoSkippedConfigIds} from './detail-map-model.js';
 import {buildFrozenLinkPlan,createReplaceJob,isLiveBatchAllowed,LINK_STATES,TASK_SOURCES,validateRenderedAsset} from './detail-replace-model.js';
 
 const sources=new Set(['global_batch','link_parts','text_override','inventory_replace','source_follow','draft_batch_save']);
@@ -121,9 +121,8 @@ export async function linkSavedBatch(plan,{shop,store,readLink,render,dirty,sett
    if(source==='addon_pack_change'){
     const skips=record.skippedConfigIds||[],omit=new Set([...skips,...autoSkippedConfigIds(product)]);
     if(record.manualBindings?.length){
-     const bands=layoutBandsOf(record);
-     const bound=applyManualBindings(product,record.detail,record.start||0,bands.length?bands:record.counts,skips,record.manualBindings);
-     const mapped=new Set(bound.detail.filter(s=>s.configId&&!s.protected).map(s=>s.configId));
+     // 加购包沿用已保存的真实归属，不能按重排后的配置顺位推算保护对象。
+     const mapped=new Set(record.detail.filter(s=>s.configId&&!s.protected).map(s=>s.configId));
      for(const c of product.configs)if(!mapped.has(c.id))omit.add(c.id);
     }
     changes=group.filter(r=>!omit.has(r.after.id));

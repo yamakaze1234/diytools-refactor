@@ -7,6 +7,7 @@ import {mountRecords} from './batch-records.js';
 import {syncAutoShortName,shortNameDiff} from './short-name-poster.js';
 import {actualParts,ensureActualParts} from './actual-parts.js';
 import {clone,slots,productGroups} from './core.js';
+import {insertPartBySlot} from './part-slot-order.js';
 import {replaceSourcePart} from './source.js';
 import {replacementDiff,applyReplacement,batchDraftHint,findPartUsage,replacementPlan,validateReplacement} from './global-batch.js';
 import {mountProductSearch} from './product-search.js';
@@ -39,7 +40,8 @@ export function additionPlan(configs,productId,row,slot,qty){
  if(occupied.length)throw Error(`${occupied.map(c=>c.name).join('、')} 的 ${slot} 已有配件，请使用查找替换或选择空槽位`);
  return {productIds:[...new Set(targets.map(c=>c.productId))],replacement:clone(row),changes:targets.map(c=>{
   const after=clone(c);let i=after.parts.findIndex(p=>p.slot===slot);
-  if(i<0){i=after.parts.length;after.parts.push({slot});}
+  // 缺失槽位按规范槽位顺序插入，保证先删后加或新增槽位后仍与总表一致。
+  if(i<0)i=insertPartBySlot(after.parts,{slot});
   replaceSourcePart(after,i,row);after.parts[i].qty=qty;
   syncAutoShortName(after);
   return {id:c.id,name:c.name,product:c.product,before:clone(c),after};

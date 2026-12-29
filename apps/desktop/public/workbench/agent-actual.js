@@ -1,5 +1,6 @@
 /** 只读正式版本，单侧删除、工作台追加与 ERP 操作分别确认，各自保留原操作回执。 */
 import {preferredSourceRows} from './source.js';
+import {insertPartBySlot} from './part-slot-order.js';
 import {selectableComponents} from './component-policy.js';
 import {matchingSnapshots} from './erp-matching-model.js';
 import {nasDependencies} from './nas-draft-controller.js';
@@ -81,7 +82,8 @@ export async function previewActual(api,client,request,details,revision){
   if(!exists){
    const used=new Set([...doc.parts,...doc.actualParts].map(p=>p.slot));
    let n=1;while(used.has('配件'+n))n++;
-   after.actualParts.push({lineId:crypto.randomUUID(),slot:'配件'+n,sourceId:a.sourceId,goodsId:a.goodsId,name:part.name,qty:a.quantity});
+   // 补入实际配件行时按规范槽位顺序插入，保证空缺编号或末尾含自定义槽位时仍有序。
+   insertPartBySlot(after.actualParts,{lineId:crypto.randomUUID(),slot:'配件'+n,sourceId:a.sourceId,goodsId:a.goodsId,name:part.name,qty:a.quantity});
    const deps=await nasDependencies(client,after,dependencies,memo);
    if(deps.sources[a.sourceId]!==source.version||after.actualParts.length>500)stale();
    changes.push({id:doc.id,action:'replace',expected_version:version,document:after,dependencies:deps});

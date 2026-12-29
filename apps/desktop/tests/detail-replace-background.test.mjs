@@ -222,7 +222,9 @@ test('Playwright 全链路：转后台/关闭/Esc 保活、浮条实时进度与
      {skuId:`${skuPrefix}1`,name:'配置1',names:['配置1'],images:[`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_sku_1.png`],img:`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_sku_1.png`},
      {skuId:`${skuPrefix}2`,name:'配置2',names:['配置2'],images:[`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_sku_2.png`],img:`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_sku_2.png`}
     ],
+    bindingConfigs:allConfigs.filter(c=>c.productId===pid).map(({id,skuId})=>({id,skuId})),
     detail:Array.from({length:6},(_,i)=>({
+     role:i===2||i===3?'v1':'original',configId:i===2||i===3?`${pid}-c${i-1}`:null,number:i===2||i===3?i-1:null,
      position:i+1,
      url:`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_img_${i+1}.png`,
      pending:false
@@ -757,7 +759,9 @@ test('Playwright 同图跳过契约：全量 already_up_to_date 免对账免锁�
      {skuId:`${prefix}1`,name:'配置1',names:['配置1'],images:[`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_sku_1.png`],img:`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_sku_1.png`},
      {skuId:`${prefix}2`,name:'配置2',names:['配置2'],images:[`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_sku_2.png`],img:`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_sku_2.png`}
     ],
-    detail:Array.from({length:6},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_img_${i+1}.png`,pending:false}))
+    bindingConfigs:allConfigs.filter(c=>c.productId===pid).map(({id,skuId})=>({id,skuId})),
+    detail:Array.from({length:6},(_,i)=>({
+     role:i===2||i===3?'v1':'original',configId:i===2||i===3?`${pid}-c${i-1}`:null,number:i===2||i===3?i-1:null,position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/${pid}_img_${i+1}.png`,pending:false}))
    });
    const records=new Map([
     ['wb-same',makeRec('wb-same','3819083981337526321','3393936901')],

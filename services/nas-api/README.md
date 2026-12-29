@@ -213,6 +213,8 @@ Windows 独立包使用 `tauri.nas-intel-production.conf.json` 和 `--features f
 
 三店共用输出源首次建源时可随 `create` 提交精确货号的 `erpObservation`。先在已安装 035 的三店库执行 `sql/040-source-creation-erp.sql`，再部署 NAS API 和桌面端。迁移只更新函数与授权，不回填历史配件。新 API 在缺少迁移时会回滚带观察值的创建并返回 `NAS_SOURCE_CREATION_NOT_INSTALLED`。旧客户端未提交观察值时沿用原流程。
 
+单店建源需执行 `sql/045-source-terminal-star.sql`，再更新 NAS API 和桌面端。迁移只调整已安装的 `adopt_erp` 函数对展示名称和 ERP 原名的判断。忽略尾部空白后，只有末尾的 `*` 或 `＊` 表示禁用，分辨率、数量和名称前缀中的星号保留。原有记录无需回填。
+
 性能优化迁移 `sql/043-cost-sync-perf-and-parts-index.sql` 为三店 `parts` 补齐 `part_kind = 'actual'` 货号部分索引，并将 `apply_cost_sync` 的价格历史上下文改为按「分」级过滤浮点微波动、空变动短路且仅聚合 `priceHistorySnapshot` 实际消费的轻量字段（剥离 `design`、展示配件与 `addons`）。该迁移幂等可重放。
 
 ### 每店账号姓名映射与配置配件变更日志（044）

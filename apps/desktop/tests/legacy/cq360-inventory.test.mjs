@@ -246,3 +246,26 @@ test('正式建源按货号查名称、分类，拒绝歧义编码、过期库�
  assert.equal(inventory.forSource(snapshot,['212619']).total,1);
  assert.throws(()=>inventory.forSource({error:'拒绝访问'}),/拒绝访问/);
 });
+
+test('副屏分辨率可点查、联想和建源，尾星及独立缺项继续拦截',()=>{
+ const now=Date.now(),inventory=createCompanyInventory(()=>{},()=>now),goodsId='194329';
+ const row={goodsId,name:'技嘉 C201 副屏(1920*462分辨率/USB接口/内嵌方案)',sku:'C201',available:0,incoming:0,erp:0,updatedAt:new Date(now).toISOString()};
+ const snapshot=patch=>({checkedAt:now,rows:new Map([[goodsId,{...row,...patch}]])});
+ for(const name of [row.name,'*副屏','＊副屏','副屏1920＊462','副屏*2']){
+  const data=snapshot({name});
+  assert.equal(inventory.sourceProduct(data,goodsId).reason,'');
+  assert.equal(inventory.search(data,'副屏').length,1);
+  assert.equal(inventory.forSource(data).total,1);
+ }
+ for(const name of ['副屏*','副屏＊','副屏* \t','副屏＊　']){
+  const data=snapshot({name});
+  assert.equal(inventory.search(data,goodsId).length,1);
+  assert.match(inventory.sourceProduct(data,goodsId).reason,/末尾/);
+  assert.equal(inventory.search(data,'副屏').length,0);
+  assert.equal(inventory.forSource(data).total,0);
+ }
+ for(const [patch,reason] of [[{sku:''},/编码/],[{sku:'0'},/编码/],[{erp:null},/单价/],[{available:null},/最终可销/],
+  [{incoming:null},/待入/],[{updatedAt:'2000-01-01T00:00:00Z'},/过期/]]){
+  assert.match(inventory.sourceProduct(snapshot(patch),goodsId).reason,reason);
+ }
+});

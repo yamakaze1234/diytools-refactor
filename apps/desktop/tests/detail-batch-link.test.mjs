@@ -180,14 +180,19 @@ test('加购包按定位排除无 SKU 颜值、显式跳过与保护项，正常
  for(const mode of ['beauty','skip','protect','missing']){
   const {plan,api,data}=setup('addon_pack_change'),d=data[0];
   const second=d.rows[1];
-  if(mode==='protect')d.rec.manualBindings=[{position:4,mode:'protect'}];
+  if(mode==='protect'){
+   d.rec.manualBindings=[{position:4,mode:'protect'}];
+   Object.assign(d.rec.detail[3],{configId:null,role:'protected',protected:true,number:null,manualBinding:'protect'});
+  }
   else if(mode!=='missing'){
    d.rec.skippedConfigIds=[second.id];
    d.rec.counts=[1,0];
    d.rec.layoutBands=[];
-   d.rec.detail=planDetailSlots(d.rec.detail,3,[1,0]).map((slot,i)=>({...d.rec.detail[i],...slot}));
+   d.rec.detail=planDetailSlots(d.rec.detail,3,[1,0]).map((slot,i)=>({...d.rec.detail[i],...slot,configId:slot.number?d.rows[slot.number-1].id:null}));
   }
-  if(mode==='beauty')second.name='颜值升级包';
+  // 夹具模拟已经确认并保存的跳过、保护范围，同时维护对应的身份快照。
+  if(mode!=='missing')d.rec.mappedConfigs=d.rec.mappedConfigs.filter(c=>c.id!==second.id);
+  if(mode==='beauty'){second.name='颜值升级包';d.rec.bindingConfigs[1].skuId='';}
   if(mode==='beauty'||mode==='missing')second.skuId='';
   d.p=products(d.rows,SHOP_INTEL)[0];
   plan.replaceBasis=captureBatchBasis(plan,'intel',d.rows,c=>c,()=>'3','replace');

@@ -17,7 +17,7 @@ test('ERP 主名保留参数，实物与展示提示按已知差异生成，星�
  assert.equal(info.main,'乔思伯 ZE-120W SI 正叶白');
  assert.equal(info.spec,'ARGB');assert.deepEqual(info.tags,['缺货']);
  assert.equal(info.issues.length,3);
- const index=erpCatalogIndex([row,{goodsId:'102',name:'乔思伯*!'}]);
+ const index=erpCatalogIndex([row,{goodsId:'102',name:'乔思伯*'}]);
  assert.deepEqual(searchErpParts(index,'ＡＲＧＢ 白',new Set()).map(x=>x.goodsId),['101']);
  assert.equal(searchErpParts(index,'乔思伯',new Set(['101'])).length,0);
 });

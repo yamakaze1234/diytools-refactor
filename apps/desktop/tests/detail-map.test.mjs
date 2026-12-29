@@ -12,7 +12,8 @@ import {chromium} from 'playwright';
 import {PGlite} from '../../../services/nas-api/node_modules/@electric-sql/pglite/dist/index.js';
 import {attach} from '../../../services/nas-api/tools/detail-map-acceptance.mjs';
 import {clampBatchSize,missing,queueState,selectBatch,skipJob} from '../public/workbench/detail-map-ui.js';
-import {targetId,detailChanged,requiresReview,ownerOf,editorLink,externalId,products,plan,applyManualBindings,normalizeManualBindings,retainManualBindings,validate,validatePreset,imageKey,bridgeLookup,bridgeDecision,isMapEquivalentToNas,layoutBandsOf} from '../public/workbench/detail-map-model.js';
+import {buildFrozenLinkPlan,classifyLinkException,verifyFrozenLinkPlan,planCasDetailMapUpdate} from '../public/workbench/detail-replace-model.js';
+import {bindingDiff,createPendingReviewStore,retainedCaptureBindings,rebindRequired,targetId,detailChanged,requiresReview,ownerOf,editorLink,externalId,products,plan,applyManualBindings,normalizeManualBindings,retainManualBindings,validate,validatePreset,imageKey,bridgeLookup,bridgeDecision,isMapEquivalentToNas,layoutBandsOf} from '../public/workbench/detail-map-model.js';
 
 const shop={id:'intel',name:'测试店'};
 const id='00012345678901234567890',spu='00012345678901234567890',backupId='9000000000000000001';
@@ -455,7 +456,7 @@ test('真实 PGlite 管道按库内全图序复核，未确认拒写并保留整
  for(const images of [material,transcoded]){
   const receipt=await request('save',payload(images,1,false));
   assert.equal(receipt.ok,true,receipt.error);
-  assert.deepEqual(receipt.value.detail,layoutFor(images));
+  assert.deepEqual(receipt.value.detail,layoutFor(images).map(r=>({...r,configId:r.number?'c'+(r.number-1):null})));
  }
  const before=await request('read');
  const table=()=>db.query('SELECT * FROM public.detail_maps');
@@ -470,7 +471,7 @@ test('真实 PGlite 管道按库内全图序复核，未确认拒写并保留整
  for(const [images,start] of [[reordered,1],[extended,2]]){
   const confirmed=await request('save',payload(images,start,true));
   assert.equal(confirmed.ok,true,confirmed.error);
-  assert.deepEqual(confirmed.value.detail,plan(images,start,[15,0]));
+  assert.deepEqual(confirmed.value.detail,plan(images,start,[15,0]).map(r=>({...r,configId:r.number?'c'+(r.number-1):null})));
   assert.deepEqual(await request('read'),confirmed);
  }
 });
@@ -502,7 +503,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   ...sample(full).value,productId,spu:productId,detected:{productId,spu:productId,shop:shop.name},
   detail:layoutFor(images),loaded:images.length
  });
- const saved=makeMap('111');
+ const saved=validate(products(summaries,shop)[0],makeMap('111'));
  async function setup(t,record=null,{live=false,first=null,replies={},detached=false,cooldown=0,total=3,
   selected='wb-A',selectedFields={},selectedRows,fixtureShop=shop,database,relations=[],open='doudian-detail-map-open',viewport,theme='light'}={}){
   const page=await browser.newPage();
@@ -1374,6 +1375,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
   assert.equal(await page.locator('#spu-workbench').textContent(),'555');
   assert.deepEqual(await page.locator('#main-table-fixture').evaluate(el=>[el.scrollTop,el.firstChild.value]),[outside,'主表未保存草稿']);
   await page.locator('.dd-thumb').nth(1).click();
+  await confirm.check();
   await act('btn-save-db');
   const [first,second]=await saveRequests(page);
   assert.equal(first.backfillSpu,true);
@@ -2385,6 +2387,8 @@ test('事项 #450 实机 Playwright · 3/4 版本动态展示与段间切换、C
   for(const row of remoteSummaries)if(row.id==='wb-cr-c1')row.skuId='9999999999';
   sr.querySelectorAll('#dd-grid .dd-thumb')[1].click();
   await new Promise(r=>setTimeout(r,40));
+  // 修改首图会改变图位归属，明确确认后再触发并发配置核对。
+  sr.getElementById('dd-confirm-ok').click();
   sr.getElementById('btn-save-db').click();
   await new Promise(r=>setTimeout(r,100));
   const basisChangedAlert=sr.getElementById('dd-alerts').textContent;
@@ -2716,4 +2720,163 @@ test('事项 #450 极简模式 + A冲榜新全链路实机 Playwright · 单总�
  assert.equal(extraRes.beforeResetTotal,2);
  assert.equal(extraRes.afterResetTotal,12,'从 start=0 点恢复自动顺位必须还原参与配置总张数 12');
  assert.equal(extraRes.afterResetGapHidden,true);
+});
+
+test('翻新删补后按身份重绑，隔离库回读与连续两轮单项自动替图',async t=>{
+ const shop={id:'intel',name:'英特尔官方旗舰店'};
+ const base=rows.slice(0,3).map((c,i)=>({...c,name:'配置'+(i+1),version:'标准'}));
+ const product=list=>products(list,shop)[0];
+ const make=(list,record,selected)=>buildFrozenLinkPlan({product:product(list),fullConfigs:list,savedRecord:record,
+  candidate:{allConfigs:false,configIds:[selected]},wantDetail:true,wantSku:false});
+ const imgs=base.map(c=>({url:'https://p3-aio.ecombdimg.com/ecom-shop-material/'+c.id}));
+ const payload=list=>({...data,shop:shop.name,shopId:shop.id,workbenchProductId:'wb-A',doudianProductId:id,
+  detected:{productId:id,shop:shop.name,spu},skus:list.map(c=>({skuId:c.skuId,names:[],images:[]})).reverse(),
+  detail:plan(imgs,1,[3,0]),start:1,counts:[3,0],confirmedAt:'2026-12-29',differences:[],reviewedDifferences:true});
+ const {db,request}=await acceptancePipe(t,base.map(c=>c.skuId));
+ const first=await request('save',validate(product(base),payload(base)));
+ assert.ok(first.ok,first.error);
+ const old=first.value,[a,b,c]=base,d={...b,id:'new',skuId:'9999999'};
+ const oldPlan=make(base,old,c.id);
+ assert.ok(oldPlan.eligible);
+ // 只选一项也必须检查整条链接。加入同号新配置、删掉旧配置和互换 SKU 都不能猜位。
+ for(const list of [[a,c],[a,d,c],[a,c,d],[a,{...b,skuId:d.skuId},c],
+  [{...a,skuId:b.skuId},{...b,skuId:a.skuId},c]]){
+  const plan=make(list,old,list.includes(d)?d.id:a.id);
+  assert.equal(plan.eligible,false);
+  assert.deepEqual(plan.targets,[]);
+  assert.equal(verifyFrozenLinkPlan(oldPlan,plan,'before-first-write').ok,false);
+ }
+ assert.equal(make([c,a,b],old,c.id).targets[0].position,3);
+ const reuse=[a,{...d,skuId:b.skuId},c];
+ const blocked=make(reuse,old,d.id);
+ // 主动脚本按本次明确选定的最新配置 ID 更新，后台候选和仅有旧编号的载荷都不能覆盖。
+ const ingest=(list,m)=>bridgeDecision({lookup:false,shopId:shop.id,payload:m,records:{'wb-A':old}},list);
+ assert.equal(ingest(reuse,payload(reuse)).status,'pending_review');
+ for(const list of [[a,c],[a,d,c],[a,c,d],reuse]){
+  const shot={...payload(list),counts:[list.length,0],detail:plan(imgs,1,[list.length,0])
+   .map(r=>({...r,configId:r.number?list[r.number-1].id:null}))};
+  const result=ingest(list,shot);
+  assert.equal(result.status,'saved',result.reason);
+  assert.deepEqual(result.map.detail.filter(r=>r.configId).map(r=>r.configId),list.map(c=>c.id));
+  assert.equal(make(list,result.map,list[1].id).targets[0].position,2);
+  assert.equal(verifyFrozenLinkPlan(oldPlan,make(list,result.map,list[1].id)).ok,false);
+ }
+ const lookup=bridgeLookup({shopId:shop.id,payload:{...payload([a,c]),spu},records:{'wb-A':old}},[a,c]);
+ assert.deepEqual(lookup.savedMap.counts,[2,0]);
+ assert.equal(blocked.eligible,false);
+ assert.equal(classifyLinkException({status:'blocked',blockers:blocked.blockedReasons}).code,'position_changed');
+ assert.equal(bridgeDecision({shopId:shop.id,payload:payload(reuse),records:{'wb-A':old}},reuse).status,'pending_review');
+ assert.throws(()=>validate(product(reuse),payload(reuse),old),/请手工绑定/);
+ // 带保护项时按旧配置 ID 回写，不把原 B 的保护位转给重排后的 A。
+ const protectedSlots=applyManualBindings(product(base),imgs,1,[3,0],[],[{position:2,mode:'protect'}]);
+ const protectedMap=validate(product(base),{...payload(base),detail:protectedSlots.detail,manualBindings:protectedSlots.manualBindings});
+ const permuted=[c,a,b];
+ const after=make(permuted,protectedMap,c.id);
+ assert.equal(after.targets[0].position,3);
+ assert.deepEqual(make(permuted,protectedMap,b.id).targets,[]);
+ const cas=planCasDetailMapUpdate(protectedMap,protectedMap.detail.map(r=>({...r,url:r.position===3?r.url+'-after':r.url})),after.recordVersion);
+ const rechecked=validate(product(permuted),cas.nextRecord,protectedMap);
+ assert.deepEqual(rechecked.detail.map(r=>r.configId),[a.id,null,c.id]);
+ assert.equal(rechecked.detail[1].protected,true);
+ assert.equal(make(permuted,rechecked,c.id).targets[0].position,3);
+ const bad=structuredClone(old);
+ bad.detail[1].configId=a.id;
+ assert.equal(make(base,bad,c.id).eligible,false);
+ const variant=structuredClone(old);
+ variant.detail[1].url=imgs[1].url.replace('/ecom-shop-material/','/obj/ecom-shop-material/')+'~tplv-test.webp?x=1';
+ assert.deepEqual(bindingDiff(product(base),old,variant).issues,[]);
+ variant.detail[1].url=imgs[1].url+'-new';
+ assert.deepEqual(bindingDiff(product(base),old,variant).positions,[2]);
+ assert.equal(bridgeDecision({shopId:shop.id,payload:{...payload(base),detail:variant.detail},records:{'wb-A':old}},base).status,'pending_review');
+ const list=[a,c,d],p=product(list);
+ const retained=retainedCaptureBindings(p,old,imgs,[]);
+ assert.deepEqual(retained.bindings.filter(x=>x.mode==='config').map(x=>[x.configId,x.position]),[[a.id,1],[c.id,3]]);
+ assert.deepEqual(rebindRequired(p,old,payload(list)),[d.name]);
+ const manual=applyManualBindings(p,imgs,1,[3,0],[],[...retained.bindings.filter(x=>x.position!==2),{position:2,mode:'config',configId:d.id}]);
+ await db.query('UPDATE intel_live.configurations SET configuration_id=$1,sku=$2,workspace_order=3 WHERE configuration_id=$3',[d.id,d.skuId,b.id]);
+ const rebound=await request('save',{...payload(list),detail:manual.detail,manualBindings:manual.manualBindings});
+ assert.ok(rebound.ok,rebound.error);
+ let record=(await request('read')).value;
+ assert.deepEqual(record.bindingConfigs,list.map(({id,skuId})=>({id,skuId})));
+ assert.equal(verifyFrozenLinkPlan(oldPlan,make(list,record,c.id)).ok,false);
+ // 两次只换新 D，保留 A、C 的原始图片和位置，成功回写后不再要求人工重绑。
+ for(const round of [1,2]){
+  const task=make(list,record,d.id);
+  assert.ok(task.eligible,task.blockedReasons.join('；'));
+  assert.deepEqual(task.targets.map(t=>[t.configId,t.position]),[[d.id,2]]);
+  assert.ok(verifyFrozenLinkPlan(task,task).ok);
+  assert.equal(verifyFrozenLinkPlan({...task,targets:[{...task.targets[0],position:3}]},task).ok,false);
+  const verified=record.detail.map(({position,url})=>({position,url:position===2?imgs[1].url+'-'+round:url}));
+  const wrong=verified.map(r=>r.position===1?{...r,url:r.url+'-wrong'}:r);
+  assert.equal(planCasDetailMapUpdate(record,wrong,task.recordVersion,{targets:task.targets}).ok,false);
+  const cas=planCasDetailMapUpdate(record,verified,task.recordVersion,{targets:task.targets});
+  assert.ok(cas.ok);
+  const write=await request('save',cas.nextRecord,{expectedRecordVersion:task.recordVersion});
+  assert.ok(write.ok,write.error);
+  record=(await request('read')).value;
+  assert.deepEqual(record.detail.map(r=>r.url),[imgs[0].url,imgs[1].url+'-'+round,imgs[2].url]);
+  assert.equal(verifyFrozenLinkPlan(task,make(list,record,d.id)).ok,false);
+ }
+});
+
+test('23 张中换 6 张，主动回传直接保存并清队列，重复回传与后续有效变化均可更新',async t=>{
+ const shop={id:'intel',name:'英特尔官方旗舰店'};
+ const configs=full.slice(0,8).map((skuId,i)=>({...rows[0],id:'c'+i,skuId,version:'标准'}));
+ const item=products(configs,shop)[0],{request}=await acceptancePipe(t,configs.map(c=>c.skuId));
+ const capture=changes=>({...data,shop:shop.name,detected:{productId:id,shop:shop.name,spu},
+  skus:configs.map(c=>({skuId:c.skuId,images:[],names:[]})),loaded:23,start:7,counts:[8,0],
+  detail:plan(Array.from({length:23},(_,i)=>({url:'https://p3-aio.ecombdimg.com/ecom-shop-material/image'+i+(changes.includes(i+1)?'-new':'')})),7,[8,0])});
+ const decide=(payload,saved,lookup=false)=>bridgeDecision({shopId:shop.id,lookup,payload,records:saved?{'wb-A':saved}:{}},configs);
+ const old=decide(capture([])).map;
+ const initial=await request('save',{...old,reviewedDifferences:true});
+ assert.ok(initial.ok,initial.error);
+ const positions=[7,8,9,11,12,13],next=capture(positions);
+ const decision=decide(next,initial.value,null);
+ assert.equal(decision.status,'pending_review');
+ assert.match(decision.reason,/7、8、9、11、12、13/);
+ const queue=createPendingReviewStore();
+ queue.recordResult('op',{...decision,local:{shopId:shop.id,id:'wb-A',payload:next}});
+ assert.equal(queue.count('op',shop.id),1);
+ const direct=decide(next,initial.value);
+ assert.equal(direct.status,'saved',direct.reason);
+ assert.equal(direct.map.reviewedDifferences,true);
+ const written=await request('save',direct.map);
+ assert.ok(written.ok,written.error);
+ const read=(await request('read')).value;
+ assert.deepEqual(read,written.value);
+ queue.recordResult('op',{...direct,local:{shopId:shop.id,id:'wb-A',payload:next,map:read}});
+ assert.equal(queue.count('op',shop.id),0);
+ assert.equal(requiresReview(item,validate(item,read,read,false,true),read),false);
+ assert.equal(decide(next,read).status,'saved');
+ // 从主动脚本回读出的定位直接做两轮单项替换，避免仅测手工建图的回写。
+ let current=read;
+ for(let round=0;round<2;round++){
+  const task=buildFrozenLinkPlan({product:item,fullConfigs:configs,savedRecord:current,
+   candidate:{allConfigs:false,configIds:['c4']},wantSku:false});
+  assert.ok(task.eligible,task.blockedReasons.join('；'));
+  assert.deepEqual(task.targets.map(t=>t.position),[11]);
+  const verified=current.detail.map(({position,url})=>({position,url:position===11?url+'-next':url}));
+  const cas=planCasDetailMapUpdate(current,verified,task.recordVersion,{targets:task.targets});
+  assert.ok(cas.ok,cas.reason);
+  const receipt=await request('save',cas.nextRecord,{expectedRecordVersion:task.recordVersion});
+  assert.ok(receipt.ok,receipt.error);
+  current=(await request('read')).value;
+  assert.deepEqual(current.detail.map(r=>r.url),verified.map(r=>r.url));
+ }
+ assert.equal(decide(capture([...positions,14]),read).status,'saved');
+ assert.equal(decide({...next,loaded:22},read).status,'pending_review');
+ assert.equal(decide({...next,detail:[...next.detail].reverse()},read).status,'pending_review');
+ assert.equal(decide({...next,skus:next.skus.slice(1)},read).status,'pending_review');
+ assert.equal(decide({...next,manual:true},read).status,'saved');
+ // 同一商品翻新后所有 SKU 更新，完整脚本选区仍应直接保存，旧 SKU 采集不能通过。
+ const renewed=configs.map(c=>({...c,skuId:'8'+c.skuId}));
+ const send=payload=>bridgeDecision({lookup:false,shopId:shop.id,payload,records:{'wb-A':read}},renewed);
+ assert.equal(send(next).status,'pending_review');
+ const refreshed=send({...next,skus:renewed.map(c=>({skuId:c.skuId,names:[],images:[]}))});
+ assert.equal(refreshed.status,'saved',refreshed.reason);
+ assert.deepEqual(refreshed.map.bindingConfigs.map(c=>c.skuId),renewed.map(c=>c.skuId));
+ const shifted={...next,loaded:24,start:8,detail:plan([{url:'https://img.test/plus'},...next.detail],8,[8,0])};
+ assert.equal(decide(shifted,read).status,'saved');
+ const protectedOld={...read,manualBindings:[{position:2,mode:'protect'}]};
+ assert.equal(decide(next,protectedOld).status,'pending_review');
 });

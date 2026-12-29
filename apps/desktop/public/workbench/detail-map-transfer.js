@@ -17,16 +17,17 @@ export async function checkLocalTransfer(scope,invoke,store){
   throw Error('本机仍有未结换图或未核验提交凭证，请先在换图任务核对');
 }
 
-// 独立人工确认。逐机核查、清结、停写三个条件都必须由负责人主动勾选。
+// 独立人工确认。逐机核查、清结、停写三个条件都必须由当前操作人主动勾选。
 export function askTransfer(info,map){
  const dialog=document.createElement('dialog');
  const title=document.createElement('h3');
- title.textContent='接管已归档链接的详情图定位';
+ title.textContent='核验接管已归档链接的详情图定位';
  const notice=document.createElement('p');
  notice.style.whiteSpace='pre-line';
  notice.textContent=`店铺 ${map.shop} · 抖店 ${info.external}
 原链接 ${info.old}（版本 ${info.oldVersion}） → 新链接 ${info.target}
 仅保存新预览第 ${map.start}–${map.start+info.count-1} 张，共 ${info.count} 套。
+本次核验和接管将记录当前登录账号。请本人逐项确认。
 系统不能自动检查其他电脑或停止旧客户端。
 有电脑缺席、结果不明或无法停写时，请取消并保持待核。`;
  dialog.append(title,notice);

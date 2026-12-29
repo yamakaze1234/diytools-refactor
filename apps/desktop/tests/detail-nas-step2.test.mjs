@@ -1069,7 +1069,8 @@ test('实机 Playwright ④ · detail-replace-ui 换图重定位弹窗复用白�
    detected:{shop:shop.name,productId:spu,spu},source:'表单',
    skus:[{skuId:'383690001',names:['配置1'],images:['https://p3-aio.ecombdimg.com/ecom-shop-material/r-1.png']}],
    specs:[],shared:[],warnings:[],loaded:3,pending:false,start:2,counts:[1,0],skippedConfigIds:[],
-   detail:oldDetail,confirmedAt:'2026-12-24T07:00:00Z',
+   bindingConfigs:summaries.map(({id,skuId})=>({id,skuId})),
+   detail:oldDetail.map(r=>({...r,configId:r.number?'c1':null})),confirmedAt:'2026-12-24T07:00:00Z',
    nasVersion:'7',version:'7',updatedByName:'合成运营',updatedAt:'2026-12-24T08:00:00Z',previousSnapshot:null
   };
   const openedUrls=[];

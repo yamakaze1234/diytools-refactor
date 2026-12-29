@@ -188,7 +188,7 @@ export function createCompanyInventory(readPage,now=Date.now,{preferFull=()=>fal
   const row={goodsId:id,name:item.name,sku:item.sku,erp:item.erp,erpCategory:item.category,
    stockAvailable:item.available,stockIncomingAvailable:item.incoming,stockUpdatedAt:item.updatedAt};
   let reason=item.reason;
-  if(excludedComponent(row))reason='商品名称含禁用标记';
+  if(excludedComponent(row))reason='商品名称末尾有禁用星号';
   else if(typeof row.name!=='string'||!row.name.trim()||typeof row.sku!=='string'||!row.sku.trim()||row.sku==='0')
    reason='商品名称或编码不完整';
   else if(!reason&&(row.erp==null||row.stockIncomingAvailable==null))reason='ERP 单价或待入可销数量未返回';

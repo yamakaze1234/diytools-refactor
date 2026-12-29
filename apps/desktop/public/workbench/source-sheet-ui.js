@@ -724,7 +724,10 @@ export function openSourceSheet(root,api){
   mountAddPart(host,{api,adoptOnly,shared,shops:(shared?shopIds:[shop]).map(scopeName),isCurrent,
    findExisting:goodsId=>{
     const rows=[...views.values()].filter(row=>row.base.goodsId===goodsId);
-    return rows.find(row=>row.base.deletedAt==null)??rows[0];
+    // 本店有效别名优先。单店建源允许沿用其他店已有的共用目录项。
+    const local=rows.filter(row=>row.aliases.some(alias=>alias.shopId===shop&&alias.sourceId));
+    return local.find(row=>row.base.deletedAt==null)??local[0]??
+     (shared&&rows.length?{...rows[0],otherShopOnly:true}:undefined);
    },
    locate:id=>locate(id,{focusName:true}),
    submit:async(candidate,initialTax,special,openAddons)=>{

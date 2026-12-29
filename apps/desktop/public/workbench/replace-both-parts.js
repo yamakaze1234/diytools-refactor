@@ -1,4 +1,5 @@
 import {ensureActualParts} from './actual-parts.js';
+import {insertPartBySlot} from './part-slot-order.js';
 import {setReplacementDisplayName} from './source-follow.js';
 import {replaceSourcePart} from './source.js';
 
@@ -8,8 +9,9 @@ export function replaceBothParts(config,slot,replacement,qty=null,options=null){
  const display=config.parts.filter(p=>p.slot===slot),actual=config.actualParts.filter(p=>p.slot===slot);
  if(display.length>1||actual.length>1)throw Error(`${config.name} / ${slot} 有重复部位，请先核对配件`);
  if(!display.length&&!actual.length)throw Error(`${config.name} / ${slot} 已不存在，请重新预览`);
- if(!display.length)config.parts.push(structuredClone(actual[0]));
- if(!actual.length)config.actualParts.push(structuredClone(display[0]));
+ // 单侧缺失时按规范槽位补行，避免补齐的行被追加到末尾。
+ if(!display.length)insertPartBySlot(config.parts,structuredClone(actual[0]));
+ if(!actual.length)insertPartBySlot(config.actualParts,structuredClone(display[0]));
  // 只由展示侧更新配置的加购组；实际侧独立更新型号、价格和原数量。
  const displayIndex=config.parts.findIndex(p=>p.slot===slot),actualIndex=config.actualParts.findIndex(p=>p.slot===slot);
  replaceSourcePart(config,displayIndex,replacement);

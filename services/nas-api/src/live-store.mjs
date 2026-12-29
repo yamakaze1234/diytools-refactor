@@ -19,9 +19,10 @@ import {applyNameFormatPlan,nameFormatPlan} from '../../../apps/desktop/public/w
 import {renumberProduct} from './config-renumber.mjs';
 import {configurationNumber,numberedBaseAction,isUpgradePage,nextConfigurationNames,configInsertionOrders} from '../../../apps/desktop/public/workbench/config-order.js';
 import {retentionQuery} from './retention.mjs';
-import {buildConfigurationChangeEntry,listActorDirectory,queryConfigurationChanges,readConfigurationChangeWatermark,readConfigurationPartsMap,recordConfigurationChanges,resolveChangeSource,syncActorDirectory,validateChangeSourceFields} from './config-change-log.mjs';
+import {buildConfigurationChangeEntry,hasActorActivity,listActorDirectory,queryConfigurationChanges,readConfigurationChangeWatermark,readConfigurationPartsMap,recordConfigurationChanges,resolveChangeSource,syncActorDirectory,validateChangeSourceFields} from './config-change-log.mjs';
 import {validAddonPack} from '../../../apps/desktop/public/workbench/link-addon-packs.js';
 import {normalizeErpDefaultExtras} from '../../../apps/desktop/public/workbench/erp-default-extras.js';
+import {normalizePosterShopName,normalizeShopPosterTemplate} from '../../../apps/desktop/public/workbench/shop-poster-template.js';
 import {DEFAULT_SERVICE_TEXT,LEGACY_SERVICE_TEXT} from '../../../apps/desktop/public/workbench/service-promises.js';
 import {posterModules} from '../../../apps/desktop/public/workbench/core.js';
 
@@ -439,6 +440,9 @@ export class LiveStore extends Store{
    if(!hasMore||!stats?.purged_changes)break;
   }
   return {purged_changes:totalPurged,has_more:hasMore,purged_through_seq:purgedThroughSeq,retention_days:days,cutoff};
+ }
+ async hasActorActivity(workspaceId,actorUid){
+  return hasActorActivity(this.pool,this.shopId,workspaceId,actorUid);
  }
  async syncActorDirectory(member){
   return syncActorDirectory(this.pool,member);
@@ -1370,11 +1374,17 @@ export class LiveStore extends Store{
     validated(row,['fields']);
     const f=row.fields;
     failure(row.id===shop&&row.action==='replace'&&plain(f)&&safeValue(f)&&Object.keys(f).length&&
-     Object.keys(f).every(k=>['coupon','serviceText','erpShopId','erpShopName','erpDefaultExtras','pricingRule','profitAlert','posterView','addonPackChange'].includes(k)),'changes.settings');
+     Object.keys(f).every(k=>['coupon','serviceText','erpShopId','erpShopName','erpDefaultExtras','pricingRule','profitAlert','posterView','posterShopName','posterTemplate','addonPackChange'].includes(k)),'changes.settings');
     if(own(f,'coupon'))failure(price(f.coupon),'changes.coupon');
     if(own(f,'serviceText'))failure(typeof f.serviceText==='string'&&f.serviceText.length<=1000,'changes.serviceText');
     if(own(f,'erpShopId'))failure(typeof f.erpShopId==='string'&&/^(?:|\d{1,20})$/.test(f.erpShopId),'changes.erpShopId');
     if(own(f,'erpShopName'))failure(goodText(f.erpShopName,200),'changes.erpShopName');
+    if(own(f,'posterShopName')){
+     try{f.posterShopName=normalizePosterShopName(f.posterShopName,{strict:true});}catch{failure(false,'changes.posterShopName');}
+    }
+    if(own(f,'posterTemplate')){
+     try{f.posterTemplate=normalizeShopPosterTemplate(shop,f.posterTemplate,{strict:true});}catch{failure(false,'changes.posterTemplate');}
+    }
     if(own(f,'erpDefaultExtras')){
      try{f.erpDefaultExtras=normalizeErpDefaultExtras(f.erpDefaultExtras);}catch{failure(false,'changes.erpDefaultExtras');}
     }

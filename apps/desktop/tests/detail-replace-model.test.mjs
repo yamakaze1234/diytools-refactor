@@ -51,7 +51,7 @@ function makeProductAndRecord({withGap=true,withSkip=true}={}){
   start:3,
   counts,
   skippedConfigIds:withSkip?['c_up']:[],
-  detail:planDetail(rawDetail,3,counts)
+  bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:planDetail(rawDetail,3,counts).map(r=>({...r,configId:r.number?rows[r.number-1].id:null}))
  };
  return {rows,p,savedRecord};
 }
@@ -771,7 +771,7 @@ test('Phase 3 真实浏览器 UI 闭环：多链串行、单链失败隔离、�
      start:3,
      counts:[2,0],
      skippedConfigIds:[],
-     detail:plan(rawDetail,3,[2,0])
+     bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:plan(rawDetail,3,[2,0]).map(r=>({...r,configId:r.number?rows[r.number-1].id:null}))
     };
     p.record=rec;
     return {p,rows,rec};
@@ -1515,7 +1515,7 @@ test('模拟演示模式（4 条假商品）真实浏览器全流程 E2E：点�
      if(m&&m.open)return m;
      await new Promise(r=>setTimeout(r,20));
     }
-    throw Error('未弹出假抖店编辑页');
+    throw Error('未弹出假抖店编辑页'+JSON.stringify(ctrl.getCurrentJob().links.map(l=>[l.status,l.blockers])));
    };
    const waitModalClosed=async()=>{
     for(let k=0;k<160;k++){
@@ -2165,7 +2165,7 @@ test('真实浏览器 E2E：批量改件自动生成换图任务（含未定位�
     const rec={
      schema:'doudian.detail-map.v1',version:`v-${idx}`,shopId:shop.id,shop:shop.name,
      workbenchProductId:wbId,productId:doudianId,doudianProductId:doudianId,spu:doudianId,
-     start:3,counts:[2,0],skippedConfigIds:[],detail:plan(rawDetail,3,[2,0])
+     start:3,counts:[2,0],skippedConfigIds:[],bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:plan(rawDetail,3,[2,0]).map(r=>({...r,configId:r.number?rows[r.number-1].id:null}))
     };
     p.record=rec;
     return {p,rows,rec};
@@ -2540,7 +2540,7 @@ test('修复 1+2 真实浏览器 E2E：逐槽回读不一致拦截、changed 0 �
     const rec={
      schema:'doudian.detail-map.v1',version:`v-${idx}`,shopId:shop.id,shop:shop.name,
      workbenchProductId:wbId,productId:doudianId,doudianProductId:doudianId,spu:doudianId,
-     start:3,counts:[2,0],skippedConfigIds:[],detail:plan(rawDetail,3,[2,0])
+     start:3,counts:[2,0],skippedConfigIds:[],bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:plan(rawDetail,3,[2,0]).map(r=>({...r,configId:r.number?rows[r.number-1].id:null}))
     };
     p.record=rec;
     return {p,rows,rec};
@@ -2795,7 +2795,7 @@ test('修复 4+5 & 体验优化真实浏览器 E2E：读防重失败锁死暂停
     const rec={
      schema:'doudian.detail-map.v1',version:`v-${idx}`,shopId:shop.id,shop:shop.name,
      workbenchProductId:wbId,productId:doudianId,doudianProductId:doudianId,spu:doudianId,
-     start:3,counts:[1,0],skippedConfigIds:[],detail:plan(rawDetail,3,[1,0])
+     start:3,counts:[1,0],skippedConfigIds:[],bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:plan(rawDetail,3,[1,0]).map(r=>({...r,configId:r.number?rows[r.number-1].id:null}))
     };
     p.record=rec;
     return {p,rows,rec};
@@ -3203,7 +3203,7 @@ test('真实浏览器 E2E：异常情况分类筛选栏、卡片分类徽章、�
     const rec={
      schema:'doudian.detail-map.v1',version:`v-${key}`,shopId:shop.id,shop:shop.name,
      workbenchProductId:key,productId:doudianId,doudianProductId:doudianId,spu:doudianId,
-     start:3,counts:[1,0],skippedConfigIds:[],detail:plan(rawDetail,3,[1,0])
+     start:3,counts:[1,0],skippedConfigIds:[],bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:plan(rawDetail,3,[1,0]).map(r=>({...r,configId:r.number?rows[r.number-1].id:null}))
     };
     p.record=rec;
     return {p,rows,rec};
@@ -3556,7 +3556,7 @@ test('matchExternalExportFolder：支持批量导出目录、单链目录、清�
   schema:'doudian.detail-map.v1',shopId:shop.id,shop:shop.name,
   workbenchProductId:p2.workbenchProductId,doudianProductId:'3834829632184647903',productId:'3834829632184647903',
   spu:'3834829632184647903',actualSpu:'3834829632184647903',start:2,counts:[2,0],skippedConfigIds:[],
-  detail:[1,2,3,4].map(n=>({position:n,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/o11_${n}.png`,pending:false})),
+  bindingConfigs:rows2.map(({id,skuId})=>({id,skuId})),detail:[1,2,3,4].map(n=>({position:n,role:n===2||n===3?'v1':'original',configId:rows2[n-2]?.id??null,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/o11_${n}.png`,pending:false})),
   confirmedAt:'2026-12-22T02:00:00.000Z'
  };
  const located=[{...p1,record:r1},{...p2,record:r2}];
@@ -3754,7 +3754,7 @@ test('真实浏览器：外部正式图文件夹自动匹配与换图 + 实时�
     schema:'doudian.detail-map.v1',shopId:shop.id,shop:shop.name,
     workbenchProductId:p.workbenchProductId,doudianProductId:'3834829632184647903',productId:'3834829632184647903',
     spu:'3834829632184647903',actualSpu:'3834829632184647903',start:2,counts:[2,0],skippedConfigIds:[],
-    detail:[1,2,3,4].map(n=>({position:n,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/o11_orig_${n}.png`,pending:false})),
+    bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:[1,2,3,4].map(n=>({position:n,role:n===2||n===3?'v1':'original',configId:rows[n-2]?.id??null,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/o11_orig_${n}.png`,pending:false})),
     confirmedAt:'2026-12-22T02:00:00.000Z'
    };
    let savedRec=structuredClone(rec);
@@ -3954,7 +3954,7 @@ test('手工指定绑定与自动换图衔接：按 configId 精准改位、固�
   schema:'doudian.detail-map.v1',shopId:shop.id,shop:shop.name,
   workbenchProductId:p.workbenchProductId,doudianProductId:'3834829632184647903',productId:'3834829632184647903',
   spu:'3834829632184647903',actualSpu:'3834829632184647903',start:2,counts:[3,0],skippedConfigIds:[],
-  detail:applied.detail,manualBindings:applied.manualBindings,confirmedAt:'2026-12-22T02:00:00.000Z'
+  bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:applied.detail,manualBindings:applied.manualBindings,confirmedAt:'2026-12-22T02:00:00.000Z'
  };
 
  // 1. 仅换详情图：m1 精准落在 #6、m3 落在 #4，受保护的 m2 自动跳过且绝不覆盖 #3
@@ -4045,7 +4045,7 @@ test('真实浏览器：两个自动化开关默认勾选、醒目胶囊深浅�
     schema:'doudian.detail-map.v1',shopId:shop.id,shop:shop.name,
     workbenchProductId:p.workbenchProductId,doudianProductId:'3834829632184647903',productId:'3834829632184647903',
     spu:'3834829632184647903',actualSpu:'3834829632184647903',start:1,counts:[1,0],skippedConfigIds:[],
-    detail:[{position:1,url:'https://p3-aio.ecombdimg.com/ecom-shop-material/ap_old.png',pending:false}],
+    bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:[{position:1,role:'v1',number:1,configId:'ap1',url:'https://p3-aio.ecombdimg.com/ecom-shop-material/ap_old.png',pending:false}],
     confirmedAt:'2026-12-22T02:00:00.000Z'
    };
    const takeoverCalls=[];
@@ -4247,7 +4247,7 @@ test('方案 2 左右双栏大窗真实浏览器压测：40 链选品搜索不�
     const rec={
      schema:'doudian.detail-map.v1',version:`v-${wbId}`,shopId:shop.id,shop:shop.name,
      workbenchProductId:wbId,productId:doudianId,doudianProductId:doudianId,spu:doudianId,
-     start:2,counts:[cfgCount,0],skippedConfigIds:[],detail:plan(rawDetail,2,[cfgCount,0])
+     start:2,counts:[cfgCount,0],skippedConfigIds:[],bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:plan(rawDetail,2,[cfgCount,0]).map(r=>({...r,configId:r.number?rows[r.number-1].id:null}))
     };
     p.record=rec;
     allProducts.push(p);
@@ -4680,7 +4680,7 @@ test('格式 A 顶部最近 3 次任务切换卡真实浏览器 E2E：自动载�
     const rec={
      schema:'doudian.detail-map.v1',version:`v-${wbId}`,shopId:shop.id,shop:shop.name,
      workbenchProductId:wbId,productId:did,doudianProductId:did,spu:did,
-     start:2,counts:[cnt,0],skippedConfigIds:[],detail:plan(rawDetail,2,[cnt,0])
+     start:2,counts:[cnt,0],skippedConfigIds:[],bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),detail:plan(rawDetail,2,[cnt,0]).map(r=>({...r,configId:r.number?rows[r.number-1].id:null}))
     };
     p.record=rec;
     allProducts.push(p);
@@ -5090,7 +5090,7 @@ test('事项 #450 Task 1 实机 Playwright · 极简「换图记录」（双页�
     schema:'doudian.detail-map.v1',shop:shop.name,shopId:shop.id,workbenchProductId:wbId,
     productId:spu,doudianProductId:spu,spu,actualSpu:spu,start:2,counts:[2,0],
     layoutBands:[{count:2,gapAfter:0}],
-    detail:plan(raw,2,[{count:2,gapAfter:0}]).map(s=>({...s,configId:s.number!==null?cfgs[s.number-1].id:null})),
+    bindingConfigs:cfgs.map(({id,skuId})=>({id,skuId})),detail:plan(raw,2,[{count:2,gapAfter:0}]).map(s=>({...s,configId:s.number!==null?cfgs[s.number-1].id:null})),
     skus:cfgs.map(c=>({skuId:c.skuId,names:[c.name],images:[]})),specs:[],shared:[],warnings:[]
    };
    return {p,cfgs};

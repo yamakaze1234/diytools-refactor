@@ -14,7 +14,7 @@ test('总表候选、点选及两种粘贴使用目标店有效价；展示和�
  const config={id:'c',shopId:'jonsbo',productId:'p',price:1000,installment:0,parts:[{...part}],actualParts:[{...part}],addons:[]};
  const state={sourceCatalog:[{...part,shopId:config.shopId},{...part,shopId:'intel',name:'其他店'},
   {...part,shopId:config.shopId,sourceId:'removed',deletedAt:'today'},
-  {...part,shopId:config.shopId,sourceId:'excluded',name:'*!停用配件'}],
+  {...part,shopId:config.shopId,sourceId:'excluded',name:'停用配件*'}],
   costSource:[{goodsId,erp,tax:560,stockAvailable:501,erpCategory:'固态硬盘'}]};
  // 使用生产装配的回调，避免测试自己接好正确目录而遗漏 app.js 的回归。
  const app=readFileSync(new URL('../../public/workbench/app.js',import.meta.url),'utf8');

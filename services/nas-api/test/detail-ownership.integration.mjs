@@ -14,20 +14,19 @@ import {bridgeLookup,bridgeDecision,formatDetailLabError,ownerOf,plan} from '../
 
 test('同店定位归属 · 旧 20 套归档，新 13 套只选当前 31 图的第 6–18 张',async t=>{
  const fixture=process.argv[2],member={uid:fixtureActor,name:'合成',workspaceId:fixtureWorkspace};
- const policy={enabled:true,reviewers:[{shop:'intel',workspaceId:fixtureWorkspace,uid:fixtureActor}]};
  let fail=false;
- const api=await startSourceAcceptance({fixture,detailReview:policy,root:join(fixture,'owner-uploads'),prepareAccess:prepareTrial,
+ const api=await startSourceAcceptance({fixture,root:join(fixture,'owner-uploads'),prepareAccess:prepareTrial,
   authenticate:async()=>member,beforeCommit:async()=>{if(fail)throw Error('合成事务中断');}});
  t.after(()=>api.close());
  const {db}=api,external='970063',shop='intel';
  const setup=async(id,count,base)=>db.exec(`INSERT INTO intel_live.products(shop_id,product_id) VALUES ('intel','${id}');
   INSERT INTO intel_live.configurations(configuration_id,shop_id,product_id,name,sku,spu,workspace_order,workbench_price_cents,fields,design)
    SELECT '${id}-'||n,'intel','${id}','配置'||n,(${base}+n)::text,'970063',n,1000,'{"product":"合成 G63 ${id}"}','{}' FROM generate_series(1,${count}) n`);
- const request=(id,count,base,start)=>({
+ const request=(id,count,base,start,total=31)=>({
   expected_version:null,record_version:'synthetic-'+id,body:{schema:'doudian.detail-map.v1',shopId:shop,shop:'合成',
    workbenchProductId:id,productId:external,spu:external,confirmedAt:'合成验收',reviewedDifferences:true,start,counts:[count,0],
    skus:Array.from({length:count},(_,i)=>({skuId:String(base+i+1)})),
-   detail:plan(Array.from({length:31},(_,i)=>({url:'https://trial.invalid/'+id+'/'+(i+1)})),start,[count,0])
+   detail:plan(Array.from({length:total},(_,i)=>({url:'https://trial.invalid/'+id+'/'+(i+1)})),start,[count,0])
     .map(r=>({...r,configId:r.number?id+'-'+r.number:null}))}});
  const old=request('old',20,1000,2),next=request('new',13,2000,6);
  async function call(path,body,method='PUT',target=shop){
@@ -88,9 +87,8 @@ test('同店定位归属 · 旧 20 套归档，新 13 套只选当前 31 图的�
  assert.equal(await snapshot(),after);
  const review=(mode,review={},v=next)=>call('detail-maps/new/'+mode,{...v,source_kind:'manual_ui',review});
  const flags={allMachinesChecked:true,noOutstanding:true,oldClientsStopped:true};
- policy.enabled=false;assert.equal((await review('inspect')).status,403);policy.enabled=true;
- policy.reviewers[0].shop='jonsbo';assert.equal((await review('inspect')).status,403);policy.reviewers[0].shop=shop;
- policy.reviewers[0].uid='合成';assert.equal((await review('inspect',{uid:fixtureActor})).status,403);policy.reviewers[0].uid=fixtureActor;
+ // 客户端自报身份无法替代当前认证成员。
+ member.uid='unknown';assert.equal((await review('inspect',{uid:fixtureActor})).status,403);member.uid=fixtureActor;
  const inspection=await review('inspect');
  assert.equal(inspection.status,200,JSON.stringify(inspection));
  const approve=async()=>{
@@ -110,7 +108,7 @@ test('同店定位归属 · 旧 20 套归档，新 13 套只选当前 31 图的�
  assert.equal(bridgeLookup(bridge(await get()),all).status,'ambiguous');
  await db.exec("DELETE FROM intel_live.sales_link_freezes WHERE product_id='old'; UPDATE intel_live.detail_maps SET external_id='archived:970063:old' WHERE internal_id='old'");
  // 浏览器实际使用隔离 IndexedDB、人工核验对话框和试用包同一管道，仅接管独立合成样本。
- await exerciseBrowser(api,old,next,setup);after=await snapshot();
+ await exerciseBrowser(api,request,setup);after=await snapshot();
  const expired=await approve();
  await db.query("UPDATE intel_live.workspace_receipts SET created_at=now()-interval '5 minutes' WHERE operation_id=$1",[expired.grant]);
  assert.equal((await review('takeover',expired)).status,409);
@@ -128,8 +126,6 @@ test('同店定位归属 · 旧 20 套归档，新 13 套只选当前 31 图的�
  const tampered=structuredClone(next);tampered.body.detail[5].url='https://trial.invalid/different';
  assert.equal((await review('takeover',grant,tampered)).status,409);
  assert.equal((await review('takeover',{...grant,grant:randomUUID()})).status,409);
- policy.enabled=false;
- assert.equal((await review('takeover',grant)).status,403);policy.enabled=true;
  const revoked=await db.query("UPDATE nas_business.members SET enabled=false WHERE uid=$1 RETURNING uid",[fixtureActor]);
  assert.equal(revoked.rows.length,1);
  assert.equal((await review('takeover',grant)).status,403);
@@ -155,17 +151,18 @@ test('同店定位归属 · 旧 20 套归档，新 13 套只选当前 31 图的�
  assert.deepEqual((await get()).records[0].body,saved);
 });
 
-async function exerciseBrowser(api,old,next,setup){
+async function exerciseBrowser(api,request,setup){
  const {chromium}=createRequire(new URL('../../../apps/desktop/package.json',import.meta.url))('playwright');
  const browser=await chromium.launch({channel:'msedge',headless:true});
  const input=new PassThrough(),output=new PassThrough();
  try{
-  const oldId='pipeOld',id='pipeNew',external='970064';
-  await setup(oldId,20,1000);await setup(id,13,2000);
-  await api.db.exec("UPDATE intel_live.configurations SET spu='970064' WHERE product_id IN ('pipeOld','pipeNew')");
-  const change=(body,from,to)=>JSON.parse(JSON.stringify(body).replaceAll(from,to).replaceAll('970063',external));
-  const map=change(next.body,'new',id);
-  await trialMap(api.db,'intel',oldId,change(old.body,'old',oldId));
+  // 合成 GT502 白，旧 16 套归档后，当前 36 张仅确认第 10–24 张。
+  const oldId='pipeOld',id='pipeNew',external='9700000000000000517';
+  await setup(oldId,16,1000);await setup(id,15,2000);
+  await api.db.query("UPDATE intel_live.configurations SET spu=$1 WHERE product_id IN ('pipeOld','pipeNew')",[external]);
+  const sample=(key,n,base)=>({...request(key,n,base,10,36).body,productId:external,spu:external});
+  const map=sample(id,15,2000);
+  await trialMap(api.db,'intel',oldId,sample(oldId,16,1000));
   await api.db.exec("UPDATE intel_live.configurations SET archived_at=now() WHERE product_id='pipeOld'");
   await attach({...api,input,output,trial:await import('./detail-owner-fixture.mjs')});
   const lines=createInterface({input:output})[Symbol.asyncIterator]();
@@ -214,6 +211,10 @@ async function exerciseBrowser(api,old,next,setup){
   },{id,map});
   const button=page.getByRole('button',{name:/签发并立即接管/});
   await Promise.race([button.waitFor({timeout:5000}),result]);
+  const notice=await page.locator('dialog').innerText();
+  assert.match(notice,/第 10–24 张，共 15 套/);
+  assert.match(notice,/记录当前登录账号/);
+  assert.doesNotMatch(notice,/负责人/);
   assert.ok(await button.isDisabled());
   for(const box of await page.getByRole('checkbox').all())await box.check();
   await button.click();

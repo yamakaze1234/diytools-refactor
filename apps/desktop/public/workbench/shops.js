@@ -2,8 +2,9 @@ import {normalizePricingRule,normalizeProfitAlerts} from './pricing.js';
 /** 店铺注册与工作区标准化：统一店铺身份、配色、设置及旧数据兼容，支持分片处理大状态。 */
 import {normalizePosterView} from './sku-image-mode.js';
 import {ensureActualParts} from './actual-parts.js';
-import {shopServiceColor,shopServiceTextColor} from './poster-theme.js';
-export {shopServiceColor,shopServiceTextColor} from './poster-theme.js';
+import {SHOP_IDS,shopPalette,shopUpgradeColor,shopServiceColor,shopServiceTextColor} from './poster-theme.js';
+export {SHOP_IDS,shopPalette,shopUpgradeColor,shopServiceColor,shopServiceTextColor} from './poster-theme.js';
+import {normalizePosterShopName,normalizeShopPosterTemplate} from './shop-poster-template.js';
 import {withSpecialPresets,normalizeSpecialComponent,isSpecialPresetId} from './special-components.js';
 import {preferredSourceRows} from './source.js';
 import {restoreConfigOrder} from './config-order.js';
@@ -13,7 +14,6 @@ import {normalizeGallery} from './case-gallery-data.js';
 import {normalizePosterDesign} from './poster-design.js';
 import {finishStateWork,finishStateWorkAsync} from './state-work.js';
 
-export const SHOP_IDS={intel:'intel',gigabyte:'gigabyte',jonsbo:'jonsbo'};
 export const shops=[
  {id:SHOP_IDS.intel,name:'英特尔官方旗舰店',shortName:'英特尔',brandText:'intel.',defaultTheme:'light'},
  {id:SHOP_IDS.gigabyte,name:'技嘉旗舰店',shortName:'技嘉',brandText:'AORUS',defaultTheme:'light',brandLogo:{src:'/workbench/assets/aorus-logo.png',crop:[0,0,610,165],lightColor:'#15161a',darkColor:'#ffffff'}},
@@ -32,14 +32,6 @@ export function shopById(id){
  return label?{...shop,shortName:label}:shop;
 }
 export const shopIdFromName=name=>shops.find(shop=>shop.name===name)?.id||SHOP_IDS.intel;
-
-export function shopPalette(shopId,theme='light'){
- if(shopId===SHOP_IDS.gigabyte)return theme==='dark'?{bg:'#1e1f21',text:'#f5f5f5',accent:'#ff6400',line:'#55575a',muted:'#c1c3c6',panel:'#343638'}:{bg:'#ffffff',text:'#191a20',accent:'#008d96',line:'#d8e1e3',muted:'#68777a',panel:'#eef5f6'};
- if(shopId===SHOP_IDS.jonsbo)return theme==='dark'?{bg:'#222326',text:'#f4f4f2',accent:'#d7d8da',line:'#5a5c61',muted:'#c0c1c4',panel:'#3a3c40'}:{bg:'#ffffff',text:'#202124',accent:'#4a4d52',line:'#d4d5d7',muted:'#72757a',panel:'#eff0f1'};
- return theme==='dark'?{bg:'#102d50',text:'#f0f6fd',accent:'#8fd2ff',line:'#3d6185',muted:'#b7cbe1',panel:'#244c73'}:{bg:'#ffffff',text:'#132b50',accent:'#0070dc',line:'#deebf7',muted:'#6b85a3',panel:'#eff6fd'};
-}
-
-export const shopUpgradeColor=(shopId,theme,palette=shopPalette(shopId,theme))=>shopId===SHOP_IDS.gigabyte?(theme==='dark'?'#ff6400':'#ff32af'):shopId===SHOP_IDS.jonsbo?(theme==='dark'?'#ffce88':'#97531b'):palette.accent;
 
 
 export const shopAddonColors=(shopId,theme)=>theme==='dark'?(shopId===SHOP_IDS.intel?{bg:'#204467',text:'#f0f6fd',muted:'#b7cbe1',title:'#8fd2ff'}:shopId===SHOP_IDS.gigabyte?{bg:'#3d3f42',text:'#f5f5f5',muted:'#c8cacc',title:'#ff6400'}:{bg:'#4a4c51',text:'#ffffff',muted:'#d8d9db',title:'#ffce88'}):shopId===SHOP_IDS.gigabyte?{bg:'#e5f3f4',text:'#243235',muted:'#64777a',title:'#ff32af'}:shopId===SHOP_IDS.jonsbo?{bg:'#e4e6e8',text:'#25272a',muted:'#5c6065',title:'#97531b'}:null;
@@ -161,7 +153,7 @@ import {normalizeErpDefaultExtras} from './erp-default-extras.js';
 /** 补齐店铺设置结构并兼容旧保存值。 */
 function normalizeShopSettings(value){
  const legacyCoupon=Number(value?.coupon);
- const result={};for(const shop of shops){const entry=value?.[shop.id];result[shop.id]={coupon:Number.isFinite(Number(entry?.coupon))&&Number(entry.coupon)>=0?Number(entry.coupon):shop.id===SHOP_IDS.intel&&Number.isFinite(legacyCoupon)&&legacyCoupon>=0?legacyCoupon:0};if(["light","dark"].includes(entry?.posterTheme))result[shop.id].posterTheme=entry.posterTheme;const view=normalizePosterView(entry?.posterView);if(view)result[shop.id].posterView=view;if(typeof entry?.serviceText==='string')result[shop.id].serviceText=entry.serviceText;for(const key of ['erpShopId','erpShopName'])if(typeof entry?.[key]==='string')result[shop.id][key]=entry[key];}
+ const result={};for(const shop of shops){const entry=value?.[shop.id];result[shop.id]={coupon:Number.isFinite(Number(entry?.coupon))&&Number(entry.coupon)>=0?Number(entry.coupon):shop.id===SHOP_IDS.intel&&Number.isFinite(legacyCoupon)&&legacyCoupon>=0?legacyCoupon:0};if(["light","dark"].includes(entry?.posterTheme))result[shop.id].posterTheme=entry.posterTheme;const view=normalizePosterView(entry?.posterView);if(view)result[shop.id].posterView=view;if(typeof entry?.serviceText==='string')result[shop.id].serviceText=entry.serviceText;for(const key of ['erpShopId','erpShopName'])if(typeof entry?.[key]==='string')result[shop.id][key]=entry[key];if(typeof entry?.posterShopName==='string')result[shop.id].posterShopName=normalizePosterShopName(entry.posterShopName);if(entry?.posterTemplate&&typeof entry.posterTemplate==='object')result[shop.id].posterTemplate=normalizeShopPosterTemplate(shop.id,entry.posterTemplate);}
  for(const shop of shops){const entry=value?.[shop.id],rule=normalizePricingRule(entry?.pricingRule),alert=normalizeProfitAlerts(entry?.profitAlert);if(rule)result[shop.id].pricingRule=rule;if(alert)result[shop.id].profitAlert=alert;if(Array.isArray(entry?.addonPacks))result[shop.id].addonPacks=clone(entry.addonPacks);if(entry?.erpDefaultExtras!==undefined)result[shop.id].erpDefaultExtras=normalizeErpDefaultExtras(entry.erpDefaultExtras);}
  // 离线彻底删除的预设与清空状态跨启动保留；只接受已知的本店预设标识。
  for(const {id} of shops){

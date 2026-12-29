@@ -177,7 +177,7 @@ test('ERP 新增在草稿中使用清洗名称、参考价和观察值，跨店�
  assert.deepEqual(change.managed.edits.shared.values,{name:'合成 NVMe SSD',tax:90.1});
  assert.equal(change.managed.erpName,item.name);
  assert.equal(change.managed.erpCategory,'固态硬盘');
- assert.throws(()=>createSourceSheetDraft({...item,name:'排除品 ＊！'},{shop:'intel'}),/不可加入/);
+ assert.throws(()=>createSourceSheetDraft({...item,name:'排除品 ＊'},{shop:'intel'}),/不可加入/);
 });
 
 test('本机与单店只修改已经授权的来源，未改别名、停用状态和成本不被重写',()=>{
@@ -207,7 +207,7 @@ test('手填配件保留展示名称，只向共用目录提交实际存在的 E
  const {item,draft}=createSourceSheetDraft(candidate,{shop:'intel'});
  const [offline]=sourceSheetChanges(item,draft);
  assert.equal(offline.row.name,'手工名称');assert.equal(offline.row.erpName,candidate.erpName);assert.equal(offline.row.tax,null);
- for(const invalid of [{displayName:' '},{displayName:'机箱 *'},{erpName:'＊禁用商品'},{goodsId:'012'},{goodsId:'123456789012345678901'}]){
+ for(const invalid of [{displayName:' '},{displayName:'机箱 *'},{erpName:'禁用商品＊'},{goodsId:'012'},{goodsId:'123456789012345678901'}]){
   assert.throws(()=>createSourceSheetDraft({...candidate,...invalid},opts),/不可加入/);
  }
 });

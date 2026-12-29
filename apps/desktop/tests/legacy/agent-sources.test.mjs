@@ -159,7 +159,7 @@ test('ERP 建源严格核验当前观察，单店 adopt_erp 与三店 create 走
  const f=fixture({tracked:false});
  const request={action:'adopt_erp',goodsId:'77',fields:{name:'测试新源'}};
  f.env.failErp=true;await assert.rejects(f.plan(request),{code:'ERP_UNAVAILABLE'});
- f.env.failErp=false;f.env.erpName='已排除*!';await assert.rejects(f.plan(request),{code:'SOURCE_EXCLUDED'});
+ f.env.failErp=false;f.env.erpName='已排除*';await assert.rejects(f.plan(request),{code:'SOURCE_EXCLUDED'});
  f.env.erpName='正常商品';
  const single=(await f.plan(request)).plan;assert.equal(single.steps[0].body.document.erpAdoption.tableTax,7);
  await f.agent.apply(f.job(single));

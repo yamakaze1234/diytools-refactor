@@ -1,4 +1,4 @@
-import {checkReviewer,reviewTransfer} from './detail-transfer.mjs';
+import {checkOperator,reviewTransfer} from './detail-transfer.mjs';
 import {Fault,requireValue} from './config.mjs';
 
 // 路由只在已有运营权限检查之后匹配，禁止默认选店。
@@ -131,7 +131,7 @@ async function checkOwner(db,shop,id,current,values,body,mode,member,input){
  await releaseArchivedMap(db,shop,prior.internal_id);
 }
 
-export async function detailMaps(store,member,shop,match,method,params,readBody,policy){
+export async function detailMaps(store,member,shop,match,method,params,readBody){
  const [,id,preset,mode]=match,write=method==='PUT',full=params.get('view')==='full';
  requireValue(method==='GET'||(write&&id),'METHOD_NOT_ALLOWED',405);
  requireValue(params.has('shop_id')&&shop===store.shopId&&[...params.keys()].every(k=>
@@ -145,7 +145,7 @@ export async function detailMaps(store,member,shop,match,method,params,readBody,
   if(!schema.ready)throw unavailable();
   await store.catalog.bind(db,member);
   if(mode){
-   await checkReviewer(db,member,shop,policy);
+   await checkOperator(db,member,shop);
    requireValue(input?.source_kind==='manual_ui'&&input.expected_version===null,'DETAIL_REVIEW_REQUIRED',409);
   }
   const table=preset?'intel_live.detail_map_presets':'intel_live.detail_maps';

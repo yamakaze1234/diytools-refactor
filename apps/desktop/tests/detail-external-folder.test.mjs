@@ -293,7 +293,7 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
   await page.goto('https://test.invalid/');
 
   const setupRes=await page.evaluate(async()=>{
-   const {products}=await import('https://test.invalid/detail-map-model.js');
+   const {products,plan}=await import('https://test.invalid/detail-map-model.js');
    const {createReplaceTaskController}=await import('https://test.invalid/detail-replace-ui.js');
    const {createMemoryReplaceStore}=await import('https://test.invalid/detail-replace-store.js');
    const {buildFrozenLinkPlan,createReplaceJob,replaceImageKey}=await import('https://test.invalid/detail-replace-model.js');
@@ -327,7 +327,8 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
    const savedRec={
     schema:'doudian.detail-map.v1',shopId:'intel',shop:shop.name,workbenchProductId:'wb-s960',
     doudianProductId:spu,productId:spu,spu,actualSpu:spu,start:3,counts:[10,10],skippedConfigIds:[],
-    detail,confirmedAt:'2026-12-23T01:00:00.000Z'
+    bindingConfigs:rows.map(({id,skuId})=>({id,skuId})),
+    detail:plan(detail,3,[10,10]).map(r=>({...r,configId:r.number?rows[r.number-1].id:null})),confirmedAt:'2026-12-23T01:00:00.000Z'
    };
 
    // 预先写入 3 条历史内置批量任务，验证外部文件夹绝不挤占或污染历史记录
@@ -689,4 +690,443 @@ test('外部配置图宽度上限 620–1600px：1400×1912 批量导出配置�
  const dimBlocks=matched.blockedItems.filter(b=>b.code==='dim_invalid');
  assert.equal(dimBlocks.length,2);
  assert.ok(dimBlocks.every(b=>b.reason.includes('620–1600px')),'拦截文案应明确提示 620–1600px');
+});
+
+test('主卡 507 散图保护：含自定义编号链接无有效导出清单时整链停止回退，带完整 v2 清单精确放行，正常链接不受影响',()=>{
+ const spuCustom='3819083981337526507';
+ const spuNormal='3819083981337526508';
+ const customRows=[
+  {id:'cust-1',shopId:'intel',productId:'wb-cust',product:'海景房主推'+spuCustom,spu:spuCustom,skuId:'507001',name:'主推A',version:'旗舰版',shortName:'主推A：14600KF+5060Ti丨旗舰版',price:5499,nasVersion:2,workspaceOrder:1,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]},
+  {id:'cust-2',shopId:'intel',productId:'wb-cust',product:'海景房主推'+spuCustom,spu:spuCustom,skuId:'507002',name:'配置2',version:'豪华版',shortName:'配置2：14600KF+5060丨豪华版',price:4999,nasVersion:2,workspaceOrder:2,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]},
+  {id:'cust-3',shopId:'intel',productId:'wb-cust',product:'海景房主推'+spuCustom,spu:spuCustom,skuId:'507003',name:'配置3',version:'进阶版',shortName:'配置3：14600KF+4060丨进阶版',price:4599,nasVersion:2,workspaceOrder:3,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]}
+ ];
+ const normalRows=[
+  {id:'norm-1',shopId:'intel',productId:'wb-norm',product:'标准三套'+spuNormal,spu:spuNormal,skuId:'508001',name:'配置1',version:'标准版',shortName:'配置1：14490F+5060丨标准版',price:3999,nasVersion:1,workspaceOrder:1,parts:[{slot:'CPU',name:'i5-14490F',qty:1,goodsId:'2'}]},
+  {id:'norm-2',shopId:'intel',productId:'wb-norm',product:'标准三套'+spuNormal,spu:spuNormal,skuId:'508002',name:'配置2',version:'进阶版',shortName:'配置2：14600KF+5060丨进阶版',price:4399,nasVersion:1,workspaceOrder:2,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]},
+  {id:'norm-3',shopId:'intel',productId:'wb-norm',product:'标准三套'+spuNormal,spu:spuNormal,skuId:'508003',name:'配置3',version:'豪华版',shortName:'配置3：14700KF+5060Ti丨豪华版',price:5299,nasVersion:1,workspaceOrder:3,parts:[{slot:'CPU',name:'i7-14700KF',qty:1,goodsId:'3'}]},
+  // 跳过的升级展示页不应使全标准配置链接被误判为自定义编号
+  {id:'norm-up',shopId:'intel',productId:'wb-norm',product:'标准三套'+spuNormal,spu:spuNormal,skuId:'',name:'颜值升级包',version:'',shortName:'颜值升级包',price:0,nasVersion:1,workspaceOrder:4,parts:[]}
+ ];
+ const [pCustom]=products(customRows,SHOP_INTEL);
+ const [pNormal]=products(normalRows,SHOP_INTEL);
+ const recCustom={
+  schema:'doudian.detail-map.v1',shopId:'intel',shop:SHOP_INTEL.name,
+  workbenchProductId:pCustom.workbenchProductId,doudianProductId:spuCustom,productId:spuCustom,spu:spuCustom,actualSpu:spuCustom,
+  start:3,counts:[3,0],skippedConfigIds:[],
+  detail:Array.from({length:8},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/cust_${i+1}.png`,pending:false})),
+  confirmedAt:'2026-12-28T01:00:00.000Z'
+ };
+ const recNormal={
+  schema:'doudian.detail-map.v1',shopId:'intel',shop:SHOP_INTEL.name,
+  workbenchProductId:pNormal.workbenchProductId,doudianProductId:spuNormal,productId:spuNormal,spu:spuNormal,actualSpu:spuNormal,
+  start:3,counts:[3,0],skippedConfigIds:['norm-up'],
+  detail:Array.from({length:8},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/norm_${i+1}.png`,pending:false})),
+  confirmedAt:'2026-12-28T01:00:00.000Z'
+ };
+ const customProd={...pCustom,record:recCustom};
+ const normalProd={...pNormal,record:recNormal};
+ const h1='a'.repeat(64),h2='b'.repeat(64),h3='c'.repeat(64),hn1='d'.repeat(64),hn2='e'.repeat(64),hn3='f'.repeat(64);
+
+ // 场景 1（核心反例）：局部导出 [c1="主推A", c3="配置3"] 产出 1_配置3.png 与 2_配置2.png（无导出清单.json）
+ // 必须整链阻断（custom_name_requires_manifest），匹配数=0，c2 绝不被静默错配
+ const partialLoose=matchExternalExportFolder({
+  shopId:'intel',products:[customProd],fullConfigs:customRows,folderName:`海景房主推${spuCustom}_配置图`,
+  manifests:[],
+  images:[
+   {relPath:'配置图/1_配置3.png',assetId:'p1',sha256:h3,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:'配置图/2_配置2.png',assetId:'p2',sha256:h1,width:1000,height:1396,bytes:240000,mime:'image/png'}
+  ]
+ });
+ assert.equal(partialLoose.ok,true);
+ assert.equal(partialLoose.totals.links,0,'局部散图缺清单必须整链停止匹配');
+ assert.equal(partialLoose.totals.detailImages,0);
+ assert.equal(partialLoose.matchedByProduct.size,0,'c2 绝不得被静默错配');
+ assert.ok(partialLoose.blockedItems.some(b=>b.code==='custom_name_requires_manifest'&&b.workbenchProductId==='wb-cust'));
+ assert.ok(partialLoose.warnings.some(w=>w.includes('自定义配置编号')&&w.includes('导出清单.json')));
+
+ // 场景 2：全量散图无清单导入 -> 整链阻断、匹配数为 0、提示带完整导出清单.json 重导
+ const fullLoose=matchExternalExportFolder({
+  shopId:'intel',products:[customProd],fullConfigs:customRows,folderName:'散图根目录',
+  manifests:[],
+  images:[
+   {relPath:`海景房主推${spuCustom}_配置图/1_配置1.png`,assetId:'f1',sha256:h1,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:`海景房主推${spuCustom}_配置图/2_配置2.png`,assetId:'f2',sha256:h2,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:`海景房主推${spuCustom}_配置图/3_配置3.png`,assetId:'f3',sha256:h3,width:1000,height:1396,bytes:240000,mime:'image/png'}
+  ]
+ });
+ assert.equal(fullLoose.ok,true);
+ assert.equal(fullLoose.totals.links,0);
+ assert.equal(fullLoose.totals.detailImages,0);
+ assert.ok(fullLoose.blockedItems.some(b=>b.code==='custom_name_requires_manifest'));
+
+ // 场景 3：旧清单无配置 ID（!ent.id）-> 整链阻断、匹配数为 0，绝不回退猜编号
+ const legacyNoId=matchExternalExportFolder({
+  shopId:'intel',products:[customProd],fullConfigs:customRows,folderName:'旧版导出目录',
+  manifests:[{
+   relPath:'导出清单.json',
+   data:{
+    schemaVersion:1,shopId:'intel',
+    entries:[
+     {file:'配置图/1_配置3.png',layout:'long',product:customProd.name,config:'配置3'},
+     {file:'配置图/2_配置2.png',layout:'long',product:customProd.name,config:'配置2'}
+    ]
+   }
+  }],
+  images:[
+   {relPath:'配置图/1_配置3.png',assetId:'l1',sha256:h3,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:'配置图/2_配置2.png',assetId:'l2',sha256:h1,width:1000,height:1396,bytes:240000,mime:'image/png'}
+  ]
+ });
+ assert.equal(legacyNoId.ok,true);
+ assert.equal(legacyNoId.totals.links,0,'旧清单缺少配置 ID 必须整链阻断');
+ assert.equal(legacyNoId.totals.detailImages,0);
+ assert.ok(legacyNoId.blockedItems.some(b=>b.code==='custom_name_requires_manifest'));
+
+ // 场景 4a：损坏 JSON 清单 -> 整链阻断、匹配数为 0
+ const brokenJson=matchExternalExportFolder({
+  shopId:'intel',products:[customProd],fullConfigs:customRows,folderName:`海景房主推${spuCustom}_配置图`,
+  manifests:[{relPath:'导出清单.json',data:'{broken json',error:'SyntaxError'}],
+  images:[
+   {relPath:'配置图/1_配置3.png',assetId:'b1',sha256:h3,width:1000,height:1396,bytes:240000,mime:'image/png'}
+  ]
+ });
+ assert.equal(brokenJson.totals.links,0,'损坏清单必须整链停止匹配');
+ assert.ok(brokenJson.blockedItems.some(b=>b.code==='custom_name_requires_manifest'));
+
+ // 场景 4b：旧版 v1 清单虽含 id 但缺 sha256/configDigest -> 整链停止匹配
+ const legacyV1MissingDigest=matchExternalExportFolder({
+  shopId:'intel',products:[customProd],fullConfigs:customRows,folderName:'旧v1清单',
+  manifests:[{
+   relPath:'导出清单.json',
+   data:{
+    schemaVersion:1,shopId:'intel',
+    entries:[{file:'配置图/1_配置1.png',id:'cust-1',kind:'config',layout:'long',product:customProd.name}]
+   }
+  }],
+  images:[
+   {relPath:'配置图/1_配置1.png',assetId:'v1-1',sha256:h1,width:1000,height:1396,bytes:240000,mime:'image/png'}
+  ]
+ });
+ assert.equal(legacyV1MissingDigest.totals.links,0,'旧版 v1 缺摘要清单不得放行自定义编号链接');
+ assert.ok(legacyV1MissingDigest.blockedItems.some(b=>b.code==='custom_name_requires_manifest'));
+
+ // 场景 4c：部分清单（v2 清单仅登记 c1，同目录混入未登记散图 2_配置2.png）-> 清理已累积部分结果，整链停止匹配
+ const partialManifestWithLoose=buildExportManifest({
+  report:{shopId:'intel',shop:SHOP_INTEL.name},
+  deliveredItems:[
+   {name:'配置图/1_配置1.png',manifestMeta:buildExportManifestMeta({name:'配置图/1_配置1.png',config:{...customRows[0],layout:'long'}},{sha256:h1})}
+  ]
+ });
+ const mixedPartial=matchExternalExportFolder({
+  shopId:'intel',products:[customProd],fullConfigs:customRows,folderName:'部分清单混散图',
+  manifests:[{relPath:'导出清单.json',data:partialManifestWithLoose}],
+  images:[
+   {relPath:'配置图/1_配置1.png',assetId:'m1',sha256:h1,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:'配置图/2_配置2.png',assetId:'m2',sha256:h2,width:1000,height:1396,bytes:240000,mime:'image/png'}
+  ]
+ });
+ assert.equal(mixedPartial.totals.links,0,'部分清单混入未登记散图必须清理部分匹配并整链停止');
+ assert.equal(mixedPartial.totals.detailImages,0);
+ assert.ok(mixedPartial.blockedItems.some(b=>b.code==='custom_name_requires_manifest'));
+
+ // 场景 5：携带完整有效 v2 导出清单.json（含全量导出与局部勾选 [c1, c3] 导出）-> 100% 精确按 configId 匹配成功
+ const v2PartialOnly=buildExportManifest({
+  report:{shopId:'intel',shop:SHOP_INTEL.name},
+  deliveredItems:[
+   {name:'配置图/1_配置3.png',manifestMeta:buildExportManifestMeta({name:'配置图/1_配置3.png',config:{...customRows[2],layout:'long'}},{sha256:h3})},
+   {name:'配置图/2_配置2.png',manifestMeta:buildExportManifestMeta({name:'配置图/2_配置2.png',config:{...customRows[0],layout:'long'}},{sha256:h1})}
+  ]
+ });
+ const okPartialV2=matchExternalExportFolder({
+  shopId:'intel',products:[customProd],fullConfigs:customRows,folderName:'局部勾选v2导出',
+  manifests:[{relPath:'导出清单.json',data:v2PartialOnly}],
+  images:[
+   {relPath:'配置图/1_配置3.png',assetId:'ok-c3',sha256:h3,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:'配置图/2_配置2.png',assetId:'ok-c1',sha256:h1,width:1000,height:1396,bytes:240000,mime:'image/png'}
+  ]
+ });
+ assert.equal(okPartialV2.ok,true);
+ assert.equal(okPartialV2.usedV2Manifest,true);
+ assert.equal(okPartialV2.hasAmbiguity,false);
+ assert.equal(okPartialV2.totals.links,1);
+ assert.equal(okPartialV2.totals.detailImages,2);
+ const okBucket=okPartialV2.matchedByProduct.get('wb-cust');
+ assert.equal(okBucket.detailByConfigId.get('cust-1').assetId,'ok-c1','主推A 应按 configId 精确绑定 ok-c1');
+ assert.equal(okBucket.detailByConfigId.get('cust-3').assetId,'ok-c3','配置3 应按 configId 精确绑定 ok-c3');
+ assert.equal(okBucket.detailByConfigId.has('cust-2'),false,'未勾选的配置2 不应被命中');
+
+ const v2Full=buildExportManifest({
+  report:{shopId:'intel',shop:SHOP_INTEL.name},
+  deliveredItems:[
+   {name:'配置图/1_配置1.png',manifestMeta:buildExportManifestMeta({name:'配置图/1_配置1.png',config:{...customRows[0],layout:'long'}},{sha256:h1})},
+   {name:'配置图/2_配置2.png',manifestMeta:buildExportManifestMeta({name:'配置图/2_配置2.png',config:{...customRows[1],layout:'long'}},{sha256:h2})},
+   {name:'配置图/3_配置3.png',manifestMeta:buildExportManifestMeta({name:'配置图/3_配置3.png',config:{...customRows[2],layout:'long'}},{sha256:h3})}
+  ]
+ });
+ const okFullV2=matchExternalExportFolder({
+  shopId:'intel',products:[customProd],fullConfigs:customRows,folderName:'全量v2导出',
+  manifests:[{relPath:'导出清单.json',data:v2Full}],
+  images:[
+   {relPath:'配置图/1_配置1.png',assetId:'full-1',sha256:h1,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:'配置图/2_配置2.png',assetId:'full-2',sha256:h2,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:'配置图/3_配置3.png',assetId:'full-3',sha256:h3,width:1000,height:1396,bytes:240000,mime:'image/png'}
+  ]
+ });
+ assert.equal(okFullV2.ok,true);
+ assert.equal(okFullV2.hasAmbiguity,false);
+ assert.equal(okFullV2.totals.detailImages,3);
+
+ // 场景 6：同批/同目录中另一条全为 配置1..3（含跳过升级页）的正常链接在无清单时照常匹配，仅阻断自定义编号链接
+ const mixedLinksNoManifest=matchExternalExportFolder({
+  shopId:'intel',products:[customProd,normalProd],fullConfigs:[...customRows,...normalRows],folderName:'多链接混合散图',
+  manifests:[],
+  images:[
+   {relPath:`海景房主推${spuCustom}_配置图/1_配置3.png`,assetId:'x1',sha256:h3,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:`标准三套${spuNormal}_配置图/1_配置1.png`,assetId:'n1',sha256:hn1,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:`标准三套${spuNormal}_配置图/2_配置2.png`,assetId:'n2',sha256:hn2,width:1000,height:1396,bytes:240000,mime:'image/png'},
+   {relPath:`标准三套${spuNormal}_配置图/3_配置3.png`,assetId:'n3',sha256:hn3,width:1000,height:1396,bytes:240000,mime:'image/png'}
+  ]
+ });
+ assert.equal(mixedLinksNoManifest.ok,true);
+ assert.equal(mixedLinksNoManifest.totals.links,1,'仅放行正常链接，自定义编号链接整链阻断');
+ assert.equal(mixedLinksNoManifest.matchedByProduct.has('wb-cust'),false);
+ assert.equal(mixedLinksNoManifest.matchedByProduct.has('wb-norm'),true);
+ assert.equal(mixedLinksNoManifest.matchedByProduct.get('wb-norm').detailCount,3);
+ assert.ok(mixedLinksNoManifest.blockedItems.some(b=>b.code==='custom_name_requires_manifest'&&b.workbenchProductId==='wb-cust'));
+});
+
+test('主卡 507 实机 UI 提示：自定义编号链接散图导入被整链阻断时直接透出明确清单提示',async()=>{
+ const browser=await chromium.launch({channel:'msedge',headless:true});
+ try{
+  const context=await browser.newContext({viewport:{width:1280,height:800}});
+  const page=await context.newPage();
+  const rootDir=fileURLToPath(new URL('../public/workbench/',import.meta.url));
+  await page.route('https://test.invalid/**',async route=>{
+   const u=new URL(route.request().url());
+   if(u.pathname==='/'){
+    await route.fulfill({status:200,contentType:'text/html; charset=utf-8',body:'<!doctype html><html><body><div id="host"></div></body></html>'});
+    return;
+   }
+   const rel=u.pathname.replace(/^\//,'');
+   const file=path.join(rootDir,rel);
+   const ct=rel.endsWith('.css')?'text/css; charset=utf-8':'application/javascript; charset=utf-8';
+   await route.fulfill({status:200,contentType:ct,body:await fs.promises.readFile(file)});
+  });
+  await page.goto('https://test.invalid/');
+
+  const toastMsg=await page.evaluate(async()=>{
+   const {products}=await import('https://test.invalid/detail-map-model.js');
+   const {createReplaceTaskController}=await import('https://test.invalid/detail-replace-ui.js');
+   const {createMemoryReplaceStore}=await import('https://test.invalid/detail-replace-store.js');
+   const host=document.getElementById('host');
+   const root=host.attachShadow({mode:'open'});
+   const shop={id:'intel',name:'英特尔官方旗舰店'};
+   const spu='3819083981337526507';
+   const rows=[
+    {id:'c1',shopId:'intel',productId:'wb-cust',product:'海景房主推'+spu,spu,skuId:'507001',name:'主推A',version:'旗舰版',price:5499,nasVersion:1,workspaceOrder:1,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]},
+    {id:'c2',shopId:'intel',productId:'wb-cust',product:'海景房主推'+spu,spu,skuId:'507002',name:'配置2',version:'豪华版',price:4999,nasVersion:1,workspaceOrder:2,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]},
+    {id:'c3',shopId:'intel',productId:'wb-cust',product:'海景房主推'+spu,spu,skuId:'507003',name:'配置3',version:'进阶版',price:4599,nasVersion:1,workspaceOrder:3,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]}
+   ];
+   const [p]=products(rows,shop);
+   const record={
+    schema:'doudian.detail-map.v1',shopId:'intel',shop:shop.name,workbenchProductId:'wb-cust',
+    doudianProductId:spu,productId:spu,spu,actualSpu:spu,start:3,counts:[3,0],skippedConfigIds:[],
+    detail:Array.from({length:8},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/cust_${i+1}.png`,pending:false})),
+    confirmedAt:'2026-12-28T01:00:00.000Z'
+   };
+   const toasts=[];
+   const store=createMemoryReplaceStore();
+   const ctrl=createReplaceTaskController({
+    mountRoot:root,
+    shop:()=>shop,
+    readFullConfigs:()=>rows,
+    readDirtyDraftIds:()=>[],
+    readSavedRecord:async()=>structuredClone(record),
+    saveDetailMapRecord:async(_l,next)=>structuredClone(next),
+    renderReplaceAssets:async()=>new Map(),
+    toast:m=>toasts.push(String(m||'')),
+    storeFactory:()=>store,
+    invoke:async payload=>{
+     if(payload.action==='replace-read-intents')return {intents:[]};
+     if(payload.action==='replace-cleanup-staging'||payload.action==='replace-clear-intent')return {ok:true};
+     if(payload.action==='replace-pick-external-folder'){
+      return {
+       selectionId:'sel-loose-507',
+       folderName:`海景房主推${spu}_配置图`,
+       folderPath:'D:\\mock\\loose-507',
+       manifests:[],
+       images:[
+        {relPath:'配置图/1_配置3.png',assetId:'a1',sha256:'a'.repeat(64),width:1000,height:1396,bytes:240000,mime:'image/png'},
+        {relPath:'配置图/2_配置2.png',assetId:'a2',sha256:'b'.repeat(64),width:1000,height:1396,bytes:240000,mime:'image/png'}
+       ]
+      };
+     }
+     return {ok:true};
+    }
+   });
+   await ctrl.openDialog({productsList:[{...p,record}],fullConfigs:rows});
+   const dlg=root.getElementById('dd-replace-dialog');
+   dlg.querySelector('#ddr-new-task')?.click();
+   await new Promise(r=>setTimeout(r,30));
+   const pickBtn=dlg.querySelector('#ddr-pick-folder');
+   if(!pickBtn)throw Error('未找到外部文件夹选择按钮');
+   pickBtn.click();
+   await new Promise(r=>setTimeout(r,150));
+   return toasts.at(-1)||'';
+  });
+  assert.match(toastMsg,/自定义配置编号/);
+  assert.match(toastMsg,/导出清单\.json/);
+  assert.doesNotMatch(toastMsg,/目录层级无法识别|文件名中的配置编号与已定位配置不匹配/);
+ }finally{
+  await browser.close();
+ }
+});
+
+test('主卡 507 混合导入逐链接隔离：单图哈希/摘要/归属/图种失效整链归零、总目录部分清单不误拦标准链接子目录、双链完整 v2 精准 2+3',()=>{
+ const spuCustom='3819083981337526509';
+ const spuNormal='3819083981337526510';
+ const customRows=[
+  {id:'mix-c1',shopId:'intel',productId:'wb-mix-c',product:'自定义混导'+spuCustom,spu:spuCustom,skuId:'509001',name:'工作室限定',version:'旗舰版',shortName:'工作室限定：14600KF+5060Ti丨旗舰版',price:5699,nasVersion:2,workspaceOrder:1,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]},
+  {id:'mix-c2',shopId:'intel',productId:'wb-mix-c',product:'自定义混导'+spuCustom,spu:spuCustom,skuId:'509002',name:'配置2',version:'豪华版',shortName:'配置2：14600KF+5060丨豪华版',price:4999,nasVersion:2,workspaceOrder:2,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]},
+  {id:'mix-c3',shopId:'intel',productId:'wb-mix-c',product:'自定义混导'+spuCustom,spu:spuCustom,skuId:'509003',name:'配置3',version:'进阶版',shortName:'配置3：14600KF+4060丨进阶版',price:4599,nasVersion:2,workspaceOrder:3,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]}
+ ];
+ const normalRows=[
+  {id:'mix-n1',shopId:'intel',productId:'wb-mix-n',product:'标准混导'+spuNormal,spu:spuNormal,skuId:'510001',name:'配置1',version:'标准版',shortName:'配置1：14490F+5060丨标准版',price:3999,nasVersion:1,workspaceOrder:1,parts:[{slot:'CPU',name:'i5-14490F',qty:1,goodsId:'2'}]},
+  {id:'mix-n2',shopId:'intel',productId:'wb-mix-n',product:'标准混导'+spuNormal,spu:spuNormal,skuId:'510002',name:'配置2',version:'进阶版',shortName:'配置2：14600KF+5060丨进阶版',price:4399,nasVersion:1,workspaceOrder:2,parts:[{slot:'CPU',name:'i5-14600KF',qty:1,goodsId:'1'}]},
+  {id:'mix-n3',shopId:'intel',productId:'wb-mix-n',product:'标准混导'+spuNormal,spu:spuNormal,skuId:'510003',name:'配置3',version:'豪华版',shortName:'配置3：14700KF+5060Ti丨豪华版',price:5299,nasVersion:1,workspaceOrder:3,parts:[{slot:'CPU',name:'i7-14700KF',qty:1,goodsId:'3'}]}
+ ];
+ const [pCustom]=products(customRows,SHOP_INTEL);
+ const [pNormal]=products(normalRows,SHOP_INTEL);
+ const makeRec=(p,spu)=>({
+  schema:'doudian.detail-map.v1',shopId:'intel',shop:SHOP_INTEL.name,
+  workbenchProductId:p.workbenchProductId,doudianProductId:spu,productId:spu,spu,actualSpu:spu,
+  start:3,counts:[3,0],skippedConfigIds:[],
+  detail:Array.from({length:8},(_,i)=>({position:i+1,url:`https://p3-aio.ecombdimg.com/ecom-shop-material/${spu}_${i+1}.png`,pending:false})),
+  confirmedAt:'2026-12-28T01:00:00.000Z'
+ });
+ const customProd={...pCustom,record:makeRec(pCustom,spuCustom)};
+ const normalProd={...pNormal,record:makeRec(pNormal,spuNormal)};
+ const allProducts=[customProd,normalProd];
+ const allRows=[...customRows,...normalRows];
+
+ const hc1='1'.repeat(64),hc3='3'.repeat(64),hcWrong='9'.repeat(64);
+ const hn1='4'.repeat(64),hn2='5'.repeat(64),hn3='6'.repeat(64);
+ const customDir=`自定义混导${spuCustom}_配置图`;
+ const normalDir=`标准混导${spuNormal}_配置图`;
+ const fiveImages=[
+  {relPath:`${customDir}/1_配置3.png`,assetId:'c-img-3',sha256:hc3,width:1000,height:1396,bytes:240000,mime:'image/png'},
+  {relPath:`${customDir}/2_配置1.png`,assetId:'c-img-1',sha256:hc1,width:1000,height:1396,bytes:240000,mime:'image/png'},
+  {relPath:`${normalDir}/1_配置1.png`,assetId:'n-img-1',sha256:hn1,width:1000,height:1396,bytes:240000,mime:'image/png'},
+  {relPath:`${normalDir}/2_配置2.png`,assetId:'n-img-2',sha256:hn2,width:1000,height:1396,bytes:240000,mime:'image/png'},
+  {relPath:`${normalDir}/3_配置3.png`,assetId:'n-img-3',sha256:hn3,width:1000,height:1396,bytes:240000,mime:'image/png'}
+ ];
+
+ // 场景 1（单图哈希不符整链归零）：自定义链接 2 图 + v2 清单（第 1 项完整、第 2 项 sha256_mismatch）+ 标准链接 3 张散图 -> 精确 0 + 3
+ const badShaManifest=buildExportManifest({
+  report:{shopId:'intel',shop:SHOP_INTEL.name},
+  deliveredItems:[
+   {name:'1_配置3.png',manifestMeta:buildExportManifestMeta({name:'1_配置3.png',config:{...customRows[2],layout:'long'}},{sha256:hc3})},
+   {name:'2_配置1.png',manifestMeta:buildExportManifestMeta({name:'2_配置1.png',config:{...customRows[0],layout:'long'}},{sha256:hcWrong})}
+  ]
+ });
+ const resShaMismatch=matchExternalExportFolder({
+  shopId:'intel',products:allProducts,fullConfigs:allRows,folderName:'混合导入_哈希不符',
+  manifests:[{relPath:`${customDir}/导出清单.json`,data:badShaManifest}],
+  images:fiveImages
+ });
+ assert.equal(resShaMismatch.ok,true);
+ assert.equal(resShaMismatch.totals.links,1,'自定义链接单图哈希不符须整链归零，仅保留标准链接');
+ assert.equal(resShaMismatch.totals.detailImages,3);
+ assert.equal(resShaMismatch.matchedByProduct.has('wb-mix-c'),false,'自定义链接必须归零（0 张），不得残留第 1 项');
+ assert.equal(resShaMismatch.matchedByProduct.get('wb-mix-n')?.detailCount,3,'相邻标准编号链接必须完整匹配 3 张');
+ assert.ok(resShaMismatch.blockedItems.some(b=>b.code==='sha256_mismatch'&&b.workbenchProductId==='wb-mix-c'),'应保留原 sha256_mismatch 明细错误');
+ assert.ok(resShaMismatch.blockedItems.some(b=>b.code==='custom_name_requires_manifest'&&b.workbenchProductId==='wb-mix-c'),'应同步记录整链阻断 custom_name_requires_manifest');
+
+ // 同步验证 config_digest_mismatch / ownership_conflict / kind_invalid 同样使自定义编号链接整链归零，不影响标准链接 3 张
+ const badDigestManifest=structuredClone(badShaManifest);
+ badDigestManifest.entries[1].sha256=hc1;
+ badDigestManifest.entries[1].configDigest='deadbeef'.repeat(8);
+ const resDigestMismatch=matchExternalExportFolder({
+  shopId:'intel',products:allProducts,fullConfigs:allRows,folderName:'混合导入_摘要不符',
+  manifests:[{relPath:`${customDir}/导出清单.json`,data:badDigestManifest}],
+  images:fiveImages
+ });
+ assert.equal(resDigestMismatch.matchedByProduct.has('wb-mix-c'),false,'config_digest_mismatch 须使自定义链接整链归零');
+ assert.equal(resDigestMismatch.matchedByProduct.get('wb-mix-n')?.detailCount,3);
+ assert.ok(resDigestMismatch.blockedItems.some(b=>b.code==='config_digest_mismatch'));
+ assert.ok(resDigestMismatch.blockedItems.some(b=>b.code==='custom_name_requires_manifest'));
+
+ const badOwnerManifest=structuredClone(badShaManifest);
+ badOwnerManifest.entries[1].sha256=hc1;
+ badOwnerManifest.entries[1].productId='wb-wrong-product';
+ const resOwnerConflict=matchExternalExportFolder({
+  shopId:'intel',products:allProducts,fullConfigs:allRows,folderName:'混合导入_归属冲突',
+  manifests:[{relPath:`${customDir}/导出清单.json`,data:badOwnerManifest}],
+  images:fiveImages
+ });
+ assert.equal(resOwnerConflict.matchedByProduct.has('wb-mix-c'),false,'ownership_conflict 须使自定义链接整链归零');
+ assert.equal(resOwnerConflict.matchedByProduct.get('wb-mix-n')?.detailCount,3);
+ assert.ok(resOwnerConflict.blockedItems.some(b=>b.code==='ownership_conflict'));
+
+ const badKindManifest=structuredClone(badShaManifest);
+ badKindManifest.entries[1].sha256=hc1;
+ badKindManifest.entries[1].kind='unknown';
+ badKindManifest.entries[1].layout='unknown';
+ const resKindInvalid=matchExternalExportFolder({
+  shopId:'intel',products:allProducts,fullConfigs:allRows,folderName:'混合导入_图种无效',
+  manifests:[{relPath:`${customDir}/导出清单.json`,data:badKindManifest}],
+  images:fiveImages
+ });
+ assert.equal(resKindInvalid.matchedByProduct.has('wb-mix-c'),false,'kind_invalid 须使自定义链接整链归零');
+ assert.equal(resKindInvalid.matchedByProduct.get('wb-mix-n')?.detailCount,3);
+ assert.ok(resKindInvalid.blockedItems.some(b=>b.code==='kind_invalid'));
+
+ // 场景 2（总目录部分清单不误拦标准链接子目录）：总目录（mfDir=''）放 v2 清单仅登记自定义链接第 1 张，标准链接 3 张在带明确 SPU/链接名的独立子目录 -> 精确 0 + 3
+ const rootPartialManifest=buildExportManifest({
+  report:{shopId:'intel',shop:SHOP_INTEL.name},
+  deliveredItems:[
+   {name:`${customDir}/1_配置3.png`,manifestMeta:buildExportManifestMeta({name:`${customDir}/1_配置3.png`,config:{...customRows[2],layout:'long'}},{sha256:hc3})}
+  ]
+ });
+ const resRootPartial=matchExternalExportFolder({
+  shopId:'intel',products:allProducts,fullConfigs:allRows,folderName:'混合总目录_部分清单',
+  manifests:[{relPath:'导出清单.json',data:rootPartialManifest}],
+  images:fiveImages
+ });
+ assert.equal(resRootPartial.ok,true);
+ assert.equal(resRootPartial.totals.links,1,'总目录部分清单不得误拦未覆盖的标准编号链接子目录');
+ assert.equal(resRootPartial.totals.detailImages,3);
+ assert.equal(resRootPartial.matchedByProduct.has('wb-mix-c'),false,'自定义链接混入未登记散图必须整链归零（0 张）');
+ assert.equal(resRootPartial.matchedByProduct.get('wb-mix-n')?.detailCount,3,'标准编号链接子目录 3 张散图必须正常匹配');
+ assert.equal(resRootPartial.blockedItems.some(b=>b.code==='unlisted_in_v2_manifest'),false,'未覆盖标准链接子目录不得被误判为 unlisted_in_v2_manifest');
+ assert.ok(resRootPartial.blockedItems.some(b=>b.code==='custom_name_requires_manifest'&&b.workbenchProductId==='wb-mix-c'));
+
+ // 场景 3（双链接完整有效 v2 清单对照）：双链接均带完整有效 v2 清单 -> 精确 2 + 3，自定义链接未选配置（mix-c2）不被填入
+ const fullDualManifest=buildExportManifest({
+  report:{shopId:'intel',shop:SHOP_INTEL.name},
+  deliveredItems:[
+   {name:`${customDir}/1_配置3.png`,manifestMeta:buildExportManifestMeta({name:`${customDir}/1_配置3.png`,config:{...customRows[2],layout:'long'}},{sha256:hc3})},
+   {name:`${customDir}/2_配置1.png`,manifestMeta:buildExportManifestMeta({name:`${customDir}/2_配置1.png`,config:{...customRows[0],layout:'long'}},{sha256:hc1})},
+   {name:`${normalDir}/1_配置1.png`,manifestMeta:buildExportManifestMeta({name:`${normalDir}/1_配置1.png`,config:{...normalRows[0],layout:'long'}},{sha256:hn1})},
+   {name:`${normalDir}/2_配置2.png`,manifestMeta:buildExportManifestMeta({name:`${normalDir}/2_配置2.png`,config:{...normalRows[1],layout:'long'}},{sha256:hn2})},
+   {name:`${normalDir}/3_配置3.png`,manifestMeta:buildExportManifestMeta({name:`${normalDir}/3_配置3.png`,config:{...normalRows[2],layout:'long'}},{sha256:hn3})}
+  ]
+ });
+ const resDualFull=matchExternalExportFolder({
+  shopId:'intel',products:allProducts,fullConfigs:allRows,folderName:'混合双链_完整v2',
+  manifests:[{relPath:'导出清单.json',data:fullDualManifest}],
+  images:fiveImages
+ });
+ assert.equal(resDualFull.ok,true);
+ assert.equal(resDualFull.usedV2Manifest,true);
+ assert.equal(resDualFull.hasAmbiguity,false);
+ assert.equal(resDualFull.totals.links,2);
+ assert.equal(resDualFull.totals.detailImages,5);
+ const cBucket=resDualFull.matchedByProduct.get('wb-mix-c');
+ const nBucket=resDualFull.matchedByProduct.get('wb-mix-n');
+ assert.equal(cBucket?.detailCount,2,'自定义链接应精确匹配 2 张');
+ assert.equal(cBucket?.detailByConfigId.get('mix-c1')?.assetId,'c-img-1');
+ assert.equal(cBucket?.detailByConfigId.get('mix-c3')?.assetId,'c-img-3');
+ assert.equal(cBucket?.detailByConfigId.has('mix-c2'),false,'自定义链接未选配置 mix-c2 绝不被填入');
+ assert.equal(nBucket?.detailCount,3,'标准链接应精确匹配 3 张');
 });

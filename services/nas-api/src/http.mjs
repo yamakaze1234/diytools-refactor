@@ -9,6 +9,7 @@ import {randomUUID} from 'node:crypto';
 import {Fault,requireValue} from './config.mjs';
 import {authorize} from './store.mjs';
 import {operationId} from './live-store.mjs';
+import {createLoginActorDirectorySync} from './config-change-log.mjs';
 import {readImageUpload} from './images.mjs';
 import {sendSalesBytes} from './lan-sales-snapshot.mjs';
 import {workspaceIndexPage} from './workspace-index-page.mjs';
@@ -51,9 +52,10 @@ function capabilities(store,operations,dataSource){
 }
 // 只读账号只访问明确审核过的查询。新路由和批量数据导出默认仍需运营权限。
 const viewerReadRoutes=/^\/api\/v1\/operations\/(?:workspace-(?:index|catalog)|workspace\/quotations\/[^/]+|configurations(?:\/[^/]+(?:\/addons)?)?|(?:sources|costs|templates|gallery)\/[^/]+|catalog\/(?:sources|addons|gallery|templates)(?:\/[^/]+)?)$/;
-export function createHandler({detailReview=null,monitor=null,authenticate,store:defaultStore,shopStores=null,serveImage,clientOrigins=[],deploymentId=null,lanGallery=null,lanSalesSnapshot=null,internalHostTax=null,localAuth=null,authMode='disabled',accessPolicy=null,formalAccess=null,scopedImage=null,companyLogin=false}){
+export function createHandler({monitor=null,authenticate,store:defaultStore,shopStores=null,serveImage,clientOrigins=[],deploymentId=null,lanGallery=null,lanSalesSnapshot=null,internalHostTax=null,localAuth=null,authMode='disabled',accessPolicy=null,formalAccess=null,scopedImage=null,companyLogin=false}){
  const live=!!shopStores||typeof defaultStore?.lookupReceipt==='function';
  const rolePolicy=formalAccess??accessPolicy;
+ const syncLoginActorDirectory=createLoginActorDirectorySync({shopStores,defaultStore});
  return async(req,res)=>{
   const requestId=randomUUID(),cors={};
   let filter=null;
@@ -192,6 +194,10 @@ export function createHandler({detailReview=null,monitor=null,authenticate,store
      return granted;
     }))).flat():await defaultStore.roles(member);
     requireValue(roles.length,'FORBIDDEN',403);
+    // 仅在公司身份通过全部认证与准入门禁后，按最终放行店铺集合同步可信姓名到 actor_directory：
+    // 已获授权店直接同步，未获授权他店仅在确认存在本店历史操作记录时回填，无权且无记录他店严禁写入。
+    if(formalAccess&&member.companyRights&&typeof member.uid==='string'&&member.uid.startsWith('cq360:'))
+     await syncLoginActorDirectory(member,roles.map(role=>role.shop_id));
     return send(200,{ok:true,uid:member.uid,workspace_id:member.workspaceId,shops:roles,...(deploymentId?{deployment_id:deploymentId}:{}),
      ...(expected!==undefined?{company_name:member.name}:{}),
      ...(accessPolicy&&member.sampleScope?{sample_scope:member.sampleScope}:{}),...(live?{
@@ -274,7 +280,7 @@ export function createHandler({detailReview=null,monitor=null,authenticate,store
    }
    // 详情定位沿用上方 fresh 身份、运营角色与本店权限。
    const detail=live&&!sales&&detailRoute.exec(url.pathname);
-   if(detail)return send(200,{ok:true,data:await detailMaps(store,member,shop,detail,method,url.searchParams,()=>jsonBody(req,2*1024*1024),detailReview)});
+   if(detail)return send(200,{ok:true,data:await detailMaps(store,member,shop,detail,method,url.searchParams,()=>jsonBody(req,2*1024*1024))});
    const catalogRoute=live&&!sales&&/^\/api\/v1\/operations\/catalog\/(sources|addons|gallery|templates|assets|receipts|shared-sources)(?:\/([^/]+)(?:\/(archive|restore|copy|apply|purge))?)?$/.exec(url.pathname);
    const isUpload=catalogRoute?.[1]==='assets'&&!catalogRoute[2]&&method==='POST';
    const activityPage=live&&!sales&&url.pathname==='/api/v1/operations/workspace/activity';
