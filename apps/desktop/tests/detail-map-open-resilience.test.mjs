@@ -301,6 +301,8 @@ test('实机 Playwright · openReplaceTasksDirectly 与 openView：传入 shopId
      detected:{productId:spu,shop:shop.name,spu},source:'表单',
      skus:[{skuId:`38361000${n}`,names:['配置1'],images:['https://p3-aio.ecombdimg.com/ecom-shop-material/sku.png']}],
      specs:[],shared:[],warnings:[],loaded:2,pending:false,start:1,counts:[1,0],skippedConfigIds:[],
+     // 总览只把归属可证明的记录计为可换图，旧式逐槽映射作为本测试的有效基线。
+     mappedConfigs:[{position:1,id:`cfg-${n}`,role:'v1',number:1}],
      detail:[
       {position:1,url:'https://p3-aio.ecombdimg.com/ecom-shop-material/a.png',role:'v1',number:1,pending:false},
       {position:2,url:'https://p3-aio.ecombdimg.com/ecom-shop-material/b.png',role:'original',number:null,pending:false}

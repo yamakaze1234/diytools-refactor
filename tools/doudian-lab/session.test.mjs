@@ -143,6 +143,7 @@ test('100/125/150/175% DPI 逻辑宽 ≥1360 命中顶栏店名，窄视口与�
 
 test('表单直读原型核验同域归一、可加载性与全部回退/阻断边界，progress 定向返回未加载槽位', async () => {
   const formScript = (await readFile(new URL('form-detail.js', import.meta.url), 'utf8')).trim().replace(/;$/, '');
+  const skuSwitch = await readFile(new URL('sku-image-switch.js', import.meta.url), 'utf8');
   const progressScript = await readFile(new URL('progress.js', import.meta.url), 'utf8');
   const browser = await chromium.launch(process.platform === 'win32' ? {channel:'msedge'} : {});
   try {
@@ -174,7 +175,7 @@ test('表单直读原型核验同域归一、可加载性与全部回退/阻断�
       pageHtml = `<!doctype html><html><body>
         <div class="index_shopTitle__x"><span class="index_userName__y" title="${shop}">${shop}</span></div>
         <div attr-field-id="上市时间"><input value="${spu}"></div>
-        <div id="skuValue-款式"><div><input type="text" value="配置1"></div></div>
+        <section><div id="skuValue-款式"><div><input type="text" value="配置1"></div></div></section>
         ${advanced ? '<div class="style_root__a" style="width:375px"><img src="'+slots[0]+'"></div>' : ''}
         ${domCount > 0 ? '<div class="styles_previewInstanceImgSortableList__a">' + slots.map((u, i) => i < 2 ? `<img width="40" height="40" src="${u}">` : '<img width="40" height="40">').join('') + '</div>' : ''}
         ${multi ? '<div class="styles_previewInstanceImgSortableList__b"><img width="40" height="40" src="'+slots[0]+'"></div>' : ''}
@@ -194,7 +195,7 @@ test('表单直读原型核验同域归一、可加载性与全部回退/阻断�
         el.__reactFiber$test = {memoizedState: {memoizedState: [null, [null, editor]], next: null}, return: null};
       }, {productId, html, liveDesc, skus});
     }
-    const runForm = () => page.evaluate(`(${formScript})("3858180473964593258","英特尔官方旗舰店")`);
+    const runForm = () => page.evaluate(`(\n${skuSwitch}\n)((${formScript})("3858180473964593258","英特尔官方旗舰店"))`);
 
     // 1) 正常同域转码归一 + 全量预加载验证通过 + progress(-999) 仅返回未加载下标 [2,3]
     await mount();
@@ -209,6 +210,17 @@ test('表单直读原型核验同域归一、可加载性与全部回退/阻断�
     assert.equal(res.data.detailSource, '表单直读');
     assert.equal(res.data.detail.length, 4);
     assert.equal(res.data.skus[0].skuId, '1000000001');
+    // 空图不能证明开关状态。整链唯一的显式开关可确认，冲突或无关控件必须回到待核。
+    assert.deepEqual(res.data.skus[0].images, []);
+    assert.equal(res.data.skuImagesEnabled, undefined);
+    await page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<input type="checkbox" aria-label="SKU 图">'));
+    assert.equal((await runForm()).data.skuImagesEnabled, undefined);
+    await page.evaluate(()=>document.querySelector('section').insertAdjacentHTML('afterbegin','<label><input type="checkbox">启用规格图</label>'));
+    assert.equal((await runForm()).data.skuImagesEnabled, false);
+    await page.evaluate(()=>document.querySelector('section input[type=checkbox]').checked=true);
+    assert.equal((await runForm()).data.skuImagesEnabled, true);
+    await page.evaluate(()=>document.querySelector('section').insertAdjacentHTML('afterbegin','<button role="switch" aria-checked="false">SKU图</button>'));
+    assert.equal((await runForm()).data.skuImagesEnabled, undefined);
 
     // 2) 各种异常/复杂/不匹配边界必须回退或阻断
     await mount({shop: '乔思伯官方旗舰店'});

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {IDBFactory} from 'fake-indexeddb';
-import {plan as planDetailSlots,products,validate} from '../public/workbench/detail-map-model.js';
+import {applyManualBindings,plan as planDetailSlots,products,validate} from '../public/workbench/detail-map-model.js';
 import {captureBatchBasis,linkSavedBatch,verifyBatchAssets} from '../public/workbench/detail-replace-batch-link.js';
 import {createReplaceStore} from '../public/workbench/detail-replace-store.js';
 import {buildNasOperationPlan} from '../public/workbench/nas-operation-plan.js';
@@ -85,6 +85,43 @@ test('四入口和链接加购包只创建已保存且成对的任务，同 SPU 
   assert.equal((await api.store.listJobs()).length,1);
  }
 });
+test('库存换件 3+2 仅关联本次变动，沿用 5+10 整链图位序号且不重复出图',async()=>{
+ const {api,rendered}=setup('inventory_replace');
+ // 旧版普通定位中仍有 configId，但无两种逐套 SKU 快照。
+ const links=[makeProduct('p1','一','3000000000000000001',5),makeProduct('p2','二','3000000000000000002',10,3,14)];
+ for(const {rec} of links){
+  delete rec.bindingConfigs;
+  delete rec.mappedConfigs;
+  delete rec.skippedConfigIds;
+ }
+ api.readLink=async(_,pid)=>{
+  const {p,rows,rec}=links.find(x=>x.p.workbenchProductId===pid);
+  return {product:p,full:rows,record:rec,addonSnapshot:[]};
+ };
+ const changed=[...links[0].rows.slice(0,3),...links[1].rows.slice(1,3)];
+ const plan=buildNasOperationPlan('configurations',changed.map(document=>({
+  id:document.id,action:'replace',expected_version:'2',document
+ })),{changeSource:'inventory_replace'});
+ plan.replaceBasis=captureBatchBasis(plan,'intel',changed,x=>x,()=>'2','replace');
+ for(const b of plan.batches){
+  b.status='done';
+  b.result={shop_id:'intel',kind:plan.kind,operation_id:b.body.operation_id,
+   changes:b.body.changes.map(c=>({configuration_id:c.id,version:'3',archived:false}))};
+ }
+  const draw=api.render;
+  api.render=async req=>{
+   const assets=await draw(req);
+   for(const asset of assets.values())asset.spu=links.find(x=>x.p.workbenchProductId===req.workbenchProductId).p.spu;
+   return assets;
+  };
+  const result=await linkSavedBatch(plan,api);
+  assert.deepEqual(result.productIds,['p1','p2'],JSON.stringify(result));
+  const job=await api.store.getJob(result.jobId);
+  assert.deepEqual(job.links.map(l=>l.targets.map(t=>[t.specIndex,t.specCount])),[[[0,5],[1,5],[2,5]],[[1,10],[2,10]]]);
+  assert.equal((await linkSavedBatch(plan,api)).jobId,result.jobId);
+  assert.deepEqual(rendered,['p1','p2']);
+  assert.equal((await api.store.listJobs()).length,1);
+});
 test('未保存、半程、错回执、混店、无操作号都拒绝，纯重导不采集基线',async()=>{
  for(const corrupt of [
   p=>p.batches[0].status='unknown',p=>p.batches[0].status='rejected',p=>p.batches[0].result.changes.pop(),
@@ -107,7 +144,7 @@ test('缺图、错图、旧图、同图、混店、未保存编辑与异常定�
   if(damage==='template')plan.replaceBasis.before[0].isTemplate=true;
   if(damage==='archived')plan.replaceBasis.before[0].deletedAt='yesterday';
   if(['draft','template','archived'].includes(damage))plan.replaceBasis=captureBatchBasis(plan,'intel',plan.replaceBasis.before,c=>c,()=>'2','replace');
-  if(damage==='ambiguous')data[0].rec.skus.push(data[0].rec.skus[0]);
+   if(damage==='ambiguous')data[0].rec.detail[3].configId=data[0].rec.detail[2].configId;
   if(damage==='version')data[0].rows[0].nasVersion='4';
   if(damage==='spu')data[0].rec.actualSpu='999999';
   api.render=async req=>{
@@ -176,7 +213,7 @@ test('补跑时不得占用已关联的后台商品，前次缺图也不能掩�
  assert.deepEqual((await linkSavedBatch(other.plan,other.api)).productIds,[]);
 });
 
-test('加购包按定位排除无 SKU 颜值、显式跳过与保护项，正常缺号仍待查',async()=>{
+test('加购包按定位排除无 SKU 颜值、显式跳过与保护项，普通配置无 SKU 编号仍按图位关联',async()=>{
  for(const mode of ['beauty','skip','protect','missing']){
   const {plan,api,data}=setup('addon_pack_change'),d=data[0];
   const second=d.rows[1];
@@ -197,8 +234,8 @@ test('加购包按定位排除无 SKU 颜值、显式跳过与保护项，正常
   d.p=products(d.rows,SHOP_INTEL)[0];
   plan.replaceBasis=captureBatchBasis(plan,'intel',d.rows,c=>c,()=>'3','replace');
   const result=await linkSavedBatch(plan,api);
-  assert.equal(result.report[0].status,mode==='missing'?'待查':'关联',JSON.stringify(result));
-  if(mode!=='missing')assert.deepEqual((await api.store.getJob(result.jobId)).links[0].targets.map(t=>t.configId),['p1-c1']);
+  assert.equal(result.report[0].status,'关联',JSON.stringify(result));
+  assert.deepEqual((await api.store.getJob(result.jobId)).links[0].targets.map(t=>t.configId),mode==='missing'?['p1-c1','p1-c2']:['p1-c1']);
  }
 });
 
@@ -209,4 +246,18 @@ test('缺选择、持久化重放和换操作号均不能创建换图任务',asy
  await assert.rejects(linkSavedBatch(structuredClone(plan),api),/选择/);
  plan.batches[0].body.operation_id=plan.batches[0].result.operation_id=crypto.randomUUID();
  await assert.rejects(linkSavedBatch(plan,api),/选择/);
+});
+
+test('加购包过滤目标之前先还原旧手绑，仅保留实际出图配置',async()=>{
+ const {plan,api,data:[{p,rec}]}=setup('addon_pack_change');
+ const id=p.configs[0].id;
+ Object.assign(rec,applyManualBindings(p,rec.detail,3,rec.counts,[],[
+  {position:3,mode:'config',configId:id},{position:4,mode:'protect'}
+ ]));
+ rec.detail.forEach(r=>delete r.configId);
+ const report=await linkSavedBatch(plan,api);
+ assert.deepEqual(report.productIds,['p1'],JSON.stringify(report));
+ const job=await api.store.getJob(report.jobId);
+ assert.deepEqual(job.links[0].targets.map(r=>r.configId),[id]);
+ assert.equal(rec.detail[2].configId,undefined);
 });

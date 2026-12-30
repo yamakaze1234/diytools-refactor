@@ -51,12 +51,23 @@ export async function exerciseOperatorTransfer({db,base,deploymentId,uid,setInte
  }
  const {data:info}=await call('current/inspect',forged,200);
  assert.equal(info.count,15);
- const review={...forged.review,fingerprint:info.fingerprint,allMachinesChecked:true,noOutstanding:true,oldClientsStopped:true};
+ const review={...forged.review,fingerprint:info.fingerprint,method:'manual_v1',manualReviewed:true};
+ // 未确认只可预检。新旧协议不可混用，防止回执伪造其他电脑已核查。
+ const preview={...next,body:{...next.body,reviewedDifferences:false},review:{method:'manual_v1'}};
+ assert.equal((await call('current/inspect',preview,200)).data.fingerprint,info.fingerprint);
+ await call('current/approve',{...preview,review},409);
+ await call('current/approve',{...next,review:{...review,manualReviewed:false}},409);
+ await call('current/approve',{...next,review:{...review,method:'unknown'}},409);
  await call('current/approve',{...next,review:{...review,noOutstanding:false}},409);
  revokeOnCommit();
  await call('current/approve',{...next,review},403);
  assert.equal(await snapshot(),before);
  const {data:grant}=await call('current/approve',{...forged,review},200);
+ const {rows:[{result}]}=await db.query('SELECT result FROM intel_live.workspace_receipts WHERE operation_id=$1',[grant.grant]);
+ assert.equal(result.method,'manual_v1');
+ assert.equal(result.manualReviewed,true);
+ assert.deepEqual([result.spu,result.start,result.end,result.count],[external,10,24,15]);
+ for(const key of ['allMachinesChecked','noOutstanding','oldClientsStopped'])assert.ok(!(key in result));
  const approved=await snapshot();
  const consume={...forged,review:{...grant,uid:'other'}};
  revokeOnCommit();

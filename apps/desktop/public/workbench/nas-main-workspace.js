@@ -1,5 +1,5 @@
 /** 将原主编辑器数据接到 NAS。保留原业务文档，显示兼容值不自动变成保存内容。 */
-import {compareShipmentGroup,shipmentReceipt,checkShipmentBatch,readSavedSkuAudit,readSavedSkuPreview,prepareCompanyShipment} from './cq360-saved-preview.js';
+import {readSavedSkuAudit,readSavedSkuPreview} from './cq360-saved-preview.js';
 import {createNasApiClient,NasApiError,nasShopIds,nasOperationsCapability,nasWorkbenchCapability,nasWorkbenchEndpoint} from './nas-api-client.js';
 import {createNasDraftController,dependencyParts,ensureNasPartLineIds,nasDependencies} from './nas-draft-controller.js';
 import {setWorkbenchPreferenceOwner} from './workbench-preferences.js';
@@ -164,9 +164,9 @@ function startupOptions(signal,onProgress,subject){
  }};
 }
 
-export function createNasMainWorkspace({nativeRequest:transportRequest,storage,draftStorage=null,editorWindow=null,onDraftStorageError=null,onSaved,onStartupProgress,webLite=false,detailCache=webLite?null:createNasDetailCache(),createClient=createNasApiClient,planStorage=nasPlanStorage(),requestedShop=null,onTemplateSettingsLoad}){
+export function createNasMainWorkspace({nativeRequest:transportRequest,storage,draftStorage=null,editorWindow=null,onDraftStorageError=null,onSaved,onStartupProgress,webLite=false,detailCache=webLite?null:createNasDetailCache(),createClient=createNasApiClient,planStorage=nasPlanStorage(),requestedShop=null,onTemplateSettingsLoad,onAccessLost}){
  let member=null,endpoint=null,catalogScope=null,identity=null,lookup=null,index=null,meta=null,closed=false,begin=null,catalogController=null;
- let shipmentSync=false,companyErp=false,projectTest=false,companyLive=false,companyLocalEdits=false,savedSkuAuditReadOnly=false;
+ let localErpSql=false,companyErp=false,projectTest=false,companyLive=false,companyLocalEdits=false,savedSkuAuditReadOnly=false;
  let sampleScope=null;
  const nativeRequest=(path,options)=>{
   // 使用回环服务确认的范围，旧页面即使碰上原生自动换票也只能请求旧副本。
@@ -276,15 +276,17 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
   const {signal}=startup;
   const pending=(async()=>{
    const response=await nativeRequest('/settings',{method:'GET',signal}),settings=await response.json();
-   shipmentSync=settings.company_nas===true&&settings.shipment_sync===true&&!settings.saved_sku_audit_read_only;
    // 试点仅验证公司载荷，始终在窗口中标明没有向公司提交。
    if(settings.deployment_id==='intel-production-pilot346'&&!document.getElementById('nas-pilot-badge')){
     const badge=document.createElement('div');
     badge.id='nas-pilot-badge';
-    badge.textContent='内网试点 · 合成数据 · 公司商品仅本机模拟回读';
+    badge.textContent='内网试点 · 合成数据';
     badge.style.cssText='position:fixed;top:0;left:50%;transform:translateX(-50%);z-index:2147483647;background:#854000;color:white;padding:3px 14px;border-radius:0 0 8px 8px;pointer-events:none;font-size:13px';
     document.body.append(badge);
    }
+   // 正式 SQL 和试用、公司联调互斥，能力只从已登录成员的 /me 读取。
+   localErpSql=settings.local_erp_sql===true;
+   if(localErpSql)guard('NAS_DEPLOYMENT_MISMATCH',!settings.acceptance&&!settings.company_nas&&!settings.company_erp&&!settings.dingtalk_test);
    projectTest=settings.dingtalk_test===true;
    // 正式库存切换不启用试点只读模式，也不改变成本表入口。
    companyErp=settings.company_erp===true;
@@ -313,7 +315,8 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
     sampleScope=me.sample_scope;
    }
    // 详情、草稿、保存计划沿用相同的端点命名空间，旧无组记录留在原位。
-   catalogScope=sampleScope?settings.endpoint_id+':'+sampleScope:settings.endpoint_id;
+   // 撤权后以浏览身份启动时不复用运营缓存和未提交的价格草稿，原数据留在原处。
+   catalogScope=localErpSql&&capability.viewer?settings.endpoint_id+':personal-view':sampleScope?settings.endpoint_id+':'+sampleScope:settings.endpoint_id;
    endpoint=nasWorkbenchEndpoint(catalogScope,shopId);
    identity=JSON.stringify([me.workspace_id,me.uid]);
    if(projectTest)setWorkbenchPreferenceOwner(me.workspace_id,me.uid);
@@ -337,10 +340,20 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
   begin=pending;
   return begin;
  }
- async function call(fn){
+ function invalidateAccess(){
+  if(closed)return;
+  closed=true;
+  onAccessLost?.();
+ }
+ async function call(fn,checkingMember=false){
   ready();
   try{const value=await fn();validate();return value;}
-  catch(error){if(error.code==='MEMBER_CHANGED'||error.code==='UNAUTHENTICATED')closed=true;throw error;}
+  catch(error){
+   if(error.code==='MEMBER_CHANGED'||error.code==='UNAUTHENTICATED'||checkingMember&&[401,403].includes(error.status))invalidateAccess();
+   // 单项操作被拒不等于整店撤权。原 SQL 模式只复核身份，不重发原操作。
+   else if(localErpSql&&!closed&&error.status===403)void verifyMember().catch(()=>{});
+   throw error;
+  }
  }
  // 原生桥接在实际送出每个请求前核对预期成员；此处禁止活跃主工作台重新绑定到另一成员。
  // 同一批并发详情共享正在进行的身份查询，完成即失效，下一批仍重新核权。
@@ -353,22 +366,22 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
  }
  function confirmMember(verified){
   if(JSON.stringify([verified.workspace_id,verified.uid])!==identity||sampleScope&&verified.sample_scope!==sampleScope){
-   closed=true;throw new NasApiError('MEMBER_CHANGED',403);
+   invalidateAccess();throw new NasApiError('MEMBER_CHANGED',403);
   }
   const latest=editorCapability(verified);
   // 已经打开的编辑器仍可能持有原授权下的数据。撤回任一已用能力后终止整个旧会话；
   // 从一开始就只读的合法运营则继续读。新会话会按最新权限重新装载。
   const grants=['configuration_writes','workspace_writes','catalog_writes','image_upload','shared_sources','cost_view','export_allowed','sync_allowed'];
   if(!latest||grants.some(key=>capability?.[key]===true&&latest[key]!==true)){
-   closed=true;capability=null;throw new NasApiError('FORBIDDEN',403);
+   capability=null;invalidateAccess();throw new NasApiError('FORBIDDEN',403);
   }
   // 运营与只读之间变更时，旧编辑器不能继续展示草稿或操作。
-  if(Boolean(latest.viewer)!==Boolean(capability.viewer)){closed=true;throw new NasApiError('MEMBER_CHANGED',403);}
+  if(Boolean(latest.viewer)!==Boolean(capability.viewer)){invalidateAccess();throw new NasApiError('MEMBER_CHANGED',403);}
   member=verified;capability=latest;availableShops=nasShopIds.filter(shop=>nasWorkbenchCapability(verified,shop));
   return verified;
  }
  // 审计首尾使用新 GET，取消可传给桥接；其他普通调用仍共享一次在途复核。
- const verifyMember=options=>call(()=>client.me(options)).then(confirmMember);
+ const verifyMember=options=>call(()=>client.me(options),true).then(confirmMember);
  const owned={
   me:()=>memberFlight??=verifyMember().finally(()=>{memberFlight=null;}),
   bindIdentity:()=>{},
@@ -408,7 +421,7 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
   for(let attempt=0;;attempt++){
    try{detail=await owned.detail(row.id);}
    catch(error){
-    if(error.status===401||error.status===403)closed=true;
+    if(error.status===401||error.status===403)invalidateAccess();
     throw error;
    }
    ctx.check();guard('INVALID_API_RESPONSE',validDetail(detail,row.id));
@@ -653,23 +666,18 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
   return dup({...catalog,dataVersion:3});
  }
  // 按服务器目录顺序读取已保存正文。缓存只在版本吻合时复用，不从正在编辑的 document 取值。
- const shipmentSnapshots=new WeakMap();
  async function maintenanceSnapshot(){
   await owned.me();
   const head=await call(()=>client.workspaceIndex());
   guard('INVALID_API_RESPONSE',Array.isArray(head.summaries)&&head.summaries.every(row=>
    row.shopId===shopId&&versionNumber(row.nasVersion))&&new Set(head.summaries.map(row=>row.id)).size===head.summaries.length);
   const initialIndex=index,ctx=readContext(()=>index===initialIndex),configs=[];
-  const details=shipmentSync&&member?.workspace_views===1?new Map():null;
   try{await drain(head.summaries.keys(),ctx,null,async i=>{
    const row=head.summaries[i],ctrl=controllers.get(row.id),base=ctrl?.baseRef();
    let document=base;
    if(ctrl?.baseVersion()!==row.nasVersion||!validDetail({document:base},row.id)){
     const detail=await savedDetail(row,ctx,{strictSnapshot:true});
     document=detail.document;
-    // 私有副本与表格计价、编辑器草稿隔离，缺少依赖证明的编辑器基线走实时读取。
-    if(details)details.set(row.id,structuredClone({document,version:detail.version,archived:detail.archived,
-     dependencies:detail.dependencies,source_archives:detail.source_archives}));
    }
    configs[i]={...document,nasVersion:row.nasVersion};
   });await ctx.finish();}finally{await ctx.stop();}
@@ -678,15 +686,13 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
   const latest=await call(()=>member?.workspace_views===1?client.workspaceRevision():client.workspaceIndex());
   guard('VERSION_CONFLICT',latest.revision===head.revision);
   guard('INVALID_API_RESPONSE',catalog.shopSettings?.[shopId]&&Array.isArray(catalog.sourceCatalog)&&Array.isArray(catalog.costSource));
-  const shipmentToken=details?{}:null;
-  if(details)shipmentSnapshots.set(shipmentToken,{details,shop:shopId,identity});
-  return {...catalog,configs,revision:head.revision,deployment:ready().deployment_id,shipmentToken};
+  return {...catalog,configs,revision:head.revision,deployment:ready().deployment_id};
  }
  async function request(path,options={}){
   if(path==='/api/workspace/index')return refresh();
   if(path==='/catalog.json')return [];
   if(path==='/api/session'){
-   const user=await initialize();return {defaultOperator:user.uid,configured:true};
+   const user=await initialize();return {defaultOperator:user.name||user.uid,configured:true};
   }
   if(path==='/api/configs/load'&&options.method==='POST'){
    const {ids,revision}=JSON.parse(options.body);
@@ -1284,60 +1290,6 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
   savedSkuPreview:(productId,{signal}={})=>readSavedSkuPreview(
    {me:verifyMember,...savedSkuReader(shopId)},{shop:shopId,productId,signal}),
   savedSkuAudit:options=>readSavedSkuAudit({me:verifyMember,clientForShop:savedSkuReader},options),
-  shipmentSyncEnabled:()=>shipmentSync,
-  async syncSavedShipment(proof,submit,cache=new Map(),shipmentToken){
-   const shop=shopId,identity=ready(),actor=[identity.workspace_id,identity.uid];
-   if(!shipmentSync||!nasOperationsCapability(identity,shop))throw Error('本店没有公司同步权限。');
-   // 同店同货号只查询一次；不得将其他店铺的原名带入本次提交。
-   const invoke=input=>{
-    const current=ready();
-    if(shop!==shopId||current.uid!==actor[1]||current.workspace_id!==actor[0])throw Error('账号或店铺已变化，请重新核对。');
-    return submit({shop,actor,input});
-   };
-   const lookupName=(_,id)=>{
-    if(!cache.has(id))cache.set(id,invoke({lookup:id}).then(reply=>reply.name));
-    return cache.get(id);
-   };
-   const snapshot=shipmentSnapshots.get(shipmentToken);
-   const owner=JSON.stringify(actor);
-   if(snapshot&&(snapshot.shop!==shop||snapshot.identity!==owner))throw new NasApiError('MEMBER_CHANGED',403);
-   const reader=savedSkuReader(shop);
-   if(identity.workspace_views===1)reader.workspaceRevision=()=>call(()=>client.workspaceRevision());
-   // 只有正式部署会产生可复用回执，模拟结果不能影响正式提交。
-   const namespace=identity.deployment_id&&JSON.stringify([identity.deployment_id,identity.workspace_id,shop]);
-   // 分组预检仅在同一批次使用，组尾复核 NAS 版本后再发起只读比对。
-   if(Array.isArray(proof)){
-    const hits=new Map();
-    if(!companyErp||identity.workspace_views!==1)return hits;
-    for(let start=0;start<proof.length;start+=12){
-     const group=[],part=proof.slice(start,start+12);
-     for(const row of part){
-      const product=await prepareCompanyShipment({me:verifyMember,...reader},{
-       shop,productId:row.product_id,members:row.members,lookupName,batch:cache,
-       owner:JSON.stringify([identity.deployment_id,...actor]),savedDetails:snapshot?.details,
-       deferBasisCheck:row!==part.at(-1)});
-      group.push({key:row.product_id,product,local:await shipmentReceipt(namespace,product)});
-     }
-     checkShipmentBatch(cache);
-     const result=await compareShipmentGroup(group,invoke);
-     if(shop!==shopId||JSON.stringify([ready().workspace_id,ready().uid])!==owner)throw Error('店铺或账号已变化，请重新核对。');
-     for(const [key,value] of result)hits.set(key,value);
-    }
-    return hits;
-   }
-   const product=await prepareCompanyShipment({me:verifyMember,...reader},
-    {shop,productId:proof.product_id,members:proof.members,lookupName,batch:cache,
-     owner:JSON.stringify([identity.deployment_id,...actor]),savedDetails:snapshot?.details});
-   checkShipmentBatch(cache);
-   const local=await shipmentReceipt(namespace,product);
-   if(shop!==shopId||JSON.stringify([ready().workspace_id,ready().uid])!==owner)throw Error('账号或店铺已变化，请重新核对。');
-   checkShipmentBatch(cache);
-   if(local?.skipped)return local;
-   const result=await invoke(product);
-   if(result.verified!==product.SPU编码)throw Error(product.SPU编码+' 公司商品回读未确认');
-   local?.confirm(result);
-   return result;
-  },
   companyPreview:ids=>call(()=>client.companyPreview(ids)),
   simulateCompanySync:(ids,revision)=>call(()=>client.simulateCompanySync(ids,revision)),
   supportsAddonPacks:()=>meta?.addonPacksSupported===true,
@@ -1347,7 +1299,7 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
   priceHistory:(action,input)=>call(()=>client.priceHistory(action,input)),
   queue:()=>{ready();return queue;},canPlan:()=>Boolean(capability?.workspace_writes===true),
   hasSharedSources:()=>capability?.shared_sources===true,
-  projectTest:()=>projectTest,savedSkuAuditReadOnly:()=>savedSkuAuditReadOnly,
+  localErpSql:()=>localErpSql,projectTest:()=>projectTest,savedSkuAuditReadOnly:()=>savedSkuAuditReadOnly,
   companyErp:()=>companyErp,
   companyLive:()=>companyLive,
   companyLocalEdits:()=>companyLocalEdits,
@@ -1357,8 +1309,9 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
    if(!response.ok)throw Error('项目组权限暂无法核验，请重新读取。');
    return (await response.json()).groups;
   },
-  canViewCost:()=>!projectTest||capability?.cost_view===true,
-  canSync:()=>!projectTest||capability?.sync_allowed===true,
+  canViewCost:()=>!closed&&(localErpSql?capability?.viewer!==true&&capability?.workspace_writes===true:!projectTest||capability?.cost_view===true),
+  verifyPriceAccess:owned.me,
+  canSync:()=>localErpSql?!closed&&capability?.workspace_writes===true:!projectTest||capability?.sync_allowed===true,
   canExport:()=>!projectTest||capability?.export_allowed===true,
   async requireTestPermission(right,shops=[shopId]){
    if(!projectTest)return;

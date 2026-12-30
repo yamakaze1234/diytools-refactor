@@ -125,7 +125,9 @@ async function checkOwner(db,shop,id,current,values,body,mode,member,input){
  requireValue(body.start>0&&body.counts[0]===targets.length&&body.counts[1]===0&&!body.skippedConfigIds?.length&&
   body.detail.every((r,i)=>r.position===i+1&&!r.pending&&(!r.configId||slots.includes(r)))&&
   (!body.actualSpu||body.actualSpu===values.spu)&&
-  !body.associationConflict&&!body.simulated&&!body.pending&&body.reviewedDifferences===true,'DETAIL_REVIEW_CHANGED',409);
+  !body.associationConflict&&!body.simulated&&!body.pending&&
+  // 新版预检尚未人工确认，仅预检允许 false，批准和写入必须已经确认。
+  (body.reviewedDifferences===true||mode==='inspect'&&input.review?.method==='manual_v1'&&body.reviewedDifferences===false),'DETAIL_REVIEW_CHANGED',409);
  const result=await reviewTransfer(db,member,shop,id,mode,input,prior,targets,purgedRelease);
  if(mode!=='takeover')return result;
  await releaseArchivedMap(db,shop,prior.internal_id);

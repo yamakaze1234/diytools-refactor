@@ -47,7 +47,10 @@ export async function renderPoster(c,width=defaultPosterWidth(c),{interactive=fa
  const titleUnderLogo=centeredHeader&&(!fixed||fixed.titleUnderLogo===true);
  let base=fixed?.base||(square?700:668);
  const shop=shopById(c.shopId),colors={...(c.shopId?shopPalette(c.shopId,c.theme):posterPalette(c.theme)),...c.palette};
- const brandLogo=shop.brandLogo?await getImage(shop.brandLogo.src,c.shopId):null;
+ const brand=c.posterBrand?.shopId===c.shopId?c.posterBrand:null;
+ const hideBrand=brand?.mode==='off'||shop.id!==c.shopId||Boolean(c.textStyles?.['header.brand']?.hidden);
+ const uploaded=brand?.mode==='png'?await getImage(brand.png,c.shopId):null;
+ const brandLogo=!hideBrand&&!brand&&shop.brandLogo?await getImage(shop.brandLogo.src,c.shopId):null;
  const layerImages=new Map(await Promise.all((c.posterImages||[]).map(async layer=>[layer.url,await getImage(layer.url,c.shopId)])));
  // All asynchronous font/material loads finish before admission to synchronous
  // layout. The preview leaves this callback undefined and adds no gate waits.
@@ -71,6 +74,21 @@ export async function renderPoster(c,width=defaultPosterWidth(c),{interactive=fa
   function addText(region,paint){
    textRegions.push(region);
    ops.push(ctx=>{const frame=textFrame(region,drawingConfig.textTransforms?.[drawingConfig.layout]?.[region.key]);ctx.save();ctx.translate(frame.x,frame.top);ctx.scale(frame.scaleX,frame.scaleY);ctx.translate(-region.x,-region.top);paint(ctx);ctx.restore();});
+  }
+  // PNG 保留原色及透明通道，共用文字区域的命中、移动和缩放逻辑。
+  function pngBrand(moduleId,x,top,maxWidth){
+   const ratio=Math.min(maxWidth/uploaded.width,brand.size/uploaded.height);
+   const width=uploaded.width*ratio,height=uploaded.height*ratio;
+   const style=c.textStyles?.['header.brand'];
+   x=style?.x??x;top=style?.y??top;
+   addText({key:'header.brand',label:'品牌 PNG',moduleId,value:'品牌 PNG',isLogo:true,x,top,width,height,size:height,styleSize:height,weight:700,color:brand.color,fontFamily:brand.fontFamily},
+    ctx=>{
+     // 历史文字框可能横纵缩放不同，在框内等比放置图片。
+     const frame=textFrame({x,top,width,height},drawingConfig.textTransforms?.[drawingConfig.layout]?.['header.brand']);
+     const scale=Math.min(frame.scaleX,frame.scaleY);
+     ctx.drawImage(uploaded,x,top,width*scale/frame.scaleX,height*scale/frame.scaleY);
+    });
+   return height;
   }
   function block(key,label,moduleId,value,x,top,max,size,weight,color,lineHeight=1.32,centered=false,align='left'){
    if(key==='header.version'&&['intel','gigabyte','jonsbo'].includes(c.shopId)){
@@ -118,7 +136,9 @@ export async function renderPoster(c,width=defaultPosterWidth(c),{interactive=fa
     const unit=base/1000,left=54*unit,brandTop=25*unit,right=355*unit,rightWidth=588*unit;
     const logoWidth=(c.shopId==='gigabyte'?250:200)*unit;
     let logoHeight=42*unit;
-    if(brandLogo){
+    if(hideBrand)logoHeight=0;
+    else if(uploaded)logoHeight=pngBrand(m.id,left,brandTop,260*unit);
+    else if(brandLogo){
      const [sx,sy,sw,sh]=shop.brandLogo.crop||[0,0,brandLogo.width,brandLogo.height];logoHeight=logoWidth*sh/sw;
      const logoColor=c.textStyles?.['header.brand']?.color||(dark?'#ffffff':'#161719');let mark;
      addText({key:'header.brand',label:'品牌 Logo',moduleId:m.id,value:shop.brandText,isLogo:true,x:left,top:brandTop,width:logoWidth,height:logoHeight,size:logoHeight,styleSize:logoHeight,weight:700,color:logoColor,fontFamily:c.fontFamily||'Microsoft YaHei'},ctx=>{if(!mark){mark=document.createElement('canvas');mark.width=sw;mark.height=sh;const ink=mark.getContext('2d');ink.drawImage(brandLogo,sx,sy,sw,sh,0,0,sw,sh);ink.globalCompositeOperation='source-in';ink.fillStyle=logoColor;ink.fillRect(0,0,sw,sh);}ctx.drawImage(mark,left,brandTop,logoWidth,logoHeight);});
@@ -135,7 +155,7 @@ export async function renderPoster(c,width=defaultPosterWidth(c),{interactive=fa
     const brandWidth=centeredHeader?(unifiedPanel?156:120):titleWidth,brandValue=c.brandText||shop.brandText;
     let brandSize=centeredHeader?(unifiedPanel?44:36):square?23:unifiedPanel?44:28;
     if(unifiedPanel&&!c.textStyles?.['header.brand']?.size){measure.font=font(spec('header.brand',brandSize,700,colors.accent));brandSize*=Math.min(1,brandWidth/Math.max(1,measure.measureText(brandValue).width));}
-    const brandTop=y,brandHeight=block('header.brand','品牌标识',m.id,brandValue,pad,y,brandWidth,brandSize,700,colors.accent);
+    const brandTop=y,brandHeight=hideBrand?0:uploaded?pngBrand(m.id,pad,y,Math.min(180,brandWidth)):block('header.brand','品牌标识',m.id,brandValue,pad,y,brandWidth,brandSize,700,colors.accent);
     if(brandLogo){
      // Tint the transparent logo at paint time, preserving the original header space.
      ops.pop();const logoRegion=textRegions.pop();
@@ -260,7 +280,8 @@ export async function renderPoster(c,width=defaultPosterWidth(c),{interactive=fa
  if(beforeDraw)await beforeDraw('paint');
  const canvas=document.createElement('canvas');canvas.width=Number(width);canvas.height=Math.ceil(height*width/base);
  if(canvas.height>22000)throw Error('图片过长，请减少模块或选择较小导出宽度');
- const cardColor=dark?colors.bg:'#ffffff',outerColor=shopPosterOuterColor(c.shopId,c.theme);
+ // 浅色背景也使用模板色，清单与两种 SKU 图共用此画布。
+ const cardColor=colors.bg,outerColor=shopPosterOuterColor(c.shopId,c.theme);
  const ctx=canvas.getContext('2d');ctx.scale(width/base,width/base);ctx.fillStyle=cardColor;ctx.fillRect(0,0,base,height);ctx.textBaseline='top';
  // Keep the expensive text/layout render while moving images in the editor.
  const background=interactive?document.createElement('canvas'):null;

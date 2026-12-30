@@ -22,6 +22,7 @@ import {retentionQuery} from './retention.mjs';
 import {buildConfigurationChangeEntry,hasActorActivity,listActorDirectory,queryConfigurationChanges,readConfigurationChangeWatermark,readConfigurationPartsMap,recordConfigurationChanges,resolveChangeSource,syncActorDirectory,validateChangeSourceFields} from './config-change-log.mjs';
 import {validAddonPack} from '../../../apps/desktop/public/workbench/link-addon-packs.js';
 import {normalizeErpDefaultExtras} from '../../../apps/desktop/public/workbench/erp-default-extras.js';
+import {PNG} from 'pngjs';
 import {normalizePosterShopName,normalizeShopPosterTemplate} from '../../../apps/desktop/public/workbench/shop-poster-template.js';
 import {DEFAULT_SERVICE_TEXT,LEGACY_SERVICE_TEXT} from '../../../apps/desktop/public/workbench/service-promises.js';
 import {posterModules} from '../../../apps/desktop/public/workbench/core.js';
@@ -52,6 +53,18 @@ const safeValue=(v,depth=0)=>depth<=24&&(
  (Array.isArray(v)&&v.length<=5000&&v.every(x=>safeValue(x,depth+1)))||
  (plain(v)&&Object.keys(v).length<=300&&Object.entries(v).every(([k,x])=>!['__proto__','prototype','constructor'].includes(k)&&goodText(k)&&safeValue(x,depth+1)))
 );
+// 只在通用检查的副本中略过两个品牌 PNG 字符串。原值随后必须通过模板严格校验和 PNG 解码。
+// 保留全部键及嵌套层级，其他字段（包括同名 png）仍受原有通用限制。
+function safeSettings(fields){
+ const template=fields.posterTemplate;
+ if(!plain(template)||!plain(template.brands))return safeValue(fields);
+ const brands={...template.brands};
+ for(const side of ['light','dark']){
+  const brand=brands[side];
+  if(plain(brand)&&typeof brand.png==='string')brands[side]={...brand,png:''};
+ }
+ return safeValue({...fields,posterTemplate:{...template,brands}});
+}
 const salesReviewValid=(settingsVersion,sourceDigest)=>(settingsVersion===null||version(settingsVersion))&&
  typeof sourceDigest==='string'&&/^(?:[0-9a-f]{32}|link-v1:[0-9a-f]{64})$/i.test(sourceDigest);
 const holdText=(value,max)=>typeof value==='string'&&value.length<=max&&!value.includes('\u0000');
@@ -286,13 +299,13 @@ const setParts=async(db,id,document)=>{
 };
 
 export class LiveStore extends Store{
- constructor(pool,{shopId='intel',writable=false,catalogWritable=false,workspaceWritable=false,writeImage=null,sharedGallery=false,sharedSources=false,onCostCommitted=null,projectAccess=null,beforeCommit=null}={}){
+ constructor(pool,{shopId='intel',writable=false,catalogWritable=false,workspaceWritable=false,writeImage=null,sharedGallery=false,sharedSources=false,onCostCommitted=null,projectAccess=null,beforeShared=null,beforeCommit=null}={}){
   if(!Object.hasOwn(liveScopes,shopId))throw Error('unsupported live store');
   super(pool);this.writable=writable;
   this.workspaceWritable=workspaceWritable;this.shopId=shopId;this.dataSource=liveScopes[shopId].dataSchema;
   this.sharedGallery=sharedGallery;this.sharedSources=sharedSources;this.onCostCommitted=onCostCommitted;
   this.projectAccess=projectAccess;
-  this.beforeCommit=beforeCommit;
+  this.beforeShared=beforeShared;this.beforeCommit=beforeCommit;
   this.catalog=new CatalogStore(pool,{shopId,tx:(mode,task)=>this.tx(mode,task),writable:catalogWritable,workspaceWritable,writeImage,sharedGallery,sharedSources,
    applyTemplate:(db,document,body,meta)=>this.applyTemplate(db,document,body,meta),onCostCommitted:()=>this.notifyCostCommitted()});
  }
@@ -376,6 +389,8 @@ export class LiveStore extends Store{
   return {configuration_ids:ids,target_product_id:product,...(body.archive_empty_target?{archived_placeholder_id:target.configuration_id}:{})};
  }
  async tx(write,use){
+  // 跨店写入先核准范围，提交前仍逐店复核，不能借失败回执推断其他店的版本。
+  if(write==='shared')await this.beforeShared?.();
   const connection=await this.pool.connect();
   try{
    await connection.query(write?'BEGIN':'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
@@ -631,6 +646,8 @@ export class LiveStore extends Store{
     'id',c.configuration_id,'shopId',c.shop_id,'productId',c.product_id,'name',c.name,'skuId',c.sku,'spu',c.spu,
     'workspaceOrder',c.workspace_order,'price',c.workbench_price_cents/100.0,
     'product',c.fields->'product','productCategory',c.fields->'productCategory','productUrl',c.fields->'productUrl',
+    -- 旧模板可能只有布尔标记；仅传递类型，不改变主工作区的行集。
+    'isTemplate',c.fields->'isTemplate',
     'productCardColor',c.design->'productCardColor','version',c.fields->'version','shortName',c.fields->'shortName',
     'installment',c.fields->'installment','pricingRule',c.fields->'pricingRule','emptyLinkDraft',c.fields->'emptyLinkDraft',
     'productDraft',c.fields->'productDraft','overviewPrice99',c.fields->'overviewPrice99','overviewAccessoryLimit',c.fields->'overviewAccessoryLimit',
@@ -1323,6 +1340,7 @@ export class LiveStore extends Store{
  }
  async workspaceCostSyncSnapshot(member,shop){
   requireValue(this.workspaceWritable&&this.sharedSources,'NAS_COST_SYNC_NOT_INSTALLED',503);
+  await this.beforeShared?.();
   return this.tx(false,async db=>{
    await this.catalog.bind(db,member);
    return costSyncSnapshot(db,shop,member);
@@ -1373,7 +1391,7 @@ export class LiveStore extends Store{
    }else if(kind==='settings'){
     validated(row,['fields']);
     const f=row.fields;
-    failure(row.id===shop&&row.action==='replace'&&plain(f)&&safeValue(f)&&Object.keys(f).length&&
+    failure(row.id===shop&&row.action==='replace'&&plain(f)&&safeSettings(f)&&Object.keys(f).length&&
      Object.keys(f).every(k=>['coupon','serviceText','erpShopId','erpShopName','erpDefaultExtras','pricingRule','profitAlert','posterView','posterShopName','posterTemplate','addonPackChange'].includes(k)),'changes.settings');
     if(own(f,'coupon'))failure(price(f.coupon),'changes.coupon');
     if(own(f,'serviceText'))failure(typeof f.serviceText==='string'&&f.serviceText.length<=1000,'changes.serviceText');
@@ -1383,7 +1401,16 @@ export class LiveStore extends Store{
      try{f.posterShopName=normalizePosterShopName(f.posterShopName,{strict:true});}catch{failure(false,'changes.posterShopName');}
     }
     if(own(f,'posterTemplate')){
-     try{f.posterTemplate=normalizeShopPosterTemplate(shop,f.posterTemplate,{strict:true});}catch{failure(false,'changes.posterTemplate');}
+     try{
+      const single=!own(f.posterTemplate??{},'themes');
+      f.posterTemplate=normalizeShopPosterTemplate(shop,f.posterTemplate,{strict:true});
+      // 尺寸校验后再解码，避免损坏素材入库导致其他设备出图失败。
+      for(const brand of Object.values(f.posterTemplate.brands??{})){
+       if(brand.png)PNG.sync.read(Buffer.from(brand.png.slice(22),'base64'));
+      }
+      // 保留旧请求的单套语义，等待在店铺锁内读取最新版本。
+      if(single)delete f.posterTemplate.themes;
+     }catch{failure(false,'changes.posterTemplate');}
     }
     if(own(f,'erpDefaultExtras')){
      try{f.erpDefaultExtras=normalizeErpDefaultExtras(f.erpDefaultExtras);}catch{failure(false,'changes.erpDefaultExtras');}
@@ -1469,6 +1496,17 @@ export class LiveStore extends Store{
      if(previousVersion!==row.expected_version)throw new Fault('VERSION_CONFLICT',409,{current_version:previousVersion});
      updated=(BigInt(previousVersion||'0')+1n).toString();
      const {addonPackChange,...patch}=fields;
+     // 单套和双配色旧端都可能省略品牌字段，按当前店铺锁内记录保留。
+     if(patch.posterTemplate&&!patch.posterTemplate.brands&&old.settings.posterTemplate?.brands){
+      patch.posterTemplate.brands=old.settings.posterTemplate.brands;
+     }
+     if(patch.posterTemplate&&!patch.posterTemplate.themes){
+      // 旧客户端只能修改提交的主题，另一侧沿用库内值（含旧单套数据）。
+      const {theme,palette,upgradeColor}=patch.posterTemplate;
+      const {themes}=normalizeShopPosterTemplate(shop,old.settings.posterTemplate);
+      themes[theme]={palette,upgradeColor};
+      patch.posterTemplate={...patch.posterTemplate,themes};
+     }
      if(addonPackChange){
       const {id:packId,productId,pack}=addonPackChange;
       const previous=old.settings.addonPacks??[],existing=previous.find(item=>item.id===packId);

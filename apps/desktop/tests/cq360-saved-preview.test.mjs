@@ -350,7 +350,7 @@ test('取消六条正在读取的详情后不会启动下一波或做尾部复�
  }
 });
 
-test('三店保存正文同步按精确货号补查，拒绝过期的待同步版本',async t=>{
+test('保留三店历史正文核对，旧设置不能恢复公司同步入口',async t=>{
  const f=await fixture(t,{mutate:({isCatalog,data})=>{
   if(isCatalog)delete data.data.sourceCatalog[0].erpName;
  }});
@@ -364,65 +364,17 @@ test('三店保存正文同步按精确货号补查，拒绝过期的待同步�
   assert.equal(Object.keys(product.SKU信息).length,2);
   assert.equal(product.SKU信息['000010'].SKU明细[0].商品名称,'精确原名');
   assert.equal(product.SKU信息['000010'].SKU明细[0].n,2);
-  // 正式入口必须另验 NAS 运营身份；只读用户不调用提交桥。
+  // 即使读到旧版 settings，也不得向调用方提供配置上传入口。
   const app=createNasMainWorkspace({nativeRequest:async(route,opt)=>{
    if(route==='/settings')return Response.json({configured:true,main_editor:true,endpoint_id:'http-fixture',deployment_id:deployment,company_nas:true,shipment_sync:true});
    return f.request(route,opt);
   },requestedShop:shop,detailCache:null,planStorage:{},storage:{getItem:()=>null,setItem(){},removeItem(){}}});
   await app.initialize();
-  let sent=0;
-  const run=()=>app.syncSavedShipment({product_id:link,members},async req=>{
-   assert.equal(req.shop,shop);
-   if(req.input.lookup)return {name:'精确原名'};
-   assert.deepEqual(req.input,product);
-   sent++;return {verified:spu};
-  });
-  if(shop==='gigabyte'){assert.equal((await run()).verified,spu);assert.equal(sent,1);}
-  else {await assert.rejects(run(),/权限/);assert.equal(sent,0);}
+  assert.equal(app.syncSavedShipment,undefined);
+  assert.equal(app.shipmentSyncEnabled,undefined);
   members[0].version='3';
   await assert.rejects(prepareCompanyShipment(client,options),{code:'VERSION_CONFLICT'});
  }
-});
-
-// 用真实工作台入口验证批内复用，表格改价及草稿不能反向改变已保存的出货数据。
-test('写表后复用同批保存正文，逐件重验授权、目录和版本，批次之间不串用',async t=>{
- const shop='gigabyte',rev='a'.repeat(64);
- let revision=rev,changeCatalog=false;
- const f=await fixture(t,{mutate:({index,isCatalog,data,path})=>{
-  if(path==='/api/v1/me')data.workspace_views=1;
-  if(index){data.data.revision=rev;data.data.summaries=data.data.summaries.slice(0,2);}
-  if(changeCatalog&&isCatalog)data.data.settingsVersion='8';
- }});
- let revisions=0;
- const app=createNasMainWorkspace({requestedShop:shop,detailCache:null,planStorage:{},storage:{getItem:()=>null,setItem(){},removeItem(){}},
-  nativeRequest:async(route,opt)=>{
-   if(route==='/settings')return Response.json({configured:true,main_editor:true,endpoint_id:'http-fixture',deployment_id:deployment,company_nas:true,shipment_sync:true});
-   if(route.includes('workspace_view=revision')){revisions++;return Response.json({ok:true,data:{revision}});}
-   return f.request(route,opt);
-  }});
- await app.initialize();
- await app.request('/api/workspace/index');const snapshot=await app.maintenanceSnapshot();
- snapshot.configs[0].actualParts[0].qty=100;
- const proof={product_id:link,members:snapshot.configs.map(c=>({id:c.id,version:c.nasVersion}))};
- let sent=0;
- const run=cache=>app.syncSavedShipment(proof,async({input})=>{
-  assert.equal(input.SKU信息['000010'].SKU明细[0].n,2);
-  sent++;return {verified:spu};
- },cache,snapshot.shipmentToken);
- const batch=new Map();
- revisions=0;f.calls.length=0;
- await Promise.all([run(batch),run(batch)]);
- assert.equal(revisions,2);
- assert.equal(f.calls.filter(c=>c.path.includes('configurations/')).length,0);
- assert.equal(f.calls.filter(c=>c.path.endsWith('workspace-index')).length,1);
- await run(new Map());
- assert.equal(f.calls.filter(c=>c.path.endsWith('workspace-index')).length,2);
- revision='b'.repeat(64);
- await assert.rejects(run(batch),{code:'CQ360_SNAPSHOT_CHANGED'});
- revision=rev;await run(batch);
- changeCatalog=true;
- await assert.rejects(run(batch),{code:'CQ360_SNAPSHOT_CHANGED'});
- assert.equal(sent,4);
 });
 
 // 第一件异常后，不再取第四件，也不允许准备中的其他商品开始提交。
@@ -484,38 +436,21 @@ test('108 件首次批量核对 9 次，原样复用不查，变动只留下对�
  assert.equal((await compareShipmentGroup(group,async()=>({verifiedIds:[]}))).size,0);
 });
 
-test('真实工作台入口首次走批量对照，二次零请求，版本变化拦截',async t=>{
- const shop='gigabyte',rev='a'.repeat(64);
- let revision=rev,changeCatalog=false;
- const f=await fixture(t,{mutate:({index,isCatalog,data,path})=>{
+test('旧版开启批量对照的设置也只能取维护表快照，不再发放同步凭据',async t=>{
+ const shop='gigabyte',revision='a'.repeat(64);
+ const f=await fixture(t,{mutate:({index,data,path})=>{
   if(path==='/api/v1/me')data.workspace_views=1;
-  if(index){data.data.revision=rev;data.data.summaries=data.data.summaries.slice(0,2);}
-  if(changeCatalog&&isCatalog)data.data.settingsVersion='8';
+  if(index){data.data.revision=revision;data.data.summaries=data.data.summaries.slice(0,2);}
  }});
- let revisions=0;
  const app=createNasMainWorkspace({requestedShop:shop,detailCache:null,planStorage:{},storage:{getItem:()=>null,setItem(){},removeItem(){}},
   nativeRequest:async(route,opt)=>{
    if(route==='/settings')return Response.json({configured:true,main_editor:true,endpoint_id:'http-fixture',deployment_id:deployment,company_nas:true,shipment_sync:true,company_erp:true});
-   if(route.includes('workspace_view=revision')){revisions++;return Response.json({ok:true,data:{revision}});}
+   if(route.includes('workspace_view=revision'))return Response.json({ok:true,data:{revision}});
    return f.request(route,opt);
   }});
- await app.initialize();
- await app.request('/api/workspace/index');const snapshot=await app.maintenanceSnapshot();
- snapshot.configs[0].actualParts[0].qty=100;
- const proof={product_id:link,members:snapshot.configs.map(c=>({id:c.id,version:c.nasVersion}))};
-
- const data=new Map(),saved=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
- Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{
-  getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)}});
- t.after(()=>{if(saved)Object.defineProperty(globalThis,'localStorage',saved);else delete globalThis.localStorage;});
- let calls=0;
- const run=()=>app.syncSavedShipment([proof],async({input})=>{
-  calls++;assert.equal(input.compare.length,1);assert.equal(input.compare[0].SPU编码,spu);
-  return {verifiedIds:[spu]};
- },new Map(),snapshot.shipmentToken);
- assert.equal((await run()).get(link).verified,spu);
- assert.equal((await run()).get(link).skipped,spu);
- revision='b'.repeat(64);
- await assert.rejects(run(),{code:'CQ360_SNAPSHOT_CHANGED'});
- assert.equal(calls,1);
+ await app.initialize();await app.request('/api/workspace/index');
+ const snapshot=await app.maintenanceSnapshot();
+ assert.equal(snapshot.configs.length,2);
+ assert.equal(snapshot.shipmentToken,undefined);
+ assert.equal(app.syncSavedShipment,undefined);
 });

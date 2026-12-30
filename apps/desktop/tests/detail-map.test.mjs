@@ -1080,7 +1080,7 @@ test('离线浏览器回归使用实际弹窗及可控回执',async t=>{
    assert.deepEqual(stored.skippedConfigIds,['upgrade']);
    assert.deepEqual(stored.counts,[n,0]);
    assert.deepEqual(stored.layoutBands,expectedBands);
-   assert.deepEqual(stored.mappedConfigs.map(c=>[c.position,c.id,c.skuId]),mapping.map((c,i)=>[positions[i],c.id,c.skuId]));
+   assert.deepEqual(stored.mappedConfigs.map(c=>[c.position,c.id]),mapping.map((c,i)=>[positions[i],c.id]));
    // 与已存的定位相反的旧预设也不能覆盖已绑定图序。
    assert.equal((await request('save-preset',null,{preset:{counts:[n+1,0],skippedConfigIds:[]}})).ok,true);
    await act('dd-close-x');
@@ -2738,9 +2738,13 @@ test('翻新删补后按身份重绑，隔离库回读与连续两轮单项自�
  const old=first.value,[a,b,c]=base,d={...b,id:'new',skuId:'9999999'};
  const oldPlan=make(base,old,c.id);
  assert.ok(oldPlan.eligible);
- // 只选一项也必须检查整条链接。加入同号新配置、删掉旧配置和互换 SKU 都不能猜位。
- for(const list of [[a,c],[a,d,c],[a,c,d],[a,{...b,skuId:d.skuId},c],
-  [{...a,skuId:b.skuId},{...b,skuId:a.skuId},c]]){
+ // 配置身份变更即拦截。独立业务 SKU 调整不改变图位，但必须使之前的冻结任务失效。
+ for(const list of [[a,{...b,skuId:d.skuId},c],[{...a,skuId:b.skuId},{...b,skuId:a.skuId},c]]){
+  const plan=make(list,old,a.id);
+  assert.deepEqual(plan.targets.map(t=>[t.configId,t.position]),[[a.id,1]]);
+  assert.equal(verifyFrozenLinkPlan(oldPlan,plan,'before-first-write').ok,false);
+ }
+ for(const list of [[a,c],[a,d,c],[a,c,d]]){
   const plan=make(list,old,list.includes(d)?d.id:a.id);
   assert.equal(plan.eligible,false);
   assert.deepEqual(plan.targets,[]);
@@ -2797,7 +2801,7 @@ test('翻新删补后按身份重绑，隔离库回读与连续两轮单项自�
  const rebound=await request('save',{...payload(list),detail:manual.detail,manualBindings:manual.manualBindings});
  assert.ok(rebound.ok,rebound.error);
  let record=(await request('read')).value;
- assert.deepEqual(record.bindingConfigs,list.map(({id,skuId})=>({id,skuId})));
+ assert.deepEqual(record.bindingConfigs,list.map(({id})=>({id})));
  assert.equal(verifyFrozenLinkPlan(oldPlan,make(list,record,c.id)).ok,false);
  // 两次只换新 D，保留 A、C 的原始图片和位置，成功回写后不再要求人工重绑。
  for(const round of [1,2]){
@@ -2874,7 +2878,7 @@ test('23 张中换 6 张，主动回传直接保存并清队列，重复回传�
  assert.equal(send(next).status,'pending_review');
  const refreshed=send({...next,skus:renewed.map(c=>({skuId:c.skuId,names:[],images:[]}))});
  assert.equal(refreshed.status,'saved',refreshed.reason);
- assert.deepEqual(refreshed.map.bindingConfigs.map(c=>c.skuId),renewed.map(c=>c.skuId));
+ assert.deepEqual(refreshed.map.skus.map(c=>c.skuId),renewed.map(c=>c.skuId));
  const shifted={...next,loaded:24,start:8,detail:plan([{url:'https://img.test/plus'},...next.detail],8,[8,0])};
  assert.equal(decide(shifted,read).status,'saved');
  const protectedOld={...read,manualBindings:[{position:2,mode:'protect'}]};

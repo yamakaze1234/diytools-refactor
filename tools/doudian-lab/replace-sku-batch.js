@@ -58,14 +58,16 @@
   if (ops.length === 0 || ops.length > 6) {
     return fail('args', 'SKU 批量替换指令数量无效（须为 1..6）');
   }
-  const seenSkus = new Set();
+  const seenConfigs = new Set();
   const seenSpecIds = new Set();
   for (const op of ops) {
-    if (!op || !op.skuId || !op.specValueId || !op.domGroupId || !op.specValueName || !op.base64 || !op.fileName) {
+    if (!op || !plain(op.configId) || !Number.isSafeInteger(op.specIndex) || op.specIndex < 0 ||
+        !Number.isSafeInteger(op.specCount) || op.specIndex >= op.specCount ||
+        !op.specValueId || !op.domGroupId || !op.specValueName || !op.base64 || !op.fileName) {
       return fail('args', 'SKU 替换指令缺少必填参数');
     }
-    if (!seenSkus.has(op.skuId)) seenSkus.add(op.skuId);
-    else return fail('args', `批次内存在重复 SKU ${op.skuId}`);
+    if (seenConfigs.has(op.configId)) return fail('args', '批次内存在重复配置');
+    seenConfigs.add(op.configId);
     if (!seenSpecIds.has(op.specValueId)) seenSpecIds.add(op.specValueId);
     else return fail('args', `批次内存在重复规格值 ${op.specValueId}`);
   }
@@ -105,14 +107,6 @@
       skuId: plain(r.sku_id ?? r.skuId),
       specDetailIds: Array.from(r.spec_detail_ids || [], plain)
     }));
-    const refMap = new Map();
-    skus.forEach((s, rowIdx) => {
-      const refToken = s.skuId || ('__row_' + rowIdx);
-      for (const vid of s.specDetailIds) {
-        if (!refMap.has(vid)) refMap.set(vid, []);
-        refMap.get(vid).push(refToken);
-      }
-    });
     const valMap = new Map();
     let duplicateSpecValueId = '';
     for (const g of specs) {
@@ -124,8 +118,7 @@
           groupName: plain(g.name),
           name: plain(v.name),
           imgUrl: cleanUrl(rawImg),
-          imgKey: keyOf(rawImg),
-          referencedSkuIds: refMap.get(id) || []
+          imgKey: keyOf(rawImg)
         });
       }
     }
@@ -147,7 +140,18 @@
       readable = false;
       readError = String(e?.message || e);
     }
-    return { readable, readError, duplicateSpecValueId, skus, valMap, errorFields };
+    return { readable, readError, duplicateSpecValueId, skus, valMap, errorFields, groupCount: specs.length };
+  };
+  // 每个批次都按预检的全链序号重认规格行。表单与可见 DOM 必须保持同一顺序。
+  const checkOrder = (form, op) => {
+    if (!form?.readable || form.duplicateSpecValueId || form.groupCount !== 1 ||
+        form.valMap.size !== op.specCount || form.skus.length !== op.specCount) return false;
+    const refs = new Set(form.valMap.keys());
+    if (!form.skus.every(s => s.specDetailIds.length === 1 && refs.delete(s.specDetailIds[0]))) return false;
+    const values = [...form.valMap.entries()];
+    return values[op.specIndex]?.[0] === op.specValueId &&
+      new Set(values.map(([, v]) => v.name)).size === op.specCount &&
+      values.every(([, v]) => v.name && 'skuValue-' + v.groupName === op.domGroupId);
   };
   const locateRow = op => {
     const groups = [...document.querySelectorAll('[id]')].filter(el => el.id === op.domGroupId && visible(el));
@@ -157,6 +161,10 @@
     const hits = rows.filter(r => plain(r.querySelector('input[type="text"]')?.value || '') === plain(op.specValueName));
     if (hits.length !== 1) return { ok: false, error: `规格值「${op.specValueName}」匹配到 ${hits.length} 行（须严格唯一）` };
     const row = hits[0];
+    if (rows.length !== op.specCount || rows[op.specIndex] !== row || !visible(row) ||
+        rows.some((r,i) => !visible(r) || plain(r.querySelector('input[type="text"]')?.value) !== orderedNames[i])) {
+      return { ok: false, error: '可见规格行数或顺序与全链图位不符' };
+    }
     const input = row.querySelector('input[type="file"]');
     if (!input) return { ok: false, error: `规格「${op.specValueName}」上传控件缺失` };
     const wrapper = row.querySelector('[class*="styles-module_imgWrapper"]');
@@ -190,25 +198,23 @@
     .filter(([id]) => !seenSpecIds.has(id))
     .map(([id, v]) => [id, v.groupName, v.name, v.imgKey]));
   const beforeSkuSnapshot = JSON.stringify(beforeForm.skus);
+  const orderedNames = [...beforeForm.valMap.values()].map(v => v.name);
+  const orderSignature = form => JSON.stringify([...form.valMap.entries()].map(([id,v]) => [id,v.groupName,v.name]));
+  const baseline = orderSignature(beforeForm);
 
   const prepared = [];
   for (const op of ops) {
     const beforeVal = beforeForm.valMap.get(op.specValueId);
     if (!beforeVal) return fail('locate', `表单未找到规格值 ${op.specValueId}`);
-    const skuRows = beforeForm.skus.filter(s => s.skuId === op.skuId);
-    if (skuRows.length !== 1 || !skuRows[0].specDetailIds.includes(op.specValueId)) {
-      return fail('locate', `SKU ${op.skuId} 未唯一关联规格值 ${op.specValueId}，已止损`);
-    }
-    const uniqueRefSkus = [...new Set(beforeVal.referencedSkuIds)];
-    if (uniqueRefSkus.length !== 1 || uniqueRefSkus[0] !== op.skuId) {
-      return fail('shared-spec', `规格值 ${op.specValueId} 被 ${uniqueRefSkus.length} 个 SKU 引用，已止损防误伤`);
+    if (!checkOrder(beforeForm, op) || [...beforeForm.valMap.values()].some(v => !v.imgKey)) {
+      return fail('shared-spec', '规格图缺失、共用或与全链图位顺序不一致，已止损');
     }
     if ('skuValue-' + beforeVal.groupName !== op.domGroupId || beforeVal.name !== plain(op.specValueName)) {
       return fail('locate', '表单规格组/规格名与指令不一致，已止损');
     }
     const located = locateRow(op);
     const itemTrace = {
-      skuId: op.skuId,
+      configId: op.configId, specIndex: op.specIndex,
       specValueId: op.specValueId,
       specValueName: op.specValueName,
       stages: {
@@ -251,8 +257,14 @@
   // 2. 依次错峰 20ms 触发本批各独立行原生上传（每次触发前重取活节点，防止 React 重渲染导致旧 input 失联）
   for (let i = 0; i < prepared.length; i++) {
     const item = prepared[i];
+    const editor = findEditor();
+    const live = editor && readFormState(editor);
+    if (!checkOrder(live, item.op) || orderSignature(live) !== baseline || live.errorFields.length ||
+        JSON.stringify(live.skus) !== beforeSkuSnapshot || live.valMap.get(item.op.specValueId).imgKey !== item.beforeDomKey) {
+      return fail('drift', '上传前规格组或原图发生变化，已止损');
+    }
     const fresh = locateRow(item.op);
-    if (!fresh.ok || !fresh.unlocked) {
+    if (!fresh.ok || !fresh.unlocked || fresh.domKey !== item.beforeDomKey) {
       return fail('locate', `规格「${item.op.specValueName}」上传前状态失效：${fresh.error || '已锁定'}`);
     }
     const dt = new DataTransfer();
@@ -309,7 +321,8 @@
     }
 
     if (allReady) {
-      const skuOk = JSON.stringify(curForm.skus) === beforeSkuSnapshot;
+      const skuOk = JSON.stringify(curForm.skus) === beforeSkuSnapshot && orderSignature(curForm) === baseline &&
+        prepared.every(item => checkOrder(curForm, item.op));
       const nonBatchOk = JSON.stringify([...curForm.valMap.entries()]
         .filter(([id]) => !seenSpecIds.has(id))
         .map(([id, v]) => [id, v.groupName, v.name, v.imgKey])) === beforeNonBatchJson;
@@ -368,7 +381,7 @@
     };
     return {
       ok: true,
-      skuId: item.op.skuId,
+      configId: item.op.configId, specIndex: item.op.specIndex,
       specValueId: item.op.specValueId,
       specValueName: item.op.specValueName,
       oldImgKey: item.beforeDomKey,

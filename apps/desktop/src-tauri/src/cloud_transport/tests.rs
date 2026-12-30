@@ -1103,6 +1103,41 @@ fn missing_configuration_is_local_only() {
     assert_eq!(transport.logout().unwrap()["authenticated"], false);
 }
 
+// 只用回环合成数据，确认原生登录不修剪、截断密码，仍能区分整包超限。
+#[test]
+fn local_nas_password_round_trip() {
+    let samples = ["一".to_string(), " ".repeat(12), format!(" 甲{}乙 ", "A".repeat(4097))];
+    let expected = samples.clone();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&seen);
+    let server = Server::new(move |wire| {
+        let mut reply = match wire.path.as_str() {
+            "/healthz" => Reply::json(json!({"ok":true,"deployment_id":"intel-production-v1","auth_mode":"local"})),
+            "/api/v1/auth/login" if wire.raw.len() > 16 * 1024 => Reply::status(413,json!({"error":"PAYLOAD_TOO_LARGE"})),
+            "/api/v1/auth/login" => {
+                let i = count.fetch_add(1,Ordering::SeqCst);
+                assert!(wire.body["password"] == expected[i]);
+                Reply::json(token("nas-synthetic-access"))
+            }
+            "/api/v1/auth/session" => Reply::json(member()),
+            _ => panic!("非本地认证路径"),
+        };
+        reply.extra_headers = "x-workbench-deployment: intel-production-v1\r\n".into();
+        reply
+    });
+    let mut transport = CloudTransport::unconfigured().unwrap();
+    transport.nas_client = Some(Client::builder().no_proxy().build().unwrap());
+    let transport = transport.with_nas_deployment("intel-production-v1".into()).unwrap()
+        .with_local_nas_auth(&reqwest::Url::parse(&server.url).unwrap()).unwrap();
+    assert!(transport.login("synthetic","").is_err());
+    assert!(transport.login(&"a".repeat(193),"x").is_err());
+    for sample in &samples {
+        assert!(transport.login("synthetic",sample).unwrap()["authenticated"] == true);
+    }
+    assert_eq!(seen.load(Ordering::SeqCst),samples.len());
+    assert!(transport.login("synthetic",&"甲".repeat(6000)).unwrap_err().contains("请求过大"));
+}
+
 // 配置地址仍保持 HTTPS 与单一来源边界，不能将凭据发送至重定向地址。
 #[test]
 fn local_nas_routes_password_refresh_save_and_logout_to_the_trusted_nas_only() {

@@ -1,6 +1,9 @@
 import {createMemoryGuard} from '../../public/workbench/memory-consistency-dialog.js';
 import {usesTemplateService} from '../../public/workbench/service-promises.js';
 import {skuImageConfig} from '../../public/workbench/sku-image-mode.js';
+import {withUpgradeHardware} from '../../public/workbench/hardware-upgrade.js';
+import {applyShopPosterTemplateToConfig} from '../../public/workbench/shop-poster-template.js';
+import {buildExportManifest} from '../../public/workbench/image-export-manifest.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -14,6 +17,9 @@ const configs=()=>['light','dark'].map((theme,i)=>({id:String(i),name:`配置${i
 const run=context=>vm.runInNewContext('var nasMain=false;\n'+body+'\nbatchExportFull()',{
  // 提供应用模块正常加载时的真实校验与模板承诺判断依赖，保留原始快照和导图断言。
  memoryGuard:createMemoryGuard({editable:()=>false}),usesTemplateService,
+ // 最小样本没有升级件和店铺默认样式，仍执行工作台实际使用的两次投影。
+ outputHardware:config=>withUpgradeHardware(structuredClone(config),[]),
+ withShopPosterTemplate:config=>applyShopPosterTemplateToConfig(config,{}),
  withAddonPackText:config=>config,addonPackDrafts:new Map(),sidebarChosen:context.chosen,...context
 });
 
@@ -43,7 +49,9 @@ for(const activeTheme of ['light','dark'])test(`批量入口当前选中${active
  assert.deepEqual(task.entries.map(e=>e.config.skuMode),['padded','padded']);
  assert.ok(task.entries.every(e=>e.config.layout==='square'));
  assert.equal(task.entries[1].config.palette.bg,'#111111');
- assert.deepEqual(task.report.entries.map(e=>e.theme),['light','dark']);
+ // 当前清单在任务交付时生成，沿用导出器真实入口检查两张图各自的主题。
+ const manifest=buildExportManifest({report:task.report,deliveredItems:task.entries});
+ assert.deepEqual(manifest.entries.map(e=>e.theme),['light','dark']);
  rows[1].palette.bg='#changed';assert.equal(task.entries[1].config.palette.bg,'#111111');
  rows[1].palette.bg=before[1].palette.bg;assert.deepEqual(rows,before);
 });

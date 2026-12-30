@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.98">
+  <img src="docs/assets/badges/version.svg" height="26" alt="版本 0.2.99">
   <img src="docs/assets/badges/platform.svg" height="26" alt="Windows x64">
   <img src="docs/assets/badges/backend.svg" height="26" alt="NAS · PostgreSQL">
   <img src="docs/assets/badges/updater.svg" height="26" alt="Ed25519 签名更新">
@@ -26,10 +26,10 @@
 
 | 发行入口 | 适用场景 | 通道与校验 |
 | --- | --- | --- |
-| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.98/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.98.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
-| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.98/DIY-0.2.98.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
+| [Windows 使用包 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/download/workbench-v0.2.99/DIY%E5%B7%A5%E4%BD%9C%E5%8F%B0-0.2.99.zip) | Windows x64 首次使用，完整解压 | 主源 · 签名清单见 Gitea 发行页 |
+| [Windows 使用包 · GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/download/workbench-v0.2.99/DIY-0.2.99.zip) | 主源下载不便时使用 | 备用源 · 签名清单见 GitHub 发行页 |
 | [网页轻量版说明](apps/web-lite/README.md) | Windows / macOS 浏览器使用配置总表、价格利润、输出源和主机模板 | 向管理员获取访问地址 |
-| [0.2.98 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.98) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.98) | 查看本版更新内容和附件 | 两站使用同一发行版本 |
+| [0.2.99 更新说明 · Gitea](https://gitea.cq360.top/CoreStudio/diy-tools-refactor/releases/tag/workbench-v0.2.99) · [GitHub](https://github.com/yamakaze1234/diytools-refactor/releases/tag/workbench-v0.2.99) | 查看本版更新内容和附件 | 两站使用同一发行版本 |
 
 <details>
 <summary>首次连接 4 步</summary>
@@ -37,7 +37,7 @@
 1. 完整解压到独立可写目录，运行 `DIY配置工作台.exe`。
 2. 向管理员获取 NAS HTTPS 服务地址及所需的 CA。
 3. 填写连接名称和服务端地址，按需选择自定义 CA，测试成功后保存并重启。
-4. 使用工作台成员账号登录，按需保留登录信息。
+4. 用原工作台数据库账号登录，沿用各店原有权限。ERP 库存通过原 SQL 只读连接预览，首次使用时自动核验并按需取得签名组件。
 
 以后从「更多 → 连接设置」修改连接，从「更多 → 检查更新」升级。新版更新先通过 Ed25519 签名检查，再校验附件长度和 SHA-256，仅替换 EXE，保留连接设置和 `data`。
 

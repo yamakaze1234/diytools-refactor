@@ -230,7 +230,7 @@ test('Phase 0 四重硬预检：名称锁放行、is_default 过滤、满 50 阻
  const {rows,p,savedRecord}=makeProductAndRecord();
  const plan=buildFrozenLinkPlan({product:p,fullConfigs:rows,savedRecord,candidate:{shopId:shop.id,workbenchProductId:'wb-1',configIds:['c1','c3']}});
  const detailOps=plan.targets.map(t=>({configId:t.configId,name:t.name,position:t.position,expectedOldDetailKey:t.expectedOldDetailKey}));
- const skuOps=plan.targets.map(t=>({configId:t.configId,name:t.name,skuId:t.skuId}));
+ const skuOps=plan.targets.map(({configId,name,position,specIndex,specCount})=>({configId,name,position,specIndex,specCount}));
 
  // 1. 正常 1:1 活动名称锁链：通过并产出名称锁提示
  const okRes=preflightDoudianPage(plan,makeHealthyProbe(savedRecord,{textDisabled:true,fileDisabled:false,ownerFound:true,ownerDisabled:false}),{detailOps,skuOps});
@@ -337,7 +337,7 @@ test('P0/P1 深度回归：值级 origin/form 差异、状态白名单、翻新�
  const {rows,p,savedRecord}=makeProductAndRecord();
  const plan=buildFrozenLinkPlan({product:p,fullConfigs:rows,savedRecord,candidate:{shopId:shop.id,workbenchProductId:'wb-1',configIds:['c1']}});
  const detailOps=plan.targets.map(t=>({configId:t.configId,name:t.name,position:t.position,expectedOldDetailKey:t.expectedOldDetailKey}));
- const skuOps=plan.targets.map(t=>({configId:t.configId,name:t.name,skuId:t.skuId}));
+ const skuOps=plan.targets.map(({configId,name,position,specIndex,specCount})=>({configId,name,position,specIndex,specCount}));
 
  // P0-2：规格组数与 SKU ID 列表未变，但规格值改名或规格图被页面未保存改动 → 必须阻断
  const mutatedProbe=makeHealthyProbe(savedRecord);
@@ -3964,19 +3964,17 @@ test('手工指定绑定与自动换图衔接：按 configId 精准改位、固�
   wantDetail:true,wantSku:false
  });
  assert.equal(planDetailOnly.eligible,true,planDetailOnly.blockedReasons.join('；'));
- assert.deepEqual(planDetailOnly.targets.map(t=>[t.configId,t.position,t.wantDetail]),[['m1',6,true],['m3',4,true]]);
+ assert.deepEqual(planDetailOnly.targets.map(t=>[t.configId,t.position,t.wantDetail]),[['m3',4,true],['m1',6,true]]);
  assert.ok(planDetailOnly.skippedItems.some(s=>s.configId==='m2'&&/固定保护|未绑定独立详情图/.test(s.reason)));
 
- // 2. 双图种换图：m2 详情图受保护跳过（wantDetail:false），但其 SKU 图仍可替换（wantSku:true）
+ // 2. 双图种都以整链实际生效的图位为准，不占用受保护项的序号。
  const planBoth=buildFrozenLinkPlan({
   product:p,fullConfigs:rows,savedRecord,
   candidate:{shopId:shop.id,workbenchProductId:p.workbenchProductId,allConfigs:true,configIds:[]},
   wantDetail:true,wantSku:true
  });
  assert.equal(planBoth.eligible,true);
- const m2Target=planBoth.targets.find(t=>t.configId==='m2');
- assert.equal(m2Target.wantDetail,false);
- assert.equal(m2Target.wantSku,true);
+ assert.ok(!planBoth.targets.some(t=>t.configId==='m2'));
  const rendered=new Map([
   ['detail:m1',{kind:'detail',width:1000,height:1396,bytes:200000,mime:'image/png',sha256:hashA}],
   ['detail:m3',{kind:'detail',width:1000,height:1396,bytes:200000,mime:'image/png',sha256:hashB}],
@@ -3986,8 +3984,14 @@ test('手工指定绑定与自动换图衔接：按 configId 精准改位、固�
  ]);
  const diff=diffRenderedTargets(planBoth.targets,rendered);
  assert.equal(diff.ok,true,diff.errors.join('；'));
- assert.deepEqual(diff.detailOps.map(d=>[d.configId,d.position]),[['m1',6],['m3',4]],'受保护的 m2 绝不得产生 detailOps');
- assert.deepEqual(diff.skuOps.map(s=>s.configId),['m1','m2','m3']);
+ assert.deepEqual(diff.detailOps.map(d=>[d.configId,d.position]),[['m3',4],['m1',6]]);
+ assert.deepEqual(diff.skuOps.map(s=>[s.configId,s.specIndex,s.specCount]),[['m3',0,2],['m1',1,2]]);
+ const partial=buildFrozenLinkPlan({product:p,fullConfigs:rows,savedRecord,
+  candidate:{allConfigs:false,configIds:['m1']},wantDetail:false,wantSku:true});
+ assert.deepEqual(partial.targets.map(t=>[t.configId,t.position,t.specIndex,t.specCount]),[['m1',6,1,2]]);
+ assert.ok(verifyFrozenLinkPlan(partial,partial).ok);
+ partial.targets[0].specIndex=0;
+ assert.equal(verifyFrozenLinkPlan(partial,partial).ok,false);
 
  // 3. 漂移检测：固定保护槽 #3 变动必须作为锚点硬拦截；仅手工绑定槽 #6 单改允许识别为 in_place_config_only
  const liveProtChanged=rawDetail.map((d,i)=>i===2?{...d,url:'https://p3-aio.ecombdimg.com/ecom-shop-material/man_3_tampered.png'}:d);
@@ -5376,7 +5380,7 @@ test('事项 #450 试用反馈回归 · A冲榜新穿插版本零重排错位 + 
   domSpecGroups:[{domId:'skuValue-配置',visible:true,rows:vals.map((v,i)=>({index:i,name:v.name,textDisabled:true,hasFileInput:true,fileDisabled:false,imgKey:v.imgKey,imageOwner:{found:true,disabled:false}}))}]
  };
  const dOps=[{configId:'acb-9',name:'配置9',position:11,expectedOldDetailKey:validated.detail[10].url}];
- const sOps=[{configId:'acb-9',name:'配置9',skuId:rows23[8].skuId}];
+ const sOps=frozen.targets.filter(t=>t.configId==='acb-9');
  for(const listingSpu of [oldListingSpu,'']){
   const pf=preflightDoudianPage(frozen,{...baseProbe,spu:listingSpu},{detailOps:dOps,skuOps:sOps});
   assert.equal(pf.ok,true,pf.blockers.join('；'));

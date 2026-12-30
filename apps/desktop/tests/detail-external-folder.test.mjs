@@ -406,7 +406,7 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
     readDirtyDraftIds:()=>[],
     readSavedRecord:async()=>structuredClone(savedRec),
     saveDetailMapRecord:async(_l,next)=>structuredClone(next),
-    readLiveSnapshot:async()=>({frozenBasis:basePlan.frozenBasis,hasDirtyDraft:false}),
+    readLiveSnapshot:async()=>({frozenBasis:basePlan.frozenBasis,hasDirtyDraft:false,fullConfigs:rows}),
     renderReplaceAssets:async()=>{builtinRenderCalls++;return new Map();},
     invoke:async req=>{
      if(req.action==='replace-read-intents')return {intents:[]};
@@ -425,17 +425,20 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
       takeoverCalls.push({autoPublish:req.autoPublish,detailCount:req.detailOps.length,skuCount:req.skuOps.length});
       lastTargetIdxSet=new Set(req.detailOps.map(op=>op.position-1));
       const afterKeys=savedRec.detail.map((d,i)=>lastTargetIdxSet.has(i)?replaceImageKey(`https://p6-aio.ecombdimg.com/ecom-shop-material/new_${i}.png`):replaceImageKey(d.url));
+      // 原生端依配置图位解析规格，不从请求读取业务 SKU。对账返回同一完整清单。
+      const expectedSkus=pickedConfigs.map(c=>({skuId:c.skuId,specDetailIds:['v-'+c.skuId]}));
       return {
        status:'submitted_by_user',exposedToUser:true,
        beforeDetailKeys:savedRec.detail.map(d=>replaceImageKey(d.url)),
        afterDetailKeys:afterKeys,
        detailReplaced:req.detailOps.map(op=>({position:op.position,newUrl:`https://p6-aio.ecombdimg.com/ecom-shop-material/new_${op.position-1}.png`,newKey:replaceImageKey(`https://p6-aio.ecombdimg.com/ecom-shop-material/new_${op.position-1}.png`)})),
        skuReplaced:req.skuOps.map(op=>{
-        const u=`https://p3-aio.ecombdimg.com/ecom-shop-material/new_sku_${op.skuId}.png`;
-        return {skuId:op.skuId,specValueId:'v-'+op.skuId,oldImgKey:'https://p3-aio.ecombdimg.com/ecom-shop-material/old_sku.png',newImgKey:replaceImageKey(u)};
+        const skuId=rows.find(c=>c.id===op.configId).skuId;
+        const u=`https://p3-aio.ecombdimg.com/ecom-shop-material/new_sku_${skuId}.png`;
+        return {skuId,specValueId:'v-'+skuId,oldImgKey:'https://p3-aio.ecombdimg.com/ecom-shop-material/old_sku.png',newImgKey:replaceImageKey(u)};
        }),
-       expectedSkuIds:req.skuOps.map(op=>op.skuId),
-       expectedSkus:req.skuOps.map(op=>({skuId:op.skuId,specDetailIds:['v-'+op.skuId]}))
+       expectedSkuIds:expectedSkus.map(s=>s.skuId),
+       expectedSkus
       };
      }
      if(req.action==='replace-reconcile'){
@@ -479,7 +482,7 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
    };
   });
 
-  assert.equal(setupRes.onHistoryCardPickBtnHidden,true,'历史内置任务卡上必须隐藏「选择导出图片文件夹」入口');
+  assert.equal(setupRes.onHistoryCardPickBtnHidden,false,'待换历史任务可重新关联已校验的最新导出图');
   assert.deepEqual(setupRes.historyCards,['hist-task-3','hist-task-2','hist-task-1']);
 
   // 1. 点「+ 新建任务」后入口显示；测试迟到异步选目录回调被代次号丢弃
@@ -505,7 +508,7 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
    };
   });
   assert.equal(raceCheck.visibleInNewTask,true);
-  assert.equal(raceCheck.hiddenAgainOnHist,true);
+  assert.equal(raceCheck.hiddenAgainOnHist,false);
   assert.equal(raceCheck.extBarStillHidden,true,'切任务后迟到的异步选目录回调必须被代次号丢弃');
   assert.equal(raceCheck.runStillDisabled,true);
 
@@ -635,6 +638,7 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
    return {
     disabledBefore,disabledAfter,
     finalStatus:ctrl.getCurrentJob().links[0]?.status,
+    blockers:ctrl.getCurrentJob().links[0]?.blockers,
     builtinRenderCalls:getBuiltinRenderCalls(),
     stagedCalls,takeoverCalls,storedAfterRun,
     latestStored:storedList[0]?{source:storedList[0].source,folderName:storedList[0].folderName,status:storedList[0].links?.[0]?.status}:null
@@ -642,7 +646,7 @@ test('条件 ④ & ⑤ · 实机 Playwright：「+ 新建任务」外部文件�
   });
   assert.equal(runResult.disabledBefore,true,'部分匹配未勾选确认前禁止开始换图');
   assert.equal(runResult.disabledAfter,false);
-  assert.equal(runResult.finalStatus,'committed');
+  assert.equal(runResult.finalStatus,'committed',JSON.stringify(runResult.blockers));
   assert.equal(runResult.builtinRenderCalls,0,'外部导出文件夹换图绝不得调用内置出图');
   assert.equal(runResult.stagedCalls.length,6,'应仅暂存命中的 3 套配置图 + 3 套 SKU 图');
   assert.ok(runResult.stagedCalls.every(c=>c.selectionId==='sel-v2-partial-001'&&Boolean(c.assetId)),'暂存调用必须携带受限引用 selectionId 与 assetId');
@@ -1129,4 +1133,112 @@ test('主卡 507 混合导入逐链接隔离：单图哈希/摘要/归属/图种
  assert.equal(cBucket?.detailByConfigId.get('mix-c3')?.assetId,'c-img-3');
  assert.equal(cBucket?.detailByConfigId.has('mix-c2'),false,'自定义链接未选配置 mix-c2 绝不被填入');
  assert.equal(nBucket?.detailCount,3,'标准链接应精确匹配 3 张');
+});
+
+test('CR680 配置16两图按最新配置摘要入队，同目录过期图只隔离对应项',()=>{
+ const {rows,product}=makeS960Fixture(16);
+ const cfg=rows.at(-2),other=rows.at(-1);
+ const p={...product,name:'CR680 3861026087366689235'};
+ const latest={...cfg,nasVersion:4,parts:cfg.parts.map((part,i)=>i?part:{...part,name:'新处理器'})};
+ const records=[...rows.slice(0,-2),latest,other];
+ function scan(entries){
+  return matchExternalExportFolder({shopId:'intel',products:[p],fullConfigs:records,
+   manifests:[{relPath:'导出清单.json',data:buildExportManifest({report:{shopId:'intel'},deliveredItems:entries.map(({meta})=>({name:meta.file,manifestMeta:meta}))})}],
+   images:entries.map(({meta},i)=>({relPath:meta.file,sha256:meta.sha256,assetId:'asset-'+i,
+    width:meta.kind==='sku'?1400:1000,height:meta.kind==='sku'?1400:1300,bytes:240000,mime:'image/png'}))});
+ }
+ const image=(config,kind)=>{
+  const name='CR680_'+(kind==='sku'?'sku图/':'配置图/')+config.id+'.png';
+  return {meta:buildExportManifestMeta({name,config:{...config,layout:kind==='sku'?'square':'long',skuMode:'dedicated'}},{sha256:String(kind==='sku'?2:1).repeat(64)})};
+ };
+ const stale=scan([image(cfg,'config'),image(cfg,'sku')]);
+ assert.equal(stale.totals.links,0);
+ assert.equal(stale.blockedItems.filter(b=>b.code==='config_digest_mismatch').length,2);
+ const mixed=scan([image(latest,'config'),image(latest,'sku'),image({...other,nasVersion:2},'config')]);
+ assert.equal(mixed.totals.detailImages,1);
+ assert.equal(mixed.totals.skuImages,1);
+ assert.equal(mixed.blockedItems.filter(b=>b.code==='config_digest_mismatch').length,1);
+ assert.deepEqual([...mixed.matchedByProduct.get(cfg.productId).matchedConfigIds],[cfg.id]);
+});
+
+
+test('CR680 已存原任务接收最新双图，复用原图位与任务号，重开已发任务不再执行',async t=>{
+ const browser=await chromium.launch({channel:'msedge',headless:true});
+ t.after(()=>browser.close());
+ const page=await browser.newPage();
+ await page.route('**/*',async route=>{
+  const url=new URL(route.request().url());
+  if(url.origin!=='https://fixture.invalid')return route.abort();
+  if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<div id="host"></div>'});
+  if(!/^\/[\w-]+\.(?:js|css)$/.test(url.pathname))return route.abort();
+  return route.fulfill({contentType:url.pathname.endsWith('.css')?'text/css':'text/javascript',
+   body:fs.readFileSync(new URL('../public/workbench'+url.pathname,import.meta.url))});
+ });
+ await page.goto('https://fixture.invalid/');
+ const fixture=makeS960Fixture(16);
+ await page.evaluate(async({literal})=>{
+  const {createReplaceTaskController}=await import('/detail-replace-ui.js');
+  const {createMemoryReplaceStore}=await import('/detail-replace-store.js');
+  const {plan,orderedActiveConfigs}=await import('/detail-map-model.js');
+  const {buildFrozenLinkPlan,createReplaceJob}=await import('/detail-replace-model.js');
+  const {buildExportManifest,buildExportManifestMeta}=await import('/image-export-manifest.js');
+  const {rows,product:p,record}=literal;
+  const shop={id:'intel',name:'英特尔官方旗舰店'};
+  const cfg=rows.at(-2);
+  const active=orderedActiveConfigs(p);
+  record.detail=plan(record.detail,record.start,record.counts).map((slot,i)=>({...record.detail[i],...slot,configId:slot.number?active[slot.number-1].id:null}));
+  record.bindingConfigs=p.configs.map(c=>({id:c.id}));
+  p.record=record;
+  const prepared=buildFrozenLinkPlan({product:p,fullConfigs:rows,savedRecord:record,
+   candidate:{shopId:shop.id,workbenchProductId:p.workbenchProductId,configIds:[cfg.id],skuMode:'dedicated'},
+   wantDetail:true,wantSku:true});
+  if(!prepared.eligible)throw Error(prepared.blockedReasons.join('；'));
+  const job=createReplaceJob({jobId:'cr680-original',shopId:shop.id,shop:shop.name,plans:[prepared],
+   mode:'phase2-grayscale',selectedProductIds:[p.workbenchProductId]});
+  const store=createMemoryReplaceStore('intel');
+  await store.saveJob(job);
+  const latest={...cfg,nasVersion:4,parts:cfg.parts.map((part,i)=>i?part:{...part,name:'新处理器'})};
+  const configs=rows.map(c=>c.id===cfg.id?latest:c);
+  const deliveredItems=['long','square'].map((layout,i)=>{
+   const name='CR680_'+(i?'sku图/':'配置图/')+'16_配置16.png';
+   return {name,manifestMeta:buildExportManifestMeta({name,config:{...latest,layout,skuMode:'dedicated'}},{sha256:String(i+1).repeat(64)})};
+  });
+  const scan={folderName:'CR680',folderToken:'fixture-folder',manifests:[{relPath:'导出清单.json',
+   data:buildExportManifest({report:{shopId:shop.id},deliveredItems})}],
+   images:deliveredItems.map(({name,manifestMeta},i)=>({relPath:name,assetId:'img-'+i,sha256:manifestMeta.sha256,
+    width:i?1400:1000,height:i?1400:1300,bytes:240000,mime:'image/png'}))};
+  const root=document.getElementById('host').attachShadow({mode:'open'});
+  const ran=[];
+  const ctrl=createReplaceTaskController({mountRoot:root,shop:()=>shop,storeFactory:()=>store,
+   readFullConfigs:()=>configs,readSavedRecord:async()=>structuredClone(record),renderReplaceAssets:()=>{throw Error('禁止用内置图替代外部图');},
+   invoke:async({action})=>action==='replace-pick-external-folder'?scan:{intents:[]},
+   runner:{runLink:async link=>{ran.push(link);return {...link,status:'committed'};}},
+   toast:msg=>window.fixture.toast=msg});
+  window.fixture={ctrl,root,store,ran,open:()=>ctrl.openDialog({productsList:[p],fullConfigs:rows}),original:prepared};
+  await window.fixture.open();
+ },{literal:fixture});
+ const selected=await page.evaluate(async()=>{
+  const f=window.fixture;
+  const button=f.root.querySelector('#ddr-pick-folder');
+  if(button.hidden)throw Error('原任务无最新导出入口');
+  await button.onclick();
+  return {job:await f.store.getJob('cr680-original'),toast:f.toast,original:f.original};
+ });
+ assert.equal(selected.job.links[0].externalRetry,true,selected.toast);
+ assert.deepEqual(selected.job.links[0].targets.map(t=>[t.position,t.wantDetail,t.wantSku]),
+  selected.original.targets.map(t=>[t.position,true,true]));
+ assert.equal(selected.job.links[0].frozenBasis.configOrder.find(c=>c.id===selected.job.links[0].targets[0].configId).nasVersion,'4');
+ await page.evaluate(async()=>{
+  const f=window.fixture;
+  const confirm=f.root.querySelector('.dd-replace-ext-confirm input');
+  if(confirm&&!confirm.checked)confirm.click();
+  await f.root.querySelector('#ddr-run').onclick();
+  f.root.querySelector('#ddr-close').click();
+  await f.open();
+ });
+ assert.deepEqual(await page.evaluate(async()=>{
+  const f=window.fixture;
+  return [f.ran.length,f.ctrl.getCurrentJob().jobId,f.root.querySelector('#ddr-run').disabled,
+   (await f.store.listJobs('intel')).length];
+ }),[1,'cr680-original',true,1]);
 });

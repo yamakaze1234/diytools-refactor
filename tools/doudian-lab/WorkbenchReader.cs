@@ -156,6 +156,7 @@ sealed class WorkbenchReader : Form
     static readonly string ProgressScript = Resource("progress.js");
     static readonly string SessionScript = Resource("session.js");
     static readonly string FormDetailScript = Resource("form-detail.js").TrimEnd().TrimEnd(';');
+    static readonly string SkuImageSwitchScript = Resource("sku-image-switch.js");
     static readonly string ReplacePreflightScript = Resource("replace-preflight.js").TrimEnd().TrimEnd(';');
     static readonly string ReplaceDetailScript = Resource("replace-detail.js").TrimEnd().TrimEnd(';');
     static readonly string ReplaceSkuScript = Resource("replace-sku.js").TrimEnd().TrimEnd(';');
@@ -2166,7 +2167,7 @@ sealed class WorkbenchReader : Form
                 return;
             }
             if (manual) note.Text = block != null ? SessionMessage(block) : ex.Message;
-            else result = block != null ? SessionResult(block) : JsonSerializer.Serialize(new { error = ex is CollectionError ? ex.Message : "后台读取失败，请手动核对" });
+            else result = block != null ? SessionResult(block) : JsonSerializer.Serialize(new { error = ex is CollectionError or MissingSkuIdentity ? ex.Message : "后台读取失败，请手动核对" });
         }
         finally
         {
@@ -2190,6 +2191,8 @@ sealed class WorkbenchReader : Form
     }
 
     sealed class CollectionError(string message) : Exception(message);
+    // 表单未稳定时仍走原有重读预算。最终缺少 SKU 身份才透传具体原因，不能解释成未开图。
+    sealed class MissingSkuIdentity() : Exception("未读到 SKU 身份，请核对抖店规格后重新抓取");
 
     static async Task<int[]> Progress(CoreWebView2 page, int index = -1)
     {
@@ -2232,10 +2235,14 @@ sealed class WorkbenchReader : Form
         }
     }
 
+    // 单条和批量重定位都随本次表单读取规格图开关，避免单条核对永远缺少开关状态。
+    string WithSkuImageSwitch(string expression) => mode == "background"
+        ? $"(\n{SkuImageSwitchScript}\n)({expression})" : expression;
+
     async Task<JsonDocument?> ProbeFormDetail(CoreWebView2 page)
     {
         var expression = $"(\n{FormDetailScript}\n)({JsonSerializer.Serialize(id)},{JsonSerializer.Serialize(expectedShop)})";
-        var raw = await page.ExecuteScriptAsync(expression);
+        var raw = await page.ExecuteScriptAsync(WithSkuImageSwitch(expression));
         if (string.IsNullOrWhiteSpace(raw) || raw == "null") return null;
         return JsonDocument.Parse(raw);
     }
@@ -2541,7 +2548,7 @@ sealed class WorkbenchReader : Form
         if (current==null || u.Scheme != "https" || u.IdnHost != (mock ? "fixture.invalid" : "fxg.jinritemai.com") || u.AbsolutePath.TrimEnd('/') != "/ffa/g/create")
             throw new Exception("请核对登录状态并进入指定商品编辑页");
         var script = Resource("detail.user.js").TrimEnd().TrimEnd(';');
-        var data = await core.ExecuteScriptAsync("((detailMapReadOnly,detailMapArea,detailMapPartial)=>(\n" + script + "\n))(true,undefined,true)");
+        var data = await core.ExecuteScriptAsync(WithSkuImageSwitch("((detailMapReadOnly,detailMapArea,detailMapPartial)=>(\n" + script + "\n))(true,undefined,true)"));
         if (data.Length > 2097152) throw new Exception("页面数据过大");
         using var doc = JsonDocument.Parse(data);
         var value = doc.RootElement;
@@ -2560,7 +2567,8 @@ sealed class WorkbenchReader : Form
                 throw new CollectionError($"当前页面店铺与预期不符，请返回：{expectedShop}");
             }
         }
-        if (!manual && !mock && value.GetProperty("skus").GetArrayLength() == 0) throw new Exception("未读到 SKU，请手动核对");
+        if (!manual && !mock && (!value.TryGetProperty("skus", out var skus) ||
+            skus.ValueKind != JsonValueKind.Array || skus.GetArrayLength() == 0)) throw new MissingSkuIdentity();
         return data;
     }
 
@@ -2785,6 +2793,8 @@ sealed class WorkbenchReader : Form
         int lazyLoadGraceMs = ReplacementGuard.DetailLazyLoadGraceMs)
     {
         var expr = $"(\n{ReplacePreflightScript}\n)({JsonSerializer.Serialize(stage)})";
+        // 页面可能在关闭开关后仍残留旧图，预检同步读取明确的关闭状态。
+        expr = $"(p => {{ const s = (\n{SkuImageSwitchScript}\n)({{skus:p?.formSkus}}); if(p) {{ p.skuImagesEnabled=s.skuImagesEnabled; p.skuImageSwitchConflict=s.skuImageSwitchConflict; }} return p; }})({expr})";
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         DateTime? firstReadyAt = null;
         DateTime? lastScrollNudgeAt = null;
@@ -3029,20 +3039,21 @@ sealed class WorkbenchReader : Form
             takeoverBeforeDetailKeys = liveDetails.Select(x =>
                 x.TryGetProperty("key", out var kk) ? kk.GetString() ?? "" : "").ToList();
 
-            if (detailOps.Count > 0)
+            // 即使只替换规格图，仍需确认用作序位依据的整链详情图没有漂移。
+            if (detailOps.Count > 0 || skuOps.Count > 0)
             {
                 if (probe.GetProperty("hasAdvancedView").GetBoolean()) AddHardBlocker("页面处于高级装修画布，首期仅支持普通视图");
                 if (probe.GetProperty("hasMultiNormalViews").GetBoolean()) AddHardBlocker("页面存在多个详情图列表视图，已阻断");
                 if (!probe.GetProperty("hasNormalView").GetBoolean()) AddHardBlocker("未检测到普通详情图列表");
-                if (probe.GetProperty("detailDisabled").GetBoolean()) AddHardBlocker("详情图编辑区处于禁用状态");
-                if (!probe.GetProperty("hasDetailFileInput").GetBoolean() || probe.GetProperty("detailFileDisabled").GetBoolean())
+                if (detailOps.Count > 0 && probe.GetProperty("detailDisabled").GetBoolean()) AddHardBlocker("详情图编辑区处于禁用状态");
+                if (detailOps.Count > 0 && (!probe.GetProperty("hasDetailFileInput").GetBoolean() || probe.GetProperty("detailFileDisabled").GetBoolean()))
                     AddHardBlocker("详情图专属上传控件缺失或已禁用");
                 if (probe.TryGetProperty("detailSourceConflict", out var dsc) && dsc.ValueKind == JsonValueKind.True)
                     AddHardBlocker("页面数据尚未稳定，已跳过保护，请稍后重试");
                 if (probe.GetProperty("hasComplexTag").GetBoolean()) AddHardBlocker("该商品详情页包含文字或装修模块（非纯图片），已跳过");
                 int maxUp = probe.TryGetProperty("maxUploadCount", out var mu) && mu.ValueKind == JsonValueKind.Number
                     ? mu.GetInt32() : 50 - liveDetails.Count;
-                if (liveDetails.Count >= 50 || maxUp < 1) AddHardBlocker($"抖店详情图已满 {liveDetails.Count}/50 张，请先删除 1 张多余图片后再试");
+                if (detailOps.Count > 0 && (liveDetails.Count >= 50 || maxUp < 1)) AddHardBlocker($"抖店详情图已满 {liveDetails.Count}/50 张，请先删除 1 张多余图片后再试");
                 if (expectedDetailKeys.Count == 0 || liveDetails.Count != expectedDetailKeys.Count)
                 {
                     AddHardBlocker($"详情图总数已变更（原 {expectedDetailKeys.Count} 张，现 {liveDetails.Count} 张），请去「详情图定位」重新定位");
@@ -3115,13 +3126,6 @@ sealed class WorkbenchReader : Form
                     }
                 }
             }
-            else if (initHasNormalView || probe.GetProperty("detailSourceConflict").GetBoolean())
-            {
-                if (probe.TryGetProperty("detailSourceConflict", out var dscSku) && dscSku.ValueKind == JsonValueKind.True)
-                    AddHardBlocker("页面数据尚未稳定，已跳过保护，请稍后重试");
-                if (!probe.TryGetProperty("liveDetailFormReadable", out var ldrSku) || ldrSku.ValueKind != JsonValueKind.True)
-                    AddHardBlocker("页面详情表单不可读，已跳过保护");
-            }
 
             // 规格组与 SKU 预检（无论是否换 SKU 图，均独立校验全量目标 SKU 归属并记录全量初始图键）
             var formSpecs = probe.GetProperty("formSpecGroups").EnumerateArray()
@@ -3158,7 +3162,9 @@ sealed class WorkbenchReader : Form
             if (skuOps.Count > 0)
             {
                 var imgGroups = formSpecs.Where(g => g.GetProperty("values").EnumerateArray().Any(v => v.GetProperty("hasImg").GetBoolean())).ToList();
-                if (imgGroups.Count != 1) AddHardBlocker($"检测到 {imgGroups.Count} 个带图规格组（须严格为 1）");
+                // 预检未读到图片不能断定开关关闭。保留原有唯一带图规格组要求，绝不降级为仅替换配置图。
+                if (imgGroups.Count == 0) AddHardBlocker("未读到带图规格组，请核对抖店 SKU 图开关及图片，本次换图已阻止");
+                else if (imgGroups.Count != 1) AddHardBlocker($"检测到 {imgGroups.Count} 个带图规格组（须严格为 1）");
                 var domGroups = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
                 foreach (var dg in probe.GetProperty("domSpecGroups").EnumerateArray())
                 {
@@ -3167,51 +3173,37 @@ sealed class WorkbenchReader : Form
                         AddHardBlocker($"DOM 规格容器存在空或重复 ID：{domIdKey}");
                     else domGroups[domIdKey] = dg;
                 }
-                var seenSkuIds = new HashSet<string>(StringComparer.Ordinal);
-                var seenSpecValIds = new HashSet<string>(StringComparer.Ordinal);
-
-                for (int si = 0; si < skuOps.Count; si++)
+                // 有明确的相反信号时停在规格图预检，避免将开关冲突误当成控件缺失。
+                if ((probe.TryGetProperty("skuImageSwitchConflict", out var conflict) && conflict.ValueKind == JsonValueKind.True) ||
+                    (probe.TryGetProperty("skuImagesEnabled", out var enabled) && enabled.ValueKind == JsonValueKind.False))
+                    AddHardBlocker("抖店未开启规格图，已保留原换图范围");
+                if (formSpecs.Count != 1) AddHardBlocker("无法确定唯一实际商品规格组，请核对");
+                else if (imgGroups.Count == 1)
                 {
-                    var op = skuOps[si];
-                    var sid = op.GetProperty("skuId").GetString() ?? "";
-                    if (string.IsNullOrEmpty(sid) || !seenSkuIds.Add(sid)) { AddHardBlocker($"SKU 指令包含空或重复 SKUID：{sid}"); continue; }
-                    var matchedSkus = formSkus.Where(s => s.GetProperty("skuId").GetString() == sid).ToList();
-                    if (matchedSkus.Count != 1) { AddHardBlocker($"目标链未唯一找到 SKU {sid}"); continue; }
-                    var imgVals = matchedSkus[0].GetProperty("specDetailIds").EnumerateArray()
-                        .Select(x => x.GetString() ?? "")
-                        .Where(vid => valById.ContainsKey(vid) && valById[vid].val.GetProperty("hasImg").GetBoolean())
-                        .Select(vid => valById[vid]).ToList();
-                    if (imgVals.Count != 1) { AddHardBlocker($"SKU {sid} 命中 {imgVals.Count} 个带图规格值（须严格唯一）"); continue; }
-                    var (gName, val) = imgVals[0];
-                    var refCount = val.GetProperty("referencedSkuCount").GetInt32();
-                    if (refCount != 1) { AddHardBlocker($"规格「{val.GetProperty("name").GetString()}」SKU 引用数为 {refCount}（须严格 1:1），已阻断"); continue; }
-                    var domId = "skuValue-" + gName;
-                    var vName = val.GetProperty("name").GetString() ?? "";
-                    var vId = val.GetProperty("id").GetString() ?? "";
-                    var vImgKey = val.GetProperty("imgKey").GetString() ?? "";
-                    if (string.IsNullOrEmpty(vImgKey)) { AddHardBlocker($"规格「{vName}」表单规格图素材键为空，已阻断"); continue; }
-                    if (!seenSpecValIds.Add(vId)) { AddHardBlocker($"多个 SKU 指令指向同一规格值 {vId}"); continue; }
-                    if (!domGroups.TryGetValue(domId, out var domG) || !domG.GetProperty("visible").GetBoolean())
+                    var group = imgGroups[0];
+                    var domId = "skuValue-" + group.GetProperty("name").GetString();
+                    if (!domGroups.TryGetValue(domId, out var domG)) AddHardBlocker($"未找到可见规格容器 {domId}");
+                    else
                     {
-                        AddHardBlocker($"未找到可见规格容器 {domId}"); continue;
+                        var error = SpecImageOrder.Validate(input, group, domG, formSkus, skuOps, expectedDetailKeys.Count);
+                        if (error.Length > 0) AddHardBlocker(error);
+                        else for (int si = 0; si < skuOps.Count; si++)
+                        {
+                            var op = skuOps[si];
+                            int index = op.GetProperty("specIndex").GetInt32();
+                            var val = group.GetProperty("values")[index];
+                            var row = domG.GetProperty("rows")[index];
+                            var vName = val.GetProperty("name").GetString() ?? "";
+                            var vId = val.GetProperty("id").GetString() ?? "";
+                            var vImgKey = val.GetProperty("imgKey").GetString() ?? "";
+                            if (!row.GetProperty("hasFileInput").GetBoolean() || row.GetProperty("fileDisabled").GetBoolean())
+                            { AddHardBlocker($"规格「{vName}」上传控件不可用"); continue; }
+                            var owner = row.GetProperty("imageOwner");
+                            if (!owner.GetProperty("found").GetBoolean() || owner.GetProperty("disabled").GetBoolean())
+                            { AddHardBlocker($"规格「{vName}」已被活动锁定，暂无法替换规格图"); continue; }
+                            skuExecPlans.Add((op, stagedSkuBase64[si], vId, vName, domId, vImgKey));
+                        }
                     }
-                    // 严格按名称唯一匹配（拒绝同名用图消歧），且强制 DOM imgKey 非空并与表单一致
-                    var matchedRows = domG.GetProperty("rows").EnumerateArray()
-                        .Where(r => (r.GetProperty("name").GetString() ?? "") == vName)
-                        .ToList();
-                    if (matchedRows.Count != 1) { AddHardBlocker($"规格「{vName}」DOM 名称行匹配到 {matchedRows.Count} 行（须严格唯一）"); continue; }
-                    var row = matchedRows[0];
-                    var domRowImgKey = row.GetProperty("imgKey").GetString() ?? "";
-                    if (string.IsNullOrEmpty(domRowImgKey) || domRowImgKey != vImgKey)
-                    {
-                        AddHardBlocker($"规格「{vName}」DOM 图键为空或与表单图键不一致，已阻断"); continue;
-                    }
-                    if (!row.GetProperty("hasFileInput").GetBoolean() || row.GetProperty("fileDisabled").GetBoolean())
-                    { AddHardBlocker($"规格「{vName}」上传控件不可用"); continue; }
-                    var owner = row.GetProperty("imageOwner");
-                    if (!owner.GetProperty("found").GetBoolean() || owner.GetProperty("disabled").GetBoolean())
-                    { AddHardBlocker($"规格「{vName}」已被活动锁定，暂无法替换规格图"); continue; }
-                    skuExecPlans.Add((op, stagedSkuBase64[si], vId, vName, domId, vImgKey));
                 }
             }
 
@@ -3353,7 +3345,9 @@ sealed class WorkbenchReader : Form
                     var fileName = item.op.GetProperty("fileName").GetString() ?? "";
                     return new
                     {
-                        skuId = item.op.GetProperty("skuId").GetString() ?? "",
+                        configId = item.op.GetProperty("configId").GetString() ?? "",
+                        specIndex = item.op.GetProperty("specIndex").GetInt32(),
+                        specCount = item.op.GetProperty("specCount").GetInt32(),
                         specValueId = item.specValueId,
                         domGroupId = item.domGroupId,
                         specValueName = item.specValueName,
@@ -3380,7 +3374,7 @@ sealed class WorkbenchReader : Form
                     {
                         offset,
                         batchCount = chunk.Count,
-                        skuIds = chunk.Select(x => x.op.GetProperty("skuId").GetString() ?? "").ToList(),
+                        configIds = chunk.Select(x => x.op.GetProperty("configId").GetString() ?? "").ToList(),
                         step
                     });
                     FinishImmediate(new
@@ -3396,7 +3390,8 @@ sealed class WorkbenchReader : Form
                 foreach (var rItem in resArr.EnumerateArray())
                 {
                     if (!chunk.Any(x => x.specValueId == rItem.GetProperty("specValueId").GetString() &&
-                        x.op.GetProperty("skuId").GetString() == rItem.GetProperty("skuId").GetString() &&
+                        x.op.GetProperty("configId").GetString() == rItem.GetProperty("configId").GetString() &&
+                        x.op.GetProperty("specIndex").GetInt32() == rItem.GetProperty("specIndex").GetInt32() &&
                         x.oldImgKey == rItem.GetProperty("oldImgKey").GetString()))
                         throw new CollectionError("SKU 上传回执与锁定规格不符");
                     takeoverSkuReplaced.Add(rItem.Clone());

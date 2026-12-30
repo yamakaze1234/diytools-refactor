@@ -224,8 +224,9 @@ test('实机 Playwright · 需求 1：独立异常批量重新定位区、全选
    const ctrl=createReplaceTaskController({
     mountRoot:root,shop:()=>shop,readFullConfigs:()=>allRows,readDirtyDraftIds:()=>[],
     // 外部导出任务同样需要从夹具最新状态重算定位归属。
-    readLiveSnapshot:async l=>buildFrozenLinkPlan({product:prodById.get(l.workbenchProductId),fullConfigs:allRows,
-     savedRecord:savedRecords.get(l.workbenchProductId),candidate:{allConfigs:true},wantDetail:l.wantDetail,wantSku:l.wantSku}),
+    // 外部图校验使用与图位版本同次读取的完整记录。
+    readLiveSnapshot:async l=>({...buildFrozenLinkPlan({product:prodById.get(l.workbenchProductId),fullConfigs:allRows,
+     savedRecord:savedRecords.get(l.workbenchProductId),candidate:{allConfigs:true},wantDetail:l.wantDetail,wantSku:l.wantSku}),fullConfigs:allRows}),
     readSavedRecord:async link=>structuredClone(savedRecords.get(link.workbenchProductId)),
     saveDetailMapRecord:async(link,next,{expectedRecordVersion=''}={})=>{
      const cur=savedRecords.get(link.workbenchProductId);
@@ -255,7 +256,11 @@ test('实机 Playwright · 需求 1：独立异常批量重新定位区、全选
      if(req.action==='replace-stage-external-asset'){
       return {ok:true,fileName:req.fileName,sha256:req.expectedSha256,bytes:220000};
      }
+     // 与实际批次接口一致，缺快照行必须共享本次打开的读取器。
+     if(req.action==='open-reader-batch')return {batchId:'batch-relocate-test'};
+     if(req.action==='close-reader-batch')return {closed:req.batchId==='batch-relocate-test'};
      if(req.action==='background'){
+      if(req.batchId!=='batch-relocate-test')throw Error('批次身份不符');
       // 与 Rust detail_lab.rs:read_product / request_shop / validate_manual_context 保持 100% 严格字段校验
       if(!['intel','gigabyte','jonsbo'].includes(req.shopId))throw Error('缺少店铺');
       if(typeof req.workbenchProductId!=='string'||!req.workbenchProductId.trim()||req.workbenchProductId.length>=256){
@@ -395,7 +400,7 @@ test('实机 Playwright · 需求 1：独立异常批量重新定位区、全选
   assert.equal(setupInfo.modalOpen,true);
   assert.deepEqual(setupInfo.bgOrder,['3836915120076882002','3836915120076882003'],'仅对缺快照的 2 条串行补抓 background，缓存项 X400CG 0 秒直开');
   assert.equal(setupInfo.maxInFlightBg,1,'补抓 background 必须严格串行（并发 <= 1）');
-  assert.equal(setupInfo.x400Checked,true);
+  assert.equal(setupInfo.x400Checked,false,'配置区已换图，需本人核对后勾选');
   assert.equal(setupInfo.z20Checked,true);
   assert.equal(setupInfo.mbChecked,false,'存在手工绑定失配的商品默认不得勾选');
   assert.equal(setupInfo.mbDisabled,true,'失配商品在微调确认前禁止静默勾选');
@@ -453,6 +458,12 @@ test('实机 Playwright · 需求 1：独立异常批量重新定位区、全选
    singleMd.querySelector('#dd-relocate-ack-mismatch').click();
    singleMd.querySelector('#dd-relocate-batch-confirm').click();
    await new Promise(r=>setTimeout(r,40));
+   // 真实换图和失配行即使已微调，也须本人明确勾选。头尾顺移的另一行仍默认选中。
+   for(const pid of ['wb-x400','wb-mb']){
+    const cb=bmd.querySelector('[data-pid="'+pid+'"] .dd-batch-reloc-cb');
+    if(cb.checked||cb.disabled)throw Error(pid+' 未保留人工勾选权');
+    cb.click();
+   }
    const mbAfterTune={
     badge:bmd.querySelector('.dd-batch-reloc-item[data-pid="wb-mb"] .dd-tag-soft')?.textContent,
     checked:bmd.querySelector('.dd-batch-reloc-item[data-pid="wb-mb"] .dd-batch-reloc-cb')?.checked,
@@ -564,8 +575,9 @@ test('实机 Playwright · 需求 2 + 3 + 4：外部文件夹未匹配/局部覆
 
    const ctrl=createReplaceTaskController({
     mountRoot:root,shop:()=>shop,readFullConfigs:()=>allRows,readDirtyDraftIds:()=>[],
-    readLiveSnapshot:async l=>buildFrozenLinkPlan({product:products(allRows,shop).find(x=>x.workbenchProductId===l.workbenchProductId),
-     fullConfigs:allRows,savedRecord:recById.get(l.workbenchProductId),candidate:{allConfigs:true},wantDetail:l.wantDetail,wantSku:l.wantSku}),
+    // 外部图校验使用与图位版本同次读取的完整记录。
+    readLiveSnapshot:async l=>({...buildFrozenLinkPlan({product:products(allRows,shop).find(x=>x.workbenchProductId===l.workbenchProductId),
+     fullConfigs:allRows,savedRecord:recById.get(l.workbenchProductId),candidate:{allConfigs:true},wantDetail:l.wantDetail,wantSku:l.wantSku}),fullConfigs:allRows}),
     readSavedRecord:async l=>structuredClone(recById.get(l.workbenchProductId)),
     saveDetailMapRecord:async(_l,next)=>{saveRecordCalls++;return structuredClone(next);},
     renderReplaceAssets:async()=>new Map(),

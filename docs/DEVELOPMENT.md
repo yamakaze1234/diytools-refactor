@@ -13,6 +13,12 @@ pnpm --dir apps/desktop tauri dev --features formal-nas-client --config src-taur
 
 `pnpm dev:web` 仅运行前端。保存、同步、ERP 和软件更新需要 Tauri 宿主。开发数据与发行版数据独立；可选 ERP 环境见 [ERP worker](../services/erp-worker/README.md)。
 
+## 正式账号版
+
+使用生产配置 `tauri.nas-intel-production.conf.json` 和 Cargo 特性 `local-erp-sql`。它包含 `formal-nas-client`、`detail-lab`、`agent-tools`。构建前从本版源码准备 CLI 和读取器，设置 `VITE_DETAIL_LAB=1`、`DIYTOOLS_DETAIL_READER`、`DIYTOOLS_AGENT_CLI_PATH` 和 `DIYTOOLS_COST_READER_PATH`。
+
+库存查询在核权后调用签名 ERP v2 组件。已安装的 0.2.87 通过完整校验后可复用，未安装时从原通道验签和校验压缩包，仅在独立缓存保留 worker 与签名记录。缓存按内容摘要隔离，使用时再次核验。当前版本固定了已验程序摘要，后续切换 ERP 组件前需复验只读查询并适配工作台。匹配组件指针、接入配置和更新通道保持独立。
+
 ## 测试与构建
 
 ```powershell

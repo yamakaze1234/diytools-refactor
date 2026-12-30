@@ -3,6 +3,9 @@
 mod nas_launch;
 #[cfg(feature = "formal-nas-client")]
 pub use nas_launch::prepare_formal_launch;
+// 正式原账号版不允许混入公司凭据或模拟扫码路径。
+#[cfg(all(feature="local-erp-sql",any(feature="nas-acceptance",feature="company-employee-auth",feature="review-host")))]
+compile_error!("正式原账号 SQL 客户端不能与验收库、公司票据或评审宿主混装");
 #[cfg(feature = "nas-acceptance")]
 pub mod nas_acceptance;
 #[cfg(feature = "detail-lab")]
@@ -378,6 +381,8 @@ pub fn run() {
             cloud_native::cq360_accounting_cost,
             close_dingtalk_test_workbench,
             company_employee_auth,
+            // 专用 FF07 试验独立于日常配置工作台，后者不再注册公司商品命令。
+            #[cfg(feature="ff07-company-trial")]
             cloud_native::company_saved_product,
             cloud_native::nas_erp_read,
             workbench_store::workbench_request,

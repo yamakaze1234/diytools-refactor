@@ -18,7 +18,8 @@ export function normalizeUsername(value){
  return value.trim().toLowerCase();
 }
 function validPassword(value){
- requireValue(typeof value==='string'&&Buffer.byteLength(value)>0&&Buffer.byteLength(value)<=4096);
+ // 登录按原值校验，包括旧账号可能使用的纯空白。整包大小和并发仍由认证入口限制。
+ requireValue(typeof value==='string'&&value.length>0);
 }
 
 export async function hashPassword(password,salt=randomBytes(16)){
@@ -109,18 +110,24 @@ export function createLocalAuth(db,config,{now=Date.now}={}){
   return {};
  }
 
- async function authenticate(header){
+ // 每次都查询当前会话、账号绑定与成员状态。复核函数只保留摘要，不把票据挂在成员或响应上。
+ function sessionReader(header){
   const access=typeof header==='string'?header.slice(7):null;
   requireValue(typeof header==='string'&&header.startsWith('Bearer ')&&validAccess(access),'UNAUTHENTICATED',401);
-  const {rows:[member]}=await db.query(`
+  const hash=digest(access);
+  return async(connection=db)=>{
+   // 在已有写事务中 now() 固定为事务开始时间，必须以复核语句执行时间判断过期。
+   const {rows:[member]}=await connection.query(`
    SELECT s.uid,s.workspace_id AS "workspaceId",a.member_id AS "memberId",a.display_name AS name
    FROM nas_auth.sessions s JOIN nas_auth.accounts a USING(workspace_id,uid)
    JOIN nas_auth.members m USING(workspace_id,uid)
-   WHERE s.workspace_id=$1 AND s.access_hash=$2 AND s.access_until>now() AND s.refresh_until>now()
+   WHERE s.workspace_id=$1 AND s.access_hash=$2 AND s.access_until>statement_timestamp() AND s.refresh_until>statement_timestamp()
     AND a.password_salt=s.credential_salt AND m.enabled`,
-  [config.workspace,digest(access)]);
-  if(!member)throw denied();
-  return member;
+   [config.workspace,hash]);
+   if(!member)throw denied();
+   return member;
+  };
  }
- return {authenticate,login,refresh,logout};
+ async function authenticate(header){return sessionReader(header)();}
+ return {authenticate,sessionReader,login,refresh,logout};
 }

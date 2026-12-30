@@ -418,7 +418,7 @@ try{
  await page.evaluate(()=>workbenchReloadAfterCache());
  await page.waitForFunction(at=>performance.timeOrigin!==at&&window.workbenchReady===true,beforeCacheReload);
  await page.getByRole('button',{name:'价格',exact:true}).click();await page.locator('#price-profit-title').waitFor();assert.equal((await page.evaluate(()=>workbenchCacheStatus())).count,0);
- // P2：三标签附加真实保存到合成 NAS；本机 ERP 查询仍为 mock。
+ // 正式版已有独立图片样式页签，核对四个入口；固定附加写入合成 NAS，本机 ERP 查询仍用样本。
  let localJob=null,stopCalls=0,logoutCalls=0;
  await page.route('**/api/erp-matching',async route=>{
   const input=route.request().postDataJSON();
@@ -427,7 +427,8 @@ try{
   await route.fulfill({json:{ok:true,result:input.action==='status'?{connected:true,user:'离线验收'}:input.action==='match_search'?{rows:[{goodsId:'9900791',name:'本店固定附加'}],total:1}:{job:localJob}}});
  });
  if(await page.locator('.pp-menu').getAttribute('open')===null)await page.locator('.pp-menu > summary').click();await page.locator('#pp-shop-settings').click();
- assert.equal(await page.locator('.shop-settings-tabs [role=tab]').count(),3);await page.locator('#shop-extra-toggle').click();
+ assert.deepEqual(await page.locator('.shop-settings-tabs [role=tab]').evaluateAll(nodes=>nodes.map(n=>n.dataset.shopTab)),['erp','base','rule','poster']);
+ await page.locator('#shop-extra-toggle').click();
  await page.locator('#shop-extra-query').fill('9900791');await page.locator('#shop-extra-search').click();await page.locator('[data-extra-pick]').click();await page.locator('#shop-extra-qty').fill('2');await page.locator('#shop-extra-add-button').click();
  await page.locator('#shop-erp-save').click();await dialog.waitFor({state:'hidden'});
  assert.deepEqual((await client.workspaceCatalog()).shopSettings.intel.erpDefaultExtras.map(row=>row.goodsId),['29369','131060','7031','56020','50681','9900791']);

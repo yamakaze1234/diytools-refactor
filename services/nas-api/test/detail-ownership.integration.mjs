@@ -44,6 +44,13 @@ test('同店定位归属 · 旧 20 套归档，新 13 套只选当前 31 图的�
  const summaries=(id,n)=>Array.from({length:n},(_,i)=>({id:id+'-'+(i+1),shopId:shop,productId:id,product:id,name:'配置'+(i+1),
   spu:external,skuId:String((id==='old'?1000:2000)+i+1),workspaceOrder:i+1}));
  const bridge=data=>({shopId:shop,payload:next.body,records:Object.fromEntries(data.records.map(r=>[r.internal_id,r.body])),uncertain:data.uncertain});
+ // 只带布尔类型的旧模板也必须出现在工作区摘要，供定位端明确排除。
+ await setup('template',1,3000);
+ await db.exec(`UPDATE intel_live.configurations SET fields='{"isTemplate":true}',spu='' WHERE product_id='template'`);
+ const index=await fetch(api.url+'/api/v1/operations/workspace-index?shop_id=intel',{
+  headers:{'x-workbench-deployment':fixtureDeployment}});
+ assert.equal(index.status,200);
+ assert.equal((await index.json()).data.summaries.find(row=>row.productId==='template').isTemplate,true);
  await setup('old',20,1000);
  const stored=await call('detail-maps/old',old);
  assert.equal(stored.status,200,JSON.stringify(stored).slice(0,240));
@@ -197,6 +204,11 @@ async function exerciseBrowser(api,request,setup){
      await check();
     }
    }
+   // 在途任务不能删除。模拟人工核实后结案，再清掉此合成任务。
+   let refused=false;
+   try{await store.deleteJob('pending');}catch{refused=true;}
+   if(!refused||!(await store.getJob('pending')))throw Error('在途任务被误删');
+   await store.saveJob({shopId:'intel',id:'pending',links:[{workbenchProductId:oldId,status:'committed'}]});
    await store.deleteJob('pending');
    await check(async()=>{throw Error('凭证不可读');});
    await check(async()=>({intents:[{shopId:'intel',workbenchProductId:oldId,doudianProductId:'other'}]}));
@@ -204,19 +216,19 @@ async function exerciseBrowser(api,request,setup){
    return results;
   },{oldId,id,external});
   assert.deepEqual(blocked,Array(17).fill(true));
-  const result=page.evaluate(async({id,map})=>{
+  const result=page.evaluate(async({id,map,oldId})=>{
    const {transferMap}=await import('/detail-map-transfer.js');
-   const item={shopId:'intel',workbenchProductId:id,configs:map.detail.filter(r=>r.configId).map(r=>({id:r.configId}))};
-   return transferMap(item,map,window.pipeCall,async()=>({intents:[]}),()=>true);
-  },{id,map});
-  const button=page.getByRole('button',{name:/签发并立即接管/});
+   const item={name:'合成 GT502白',shopId:'intel',workbenchProductId:id,configs:map.detail.filter(r=>r.configId).map(r=>({id:r.configId}))};
+   return transferMap(item,map,window.pipeCall,async()=>({intents:[]}),()=>true,oldId);
+  },{id,map,oldId});
+  const button=page.getByRole('button',{name:/确认并更新定位/});
   await Promise.race([button.waitFor({timeout:5000}),result]);
   const notice=await page.locator('dialog').innerText();
   assert.match(notice,/第 10–24 张，共 15 套/);
-  assert.match(notice,/记录当前登录账号/);
-  assert.doesNotMatch(notice,/负责人/);
-  assert.ok(await button.isDisabled());
-  for(const box of await page.getByRole('checkbox').all())await box.check();
+  assert.match(notice,/合成 GT502白/);
+  assert.doesNotMatch(notice,/签发|接管|pipeOld|pipeNew/);
+  assert.equal(await page.getByRole('checkbox').count(),0);
+  assert.ok(await button.isEnabled());
   await button.click();
   assert.deepEqual(await result,map);
   assert.deepEqual(calls,['transfer-inspect','transfer-approve','transfer-takeover']);

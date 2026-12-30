@@ -217,7 +217,8 @@ export async function createWebServer(env = process.env) {
     if (sessions.size + logins >= 500) throw new Fault(503, 'SESSION_CAPACITY');
     const credentials = parseJson(await readBody(req, 16 * 1024, new Fault(413, 'PAYLOAD_TOO_LARGE')));
     const username = typeof credentials?.username === 'string' ? credentials.username.trim() : '', password = credentials?.password;
-    if (!validString(username, 192) || !validString(password, 4096)) throw new Fault(400, 'INVALID_CREDENTIALS');
+    // 沿用认证整包限制，旧账号密码中的空白也要原样交给 NAS 验证。
+    if (!validString(username, 192) || typeof password !== 'string' || !password) throw new Fault(400, 'INVALID_CREDENTIALS');
     // 读取请求体期间可能已有另一个登录进入，拿到名额后才调用 NAS。
     if (sessions.size + logins >= 500) throw new Fault(503, 'SESSION_CAPACITY');
     logins++;

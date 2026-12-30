@@ -234,6 +234,17 @@ test('原图、上传、图库、ERP、设计、认证透传及非白名单方�
   assert.equal(calls.length, count);
 });
 
+test('本地账号密码保留原文，超过旧长度限制仍可转交 NAS', async () => {
+  currentProfile = profile;
+  loginExpiry = 7200;
+  const first = calls.length;
+  const password = ' 甲' + 'A'.repeat(4097) + ' ';
+  assert.equal((await signIn({body: {...credentials, password: ''}})).status, 400);
+  assert.equal(calls.length, first);
+  assert.equal((await signIn({body: {...credentials, password}})).status, 200);
+  assert.equal(calls[first].data.password, password);
+});
+
 test('请求格式和体积受限，所有响应禁缓存并携带安全响应头', async () => {
   const count = calls.length;
   assert.equal((await signIn({headers: {'content-type': 'text/plain'}})).status, 415);

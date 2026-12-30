@@ -132,11 +132,14 @@ export function applyPosterStyle(source,target,{colors=true,format=true,images=f
  for(const m of sourceModules){const match=targetModules.find(t=>!used.has(t)&&t.type===m.type&&t.id===m.id)||targetModules.find(t=>!used.has(t)&&t.type===m.type);if(match){used.add(match);pairs.push([m,match]);}}
  for(const [from,to] of pairs){if(colors)copyKeys(from,to,['color','background']);if(format)copyKeys(from,to,['size','weight','gap','fontFamily','visible']);}
  target.modules=format?[...pairs.map(([,to])=>to),...targetModules.filter(t=>!used.has(t))]:targetModules;
+ // 跨店套用样式时保留目标品牌的格式和位置。
+ const localBrand=key=>key==='header.brand'&&src.shopId!==target.shopId;
  const mapText=key=>{
+  if(localBrand(key))return null;
   if(key.startsWith('part.'))return (target.parts||[]).some(p=>key.startsWith(`part.${p.slot}.`))?key:null;
   const pair=pairs.find(([m])=>key.startsWith(m.id+'.'));return pair?pair[1].id+key.slice(pair[0].id.length):null;
  };
- const covered=key=>key.startsWith('part.')?(src.parts||[]).some(p=>key.startsWith(`part.${p.slot}.`)):pairs.some(([,m])=>key.startsWith(m.id+'.'));
+ const covered=key=>localBrand(key)?false:key.startsWith('part.')?(src.parts||[]).some(p=>key.startsWith(`part.${p.slot}.`)):pairs.some(([,m])=>key.startsWith(m.id+'.'));
  const keys=[...(colors?['color']:[]),...(format?['size','weight','fontFamily','italic','strikethrough','x','y','width','height','hidden']:[])];
  for(const styleField of ['textStyles','skuTextStyles']){
  const styles=clone(target[styleField]||{});

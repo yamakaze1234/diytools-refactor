@@ -229,7 +229,8 @@ test('纯正式构建隔离：共用 reui-layout.css 不含详情图待核对红
  assert.doesNotMatch(css,/rail-detail-pending|detail-lab-pending/i,'共用正式 CSS 不得残留详情图红点规则');
 });
 
-test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对、忽略/保存闭环、未匹配手绑、双主题对比度>=4.5与零溢出',async t=>{
+// 复用部署同款定位界面与隔离原生调用，不加载真实账号或商品。
+async function pendingPage(t){
  const browser=await chromium.launch({headless:true,channel:'msedge'});
  t.after(()=>browser.close());
  const page=await browser.newPage({viewport:{width:1440,height:880}});
@@ -322,6 +323,7 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
     ...mkRows('intel','wb-2','X400CG竖装','3835579511915806861',11,5,false),
     ...mkRows('intel','wb-3','新24期M300海景房','',10,5,false),
     ...mkRows('intel','wb-4','测试补充款A','3899000011112222333',4,0,false),
+    ...mkRows('intel','wb-517','GT502白','9700000000000000517',15,0),
     ...s960Rows
    ],
    gigabyte:[
@@ -359,8 +361,9 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
    calls:[],
    nextSaveError:null,
    nextReadMismatch:false,
-   savedStore,
+   savedStore,summariesByShop,
    emitResult(res){bridgeResHandler?.(res);},
+   realBridgeRequest(req){return bridgeReqHandler(req);},
    switchShop(nextShop){
     harness.shop=nextShop;
     document.getElementById('heading-title').textContent=nextShop.name;
@@ -406,6 +409,14 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
      }
      return rec?structuredClone(rec):null;
     }
+    if(req.action==='replace-read-intents')return {intents:harness.intents||[]};
+    if(req.action==='transfer-inspect')return {shop:'intel',old:harness.owner||'former-517',target:'wb-517',
+     external:req.map.productId,count:15,fingerprint:'test'};
+    if(req.action==='transfer-approve')return {grant:'fixture',fingerprint:'test'};
+    if(req.action==='transfer-takeover'){
+     savedStore.set(req.shopId+'|'+req.workbenchProductId,structuredClone(req.map));
+     return structuredClone(req.map);
+    }
     if(req.action==='save'){
      if(harness.nextSaveError){
       const err=harness.nextSaveError;
@@ -421,6 +432,124 @@ test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对�
   });
  });
 
+ return page;
+}
+
+test('定位只排除明确模板，保留同名未绑定普通链接，模板待核不计数也不删除',async t=>{
+ const page=await pendingPage(t);
+ page.setDefaultTimeout(5000);
+ await page.evaluate(()=>{
+  const h=window.pendingTest,base={shopId:'intel',product:'白色ATX',spu:'',skuId:'',name:'配置1'};
+  h.summariesByShop.intel=[
+   {...base,id:'a',productId:'tpl-a',productCategory:'主机模板'},
+   {...base,id:'b',productId:'tpl-b',product:'黑色ATX',isTemplate:true,spu:'12345'},
+   {...base,id:'c',productId:'normal'}
+  ];
+  h.emitResult({status:'pending_review',local:{shopId:'intel',id:'tpl-b',payload:{productId:'12345'}}});
+ });
+ await page.click('#doudian-detail-map-sidebar-open');
+ const rows=page.locator('.dd-overview-row');
+ await rows.first().waitFor();
+ assert.equal(await rows.count(),1);
+ assert.match(await rows.innerText(),/白色ATX[\s\S]*抖店 ID — · SPU —/);
+ for(const id of ['dd-filter-all','dd-filter-missing','dd-overview-batch'])assert.match(await page.locator('#'+id).innerText(),/\(1\)/);
+ assert.equal(await page.evaluate(()=>document.body.dataset.detailLabPendingCount),'0');
+ await page.locator('#dd-overview-search').fill('黑色ATX');
+ assert.equal(await rows.count(),0);
+ await page.locator('#dd-overview-search').fill('白色ATX');
+ assert.equal(await rows.count(),1);
+ assert.equal(await page.evaluate(()=>window.pendingTest.calls.some(r=>r.workbenchProductId?.startsWith('tpl-'))),false);
+ // 改变夹具类型后，原先被隐藏的待核项仍可恢复。
+ await page.locator('#dd-close-x').click();
+ await page.evaluate(()=>{window.pendingTest.summariesByShop.intel[1].isTemplate=false;});
+ await page.click('#doudian-detail-map-sidebar-open');
+ await page.locator('.dd-pending-card').first().waitFor();
+ assert.equal(await page.evaluate(()=>document.body.dataset.detailLabPendingCount),'1');
+});
+
+test('脚本定位不匹配模板，空编号不作为判断条件',()=>{
+ const shop=SHOP_INTEL,row={id:'a',shopId:shop.id,productId:'white',product:'白色ATX',spu:'12345',skuId:'8123'};
+ const request={shopId:shop.id,payload:{shop:shop.name,productId:row.spu,spu:row.spu}};
+ for(const marker of [{productCategory:'主机模板'},{isTemplate:true}]){
+  const templates=[{...row,...marker}];
+  assert.equal(bridgeLookup(request,templates).status,'unmatched');
+  assert.equal(products([...templates,{...row,id:'b',spu:'',skuId:''}],shop)[0].configs.length,1);
+ }
+});
+
+test('归档定位 · 脚本待核对复用当前预览，取消不写，确认一次且回读一致才清除',async t=>{
+ const page=await pendingPage(t);
+ page.setDefaultTimeout(5000);
+ await page.evaluate(()=>{
+  const h=window.pendingTest,spu='9700000000000000517';
+  const payload=h.makeBridgePayload({productId:spu,spu,totalImages:36,start:10,counts:[15,0],wbId:'wb-517',seed:'gt'});
+  h.emitResult({status:'pending_review',matchedProductName:'GT502白',configCount:15,
+   conflict:{status:409,code:'EXTERNAL_ID_CONFLICT',details:{internal_id:'former-517',pending_review:true}},
+   local:{shopId:'intel',id:'wb-517',payload}});
+ });
+ await page.click('#doudian-detail-map-sidebar-open');
+ const open=page.locator('#btn-save-db'),dialog=page.locator('#dd-transfer');
+ await page.getByRole('button',{name:'复核定位',exact:true}).waitFor();
+ assert.equal(await page.locator('#dd-confirm-label').isVisible(),false);
+ const writes=()=>page.evaluate(()=>window.pendingTest.calls.filter(r=>['save','transfer-approve','transfer-takeover'].includes(r.action)));
+ await open.click();
+ await dialog.waitFor();
+ assert.deepEqual(await dialog.locator('button').allTextContents(),['取消','确认并更新定位']);
+ assert.equal(await dialog.locator('input').count(),0);
+ assert.match(await dialog.innerText(),/第 10–24 张，共 15 套/);
+ assert.doesNotMatch(await dialog.innerText(),/签发|former-517|wb-517|逐台/);
+ for(const theme of ['light','dark']){
+  await page.evaluate(theme=>{window.pendingTest.sr().host.dataset.workbenchTheme=theme;},theme);
+  assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth&&el.scrollHeight<=el.clientHeight));
+  if(process.env.REVIEW_SCREENSHOT)await page.screenshot({path:process.env.REVIEW_SCREENSHOT.replace('.png','-'+theme+'.png')});
+ }
+ await dialog.getByText('取消').click();
+ assert.deepEqual(await writes(),[]);
+ const count=()=>page.evaluate(()=>document.body.dataset.detailLabPendingCount);
+ assert.equal(await count(),'1');
+ // 归属变化、本机新增在途凭证或确认时切号，均不得发起批准。
+ await page.evaluate(()=>{window.pendingTest.owner='other';});
+ await open.click();
+ await page.locator('#dd-alerts').getByText(/定位归属或图序已变化/).waitFor();
+ await page.evaluate(()=>{window.pendingTest.owner=null;});
+ await open.click();
+ await dialog.waitFor();
+ await page.evaluate(()=>{window.pendingTest.intents=[{shopId:'intel',workbenchProductId:'wb-517',doudianProductId:'9700000000000000517'}];});
+ await dialog.getByText('确认并更新定位').click();
+ await page.locator('#dd-alerts').getByText(/本机仍有未结/).waitFor();
+ await page.evaluate(()=>{window.pendingTest.intents=[];});
+ await open.click();
+ await dialog.waitFor();
+ await page.evaluate(()=>{window.pendingTest.account='op-2';});
+ await dialog.getByText('确认并更新定位').click();
+ await page.locator('#dd-alerts').getByText(/账号或预览已变化/).waitFor();
+ // 账号切换后旧视图已失效，回原账号重新进入时待核仍然存在。
+ await page.locator('#dd-close-x').click();
+ await page.evaluate(()=>window.pendingTest.switchAccount('op-1'));
+ await page.click('#doudian-detail-map-sidebar-open');
+ await page.getByRole('button',{name:'复核定位',exact:true}).waitFor();
+ assert.deepEqual(await writes(),[]);
+ // 模拟回读不同，用户未看到成功回读时必须保留原待核项。
+ await page.evaluate(()=>{window.pendingTest.nextReadMismatch=true;});
+ await open.click();
+ await dialog.getByText('确认并更新定位').click();
+ await page.locator('#dd-alerts').getByText(/回读与预览不一致/).waitFor();
+ assert.equal(await count(),'1');
+ const calls=await writes();
+ assert.deepEqual(calls.map(r=>r.action),['transfer-approve','transfer-takeover']);
+ assert.deepEqual(calls[0].review,{method:'manual_v1',manualReviewed:true,fingerprint:'test'});
+ assert.equal(calls[1].map.reviewedDifferences,true);
+ // 独立模拟另一轮成功响应，不对已写入的真实记录重试。
+ await page.evaluate(()=>{window.pendingTest.savedStore.clear();});
+ await open.click();
+ await dialog.getByText('确认并更新定位').click();
+ await page.waitForFunction(()=>document.body.dataset.detailLabPendingCount==='0');
+ assert.equal(await page.locator('#tab-pending').getAttribute('aria-selected'),'true');
+ assert.deepEqual(await page.evaluate(()=>window.pendingTest.calls.filter(r=>r.action==='save'||r.action==='background')),[]);
+});
+
+test('样式 A 全流程实机 Playwright 验收：红点隔离、直选核对、忽略/保存闭环、未匹配手绑、双主题对比度>=4.5与零溢出',async t=>{
+ const page=await pendingPage(t);
  // 1. 初始 N === 0：红点隐藏，绝不显示 0
  const initBadge=await page.evaluate(()=>{
   const b=document.getElementById('doudian-detail-map-pending-badge');
@@ -1191,4 +1320,73 @@ test('方式 A · bridgeLookup：交替双版商品透传完整规格简称、�
  assert.equal(res.configs[2].shortName.includes('14490F')&&res.configs[2].shortName.includes('进阶版'),true);
  assert.equal(res.versionRuns.length,20);
  assert.ok(res.configs.every(c=>c.hasSku===true&&!('skuId' in c)),'configs 不得泄露裸 skuId');
+});
+
+test('脚本桥双向回传：两种模板无内部键也不入队，真正未匹配仍可绑定',async t=>{
+ const page=await pendingPage(t);
+ page.setDefaultTimeout(5500);
+ const result=await page.evaluate(async()=>{
+  const h=window.pendingTest;
+  const a='9070000000000000511',b='9070000000000000512',unknown='9070000000000000513';
+  h.summariesByShop.intel=[
+   {shopId:'intel',id:'qa-517-a',productId:'qa-tpl-a',product:'白色ATX',name:'模板配置A',spu:a,skuId:'7001',productCategory:'主机模板'},
+   {shopId:'intel',id:'qa-517-b',productId:'qa-tpl-b',product:'黑色ATX',name:'模板配置B',spu:b,skuId:'7002',isTemplate:true},
+   {shopId:'intel',id:'qa-517-c',productId:'qa-ordinary',product:'白色ATX',name:'普通配置',spu:'',skuId:''}
+  ];
+  const send=async(productId,wbId)=>{
+   const payload=h.makeBridgePayload({productId,spu:productId,totalImages:2,start:1,counts:[1,0],wbId,seed:'qa'});
+   // 伪造的页面标记、同名和空键都不能阻止普通商品进入待核。
+   if(productId===unknown)Object.assign(payload,{isTemplate:true,productCategory:'主机模板',reason:'主机模板不参与详情图定位'});
+   const requestId='roundtrip-'+productId;
+   await h.realBridgeRequest({shopId:'intel',payload,requestId,records:{},lookup:false});
+   const decision=h.calls.find(r=>r.action==='bridge-reply'&&r.requestId===requestId).decision;
+   // 模拟 detail_bridge.rs 实际透传字段，不把自定义决策属性直接展开到回执中。
+   h.emitResult({status:decision.status,reason:decision.reason,ok:false,
+    local:{shopId:'intel',id:decision.id??null,payload,map:decision.map??null}});
+   return {productId,status:decision.status,id:decision.id??null,reason:decision.reason};
+  };
+  const templates=[await send(a,'qa-tpl-a'),await send(b,'qa-tpl-b')];
+  const templatePending=Number(document.body.dataset.detailLabPendingCount),templateToasts=h.toasts.slice();
+  const ordinary=await send(unknown,'qa-ordinary');
+  return {templates,templatePending,templateToasts,ordinary};
+ });
+ assert.equal(result.templatePending,0);
+ assert.deepEqual(result.templateToasts,[]);
+ assert.ok(result.templates.every(d=>d.status==='unmatched'&&d.id===null&&d.reason==='主机模板不参与详情图定位'));
+ assert.equal(result.ordinary.status,'unmatched');
+ assert.match(result.ordinary.reason,/手动指定/);
+ await page.locator('#doudian-detail-map-sidebar-open').click();
+ await page.locator('.dd-pending-card').first().waitFor();
+ const evidence=await page.evaluate(()=>({
+  pendingCount:Number(document.body.dataset.detailLabPendingCount),
+  cards:[...window.pendingTest.sr().querySelectorAll('.dd-pending-card')].map(v=>v.textContent.trim()),
+  writes:window.pendingTest.calls.filter(r=>['save','transfer-approve','transfer-takeover'].includes(r.action)).length
+ }));
+ assert.equal(evidence.pendingCount,1);
+ assert.equal(evidence.cards.length,1);
+ assert.ok(evidence.cards[0].includes(result.ordinary.productId));
+ assert.equal(evidence.writes,0);
+ assert.deepEqual(await page.locator('#dd-pending-bind-select option').evaluateAll(options=>options.map(o=>o.value)),['','qa-ordinary']);
+ if(process.env.QA517_DIR){
+  fs.writeFileSync(path.join(process.env.QA517_DIR,'mixed.json'),JSON.stringify({...result,...evidence},null,2));
+  await page.screenshot({path:path.join(process.env.QA517_DIR,'mixed.png')});
+ }
+});
+
+test('同号普通商品优先，模板按本店编辑链接和外部编号识别，不按上市时间猜测',()=>{
+ const shopId='intel',payload={shop:SHOP_INTEL.name,productId:'00321',spu:'987',start:0};
+ const request={shopId,payload,lookup:false,records:{}};
+ const template={shopId,id:'a',productId:'template',isTemplate:true,spu:'',productUrl:'https://fxg.jinritemai.com/ffa/g/create?product_id=00321'};
+ const ordinary={shopId,id:'b',productId:'ordinary',product:'白色ATX',name:'普通配置',spu:'987',skuId:'123'};
+ assert.equal(bridgeDecision(request,[template,ordinary]).reason,'主机模板不参与详情图定位');
+ assert.equal(bridgeLookup(request,[template,ordinary]).status,'unmatched');
+ assert.equal(bridgeDecision(request,[template,{...ordinary,spu:'00321'}]).id,'ordinary');
+ const onlyTemplate={...request,records:{template:{productId:'00321'}}};
+ assert.equal(bridgeDecision(onlyTemplate,[template,ordinary]).reason,'主机模板不参与详情图定位');
+ assert.equal(bridgeDecision(onlyTemplate,[ordinary]).status,'pending_review');
+ assert.equal(bridgeDecision({...request,uncertain:[{external:'00321'}]},[template]).status,'pending_review');
+ assert.equal(bridgeDecision(onlyTemplate,[template,{...ordinary,productId:'template'}]).status,'pending_review');
+ for(const row of [{...template,shopId:'gigabyte'},{...template,productUrl:'',spu:'987'},{...template,productUrl:'',spu:''}]){
+  assert.match(bridgeDecision(request,[row]).reason,/手动指定/);
+ }
 });

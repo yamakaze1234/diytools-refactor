@@ -5,7 +5,21 @@ use tokio::process::{Child, Command};
 // 外部运行时路径只由原生数据目录决定，不能由页面请求选择可执行文件。
 pub fn command(data_dir: &Path) -> Result<Command, String> {
     let component = crate::updater::component::active_directory(data_dir)?;
+    from_directory(data_dir, component, false)
+}
+
+// 仅供已按部署、成员和店铺核权的库存查询调用。缺失或验证失败时禁止回退开发机 Python。
+#[cfg(feature = "local-erp-sql")]
+pub fn nas_inventory_command(data_dir: &Path) -> Result<Command, String> {
+    let component = crate::updater::component::inventory_directory(data_dir)?;
+    from_directory(data_dir, component, true)
+}
+
+fn from_directory(data_dir: &Path, component: std::path::PathBuf, inventory: bool) -> Result<Command, String> {
     let worker = component.join("erp-worker.exe");
+    if inventory && !worker.is_file() {
+        return Err("未找到已校验的 ERP 库存读取组件".into());
+    }
     let mut command = if worker.is_file() {
         let mut command = Command::new(&worker);
         command.current_dir(&component);

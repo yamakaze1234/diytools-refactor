@@ -7,7 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {plan as planDetailSlots,products,validate} from '../public/workbench/detail-map-model.js';
 import {
- analyzeRelocateDrift,AUTO_LINK_BATCH_EDIT_TASKS,buildRelocatedRecordDraft,classifyRelocateItems,
+ analyzeRelocateDrift,classifyDetailBaselineDrift,AUTO_LINK_BATCH_EDIT_TASKS,buildRelocatedRecordDraft,classifyRelocateItems,
  computeRecordVersion,replaceImageKey
 } from '../public/workbench/detail-replace-model.js';
 
@@ -399,18 +399,27 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
        throw Error('校验上下文仅用于手动抖店窗口');
       }
       bgCalls.push(req.doudianProductId);
+       if(req.doudianProductId===x400.rec.doudianProductId&&req.workbenchProductId===x400.p.workbenchProductId){
+        // 同一窗口连续刷新，分别模拟规格图信息齐全、开关不明和明确关闭。
+        const mode=window.__relocTest.specMode;
+        const skus=mode==='missing'?[]:structuredClone(x400.rec.skus);
+        if(mode==='off')for(const row of skus)row.images=[];
+        return {...x400.rec,detail:x400LiveItems,skus,source:mode==='unknown'?'':x400.rec.source,skuImagesEnabled:mode==='unknown'?undefined:mode==='on',
+         specs:skus.map((v,i)=>({id:'x'+i,group:'配置',name:v.names[0],image:v.images[0]||''}))};
+       }
       if(req.doudianProductId===z20.rec.doudianProductId&&req.workbenchProductId===z20.p.workbenchProductId){
        return {
         productId:z20.rec.doudianProductId,shop:shop.name,spu:z20.rec.spu,actualSpu:z20.rec.spu,
         detected:{productId:z20.rec.doudianProductId,shop:shop.name,spu:z20.rec.spu},
-        source:'表单',skus:z20.rec.skus,specs:[],shared:[],warnings:[],
+        source:'表单',skus:z20.rec.skus,skuImagesEnabled:true,shared:[],warnings:[],
+        specs:z20.rec.skus.map((v,i)=>({id:'s'+i,group:'配置',name:v.names[0],image:v.images[0]})),
         loaded:z20LiveDetail.length,pending:false,detail:z20LiveDetail
        };
       }
       return {error:'未预期抓取'};
      }
      if(req.action==='replace-takeover'){
-      takeoverHistory.push({pid:req.workbenchProductId,positions:req.detailOps.map(o=>o.position),expectedKeys0:req.expectedDetailKeys[0],expectedCount:req.expectedDetailKeys.length});
+      takeoverHistory.push({pid:req.workbenchProductId,positions:req.detailOps.map(o=>o.position),specCount:req.skuOps.length,expectedKeys0:req.expectedDetailKeys[0],expectedCount:req.expectedDetailKeys.length});
       if(req.workbenchProductId==='wb-x400'&&failX400First){
        failX400First=false;
        return {
@@ -427,8 +436,10 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
         blockers:['详情图总数已变更（原 18 张，现 17 张），请先重新定位']
        };
       }
-      lastOpsByPid.set(req.workbenchProductId,{detailOps:req.detailOps,skuOps:req.skuOps});
       const rec=savedRecords.get(req.workbenchProductId);
+      // 模拟原生端从整链实际规格表读取行，不能拿选中子集的次序充当规格序号。
+      const ops=req.skuOps.map(op=>({...op,skuId:rec.skus[op.specIndex].skuId}));
+      lastOpsByPid.set(req.workbenchProductId,{detailOps:req.detailOps,skuOps:ops});
       const afterKeys=rec.detail.map((d,i)=>{
        const hit=req.detailOps.find(op=>op.position===i+1);
        return hit?replaceImageKey(`https://p6-aio.ecombdimg.com/ecom-shop-material/${req.workbenchProductId}_done_${hit.position}.png`):replaceImageKey(d.url);
@@ -438,9 +449,9 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
        beforeDetailKeys:rec.detail.map(d=>replaceImageKey(d.url)),
        afterDetailKeys:afterKeys,
        detailReplaced:req.detailOps.map(op=>({position:op.position,newUrl:`https://p6-aio.ecombdimg.com/ecom-shop-material/${req.workbenchProductId}_done_${op.position}.png`,newKey:replaceImageKey(`https://p6-aio.ecombdimg.com/ecom-shop-material/${req.workbenchProductId}_done_${op.position}.png`)})),
-       skuReplaced:req.skuOps.map(op=>({skuId:op.skuId,specValueId:'v-'+op.skuId,oldImgKey:'old',newImgKey:replaceImageKey(`https://p3-aio.ecombdimg.com/ecom-shop-material/${req.workbenchProductId}_done_sku_${op.skuId}.png`)})),
-       expectedSkuIds:req.skuOps.map(op=>op.skuId),
-       expectedSkus:req.skuOps.map(op=>({skuId:op.skuId,specDetailIds:['v-'+op.skuId]}))
+       skuReplaced:ops.map(op=>({skuId:op.skuId,specValueId:'v-'+op.skuId,oldImgKey:'old',newImgKey:replaceImageKey(`https://p3-aio.ecombdimg.com/ecom-shop-material/${req.workbenchProductId}_done_sku_${op.skuId}.png`)})),
+       expectedSkuIds:ops.map(op=>op.skuId),
+       expectedSkus:ops.map(op=>({skuId:op.skuId,specDetailIds:['v-'+op.skuId]}))
       };
      }
      if(req.action==='replace-reconcile'){
@@ -475,6 +486,8 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
     blockers:['详情图顺序已变更且尚未确认是否已发布'],
     commitIntent:{operationId:'op-lock-1',exposedAt:Date.now(),beforeDetailKeys:[],afterDetailKeys:[]}
    };
+   // 预置状态要与已保存任务一致，行级 CAS 不接受仅在旧窗口里改写的夹具。
+   await store.saveJob(job);
    // 先运行队列：X400CG 触发带 liveDetailItems 的 position_changed，Z20 触发无缓存的 position_changed
    const dlg=root.getElementById('dd-replace-dialog');
    dlg.querySelector('#ddr-run').click();
@@ -522,6 +535,27 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
   assert.equal(x400ModalInfo.startVal,'9');
   assert.equal(x400ModalInfo.changedCards,10);
   assert.match(x400ModalInfo.bannerText,/总张数未变（37 张）.*头尾原图全部吻合/);
+
+  // 单条预检只有详情图时，浏览和误点均不能写入。还要防止旧回调绕过禁用属性。
+  const cacheGuard=await page.evaluate(async()=>{
+   const {root,ctrl,saveCalls,takeoverHistory}=window.__relocTest;
+   const md=root.getElementById('dd-relocate-dialog');
+   const run=md.querySelector('#dd-relocate-save-run'),save=md.querySelector('#dd-relocate-save');
+   const before=[saveCalls.length,takeoverHistory.length];
+   const state={disabled:run.disabled,saveOnly:save.textContent,saveEnabled:!save.disabled,
+    reason:md.querySelector('.dd-relocate-banners').textContent};
+   run.click();
+   if(state.disabled)await run.onclick();
+   const link=ctrl.getCurrentJob().links.find(l=>l.workbenchProductId==='wb-x400');
+   return {...state,open:md.open,saves:saveCalls.length-before[0],takeovers:takeoverHistory.length-before[1],
+    wantDetail:link.wantDetail,wantSku:link.wantSku};
+  });
+  t.diagnostic('仅详情缓存双图入口 '+JSON.stringify(cacheGuard));
+  assert.equal(cacheGuard.disabled,true);
+  assert.equal(cacheGuard.saveOnly,'仅更新定位');
+  assert.equal(cacheGuard.saveEnabled,true);
+  assert.match(cacheGuard.reason,/未读取 SKU 图.*刷新最新线上图/);
+  assert.deepEqual([cacheGuard.open,cacheGuard.saves,cacheGuard.takeovers,cacheGuard.wantDetail,cacheGuard.wantSku],[true,0,0,true,true]);
 
   // 双主题 + 双分辨率 WCAG 对比度与横向溢出审计
   const auditRelocateModal=async(theme,vp)=>{
@@ -591,17 +625,51 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
    }
   }
 
-  // 3. 在 X400CG 弹窗点击「确认更新定位」→ 校验保存 + 重建冻结计划 + 标绿可点「重试」→ 点「重试」单条提交成功
+  // 刷新过程中禁止两种写入。返回后立即按最新结果切换，不保留旧按钮的授权状态。
+  const refreshed=await page.evaluate(async()=>{
+   const x=window.__relocTest,md=x.root.getElementById('dd-relocate-dialog');
+   const run=()=>md.querySelector('#dd-relocate-save-run'),save=()=>md.querySelector('#dd-relocate-save');
+   const writes=[x.saveCalls.length,x.takeoverHistory.length];
+   const states=[];
+   let oldRun;
+   for(const mode of ['on','unknown','off','missing','on']){
+    x.specMode=mode;
+    const pending=md.querySelector('#dd-relocate-refresh').onclick();
+    const busy=run().disabled&&save().disabled;
+    await pending;
+    if(mode==='on')oldRun=run().onclick;
+    if(mode==='unknown')await oldRun();
+    states.push({mode,busy,canRun:!run().disabled,canSave:!save().disabled,reason:run().title});
+   }
+   // 关闭后重新打开缓存样本，验证仍能显式选择只更新定位。
+   const closed=new Promise(resolve=>md.addEventListener('close',()=>resolve(),{once:true}));
+   md.querySelector('#dd-relocate-close').click();
+   await closed;
+   await x.rowFor('wb-x400').querySelector('.dd-replace-relocate-btn').onclick();
+   return {states,backToCache:run().disabled,saves:x.saveCalls.length-writes[0],takeovers:x.takeoverHistory.length-writes[1]};
+  });
+  t.diagnostic('刷新核对 '+JSON.stringify(refreshed));
+  assert.ok(refreshed.states.every(s=>s.busy));
+  assert.deepEqual(refreshed.states.map(s=>s.canRun),[true,false,false,false,true]);
+  assert.deepEqual(refreshed.states.map(s=>s.canSave),[true,true,true,false,true],'整份规格列表丢失仍须拦截定位保存');
+  assert.match(refreshed.states[1].reason,/开关状态待核/);
+  assert.match(refreshed.states[2].reason,/未开启 SKU 图/);
+  assert.equal(refreshed.states.at(-1).reason,'');
+  assert.deepEqual([refreshed.backToCache,refreshed.saves,refreshed.takeovers],[true,0,0]);
+
+  // 3. 缓存仅含详情图时先保存定位、保留原图种并暂停，显式重试才交原生端重新预检。
   const x400SaveRetry=await page.evaluate(async()=>{
    const {root,rowFor,ctrl,saveCalls,takeoverHistory}=window.__relocTest;
    const md=root.getElementById('dd-relocate-dialog');
-   md.querySelector('#dd-relocate-save').click();
-   await new Promise(r=>setTimeout(r,80));
+   const beforeOnly=takeoverHistory.length;
+   await md.querySelector('#dd-relocate-save').onclick();
    const job=ctrl.getCurrentJob();
    const x400Link=job.links.find(l=>l.workbenchProductId==='wb-x400');
-   const readyNoteText=rowFor('wb-x400')?.querySelector('.dd-replace-relocated-note')?.textContent||'';
+   const readyNoteText=x400Link.blockers.join('；');
    const retryBtn=[...rowFor('wb-x400').querySelectorAll('button')].find(b=>b.textContent==='重试');
    const beforeTakeoverLen=takeoverHistory.length;
+   const savedOnly={writes:saveCalls.length,takeovers:beforeTakeoverLen-beforeOnly,
+    wantSku:x400Link.wantSku,wantDetail:x400Link.wantDetail};
    retryBtn.click();
    while(ctrl.isRunning())await new Promise(r=>setTimeout(r,20));
    await new Promise(r=>setTimeout(r,50));
@@ -609,7 +677,7 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
     modalClosed:!md.open,
     statusAfterSave:x400Link.status,
     readyNoteText,
-    saveCallsCount:saveCalls.length,
+    savedOnly,
     lastSave:saveCalls[saveCalls.length-1],
     finalX400Status:job.links.find(l=>l.workbenchProductId==='wb-x400').status,
     z20StillBlocked:job.links.find(l=>l.workbenchProductId==='wb-z20').status==='blocked',
@@ -617,7 +685,10 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
    };
   });
   assert.equal(x400SaveRetry.modalClosed,true);
-  assert.match(x400SaveRetry.readyNoteText,/已重新定位/);
+  t.diagnostic('显式仅更新定位 '+JSON.stringify(x400SaveRetry.savedOnly));
+  assert.equal(x400SaveRetry.statusAfterSave,'blocked');
+  assert.deepEqual(x400SaveRetry.savedOnly,{writes:1,takeovers:0,wantSku:true,wantDetail:true});
+  assert.match(x400SaveRetry.readyNoteText,/未读取 SKU 图.*保留所选图种.*暂停/);
   assert.equal(x400SaveRetry.lastSave.hasPrev,true,'保存新定位应保留 previousSnapshot');
   assert.equal(x400SaveRetry.finalX400Status,'committed','点击「重试」应按新定位单条换图成功');
   assert.equal(x400SaveRetry.z20StillBlocked,true,'单条重试不得连带执行其他链接');
@@ -626,6 +697,7 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
   // 4. 点击 Z20「一键重新定位」（无缓存，18→17）：验证自动调用 action:'background'、自动推算首图 #4、点击缩略图改首图、手工绑定失配确认后「更新定位并立即重换」单条跑通
   const z20Flow=await page.evaluate(async()=>{
    const {rowFor,root,bgCalls,ctrl,takeoverHistory}=window.__relocTest;
+   const readsBefore=bgCalls.length;
    rowFor('wb-z20').querySelector('.dd-replace-relocate-btn').click();
    await new Promise(r=>setTimeout(r,80));
    const md=root.getElementById('dd-relocate-dialog');
@@ -645,7 +717,7 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
    await new Promise(r=>setTimeout(r,60));
    const job=ctrl.getCurrentJob();
    return {
-    bgCalls:[...bgCalls],
+    bgCalls:bgCalls.slice(readsBefore),
     suggestedStart,afterClickPos5,afterClickPos4,
     saveDisabledBeforeAck,saveDisabledAfterAck,
     z20FinalStatus:job.links.find(l=>l.workbenchProductId==='wb-z20').status,
@@ -659,6 +731,8 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
   assert.equal(z20Flow.afterClickPos4,'4');
   assert.equal(z20Flow.saveDisabledBeforeAck,true,'存在失配手工绑定未确认前必须禁用保存');
   assert.equal(z20Flow.saveDisabledAfterAck,false);
+  assert.equal(z20Flow.newTakeover[0].specCount,6);
+  t.diagnostic('完整双图重换 '+JSON.stringify(z20Flow.newTakeover));
   assert.equal(z20Flow.z20FinalStatus,'committed','「更新定位并立即重换」应直接单条换图发布成功');
   assert.equal(z20Flow.extRetryStillBlocked,true,'单条重换不得触发其他商品');
   assert.deepEqual(z20Flow.newTakeover[0].positions,[4,5,6,7,8,9],'应按新首图 #4 下发 6 套配置槽位');
@@ -683,10 +757,11 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
    await new Promise(r=>setTimeout(r,50));
    return {
     status:ctrl.getCurrentJob().links.find(l=>l.workbenchProductId==='wb-ext-retry').status,
+    blocker:rowFor('wb-ext-retry')?.textContent,
     takeover:takeoverHistory.slice(beforeLen)[0]
    };
   });
-  assert.equal(extRetryRes.status,'committed','外部重定位后直接点普通「重试」应自动重建冻结计划并提交成功');
+  assert.equal(extRetryRes.status,'committed',extRetryRes.blocker);
   assert.deepEqual(extRetryRes.takeover.positions,[4,5,6,7],'普通重试重建计划后应使用新首图 #4 对应的槽位');
   assert.equal(extRetryRes.takeover.expectedCount,13,'普通重试重建计划后应使用新总张数 13');
  }finally{
@@ -694,7 +769,7 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
  }
 });
 
-test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 → 更新定位并立即重换」严格隔离（0 内置出图、0 污染最近 3 次内置任务）与 batch 自动关联开关开启验证',async()=>{
+test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 → 更新定位并立即重换」严格隔离（0 内置出图、0 污染最近 3 次内置任务）与 batch 自动关联开关开启验证',async t=>{
  const browser=await chromium.launch({channel:'msedge',headless:true});
  try{
   const context=await browser.newContext({viewport:{width:1440,height:880}});
@@ -798,8 +873,9 @@ test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 �
    const ctrl=createReplaceTaskController({
     mountRoot:root,shop:()=>shop,
     readFullConfigs:()=>rows,readDirtyDraftIds:()=>[],
-    readLiveSnapshot:async l=>buildFrozenLinkPlan({product:p,fullConfigs:rows,savedRecord:savedRec,
-     candidate:{allConfigs:true},wantDetail:l.wantDetail,wantSku:l.wantSku}),
+    // 外部图校验使用与图位版本同次读取的完整记录。
+    readLiveSnapshot:async l=>({...buildFrozenLinkPlan({product:p,fullConfigs:rows,savedRecord:savedRec,
+     candidate:{allConfigs:true},wantDetail:l.wantDetail,wantSku:l.wantSku}),fullConfigs:rows}),
     readSavedRecord:async()=>structuredClone(savedRec),
     saveDetailMapRecord:async(_l,next,{expectedRecordVersion=''}={})=>{
      if(expectedRecordVersion&&computeRecordVersion(savedRec)!==expectedRecordVersion)throw Error('CAS 冲突');
@@ -873,7 +949,9 @@ test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 �
    await new Promise(r=>setTimeout(r,40));
    const md=root.getElementById('dd-relocate-dialog');
    const suggestedStart=md.querySelector('#dd-relocate-start')?.value;
-   md.querySelector('#dd-relocate-save-run').click();
+   const run=md.querySelector('#dd-relocate-save-run');
+   if(run.disabled)throw Error('仅详情图任务不应因缺规格缓存暂停，'+run.title);
+   run.click();
    while(ctrl.isRunning()||md.open)await new Promise(r=>setTimeout(r,20));
    await new Promise(r=>setTimeout(r,50));
 
@@ -896,6 +974,7 @@ test('实机 Playwright · 外部导出文件夹任务中「一键重新定位 �
   assert.equal(extIsolation.autoLinkFlag,true);
   assert.equal(extIsolation.suggestedStart,'4','顶部插 1 张头图后应推算新首图 #4');
   assert.equal(extIsolation.finalStatus,'committed');
+  t.diagnostic('仅详情图重换 '+JSON.stringify({status:extIsolation.finalStatus,targets:extIsolation.targetCount,wantSku:extIsolation.wantSku}));
   assert.equal(extIsolation.targetCount,1,'重建外部文件夹任务后仅保留外部文件夹实际提供的 1 套配置');
   assert.equal(extIsolation.wantSku,false,'外部文件夹无 SKU 图时绝不补换 SKU 图');
   assert.equal(extIsolation.builtinRenderCalls,0,'外部文件夹重定位重换严禁调用内置出图');
@@ -974,4 +1053,21 @@ test('事项 #450 · 3 版本多间隔商品头部插图一键重定位滑窗推
  assert.equal(mbPreview.items[2].manualBinding?.mode,'protect');
  assert.equal(mbPreview.items[19].manualBinding?.mode,'config');
  assert.equal(mbPreview.items[19].configId,'rel3-c1');
+});
+
+test('包豪斯白混排夹具，40 图中 19 个原配置素材无法对应时保留具体差异并拦截自动同步',()=>{
+ const id='3801278326744678775';
+ const configs=Array.from({length:30},(_,i)=>({id:'bau-'+i,name:'配置'+(i+1),version:'标准版'}));
+ const detail=Array.from({length:40},(_,i)=>{
+  const configId=configs[i-5]?.id||null;
+  return {position:i+1,url:'https://fixture.invalid/ecom-shop-material/old'+i+'.png',
+   role:configId?'v1':'original',number:configId?i-4:null,configId};
+ });
+ const saved={productId:id,start:6,counts:[30,0],layoutBands:[{count:30,gapAfter:0}],detail};
+ const live=detail.map((r,i)=>i>=5&&i<24?{...r,url:r.url.replace('old','remodeled')}:r);
+ const preview=analyzeRelocateDrift(saved,live,{configs,versions:['标准版']});
+ assert.equal(preview.newCount,40);
+ assert.equal(preview.unmatchedSlots.length,19);
+ assert.match(preview.summaryText,/19 张无法唯一匹配/);
+ assert.equal(classifyDetailBaselineDrift(saved,live).canInPlaceRefresh,false);
 });

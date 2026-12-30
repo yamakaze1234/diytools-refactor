@@ -379,7 +379,7 @@
         const img = r.querySelector('picture img') || r.querySelector('img');
         const domImgSrc = img?.currentSrc || img?.src || img?.getAttribute('src') || '';
         return {
-          index,
+          index, visible: visible(r),
           name: plain(textInput?.value || ''),
           textDisabled: !!textInput?.disabled,
           hasFileInput: !!fileInput,

@@ -69,6 +69,16 @@ try{
     VALUES($1,$2,1,'memory-line','内存',$3,$4,$5,$6,'{}')`,[id,kind,oldMemory.goodsId,oldMemory.name,qty,oldMemory.sourceId]);
  }
  if(templateOnly){
+  // 有绑定的整链只显示一项搜索结果，菜单仍应复制全部十五套。
+  await api.db.query("INSERT INTO intel_live.products(shop_id,product_id) VALUES('intel','menu-link')");
+  await api.db.query(`INSERT INTO intel_live.configurations(configuration_id,shop_id,product_id,name,sku,spu,workspace_order,workbench_price_cents,fields,design)
+   SELECT 'menu-'||n,'intel','menu-link','配置'||n,'99000'||n,'1234567890123456789',100+n,320000,
+   jsonb_build_object('product','英特尔双十二主机','productCategory','日常主推链接','version','配置'||n,'productUrl','https://example.test/link'),
+   '{"modules":[]}'::jsonb FROM generate_series(1,15) AS n`);
+  // 图位另表存储，直接比较保存前后的完整记录，防止原链定位被迁移或复用。
+  await api.db.exec(await readFile(new URL('../../../services/nas-api/sql/042-detail-maps.sql',import.meta.url),'utf8'));
+  await api.db.query(`INSERT INTO intel_live.detail_maps(shop_id,internal_id,external_id,spu,record_version,detail_count,start_pos,counts,updated_by_uid,body)
+   VALUES('intel','menu-link','1234567890123456789','1234567890123456789','test-v1',15,1,'{}',$1,'{"productId":"1234567890123456789"}')`,[fixtureActor]);
   // 同一草稿两套配置，用真实目录回读检查未编辑行。
   await api.db.query(`UPDATE intel_live.configurations SET product_id=$1,design='{"modules":[]}'::jsonb,fields=fields||'{"productDraft":true,"product":"整组草稿","shortNameAuto":true,"shortName":"验收旧简称"}'::jsonb
    WHERE configuration_id IN ($1,$2)`,batchIds);
@@ -158,7 +168,7 @@ try{
  const active=overview.locator('.ov-config[data-active="true"]');
  const sheet=page.locator('#host-template-sheet');
  const card=page.locator('[data-template-snapshot="fixture-template"]');
- // 从草稿保存整组，快照与原草稿共用 ID。编辑必须只写快照。
+ // 从草稿保存整组，编辑必须只写快照。
  const sourceId=await active.getAttribute('data-continuous-config');
  const originalDraft=await client.detail(sourceId);
  assert.equal(originalDraft.document.productDraft,true);
@@ -177,6 +187,46 @@ try{
  await page.waitForFunction(()=>document.querySelector('#save-status').textContent.includes('待保存'));
  const pending=await readDrafts();
  assert.ok(JSON.stringify(pending).includes('仅来源未保存'));
+ // 正在编辑 A，筛选后点 B，取消不写入，再保存并通过服务端目录回读。
+ const search=page.locator('#search'),menu=page.locator('[data-link-menu="menu-link"]');
+ const add=page.locator('[data-edit-category] + [data-add-host-template]');
+ const originalB=await client.detail('menu-15');
+ const readBindings=async()=> (await api.db.query(`SELECT
+  (SELECT jsonb_agg(m ORDER BY internal_id) FROM intel_live.detail_maps m) AS maps,
+  (SELECT jsonb_agg(c ORDER BY configuration_id) FROM intel_live.configurations c WHERE product_id='menu-link') AS configs`)).rows;
+ const bindings=await readBindings();
+ const countTemplates=async()=> (await api.db.query('SELECT count(*) FROM intel_live.templates')).rows[0].count;
+ const initial=await countTemplates();
+ await search.fill('配置15');
+ assert.match(await page.locator('[data-product-toggle="menu-link"]').innerText(),/1\/15/);
+ await page.locator('[data-group-select="menu-link"]').check();
+ await menu.click();
+ await add.waitFor();
+ if(process.env.TEMPLATE_COMPARE_DIR)await page.screenshot({path:join(process.env.TEMPLATE_COMPARE_DIR,'link-menu.png')});
+ await add.click();
+ assert.equal(await page.locator('#template-name').inputValue(),'英特尔双十二主机');
+ if(process.env.TEMPLATE_COMPARE_DIR)await page.screenshot({path:join(process.env.TEMPLATE_COMPARE_DIR,'link-confirm.png')});
+ await page.keyboard.press('Escape');
+ await page.locator('#dialog').waitFor({state:'hidden'});
+ assert.equal(await countTemplates(),initial);
+ await menu.click();await add.click();
+ await page.locator('#template-name').fill('双十二整组模板');
+ await page.locator('#template-save').click();
+ await sheet.getByRole('heading',{name:'双十二整组模板'}).waitFor();
+ const savedB=await page.locator('[data-template-snapshot]').filter({hasText:'双十二整组模板'}).getAttribute('data-template-snapshot');
+ const rows=(await client.catalog('templates',savedB)).document.configs;
+ assert.equal(rows.length,15);
+ assert.equal(new Set(rows.map(row=>row.id)).size,15);
+ assert.equal(new Set(rows.map(row=>row.productId)).size,1);
+ assert.ok(rows.every(row=>!row.id.startsWith('menu-')&&row.productId!=='menu-link'&&!row.spu&&!row.skuId&&!row.productUrl&&!row.detailMap));
+ assert.deepEqual(await client.detail('menu-15'),originalB);
+ assert.deepEqual(await readBindings(),bindings);
+ assert.deepEqual(await readDrafts(),pending);
+ if(process.env.TEMPLATE_COMPARE_DIR)await page.screenshot({path:join(process.env.TEMPLATE_COMPARE_DIR,'link-saved.png')});
+ await search.fill('');
+ await page.locator('[data-product-toggle="'+batchIds[0]+'"]').click();
+ await active.waitFor();
+ assert.equal(await active.getAttribute('data-continuous-config'),sourceId);
  await page.locator('.ov-link-more > summary').click();
  await page.locator('#save-product-template').click();
  await page.locator('#template-name').fill('单套编辑验收');
@@ -185,7 +235,8 @@ try{
  const savedCard=page.locator('[data-template-snapshot]').filter({hasText:'单套编辑验收'});
  const key=await savedCard.getAttribute('data-template-snapshot');
  const before=await client.catalog('templates',key);
- assert.equal(before.document.configs[0].id,sourceId);
+ assert.notEqual(before.document.configs[0].id,sourceId);
+ assert.ok(JSON.stringify(before.document.configs).includes('仅来源未保存'));
  const writes=[];
  page.on('request',req=>{if(['PUT','PATCH','POST','DELETE'].includes(req.method())&&req.url().includes('/api/v1/'))writes.push([req.method(),new URL(req.url()).pathname.split('/api/v1/')[1]]);});
  const edit=sheet.locator('[data-host-template-edit]').first();
@@ -386,6 +437,9 @@ try{
  denyTemplates=true;
  await page.reload();
  await page.waitForFunction(()=>window.workbenchReady===true);
+ await menu.click();
+ assert.equal(await page.locator('[data-add-host-template]').count(),0);
+ await page.keyboard.press('Escape');
  if(!await savedCard.count()&&!await page.locator('[data-template-snapshot]').count())await page.locator('#template-section-toggle .zone-arrow').click();
  await page.locator('[data-template-snapshot="'+key+'"]').click();
  await sheet.getByRole('heading',{name:'并发改名'}).waitFor();

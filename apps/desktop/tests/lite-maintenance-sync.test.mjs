@@ -383,7 +383,7 @@ test('销售补写沿用批外草稿原版、配件及手工价格，正式行�
  await assert.rejects(session.publishSales(receipt),{code:'LITE_UNSAVED_EDITS'});
 });
 
-test('手动写表按完整链接同步，跳过挂起项，销售补表及预览不重复上传',async()=>{
+test('手动读写、预览、销售补表和挂起项均不调用旧公司同步',async()=>{
  const rows=['a','b','c','d'].map((id,i)=>config(id,{productId:i<2?'p':id,spu:i<2?'123':'12'+i,skuId:'20'+i}));
  const {model,api,session}=fixture(rows);
  model.pendingImageFreezes=[{productId:'d',frozenConfigs:[rows[3]]}];
@@ -396,38 +396,21 @@ test('手动写表按完整链接同步，跳过挂起项，销售补表及预�
  await session.diff();
  assert.equal(calls.length,0);
  await session.pull();
- assert.deepEqual(calls.map(p=>p.product_id),['p','c']);
- assert.deepEqual(calls[0].members.map(m=>m.id),['a','b']);
+ assert.equal(calls.length,0);
  model.sheet.rows[0].price=1200;
  await session.diff();await session.push();
- assert.deepEqual(calls.map(p=>p.product_id),['p','c','p']);
- assert.deepEqual(calls[2].members.map(m=>m.version),[2,1]);
+ assert.equal(calls.length,0);
+ assert.doesNotMatch(session.state.message,/公司|CQ360/);
 });
-test('119 条候选链接预检收到原生字符串错误时保留原因，未发起单件提交',async()=>{
+test('批量写表不发公司查重或单件提交，失败仍报告表格原因',async()=>{
  const rows=Array.from({length:119},(_,i)=>config('c'+i,{productId:'p'+i,spu:String(1000+i),skuId:String(2000+i)}));
  const {api,session,model}=fixture(rows);
- const calls=[];
+ let calls=0;
+ api.mainWindowRequired=true;
  api.compareCompanyGroups=true;
- api.publishSheetProduct=async(_,proof)=>{
-  calls.push(proof);
-  throw '公司商品批量查重未完成（合成错误），本组未提交';
- };
- await assert.rejects(session.pull(),/本机维护表已更新.*预检中断.*第 1–12 条链接.*本轮未提交公司商品.*119 条候选链接.*核对一致 0 条，未确认 119 条.*合成错误.*未自动重发/);
- assert.equal(model.publications.length,1);
- assert.deepEqual(calls.map(p=>p.length),[12]);
- // 第二组中断时保留首组的跳过和一致数量，首组待写项也不提交。
- api.publishSheetProduct=async(_,proof)=>{
-  calls.push(proof);
-  if(calls.length===2)return new Map([['p0',{skipped:'1000'}],['p1',{verified:'1001'}]]);
-  throw null;
- };
- await assert.rejects(session.pull(),/第 13–24 条链接.*无变化跳过 1 条，核对一致 1 条，未确认 117 条.*未返回错误详情/);
- assert.deepEqual(calls.map(p=>p.length),[12,12,12]);
-});
-test('写表失败不发公司，商品回读异常不重发也不误报表格失败',async()=>{
- const {model,api,session}=fixture([config('a',{spu:'123',skuId:'456'})]);
- let n=0;api.publishSheetProduct=async()=>{n++;return {verified:'000'};};
- model.publishError='写表失败';await assert.rejects(session.pull(),/写表失败/);assert.equal(n,0);
- model.publishError=null;await assert.rejects(session.pull(),/本机维护表已更新.*123.*未自动重发/);
- assert.equal(n,1);
+ api.publishSheetProduct=async()=>{calls++;throw Error('旧回调不得触发');};
+ model.publishError='写表失败';await assert.rejects(session.pull(),/写表失败/);
+ model.publishError=null;await session.pull();
+ assert.equal(calls,0);
+ assert.doesNotMatch(session.state.message,/公司|CQ360/);
 });

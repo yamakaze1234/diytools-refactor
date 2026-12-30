@@ -52,6 +52,8 @@ function buildSyntheticWorkspaceState(){
   const spu=`98000000000000${String(i+1).padStart(3,'0')}`;
   const product={id:`syn-intel-link-${i+1}`,name:`合成整机链接-${String(i+1).padStart(2,'0')}`,shopId:'intel',spu,configs:[]};
   const cfg=blankConfig(null,product,`配置${i+1}`);
+  // 第二条明确选择浅色，第一条只含自动填入的浅色，应跟随店铺深色默认。
+  if(i===1)cfg.productTheme='light';
   if(i===0){
    // 第 1 套模拟旧配置单独保存的服务承诺，用于验证全店导出清单图与 SKU 图均严格保留
    cfg.modules=(cfg.modules||[]).map(m=>m.type==='service'?{...m,text:CUSTOM_LEGACY_SERVICE}:m);
@@ -253,6 +255,21 @@ async function main(){
   await page.route('**/workbench/e2e-499',r=>r.fulfill({contentType:'text/html; charset=utf-8',body:fixtureHtml}));
 
   // 仅在隔离测试中注入观测钩子：记录每次真实渲染计数与服务承诺文案，并支持对单套触发一次可控失败（不改产品源码）
+  // 使用当前工作台的实际单图导出流程，仅把最终下载替换为读取画布像素。
+  const rawApp=await fs.readFile(path.join(workbenchRoot,'app.js'),'utf8');
+  const observedApp=rawApp.replace('toast(await exportSingleImage(await toBlob(r.canvas),entry.name,{download:downloadBlob,draft}))',
+   'window.__singlePixel=Array.from(r.canvas.getContext("2d").getImageData(Math.floor(r.canvas.width/2),24,1,1).data)')+
+   `
+   window.__checkTheme=async config=>{
+    document.querySelector('#image-export-kind').value='long';
+    window.__singlePixel=null;
+    await exportConfiguredImages([config],false);
+    const template=withShopPosterTemplate({...config,isTemplate:true,productCategory:'主机模板'});
+    const {canvas}=await renderPreviewPoster(template,{exportWidth:defaultPosterWidth(template),displayWidth:720,devicePixelRatio:1});
+    const preview=Array.from(canvas.getContext('2d').getImageData(Math.floor(canvas.width/2),24,1,1).data);
+    return {single:window.__singlePixel,preview};
+   };`;
+  await page.route('**/workbench/app.js',r=>r.fulfill({contentType:'text/javascript; charset=utf-8',body:observedApp}));
   const rawBatchJs=await fs.readFile(path.join(workbenchRoot,'shop-batch-export.js'),'utf8');
   const instrumentedBatchJs=rawBatchJs
    .replace(
@@ -377,11 +394,28 @@ async function main(){
   },paddedUrl);
 
   await page.locator('[data-preview-format="long"]').click();
+  // 纯切换不产生修改，两套草稿分别保存，恢复只作用于当前侧。
+  const edit=theme=>page.locator('[data-poster-theme="'+theme+'"]').click();
+  const defaultTheme=page.locator('#shop-poster-default-theme');
+  const bg=page.locator('#shop-pal-bg');
+  await edit('dark');
+  assert.equal(await defaultTheme.inputValue(),'light');
+  assert.equal(await page.locator('#shop-discard-changes').isVisible(),false);
+  await bg.fill('#123456');
+  await edit('light');
+  await bg.fill('#fafaff');
+  await edit('dark');
+  assert.equal(await bg.inputValue(),'#123456');
+  await page.locator('#shop-poster-reset-palette').click();
+  assert.equal(await bg.inputValue(),'#102d50');
+  await edit('light');
+  assert.equal(await bg.inputValue(),'#fafaff');
   await page.locator('[data-shop-tab="base"]').click();
   await page.locator('#shop-service-text').fill('E2E 实时草稿服务承诺 | 顺丰包邮');
   await page.locator('[data-shop-tab="poster"]').click();
   await page.locator('#shop-poster-shop-name').fill('英特尔DIY实测展示馆');
   await page.locator('[data-poster-theme="dark"]').click();
+  await bg.fill('#203060');
   await page.locator('#shop-poster-upgrade-size').fill('18');
   await page.locator('[data-preview-compare="compare"]').click();
 
@@ -400,7 +434,7 @@ async function main(){
    };
    return {before:sample('#shop-preview-canvas-before'),after:sample('#shop-preview-canvas-after')};
   });
-  assert.ok(pixelDiff.before.r>200&&pixelDiff.after.r<60,`改后深色画布应为深蓝底，实际 before=${JSON.stringify(pixelDiff.before)} after=${JSON.stringify(pixelDiff.after)}`);
+  assert.ok(pixelDiff.before.r===16&&pixelDiff.after.r===32,`改前后均应显示当前编辑的深色模板，实际 before=${JSON.stringify(pixelDiff.before)} after=${JSON.stringify(pixelDiff.after)}`);
 
   const discardStyle=await page.locator('#shop-discard-changes').evaluate(el=>{
    const cs=getComputedStyle(el);
@@ -409,12 +443,39 @@ async function main(){
   assert.equal(discardStyle.visible,true);
   assert.equal(discardStyle.color,'rgb(179, 38, 30)');
   assert.equal(discardStyle.borderColor,'rgb(220, 38, 38)');
+  const mode=page.locator('#shop-brand-mode');
+  await mode.selectOption('off');
   await page.screenshot({path:path.join(screenshotDir,'04-tab4-compare-dark-discard.png')});
 
   await page.locator('#shop-discard-changes').click();
   assert.equal(await page.locator('#shop-discard-changes').isVisible(),false);
   assert.equal(await page.locator('#shop-poster-shop-name').inputValue(),'');
 
+  assert.equal(await bg.inputValue(),'#ffffff');
+  await edit('dark');
+  assert.equal(await bg.inputValue(),'#102d50');
+  await bg.fill('#162840');
+  await edit('light');
+  await bg.fill('#fafaff');
+  await defaultTheme.selectOption('dark');
+  assert.equal(await bg.inputValue(),'#fafaff');
+
+  assert.equal(await mode.inputValue(),'default');
+  await mode.selectOption('text');
+  await page.locator('#shop-poster-brand-text').fill('LIGHT');
+  await page.locator('#shop-brand-font').selectOption('抖音美好体');
+  await page.locator('#shop-brand-size').fill('34');
+  await page.locator('#shop-brand-color').fill('#e80076');
+  await edit('dark');
+  await mode.selectOption('png');
+  const png=await page.evaluate(()=>{
+   const canvas=document.createElement('canvas');canvas.width=120;canvas.height=40;
+   const ctx=canvas.getContext('2d');ctx.fillStyle='#00f198';ctx.fillRect(0,0,120,40);ctx.clearRect(20,10,80,20);
+   return canvas.toDataURL().split(',')[1];
+  });
+  await page.locator('#shop-brand-file').setInputFiles({name:'mark.png',mimeType:'image/png',buffer:Buffer.from(png,'base64')});
+  await page.waitForSelector('#shop-brand-file[data-ready=true]');
+  await edit('light');
   // 4. 跨店隔离核验（未保存 posterTemplate 时全店导出先验证旧配置单独服务承诺保留，再保存并验证持久化）
   await page.locator('#shop-poster-shop-name').fill('英特尔V2持久化店名');
   await page.locator('[data-poster-theme="dark"]').click();
@@ -430,12 +491,71 @@ async function main(){
   await page.locator('#shop-settings').click();
   await page.locator('[data-shop-tab="poster"]').click();
   assert.equal(await page.locator('#shop-poster-shop-name').inputValue(),'');
+  assert.equal(await mode.inputValue(),'default');
+  assert.equal(await page.locator('#shop-poster-brand-text').inputValue(),'AORUS');
   assert.equal(await page.locator('#shop-poster-erp-ref').textContent(),'DY-技嘉合成ERP名');
 
   // 切回英特尔并打开全店按链接分批导出（31 个唯一 SPU -> 固定 30 + 1 两批）
   await page.locator('#dialog .dialog-title .close').click();
   await page.locator('#shop-picker').selectOption('intel');
+  for(const [id,rgba] of [['syn-intel-cfg-1',[22,40,64,255]],['syn-intel-cfg-2',[250,250,255,255]]]){
+   const colors=await page.evaluate(config=>window.__checkTheme(config),state.configs.find(c=>c.id===id));
+   assert.deepEqual(colors,{single:rgba,preview:rgba});
+  }
   await page.locator('#shop-settings').click();
+  await page.locator('[data-shop-tab="poster"]').click();
+  assert.equal(await defaultTheme.inputValue(),'dark');
+  assert.equal(await bg.inputValue(),'#162840');
+  await edit('light');
+  assert.equal(await bg.inputValue(),'#fafaff');
+  assert.equal(await defaultTheme.inputValue(),'dark');
+  await page.waitForFunction(()=>document.querySelector('#shop-preview-canvas-after').getContext('2d').getImageData(360,24,1,1).data[0]===250);
+  assert.equal(await mode.inputValue(),'text');
+  assert.equal(await page.locator('#shop-poster-brand-text').inputValue(),'LIGHT');
+  await mode.scrollIntoViewIfNeeded();
+  await page.screenshot({path:path.join(screenshotDir,'04b-light-edit-dark-default.png')});
+  await edit('dark');
+  assert.equal(await mode.inputValue(),'png');
+  await page.waitForFunction(()=>document.querySelector('#shop-preview-canvas-after').getContext('2d').getImageData(360,24,1,1).data[0]===22);
+  await page.screenshot({path:path.join(screenshotDir,'04c-brand-dark.png')});
+  // 按真实渲染结果检查透明孔、等比、位置与关闭，防止仅设置控件回读正确。
+  const checks=await page.evaluate(async({config,png})=>{
+   const {renderPoster}=await import('/workbench/poster.js');
+   const {applyShopPosterTemplateToConfig,defaultShopPosterTemplate}=await import('/workbench/shop-poster-template.js');
+   const tpl=defaultShopPosterTemplate('intel');
+   const mark={mode:'png',png:'data:image/png;base64,'+png,text:'',size:40,fontFamily:tpl.fontFamily,color:'#000000'};
+   tpl.brands={light:mark,dark:{...mark,mode:'off'}};
+   const output=[];
+   for(const layout of ['long','square']){
+    const textTransforms={[layout]:{'header.brand':{x:48,y:23}}};
+    for(const previewTheme of ['light','dark']){
+     const c=applyShopPosterTemplateToConfig({...config,layout,textTransforms},{posterTemplate:tpl},{previewTheme,skuMode:'dedicated'});
+     const r=await renderPoster(c,1000);
+     const region=r.textRegions.find(t=>t.key==='header.brand');
+     const sample=(x,y)=>Array.from(r.canvas.getContext('2d').getImageData(x*1000/r.base,y*1000/r.base,1,1).data);
+     output.push([!!r.textRegions.find(t=>t.key==='header.shop'),region?[region.x,region.top,region.width/region.height,sample(55,28),sample(108,43)]:null]);
+    }
+   }
+   return output;
+  },{config:state.configs.find(c=>c.id==='syn-intel-cfg-1'),png});
+  for(const i of [0,2]){
+   assert.deepEqual(checks[i],[true,[48,23,3,[0,241,152,255],[255,255,255,255]]]);
+   assert.deepEqual(checks[i+1],[true,null]);
+  }
+  for(const format of ['padded','dedicated']){
+   const previous=await page.locator('#shop-preview-canvas-after').evaluate(c=>c.toDataURL());
+   await page.locator('[data-preview-format="'+format+'"]').click();
+   await page.waitForFunction(previous=>{
+    const canvas=document.querySelector('#shop-preview-canvas-after');
+    if(canvas.width!==canvas.height||canvas.toDataURL()===previous)return false;
+    const pixels=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
+    for(let i=0;i<pixels.length;i+=4)if(pixels[i]===0&&pixels[i+1]===241&&pixels[i+2]===152)return true;
+    return false;
+   },previous);
+   await page.screenshot({path:path.join(screenshotDir,'04-brand-'+format+'.png')});
+  }
+  await page.locator('[data-preview-format="long"]').click();
+  await edit('light');
   await page.locator('#shop-settings-open-batch-export').click();
   await page.locator('#shop-batch-export-dialog').waitFor({state:'visible'});
 
@@ -495,6 +615,27 @@ async function main(){
    assert.equal(await fileExists(abs),true,`清单条目文件必须真实存在于首次所选目录：${entry.file}`);
    const buf=await fs.readFile(abs);
    assert.equal(buf.subarray(0,8).equals(PNG_MAGIC),true);
+   // 从实际导出的 PNG 解码抽样，补白图取卡片中线附近的底色。
+   if(['syn-intel-cfg-1','syn-intel-cfg-2'].includes(entry.id)){
+    const matches=await page.evaluate(async({data,color})=>{
+     const image=new Image();
+     image.src='data:image/png;base64,'+data;
+     await image.decode();
+     const canvas=document.createElement('canvas');
+     canvas.width=image.width;
+     canvas.height=image.height;
+     const ctx=canvas.getContext('2d');
+     ctx.drawImage(image,0,0);
+     const pixels=ctx.getImageData(Math.floor(image.width/2),0,1,image.height).data;
+     let count=0;
+     for(let i=0;i<pixels.length;i+=4)if(color.every((v,j)=>pixels[i+j]===v))count++;
+     const all=ctx.getImageData(0,0,image.width,image.height).data;
+     const rgb=color[0]===22?[0,241,152]:[232,0,118];
+     for(let i=0;i<all.length;i+=4)if(rgb.every((v,j)=>all[i+j]===v))return count;
+     return -1;
+    },{data:buf.toString('base64'),color:entry.id.endsWith('-1')?[22,40,64]:[250,250,255]});
+    assert.ok(matches>10,entry.file+' 未使用对应模板背景');
+   }
    assert.equal(sha256Buf(buf),entry.sha256,`清单 SHA-256 必须与磁盘真实文件一致：${entry.file}`);
   }
   const collisionExpectedNewRel='第1批/合成整机链接-01_98000000000000001_配置图/1_配置1_2.png';

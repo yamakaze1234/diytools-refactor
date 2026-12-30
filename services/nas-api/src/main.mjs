@@ -59,10 +59,15 @@ try {
  };
  // 回退时可停用公司验票，同时保留旧账号只读和原有数据库写入防护。
  const companyLogin=Boolean(config.companyAccess);
- if(companyLogin&&!config.companyLegacyReadOnly)throw new Fault('COMPANY_LEGACY_WRITE_FENCE_REQUIRED');
+ // 恢复店权时仍走完整的正式边界，包括扫码验票、财务过滤、原图和提交复核。
+ const useShopRoles=config.legacyShopRoles===true;
+ if(useShopRoles&&(!companyLogin||config.companyLegacyReadOnly!==false||config.authMode!=='local'||
+    config.workspace!=='workbench-main'||!live||profiles.length!==3)||
+    companyLogin&&!config.companyLegacyReadOnly&&!useShopRoles)throw new Fault('COMPANY_LEGACY_WRITE_FENCE_REQUIRED');
  const mapping=companyLogin?parseCompanyAccess(config.companyAccess):null;
- const companyAccess=config.companyLegacyReadOnly?createFormalCompanyAccess(mapping,{
+ const companyAccess=companyLogin||config.companyLegacyReadOnly?createFormalCompanyAccess(mapping,{
   workspace:config.workspace,deploymentId:config.deploymentId,legacy,verify:verifyCompany,
+  localSession:useShopRoles?header=>localAuth.sessionReader(header):null,
   beforeCommitReuseMs:config.beforeCommitAuthReuseMs??0,
   projectDb:()=>shopDatabases.get('intel'),storeFor:shop=>shopStores.get(shop)}):null;
  for(const profile of profiles){
@@ -98,7 +103,7 @@ try {
    }
    shopStores.set(profile.shopId,new LiveStore(db,{shopId:profile.shopId,writable:config.writable,catalogWritable:config.catalogWritable,
     workspaceWritable:config.workspaceWritable,sharedGallery:config.sharedGallery,sharedSources:config.sharedSources,
-    beforeCommit:companyAccess?.beforeCommit,
+    beforeShared:companyAccess?.beforeShared,beforeCommit:companyAccess?.beforeCommit,
     onCostCommitted:config.customPriceSync?()=>customPriceSync?.trigger():undefined,
     writeImage:config.catalogWritable?createImageWriter(profile.imagesWriteRoot,profile.imagesRoot):null}));
    if(profile.imagesRoot||profile.imagesWriteRoot){

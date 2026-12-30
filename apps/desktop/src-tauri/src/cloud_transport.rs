@@ -372,6 +372,12 @@ impl CloudTransport {
 
     // 公司短票只允许发往同一受信 NAS HTTPS 来源。响应模式改变时不切换为旧认证。
     fn check_formal_target(&self, endpoint: &reqwest::Url) -> Result<(), (u16,&'static str)> {
+        // 原账号登录和所有业务请求（含受保护原图）必须属于同一正式 NAS。
+        #[cfg(feature="local-erp-sql")]
+        if self.nas_local_auth && reqwest::Url::parse(&self.base).map_or(true,|base|
+            base.origin()!=endpoint.origin()||!endpoint.username().is_empty()||endpoint.password().is_some()||endpoint.fragment().is_some()){
+            return Err((409,"NAS_DEPLOYMENT_MISMATCH"));
+        }
         if self.formal_company_nas.as_ref().is_some_and(|base|base.origin()!=endpoint.origin()||
             !endpoint.username().is_empty()||endpoint.password().is_some()||endpoint.fragment().is_some()){
             return Err((409,"NAS_DEPLOYMENT_MISMATCH"));
@@ -432,11 +438,8 @@ impl CloudTransport {
     }
     pub fn login_with_remember(&self, username: &str, password: &str, remember: bool) -> Result<Value, String> {
         self.require_configured()?;
-        if username.is_empty()
-            || username.len() > 192
-            || password.is_empty()
-            || password.len() > 4096
-        {
+        // 登录只拒绝空密码，保留原有空格和大小写。认证整包大小由 NAS 统一校验。
+        if username.is_empty() || username.len() > 192 || password.is_empty() {
             return Err("请输入有效的成员用户名和密码".into());
         }
         let epoch = self.state()?.epoch;
@@ -835,7 +838,7 @@ impl CloudTransport {
         const LIMIT: usize = 32 * 1024 * 1024;
         self.check_formal_target(&url).map_err(|(status,_)|status)?;
         let request=self.nas_client.as_ref().unwrap_or(&self.client).get(url).timeout(Duration::from_secs(12));
-        let (request, epoch)=if self.formal_company_nas.is_some()||cfg!(feature="dingtalk-project-test"){
+        let (request, epoch)=if self.formal_company_nas.is_some()||cfg!(any(feature="dingtalk-project-test",feature="local-erp-sql")){
             let (epoch, access, apikey)=self.nas_access(None).map_err(|_|401u16)?;
             let mut request=request.bearer_auth(access);
             if let Some(apikey)=apikey { request=request.header("apikey", secret_header(&apikey).ok_or(401u16)?); }
@@ -845,7 +848,7 @@ impl CloudTransport {
             (request,None)
         };
         let reply=request.send().map_err(|_|502u16)?;
-        if self.formal_company_nas.is_some()&&reply.headers().get("x-workbench-deployment").and_then(|value|value.to_str().ok())!=self.nas_deployment.as_deref(){
+        if (self.formal_company_nas.is_some()||cfg!(feature="local-erp-sql"))&&reply.headers().get("x-workbench-deployment").and_then(|value|value.to_str().ok())!=self.nas_deployment.as_deref(){
             return Err(409);
         }
         if reply.status()!=reqwest::StatusCode::OK {
@@ -990,6 +993,16 @@ impl CloudTransport {
             return Err((503, "NETWORK_OR_RESPONSE_ERROR").into());
         }
         let session = state.session.as_ref().ok_or((503, "NETWORK_OR_RESPONSE_ERROR"))?;
+        // 现网旧账号的 /me 可能省略姓名。只补同一原生会话的姓名，店权与能力保留服务端原值。
+        #[cfg(feature="local-erp-sql")]
+        if status.is_success() && output.get("shops").is_some() && output.get("uid").is_some() {
+            if output["uid"]!=session.member["uid"] || output["workspace_id"]!=session.member["workspaceId"] {
+                return Err((403,"MEMBER_CHANGED").into());
+            }
+            if output["name"].is_null() && session.member["name"].is_string(){
+                output["name"]=session.member["name"].clone();
+            }
+        }
         #[cfg(any(feature="dingtalk-project-test",feature="company-nas-client"))]
         if self.formal_company_nas.is_some()||self.personal_vault.is_some() { state.personal.protect_response(&mut output)?; }
         scrub_value(&mut output, &[access, &session.tokens.access, &session.tokens.refresh]);
@@ -1173,6 +1186,9 @@ impl CloudTransport {
             }
             if status.as_u16()==429 {
                 return Err(HttpError::Safe("服务端登录请求过多，请稍后再试".into()));
+            }
+            if path == "/api/v1/auth/login" && status.as_u16() == 413 {
+                return Err(HttpError::Safe("登录请求过大，请检查账号和密码输入。".into()));
             }
         }
         if status.as_u16() == 401

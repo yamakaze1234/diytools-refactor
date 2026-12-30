@@ -1,3 +1,4 @@
+import {isLegacyTemplateConfig} from './template-library.js';
 import {suggestedName} from './legacy-names.js';
 import {configurationHardwareSummary} from './configuration-summary.js';
 
@@ -25,15 +26,164 @@ export function externalId(value){
 export function targetId(p,saved=p.record){
  return [saved?.productId,p.relation?.productId,p.doudianProductId,p.spu].find(digits)||'';
 }
-// 定位中的 SKU 列表来自抖店，顺序与工作台无关。单独保存逐配置身份，覆盖跳过和未绑图项。
+// 定位只记录配置身份与图位。抖店规格图按有效详情图顺序填入，采集的 SKU 数据独立留存。
 export function bindingConfigs(p){
- return p.configs.map(c=>({id:c.id,skuId:c.skuId||''}));
+ return p.configs.map(({id})=>({id}));
 }
+const recordText=v=>typeof v==='string'?v.trim():Number.isSafeInteger(v)?String(v):'';
+/** 换图比对专用素材键：与 cleanUrl/ImageKeyCs 严格同口径（仅 https、无凭据端口、去 query/hash），同域把 p*-aio.ecombdimg.com 统一归一为 ecombdimg.com。 */
+export function replaceImageKey(url){
+ let s=recordText(url);
+ if(!s)return '';
+ if(s.startsWith('//'))s='https:'+s;
+ if(!/^https:\/\//i.test(s))return '';
+ try{
+  const u=new URL(s);
+  if(u.protocol!=='https:'||u.username||u.password||u.port||u.pathname==='/')return '';
+  const cleaned=u.origin+u.pathname;
+  const base=imageKey(cleaned);
+  if(!base)return '';
+  const bu=new URL(base);
+  const host=bu.hostname.toLowerCase();
+  if(/^p\d+-aio\.ecombdimg\.com$/i.test(host)&&bu.pathname.startsWith('/ecom-shop-material/')){
+   return 'https://ecombdimg.com'+bu.pathname;
+  }
+  return base;
+ }catch{return '';}
+}
+
+/** 稳定 JSON 摘要，用于三节点冻结与 CAS 版本比对，避免键顺序差异引起误报。 */
+export function stableDigest(value){
+ const encode=v=>{
+  if(v===null||typeof v!=='object')return JSON.stringify(v);
+  if(Array.isArray(v))return '['+v.map(encode).join(',')+']';
+  const keys=Object.keys(v).sort();
+  return '{'+keys.map(k=>JSON.stringify(k)+':'+encode(v[k])).join(',')+'}';
+ };
+ return encode(value);
+}
+
+/** 复合定位记录版本指纹（覆盖时间戳与全部结构内容，解决真实记录缺少 version/updatedAt 导致 CAS 恒 'v0' 绕过的问题）。 */
+export function computeRecordVersion(record){
+ if(!record||typeof record!=='object')return '';
+ return stableDigest({
+  version:recordText(record.version),
+  confirmedAt:recordText(record.confirmedAt),
+  updatedAt:recordText(record.updatedAt),
+  doudianProductId:recordText(record.doudianProductId||record.productId),
+  start:record.start??null,
+  counts:Array.isArray(record.counts)?record.counts:null,
+  ...(Array.isArray(record.layoutBands)&&record.layoutBands.length?{layoutBands:record.layoutBands}:{}),
+  skippedConfigIds:Array.isArray(record.skippedConfigIds)?[...record.skippedConfigIds]:[],
+  ...(Array.isArray(record.manualBindings)&&record.manualBindings.length?{manualBindings:record.manualBindings}:{}),
+  detailKeys:Array.isArray(record.detail)?record.detail.map(x=>x?.url?replaceImageKey(x.url):''):[]
+ });
+}
+
+// 定位选区和逐张归属由同一几何计算，不能拆开拼接两个并发选区。
+const relocateBindingFields=['start','counts','layoutBands','skippedConfigIds','manualBindings','bindingConfigs','mappedConfigs','detail','loaded','pending'];
+const relocateSkuFields=['skus','specs','shared','skuImagesEnabled','skuImageSwitchConflict'];
+const relocateIdentityFields=['shopId','workbenchProductId','productId','doudianProductId','shop','spu','actualSpu','linkedOriginalSpu'];
+export function mergeRelocationChanges(base,draft,current){
+ const same=(a,b)=>stableDigest(a)===stableDigest(b);
+ const pick=(obj,keys)=>keys.map(k=>obj[k]??null);
+ if(!base||!draft||!current||!same(pick(base,relocateIdentityFields),pick(current,relocateIdentityFields))){
+  throw Error('商品身份或原定位已变化，请重新核对');
+ }
+ const meta=new Set(['nasVersion','version','updatedByName','updatedAt','confirmedAt','previousSnapshot','reviewedDifferences']);
+ const grouped=new Set([...relocateBindingFields,...relocateSkuFields,...relocateIdentityFields]);
+ const merges=[relocateBindingFields,relocateSkuFields,
+  ...[...new Set([...Object.keys(base),...Object.keys(draft),...Object.keys(current)])]
+   .filter(k=>!meta.has(k)&&!grouped.has(k)).map(k=>[k])];
+ const out={...current};
+ for(const keys of merges){
+  const b=pick(base,keys),d=pick(draft,keys),c=pick(current,keys);
+  if(same(b,d))continue;
+  if(!same(b,c)&&!same(d,c)){
+   throw Error(keys===relocateBindingFields?'详情图或图位已被并发修改，请重新核对该链接':
+    keys===relocateSkuFields?'规格图已被并发修改，请重新核对该链接':`定位字段 ${keys[0]} 已被并发修改，请重新核对该链接`);
+  }
+  for(const k of keys){
+   if(Object.hasOwn(draft,k))out[k]=draft[k];
+   else delete out[k];
+  }
+ }
+ out.confirmedAt=draft.confirmedAt;
+ out.reviewedDifferences=true;
+ out.version=draft.version;
+ out.updatedAt=draft.updatedAt;
+ return out;
+}
+
+// 早期定位将归属单独放在 mappedConfigs，图位本身可能只存角色和编号。
+// 只合并同一记录、同一位置的明确证据。未证实、重复或冲突时原样退回，由原校验阻断整行。
+export function restoreSlotOwners(record,link=null){
+ const rows=record?.detail;
+ const slot=r=>r?.role==='v1'||r?.role==='v2';
+ if(!Array.isArray(rows)||!rows.some(r=>slot(r)&&!r.configId))return record;
+ const mapped=record.mappedConfigs??[],manual=record.manualBindings??[],skips=record.skippedConfigIds??[];
+ if(!Array.isArray(mapped)||!Array.isArray(manual)||!Array.isArray(skips)||record.associationConflict||
+    record.doudianProductId&&record.productId!==record.doudianProductId)return record;
+ const owners=new Map(),positions=new Map(),keys=new Set(),skipped=new Set(skips);
+ const bind=(pos,id)=>{
+  const r=rows[pos-1];
+  if(!Number.isSafeInteger(pos)||!slot(r)||r.protected||r.pending||r.conflict||
+     (r.manualBinding&&r.manualBinding!=='config')||typeof id!=='string'||!id.trim()||skipped.has(id)||
+     (owners.has(pos)&&owners.get(pos)!==id)||(positions.has(id)&&positions.get(id)!==pos))return false;
+  owners.set(pos,id);
+  positions.set(id,pos);
+  return true;
+ };
+ for(const [i,row] of rows.entries()){
+  const key=replaceImageKey(row?.url);
+  if(!key||row.position!==i+1||row.configId&&!bind(i+1,row.configId))return record;
+  if(slot(row)){
+   if(keys.has(key))return record;
+   keys.add(key);
+  }
+ }
+ const seen=new Set();
+ for(const m of mapped){
+  if(!m||seen.has(m.position)||!bind(m.position,m.id))return record;
+  const row=rows[m.position-1];
+  if(m.number!=null&&m.number!==row.number||m.role&&m.role!==row.role)return record;
+  seen.add(m.position);
+ }
+ const byPosition=new Map();
+ for(const m of manual){
+  const row=rows[m?.position-1];
+  if(!row||byPosition.has(m.position)||row.manualBinding!==m.mode||
+     (m.mode==='config'?!bind(m.position,m.configId):slot(row)))return record;
+  byPosition.set(m.position,m);
+ }
+ // 冻结图位只可用于同版本、同店同链且整套素材完全一致的原任务。配置列表及当前排序都不是图位证据。
+ const b=link?.frozenBasis;
+ if(b&&link.recordVersion===computeRecordVersion(record)&&b.recordVersion===link.recordVersion&&
+    link.frozenDigest===stableDigest(b)&&b.shopId===record.shopId&&b.workbenchProductId===record.workbenchProductId&&
+    b.doudianProductId===record.productId&&link.doudianProductId===b.doudianProductId&&
+    b.shopId===link.shopId&&b.workbenchProductId===link.workbenchProductId&&
+    Array.isArray(b.bindingOwners)&&b.bindingOwners.length===rows.length&&b.recordDetailKeys?.length===rows.length&&
+    rows.every((r,i)=>replaceImageKey(r.url)===b.recordDetailKeys[i])){
+  for(const [i,id] of b.bindingOwners.entries())if(id!=null&&!bind(i+1,id))return record;
+ }
+ // 无手绑的完整历史配置名单仅剩一项、有效图位也仅剩一张时，可按排除法唯一还原。多缺一律不推断。
+ const missing=rows.filter(r=>slot(r)&&!owners.has(r.position));
+ if(missing.length===1&&!manual.length&&Array.isArray(record.bindingConfigs)){
+  const ids=record.bindingConfigs.map(c=>c?.id);
+  const left=ids.filter(id=>!positions.has(id)&&!skipped.has(id));
+  if(ids.length===new Set(ids).size&&ids.length===owners.size+skipped.size+1&&left.length===1&&
+     [...positions.keys(),...skipped].every(id=>ids.includes(id)))bind(missing[0].position,left[0]);
+ }
+ if(rows.some(r=>slot(r)&&(!owners.has(r.position)||r.manualBinding==='config'&&!byPosition.has(r.position))))return record;
+ return {...record,detail:rows.map(r=>slot(r)&&!r.configId?{...r,configId:owners.get(r.position)}:r)};
+}
+
 export function bindingDiff(p,saved,next=null){
- const issues=[],added=[],removed=[],changed=[],positions=[];
- if(!saved)return {issues,added,removed,changed,positions};
+ saved=restoreSlotOwners(saved);
+ const issues=[],added=[],removed=[],positions=[];
+ if(!saved)return {issues,added,removed,positions};
  const old=saved.bindingConfigs??saved.mappedConfigs??[];
- const prior=new Map(old.map(c=>[c.id,c.skuId??'']));
+ const prior=new Set(old.map(c=>c.id));
  const current=new Map(p.configs.map(c=>[c.id,c]));
  const skipped=new Set(saved.skippedConfigIds||[]);
  const previousIds=new Set([...prior.keys(),...skipped,...saved.detail.map(x=>x.configId).filter(Boolean)]);
@@ -45,17 +195,24 @@ export function bindingDiff(p,saved,next=null){
    removed.push(id);
    const pos=saved.detail.find(x=>x.configId===id)?.position;
    issues.push('已删除 '+id+(pos?'（原第 '+pos+' 张）':''));
-  }else if(!prior.has(id)){
-   if(!skipped.has(id)||c.skuId)issues.push((c.name||id)+' 缺少旧 SKU 对应关系');
-  }else if(prior.get(id)!==(c.skuId||'')){
-   changed.push(id);
-   issues.push((c.name||id)+' SKU '+(prior.get(id)||'空')+' → '+(c.skuId||'空'));
   }
  }
  for(const c of p.configs)if(previousIds.size&&!previousIds.has(c.id)){
   added.push(c.id);
   issues.push('新增 '+(c.name||c.id)+'（'+c.id+'），请手工绑定或跳过');
  }
+ // 旧版有些记录仅在详情图上保存了配置 ID；缺少图位身份时仍须核对，不用配置序号填补。
+ const owners=saved.detail.filter(r=>r.configId).map(r=>r.configId);
+ if(new Set(owners).size!==owners.length)issues.push('同一配置被绑定到多张详情图');
+ if(saved.detail.some(r=>['v1','v2'].includes(r.role)&&!r.configId)){
+  const mapped=saved.mappedConfigs||[];
+  const positions=new Set(mapped.map(c=>c.position));
+  issues.push(positions.size!==mapped.length?'旧定位多套争用同一图位，请人工核对':
+   '旧定位缺少图位配置 ID，请重新核对');
+ }else if(saved.mappedConfigs?.some(c=>{
+  const slot=saved.detail[c.position-1];
+  return !slot||slot.configId!==c.id||c.number!=null&&slot.number!==c.number||c.role&&c.role!==slot.role;
+ }))issues.push('旧定位图位归属与配置映射冲突，请人工核对');
  if(next){
   const len=Math.max(saved.detail.length,next.detail.length);
   for(let i=0;i<len;i++){
@@ -66,7 +223,7 @@ export function bindingDiff(p,saved,next=null){
   }
   if(positions.length)issues.unshift('素材变化第 '+positions.join('、')+' 张（原 '+saved.detail.length+' 张，现 '+next.detail.length+' 张）');
  }
- return {issues,added,removed,changed,positions};
+ return {issues,added,removed,positions};
 }
 // 按位置比对整个图集，转码等价不算改图，模拟与真实记录互换必须确认。
 export function detailChanged(saved,m){
@@ -98,7 +255,8 @@ export function ownerOf(rows,item,id){
 export function products(rows,shop,relations=[]){
  const groups=new Map();
  for(const row of rows){
-  if(row.shopId!==shop.id||row.deletedAt||row.productDraft||row.emptyLinkDraft)continue;
+  // 脚本匹配与人工定位共用模板库的类型判断，未绑定普通链接仍可进入上新定位。
+  if(row.shopId!==shop.id||row.deletedAt||row.productDraft||row.emptyLinkDraft||isLegacyTemplateConfig(row))continue;
   const list=groups.get(row.productId)||[];list.push(row);groups.set(row.productId,list);
  }
  return [...groups].map(([key,items])=>{
@@ -488,53 +646,43 @@ export function applyManualBindings(p,detail,start,countsOrBands,skippedConfigId
  }
  return {detail:outDetail,manualBindings:normalized,mappedConfigs};
 }
-/**
- * 重新采集详情图时智能保留原记录中的有效手工绑定（优先同位且同图，其次唯一同图迁移，素材消失时不得沿用旧图号）。
- */
-export function retainManualBindings(savedRecord,nextDetail,p,skippedConfigIds=[]){
- if(!savedRecord?.manualBindings?.length||!Array.isArray(nextDetail)||!nextDetail.length){
-  return {bindings:[],retainedCount:0};
- }
- const ordered=orderedActiveConfigs(p,skippedConfigIds);
- const activeById=new Map(ordered.map((c,idx)=>[c.id,idx+1]));
- const nextKeys=nextDetail.map(r=>r&&!r.pending&&r.url?imageKey(r.url):'');
- const keyPositions=new Map();
- nextKeys.forEach((k,i)=>{
-  if(!k)return;
-  if(!keyPositions.has(k))keyPositions.set(k,[]);
-  keyPositions.get(k).push(i+1);
- });
- const savedDetail=Array.isArray(savedRecord.detail)?savedRecord.detail:[];
-
- const usedPos=new Set();
- const usedCfg=new Set();
- const bindings=[];
- const changed=new Set(bindingDiff(p,savedRecord).changed);
- for(const mb of savedRecord.manualBindings){
-  if(!mb||!Number.isSafeInteger(mb.position)||mb.position<1)continue;
-  if(mb.mode==='config'){
-   if(changed.has(mb.configId)||!activeById.has(mb.configId)||usedCfg.has(mb.configId))continue;
-  }else if(mb.mode!=='protect'&&mb.mode!=='unassigned'){
+// 同一素材在旧、新图集中各出现一次才保留。相同位置不能消除重复图片的歧义。
+function traceBindings(saved,detail,bindings,active){
+ const index=rows=>{
+  const hits=new Map();
+  for(const [i,r] of rows.entries()){
+   const key=!r?.pending&&!r?.conflict&&replaceImageKey(r?.url);
+   if(!key)continue;
+   if(!hits.has(key))hits.set(key,[]);
+   hits.get(key).push(i+1);
+  }
+  return hits;
+ };
+ const before=index(saved.detail),after=index(detail);
+ const matched=[],unmatched=[],used=new Set(),owners=new Set();
+ for(const b of bindings){
+  const oldPosition=b.position,key=replaceImageKey(saved.detail[oldPosition-1]?.url);
+  const hits=after.get(key)||[],position=hits[0];
+  const config=b.mode==='config';
+  const reason=!key||!hits.length?'未找到原图':
+   before.get(key)?.length!==1||hits.length!==1?'命中多个相同图，存在歧义':
+   used.has(position)||config&&owners.has(b.configId)?'绑定位置或归属冲突':
+   config&&!active.has(b.configId)?'配置已删除或跳过':'';
+  if(reason){
+   unmatched.push({...b,oldPosition,reason:'原第 '+oldPosition+' 张'+reason});
    continue;
   }
-  const oldRow=savedDetail[mb.position-1];
-  const oldKey=oldRow?.url?imageKey(oldRow.url):'';
-  let targetPos=null;
-  if(mb.position<=nextDetail.length&&!nextDetail[mb.position-1]?.pending&&oldKey&&nextKeys[mb.position-1]===oldKey){
-   targetPos=mb.position;
-  }else if(oldKey&&keyPositions.get(oldKey)?.length===1){
-   targetPos=keyPositions.get(oldKey)[0];
-  }
-  if(!targetPos||usedPos.has(targetPos))continue;
-  usedPos.add(targetPos);
-  if(mb.mode==='config'){
-   usedCfg.add(mb.configId);
-   bindings.push({position:targetPos,mode:'config',configId:mb.configId,number:activeById.get(mb.configId)});
-  }else{
-   bindings.push({position:targetPos,mode:mb.mode});
-  }
+  used.add(position);
+  if(config)owners.add(b.configId);
+  matched.push({position,oldPosition,mode:b.mode,...(config?{configId:b.configId,number:active.get(b.configId)}:{})});
  }
- bindings.sort((a,b)=>a.position-b.position);
+ return {matched,unmatched};
+}
+export function retainManualBindings(saved,nextDetail,p,skips=[]){
+ if(!saved?.manualBindings?.length||!nextDetail?.length)return {bindings:[],retainedCount:0};
+ const active=new Map(activeConfigs(p,skips).map((c,i)=>[c.id,i+1]));
+ const {matched}=traceBindings(saved,nextDetail,saved.manualBindings,active);
+ const bindings=matched.map(({oldPosition,...b})=>b).sort((a,b)=>a.position-b.position);
  return {bindings,retainedCount:bindings.length};
 }
 // 翻新后同一编号可能已换配置。新 ID 只能由用户指定图片或明确跳过。
@@ -544,22 +692,41 @@ export function rebindRequired(p,saved,next){
   !next.manualBindings?.some(b=>b.mode==='config'&&b.configId===id))
   .map(id=>p.configs.find(c=>c.id===id)?.name||id);
 }
-// 只有身份、素材均可追溯的图位才用于预填。重排后锁定保留项，避免自动顺位挤占。
-export function retainedCaptureBindings(p,saved,detail,skips){
- if(!saved)return {bindings:[],retainedCount:0};
- const active=orderedActiveConfigs(p,skips);
- const manual=[...(saved.manualBindings||[])];
- const diff=bindingDiff(p,saved);
- const reordered=saved.detail.some(r=>r.configId&&r.number&&active[r.number-1]?.id!==r.configId);
- if(reordered||diff.added.length||diff.removed.length){
-  const known=new Set((saved.bindingConfigs??saved.mappedConfigs??[]).map(c=>c.id));
-  for(const r of saved.detail)if(r.configId&&known.has(r.configId)&&!manual.some(b=>b.position===r.position))
-   manual.push({position:r.position,mode:'config',configId:r.configId});
- }
- return retainManualBindings({...saved,manualBindings:manual},detail,p,skips);
+// 同时追踪普通槽、手绑和保护图。只有原自动段无法表达的新位置才需显式锁定。
+export function retainedCaptureBindings(p,saved,detail,skips=[],start=saved?.start){
+ saved=restoreSlotOwners(saved);
+ if(!saved)return {bindings:[],retainedCount:0,matched:[],unmatched:[]};
+ const active=new Map(activeConfigs(p,skips).map((c,i)=>[c.id,i+1]));
+ const manual=saved.manualBindings||[],explicit=new Set(manual.map(b=>b.position));
+ const ordinary=saved.detail.filter(r=>r.configId&&!explicit.has(r.position))
+  .map(r=>({position:r.position,mode:'config',configId:r.configId}));
+ const {matched,unmatched}=traceBindings(saved,detail,[...manual,...ordinary],active);
+ const diff=bindingDiff(p,saved),shift=start-saved.start;
+ const bindings=matched.filter(b=>explicit.has(b.oldPosition)||diff.added.length||diff.removed.length||
+  b.position!==b.oldPosition+shift||b.number!==saved.detail[b.oldPosition-1].number)
+  .map(({oldPosition,...b})=>b).sort((a,b)=>a.position-b.position);
+ return {bindings,retainedCount:bindings.length,matched,unmatched};
+}
+
+// 批量默认勾选只允许整段平移。逐图核对归属和保护状态，不能仅凭首尾锚点或张数。
+export function unchangedSlotOwners(p,saved,draft){
+ saved=restoreSlotOwners(saved);
+ if(!saved||bindingDiff(p,saved).issues.length||draft.associationConflict)return false;
+ const skipped=draft.skippedConfigIds||[],prior=saved.skippedConfigIds||[];
+ if(prior.length!==skipped.length||prior.some(id=>!skipped.includes(id)))return false;
+ const {matched,unmatched}=retainedCaptureBindings(p,saved,draft.detail,skipped,draft.start);
+ const shift=draft.start-saved.start;
+ const owners=matched.filter(b=>b.mode==='config');
+ if(!owners.length||unmatched.length||owners.length!==draft.detail.filter(r=>r.configId).length)return false;
+ return matched.every(b=>{
+  const slot=draft.detail[b.position-1];
+  return b.position===b.oldPosition+shift&&
+   (b.mode==='config'?slot.configId===b.configId&&!slot.protected:slot.manualBinding===b.mode&&!slot.configId);
+ });
 }
 // 导入、配对、浏览器、队列和数据库回读共用；截图编号只表示图序，不反推 SKU。
 export function validate(p,m,saved,raw=false,previewOnly=false,confirmedIngest=false){
+ saved=restoreSlotOwners(saved);
  requireValue(m?.schema==='doudian.detail-map.v1','不支持的定位格式');
  requireValue(!p.urlConflict,'工作台商品链接无效或包含多个抖店 ID，可能已翻新');
  requireValue(typeof m.shop==='string'&&(m.shop.trim()===p.shop||previewOnly&&!m.shop.trim())&&(!m.shopId||m.shopId===p.shopId),'店铺不符，工作台为 '+p.shop+'，采集为 '+String(m.shop||'空').slice(0,80));
@@ -629,9 +796,23 @@ export function validate(p,m,saved,raw=false,previewOnly=false,confirmedIngest=f
   if(!confirmedIngest&&saved&&canonicalSlotSignature(saved)===canonicalSlotSignature(m)&&
      canonicalManualBindingsKey(saved.manualBindings)===canonicalManualBindingsKey(m.manualBindings)&&
      !bindingDiff(p,saved).issues.length){
-   const prior=saved.bindingConfigs??[...(saved.mappedConfigs||[])].sort((a,b)=>a.number-b.number);
+   // 归属来自已核准图位，编号仅用于重放旧版自动段。名单不决定图位，跳过项不占编号。
    const byId=new Map(p.configs.map(c=>[c.id,c]));
-   if(prior.length===byId.size&&prior.every(c=>byId.has(c.id)))p={...p,configs:prior.map(c=>byId.get(c.id))};
+   const active=activeConfigs(p,skipped),prior=Array(active.length).fill(null);
+   for(const row of saved.detail){
+    if(!row.configId)continue;
+    requireValue(byId.has(row.configId)&&!skippedSet.has(row.configId)&&Number.isSafeInteger(row.number)&&
+     row.number>=1&&row.number<=prior.length&&!prior[row.number-1],'旧图位配置编号或归属冲突，请人工核对');
+    prior[row.number-1]=row.configId;
+   }
+   // 手绑保护或留空时，只有完整旧名单可说明空位对应的未出图配置，不能拿当前顺序补。
+   if(saved.manualBindings?.length&&Array.isArray(saved.bindingConfigs)){
+    const original=saved.bindingConfigs.filter(c=>!skippedSet.has(c.id));
+    for(const [i,id] of prior.entries())if(!id)prior[i]=original[i]?.id;
+   }
+   const ids=new Set(prior);
+   if(ids.size===active.length&&active.every(c=>ids.has(c.id)))
+    p={...p,configs:[...prior.map(id=>byId.get(id)),...p.configs.filter(c=>skippedSet.has(c.id))]};
   }
   const active=activeConfigs(p,skipped);
   const ordered=orderedActiveConfigs(p,skipped);
@@ -675,7 +856,7 @@ export function validate(p,m,saved,raw=false,previewOnly=false,confirmedIngest=f
     return true;
    }),'角色、固定间隔或配置编号不一致');
    if(Object.hasOwn(m,'skippedConfigIds')){
-    // 按原版本及版内工作台顺序配图，SKU 始终来自配置；采集 SKU 的顺序不参与配对。
+    // 首次配图沿用工作台顺序。位置生效后，规格图顺序仅取实际已绑定图位。
     mappedConfigs=canonical.filter(r=>r.number!==null).map(({position,number})=>
      ({...ordered[number-1],position,role:detail[position-1].role,number}));
    }
@@ -706,7 +887,7 @@ export function validate(p,m,saved,raw=false,previewOnly=false,confirmedIngest=f
  else delete result.manualBindings;
  if(normalizedLayoutBands?.length)result.layoutBands=normalizedLayoutBands;
  else delete result.layoutBands;
- if(mappedConfigs)result.mappedConfigs=mappedConfigs;
+ if(mappedConfigs)result.mappedConfigs=mappedConfigs.map(({skuId,...entry})=>entry);
  // 只在形成新定位时采信工作台身份，不能把重读旧记录伪装成已核对的新记录。
  if(!raw&&!previewOnly){
   const missing=rebindRequired(p,saved,result);
@@ -741,7 +922,7 @@ function inferPayloadSetCount(payload,fallback=0){
  * 前端脚本待核对队列状态管理：严格按「登录账号 + 店铺」隔离，
  * 支持按条直选、忽略删除（不改已存定位）及保存回读成功后移除。
  */
-export function createPendingReviewStore(){
+export function createPendingReviewStore(visible=()=>true){
  const scopes=new Map();
  let seq=0;
  const scopeKey=(accountUid,shopId)=>JSON.stringify([String(accountUid||''),String(shopId||'')]);
@@ -787,11 +968,14 @@ export function createPendingReviewStore(){
   };
  };
  const removeFromBucket=(bucket,predicate)=>{
-  const idx=bucket.items.findIndex(predicate);
-  if(idx<0)return {removed:false,nextKey:bucket.items[0]?.key??null,remaining:bucket.items.length};
-  const [removed]=bucket.items.splice(idx,1);
-  const next=bucket.items[idx]||bucket.items[idx-1]||null;
-  return {removed:true,item:removed,nextKey:next?.key??null,remaining:bucket.items.length};
+  // 隐藏模板待核项，不删除回传。跳转和计数也只针对当前可见项。
+  const items=bucket.items.filter(visible);
+  const idx=items.findIndex(predicate);
+  if(idx<0)return {removed:false,nextKey:items[0]?.key??null,remaining:items.length};
+  const [removed]=items.splice(idx,1);
+  bucket.items.splice(bucket.items.indexOf(removed),1);
+  const next=items[idx]||items[idx-1]||null;
+  return {removed:true,item:removed,nextKey:next?.key??null,remaining:items.length};
  };
  return {
   recordResult(accountUid,result,now=new Date()){
@@ -858,11 +1042,11 @@ export function createPendingReviewStore(){
   list(accountUid,shopId){
    if(!shopId)return [];
    const bucket=scopes.get(scopeKey(accountUid,shopId));
-   return bucket?[...bucket.items]:[];
+   return bucket?bucket.items.filter(visible):[];
   },
   count(accountUid,shopId){
    if(!shopId)return 0;
-   return scopes.get(scopeKey(accountUid,shopId))?.items.length??0;
+   return scopes.get(scopeKey(accountUid,shopId))?.items.filter(visible).length??0;
   },
   autoSavedCount(accountUid,shopId){
    if(!shopId)return 0;
@@ -870,7 +1054,7 @@ export function createPendingReviewStore(){
   },
   get(accountUid,shopId,key){
    if(!shopId||!key)return null;
-   return scopes.get(scopeKey(accountUid,shopId))?.items.find(it=>it.key===key)||null;
+   return scopes.get(scopeKey(accountUid,shopId))?.items.find(it=>it.key===key&&visible(it))||null;
   },
   setBoundProduct(accountUid,shopId,key,workbenchProductId){
    const item=scopes.get(scopeKey(accountUid,shopId))?.items.find(it=>it.key===key);
@@ -907,6 +1091,30 @@ function activeOwners(rows,records,id,spu,uncertain){
  if(hits.length!==entries.length||entries.some(([k])=>uncertain.includes(k)))return [];
  return hits;
 }
+// 只用本店明确模板的抖店编辑链接或 SPU 判断。回传的“上市时间”、名称和空值都不是归属证据。
+// 已有普通商品、草稿或其他类型行占用同号时保留原匹配和冲突处理，不吞掉普通商品。
+function templateOnlyProduct(summaries,shopId,id,records,uncertain){
+ if(!digits(id))return false;
+ // 已有定位时，只能排除能从当前配置证实为纯模板的占用，缺行和混合归属继续待核。
+ const owners=new Set(Object.entries(records).filter(([,r])=>[r.productId,r.doudianProductId].includes(id)).map(([key])=>key));
+ if(uncertain.some(row=>typeof row==='string'?owners.has(row):row?.external===id||row?.spu===id))return false;
+ const typed=new Set();
+ let found=false;
+ for(const row of summaries){
+  if(row.shopId!==shopId||row.deletedAt)continue;
+  const url=editorLink(row.productUrl);
+  const spu=typeof row.spu==='string'?row.spu.trim():'';
+  if(!isLegacyTemplateConfig(row)){
+   if(url.id===id||spu===id||row.productId===id||owners.has(row.productId))return false;
+  }else{
+   if(owners.has(row.productId))typed.add(row.productId);
+   if(!url.conflict&&(url.id||spu)===id)found=true;
+  }
+ }
+ return owners.size?typed.size===owners.size:found;
+}
+// 原生桥仅透传既有状态和原因，不把内部键交给脚本。普通未匹配仍走手工绑定流程。
+export const TEMPLATE_ONLY_REASON='主机模板不参与详情图定位';
 export function bridgeLookup({shopId,payload:m,records={},presets={},uncertain=[]},summaries){
  const none={status:'unmatched'},many={status:'ambiguous'};
  const {productId:id='',spu=''}=m;
@@ -917,6 +1125,7 @@ export function bridgeLookup({shopId,payload:m,records={},presets={},uncertain=[
  // 优先按抖店链接商品 ID（m.productId）精确匹配本店商品；仅当 id 为空或未命中时才回退按 m.spu 匹配。
  const idHits=id?rows.filter(p=>[p.doudianProductId,p.record?.productId,p.workbenchProductId,p.spu].includes(id)):[];
  const owners=activeOwners(rows,records,id,spu,uncertain);
+ if(!idHits.length&&templateOnlyProduct(summaries,shopId,id,records,uncertain))return none;
  if(owners&&!owners.length)return many;
  const hits=owners??(idHits.length?idHits:(spu?rows.filter(p=>p.spu===spu):[]));
  if(hits.length!==1)return hits.length?many:none;
@@ -966,6 +1175,31 @@ function canonicalSlotSignature(rec){
   prot:Boolean(r?.protected)
  })));
 }
+// 仅限主动发送且全套旧归属明确的原位换图。逐槽证明当前有效配置顺序、位置与旧记录相同，
+// 才允许原位置使用新的素材。移动、重复、手绑或缺证据时仍必须逐图唯一匹配。
+function confirmedInPlaceSelection(p,saved,next){
+ if(saved.manualBindings?.length||next.manualBindings?.length||saved.associationConflict||
+    saved.start!==next.start||saved.detail.length!==next.detail.length||
+    JSON.stringify(layoutBandsOf(saved))!==JSON.stringify(layoutBandsOf(next)))return false;
+ const active=activeConfigs(p,next.skippedConfigIds);
+ const oldKeys=saved.detail.map(r=>replaceImageKey(r.url));
+ const newKeys=next.detail.map(r=>replaceImageKey(r.url));
+ if(!oldKeys.every(Boolean)||!newKeys.every(Boolean)||
+    new Set(oldKeys).size!==oldKeys.length||new Set(newKeys).size!==newKeys.length)return false;
+ let count=0;
+ for(const [i,row] of saved.detail.entries()){
+  const slot=next.detail[i];
+  if(row.position!==i+1||slot.position!==row.position||row.pending||row.conflict||
+     row.protected||row.manualBinding||slot.protected||slot.manualBinding||
+     (row.configId||null)!==(slot.configId||null))return false;
+  if(!row.configId)continue;
+  if(row.configId!==active[count]?.id||row.number!==count+1||slot.number!==row.number)return false;
+  if(oldKeys[i]!==newKeys[i]&&(oldKeys.includes(newKeys[i])||newKeys.includes(oldKeys[i])))return false;
+  count++;
+ }
+ return count>0&&count===active.length;
+}
+
 export function bridgeDecision({shopId,payload:m,records,presets={},uncertain=[],lookup},summaries){
  // lookup 由原生桥根据已鉴权路由生成，不采信网页 payload 自报的确认标志。
  // 只有主动发送的 ingest 获取免二次确认权限，查询和后台采集都不会进入此分支。
@@ -976,10 +1210,13 @@ export function bridgeDecision({shopId,payload:m,records,presets={},uncertain=[]
  // 优先按链接商品 ID（m.productId）精确匹配本店商品；仅当 productId 未命中时才回退 m.spu。
  const idHits=digits(m.productId)?rows.filter(p=>[p.doudianProductId,p.record?.productId,p.workbenchProductId,p.spu].includes(m.productId)):[];
  const owners=activeOwners(rows,records,m.productId,m.spu,uncertain);
+ // 先核对外部编号，再允许按上市时间回退，避免将模板回传写入同号普通商品。
+ if(!idHits.length&&templateOnlyProduct(summaries,shopId,m.productId,records,uncertain))
+  return {status:'unmatched',reason:TEMPLATE_ONLY_REASON};
  if(owners&&!owners.length)return {status:'pending_review',reason:'同店定位归属或配置状态未核清，请人工核对'};
  const hits=owners??(idHits.length?idHits:(digits(m.spu)?rows.filter(p=>p.spu===m.spu):[]));
  if(!hits.length)return {status:'unmatched',reason:'工作台未找到该抖店 ID，可手动指定对应商品'};
- const p=hits[0],saved=p.record;
+ const p=hits[0],saved=restoreSlotOwners(p.record);
  const base={id:p.workbenchProductId,matchedProductName:hits.map(x=>x.name).join('、'),configCount:p.configs.length};
  const review=reason=>({...base,status:'pending_review',reason});
  if(hits.length!==1)return review('匹配到多个本店商品（'+hits.map(x=>x.name).join('、')+'），请人工确认对应商品');
@@ -1069,6 +1306,24 @@ export function bridgeDecision({shopId,payload:m,records,presets={},uncertain=[]
    // 翻新时只接受本次脚本明确返回的新配置归属。旧脚本只报序号时，不能猜测新增配置在哪一张。
    const unbound=identity.added.filter(id=>!effectiveSkips.includes(id)&&!m.detail?.some(r=>r.configId===id));
    if(unbound.length)return review('本次采集缺少新增配置 ID：'+unbound.join('、')+'，请刷新脚本配置后重新发送');
+  }
+  // 旧脚本只报图号时，先核对旧归属与本次实际选区。调序后按唯一图键锁定，不能借用当前序号。
+  if(ingest&&saved&&m.detail.some(r=>['v1','v2'].includes(r.role)&&!r.configId)&&
+     (identity.issues.length||!confirmedInPlaceSelection(p,saved,candidatePayload))){
+   if(identity.issues.length)return review('旧图位归属证据不足或配置变化，请人工核对');
+   const retained=retainedCaptureBindings(p,saved,m.detail,effectiveSkips,m.start);
+   const owners=new Map(retained.matched.filter(b=>b.mode==='config').map(b=>[b.position,b.configId]));
+   if(retained.unmatched.length||!owners.size||m.detail.some(r=>{
+    const id=owners.get(r.position);
+    return Boolean(id)!==['v1','v2'].includes(r.role)||r.configId&&id!==r.configId;
+   }))return review('旧选区与本次图片无法唯一对应，请核对图位');
+   if(retained.bindings.length){
+    const applied=applyManualBindings(p,m.detail,m.start,effectiveBands,effectiveSkips,retained.bindings);
+    candidatePayload.detail=applied.detail;
+    candidatePayload.manualBindings=applied.manualBindings;
+   }
+   if(candidatePayload.detail.some(r=>(r.configId||null)!==(owners.get(r.position)||null)))
+    return review('脚本图位与原归属不同，请人工核对');
   }
   const map=validate(p,candidatePayload,saved,false,false,ingest);
 

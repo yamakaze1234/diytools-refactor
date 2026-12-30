@@ -529,7 +529,8 @@ test('实机 Playwright ① · NAS CAS 契约、409/503 明文化与刷新、预
   const {sr,calls}=window.__step2;
   sr.getElementById('dd-conflict-refresh').click();
   await new Promise(r=>setTimeout(r,100));
-  const afterRefreshMeta=sr.getElementById('dd-preview-meta').textContent;
+  // 刷新只切换已存基线，当前采集仍留在预览中。
+  const afterRefreshMeta=sr.getElementById('dd-saved-summary').textContent;
   sr.querySelectorAll('#dd-grid .dd-thumb')[1].click();
   await new Promise(r=>setTimeout(r,40));
   const cb=sr.getElementById('dd-confirm-ok');
@@ -1504,11 +1505,11 @@ test('实机 Playwright ⑤ · PG jsonb 键序重排下 confirmMap 保存回读�
  assert.equal(result.save2.footPill,'已保存');
 
  // 用例 2 断言：真实篡改字段值、detail 数组顺序或 stored 相对 expected 偏差时，均严格抛出回读不一致错误
- assert.equal(result.tamperField.alerts,'部门 NAS 共享库回读与预览不一致');
+ assert.equal(result.tamperField.alerts,'旧定位保存后版本或对应记录回读不一致，请核对最新定位');
  assert.equal(result.tamperField.footPill,'已拦截');
- assert.equal(result.tamperOrder.alerts,'部门 NAS 共享库回读与预览不一致');
+ assert.equal(result.tamperOrder.alerts,'旧定位保存后版本或对应记录回读不一致，请核对最新定位');
  assert.equal(result.tamperOrder.footPill,'已拦截');
- assert.equal(result.tamperStored.alerts,'部门 NAS 共享库回读与预览不一致');
+ assert.equal(result.tamperStored.alerts,'旧定位保存后版本或对应记录回读不一致，请核对最新定位');
  assert.equal(result.tamperStored.footPill,'已拦截');
 });
 

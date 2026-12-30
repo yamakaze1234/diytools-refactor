@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "0.2.98"
+version = "0.2.99"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -12,6 +12,8 @@ review-host = []
 agent-tools = ["dep:diytools-agent-core", "dep:icu_normalizer"]
 # 独立正式包从程序旁配置直接启动，禁止无配置时退回本机工作区。
 formal-nas-client = []
+# 正式原账号版按 NAS 返回的店权工作，库存组件单独核验，其他 ERP 命令沿用现用版本。
+local-erp-sql = ["formal-nas-client", "detail-lab", "agent-tools"]
 # 使用正式内网配置和原生公司验票，独立于回环试用包。
 company-nas-client = ["formal-nas-client", "company-employee-auth"]
 # 日常商品同步独立开关，旧正式包和单件试验均默认关闭。

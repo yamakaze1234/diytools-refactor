@@ -36,7 +36,8 @@ export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,sharedTaxe
    }
    const plan=planSharedCostSync(before,source.rows,kind,shopId),key=id();
    // 每个货号只归类一次，三店差异分别展示。筛选不改动提交计划。
-   const classified=kind==='erp'&&source.companyErp===true;
+   // SQL 同样沿用正式差异表及筛选；只给展示行补分类，不重写 SQL 原始计划。
+   const classified=kind==='erp'&&(source.companyErp===true||typeof partTypes==='function');
    if(classified){
     const classify=partTypes?.(),types=new Map();
     for(const row of source.rows){
@@ -85,7 +86,8 @@ export function createNasErpUiAdapter({read,snapshot,readSyncSnapshot,sharedTaxe
   async sqlRequest(route,data){
    if(route==='credentials')return read('erp-status');
    if(route==='credentials/clear'){plans.delete('erp');return read('erp-clear');}
-   if(route==='preview')return data.useSaved?preview('erp','erp',{group:data.group}):
+   // 复用已保存的 SQL 连接时不能发送空表单，原生入口只允许 erp-form 携带连接。
+   if(route==='preview')return data.useSaved?preview('erp','erp',data.group?{group:data.group}:undefined):
     preview('erp','erp-form',{settings:data.settings,password:data.password,remember:data.remember});
    if(route==='apply')return confirm('erp',data);
    throw Error('不支持该 ERP 操作。');

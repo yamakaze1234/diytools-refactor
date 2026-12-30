@@ -428,14 +428,23 @@ export function createContinuousWorkbench(api){
   return priceForTarget(withErpCosts(c,costs),settings,kind,target);
  }
  function draw(){
-  if(disposed||!api.current()||api.tab()!=='parts')return;
-  const data=model(),title=document.querySelector('#product-panel .product-heading small');
-  if(title){
-   let count=title.querySelector('.overview-tax-count');if(!count){count=document.createElement('span');count.className='overview-tax-count';count.setAttribute('role','status');title.append(' · ',count);}
-   count.textContent=data.loading||data.configs.some(c=>c.loading)?'核算价差异统计中…':data.diffCount+' 套配置核算价有差异';
+  if(disposed)return;
+  const title=document.querySelector('#product-panel .product-heading small'),allowed=api.canViewCost?.()!==false;
+  // 撤权后连同分隔符、手动价提醒一起移除，避免复用旧标题的统计结果。
+  if(!allowed)title?.querySelector('.overview-tax-status')?.remove();
+  if(!api.current()||api.tab()!=='parts')return;
+  const data=model();
+  if(title&&allowed){
+   let status=title.querySelector('.overview-tax-status');
+   if(!status){status=document.createElement('span');status.className='overview-tax-status';title.append(status);}
+   let count=status.querySelector('.overview-tax-count');if(!count){count=document.createElement('span');count.className='overview-tax-count';count.setAttribute('role','status');status.append(' · ',count);}
+   // 复用实际 BOM 的核算结果，缺价时总额为 null，明确的零成本仍可正常统计。
+   const complete=data.configs.length>0&&data.configs.every(c=>Number.isFinite(c.raw?.tax));
+   count.textContent=data.loading||data.configs.some(c=>c.loading)?'核算价差异统计中…':
+    !complete&&!data.diffCount?'核算价资料不全，无法统计差异':data.diffCount+' 套配置核算价有差异';
    count.toggleAttribute('data-has-difference',data.diffCount>0);
-   let manual=title.querySelector('.overview-manual-tax');
-   if(!manual){manual=document.createElement('span');manual.className='overview-manual-tax';manual.setAttribute('role','status');title.append(manual);}
+   let manual=status.querySelector('.overview-manual-tax');
+   if(!manual){manual=document.createElement('span');manual.className='overview-manual-tax';manual.setAttribute('role','status');status.append(manual);}
    manual.hidden=!data.manualTaxConfigCount;
    manual.textContent=data.manualTaxConfigCount+' 套配置含手动核算价 · 同步成本表时保留';
 

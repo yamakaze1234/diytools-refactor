@@ -17,7 +17,7 @@ export function bindErpSync(api){
  const renderTimes=()=>{
   if(!api.formal||!dialog.querySelector('.erp-stock-times'))return;
   const times=api.companySyncTimes?.read();
-  dialog.querySelector('#erp-company-time').textContent=times?.company??'暂无记录';
+  dialog.querySelector('#erp-company-time').textContent=api.company?(times?.company??'暂无记录'):'原 ERP SQL 未提供';
  };
  // 每次打开和确认成功后向服务端取时间。关闭重开或请求乱序时，旧响应不能覆盖新值。
  let clockRequest=0;

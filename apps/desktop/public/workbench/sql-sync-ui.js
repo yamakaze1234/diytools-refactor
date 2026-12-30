@@ -42,7 +42,8 @@ function companyDiffRow({row,price}){
 export function bindSqlSync(api){
  const dialog=document.querySelector('#dialog');let generation=0,applying=false,retained=null,reading=false,readError='';
  const context=()=>api.context?.();
- const runtime=!api.company&&globalThis.window?.workbenchErpRuntime?runtimeBannerHtml:'';
+ // 随包只读组件由原生层校验，隔离版不探测线上组件更新。
+ const runtime=!api.bundledWorker&&!api.company&&globalThis.window?.workbenchErpRuntime?runtimeBannerHtml:'';
  const mountRuntime=(onAvailability,refresh=async()=>{})=>runtime?bindRuntimeBanner(api.root?.()??dialog.querySelector('#dialog-body')??dialog,refresh,onAvailability,{sync:true,blockOutdated:!!api.sharedCosts}):null;
  const errorMessage=error=>isOutdatedErp(error)?outdatedErpMessage+(error.nasPlanId?' 请在「服务端批量操作」核对并结束剩余批次。':''):(api.errorText?.(error)??error.message);
  const unchanged=stamp=>stamp===context()&&!api.hasPending?.();
@@ -88,6 +89,17 @@ export function bindSqlSync(api){
    if(readError.startsWith(outdatedErpMessage))readError='';
    if(message.textContent.startsWith(outdatedErpMessage))message.textContent=reuse()?savedConnectionMessage:'';
   };
+  // 已保存的 SQL 连接仍按原流程折叠，未保存时可以填写并由原生组件验证。
+  if(api.formal&&!api.company){
+   form.previousElementSibling.textContent='从原 ERP SQL 读取最终可销、待入可销与单价成本。确认后更新三店工作区，保留人工核算价。';
+   // 已保存连接的使用提示随正式「数据来源」一起折叠。错误、加载状态仍留在表单外层。
+   const details=form.querySelector('#sql-connection-details');
+   details.querySelector('summary').textContent='数据来源';
+   details.addEventListener('toggle',()=>{
+    if(!details.open&&message.textContent===savedConnectionMessage)message.textContent='';
+    else if(details.open&&savedSettings&&!formEdited&&!message.textContent)message.textContent=savedConnectionMessage;
+   });
+  }
   if(api.company)syncButtons();
   const banner=mountRuntime((value,status)=>{available=value;if(value&&status==='ready')clearOutdatedRead();syncButtons();},()=>{
    clearOutdatedRead();
@@ -130,9 +142,9 @@ export function bindSqlSync(api){
     <th scope="col" role="columnheader">配件 · 货号</th>${companyDiffLabels.slice(0,showPrices?3:2).map(label=>`<th scope="col" role="columnheader">${label}</th>`).join('')}
     </tr></thead><tbody role="rowgroup"></tbody></table></div>`:
    '<div class="sql-diff-scroll"><table class="sql-diff-table"><colgroup><col style="width:70px"><col style="width:95px"><col><col style="width:145px"><col style="width:145px"></colgroup><thead><tr><th>位置</th><th>goods_id</th><th>配件</th><th>原最终可销 / 待入可销 / 成本</th><th>新最终可销 / 待入可销 / 成本</th></tr></thead><tbody></tbody></table></div>';
-  const summary=api.formal?'公司库存匹配 '+plan.matched+' 个货号，缺失或无法确认 '+plan.unmatched+' 个（保留原值），变化 '+plan.changed+' 个。':companyTable?`读取 ${plan.total} 件商品；本机样本匹配 ${plan.matched} 处，未匹配 ${plan.unmatched} 处。`:
+  const summary=api.formal?(api.company?'公司库存匹配 ':'ERP 库存匹配 ')+plan.matched+' 个货号，缺失或无法确认 '+plan.unmatched+' 个（保留原值），变化 '+plan.changed+' 个。':companyTable?`读取 ${plan.total} 件商品；本机样本匹配 ${plan.matched} 处，未匹配 ${plan.unmatched} 处。`:
    `读取 ${plan.total} 件商品；匹配 ${plan.matched} 处记录，未匹配 ${plan.unmatched} 处，成本、库存或类别变化 ${plan.changes.length} 处。`;
-  api.openDialog('确认 ERP 同步差异',`${runtime}<p>来源：${api.company?'公司库存视图':plan.source?.server?`${esc(plan.source.server)}:${esc(plan.source.port)} / ${esc(plan.source.database)}`:'已选择的只读连接'} · 库存目录</p><p>${summary}</p><p class="hint">${api.formal?'筛选仅用于查看。确认应用会更新整批 '+plan.changed+' 个货号，保留原分类和核算价。':`${plan.unknown} 件商品的最终可销为未知，将如实显示；未匹配记录保留旧缓存，但配置价格计算会改用核算成本并显示警示。ERP 成本取自库存查询的单价成本；人工核算价保留，${api.sharedCosts?'确认后更新三店库存、ERP 成本与类别。':api.nas?'确认后只更新英特尔工作区。':'结果仅保存在本机。'}`}预览有效期 10 分钟。</p>${filtersForm}${diffTable}<div class="actions"><button id="sql-diff-prev">上一页</button><span id="sql-diff-page" aria-live="polite"></span><button id="sql-diff-next">下一页</button></div><p id="sql-apply-message" class="hint" role="status"></p><div class="actions"><button id="sql-preview-cancel">关闭并保留预览</button><button id="sql-preview-refresh">重新读取</button><button id="sql-apply" class="primary">确认应用</button></div>`);
+  api.openDialog('确认 ERP 同步差异',`${runtime}<p>来源：${api.company?'公司库存视图':plan.source?.server?`${esc(plan.source.server)}:${esc(plan.source.port)} / ${esc(plan.source.database)}`:'已选择的只读连接'} · 库存目录</p><p>${summary}</p><p class="hint">${api.formal?'筛选仅用于查看。确认应用会更新整批 '+plan.changed+(api.company?' 个货号，保留原分类和核算价。':' 个货号，保留人工核算价。'):`${plan.unknown} 件商品的最终可销为未知，将如实显示；未匹配记录保留旧缓存，但配置价格计算会改用核算成本并显示警示。ERP 成本取自库存查询的单价成本；人工核算价保留，${api.sharedCosts?'确认后更新三店库存、ERP 成本与类别。':api.nas?'确认后只更新英特尔工作区。':'结果仅保存在本机。'}`}预览有效期 10 分钟。</p>${filtersForm}${diffTable}<div class="actions"><button id="sql-diff-prev">上一页</button><span id="sql-diff-page" aria-live="polite"></span><button id="sql-diff-next">下一页</button></div><p id="sql-apply-message" class="hint" role="status"></p><div class="actions"><button id="sql-preview-cancel">关闭并保留预览</button><button id="sql-preview-refresh">重新读取</button><button id="sql-apply" class="primary">确认应用</button></div>`);
   const button=document.querySelector('#sql-apply'),message=document.querySelector('#sql-apply-message'),cancel=document.querySelector('#sql-preview-cancel');
   if(api.formal&&plan.changed)button.textContent='确认应用全部 '+plan.changed+' 个货号';
   if(api.companyLocalEdits){

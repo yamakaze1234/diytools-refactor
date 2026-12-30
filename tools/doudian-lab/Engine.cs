@@ -114,6 +114,12 @@ static class Engine
                     if (pids == null || pids.Length != 1 || pids[0] != allowedReplaceProductId) e.Cancel = true;
                 }
             };
+#if TRIAL509
+            // 登录会话只用于扫码和读取，禁止借登录窗口进入商品编辑页。
+            if (mode=="login") c.NavigationStarting+=(_,e)=>{
+                if(Uri.TryCreate(e.Uri,UriKind.Absolute,out var u) && u.AbsolutePath.StartsWith("/ffa/g/create",StringComparison.OrdinalIgnoreCase)) e.Cancel=true;
+            };
+#endif
             // 仅用户主动打开的上新、独立登录及显式合法模式 A 可见接管允许原生操作，其他调用默认强制注入只读防线。
             if (!mock && !validTakeoverTarget && mode is not ("manual-publish" or "login")) await c.AddScriptToExecuteOnDocumentCreatedAsync(Resource("guard.js"));
             if (mock)

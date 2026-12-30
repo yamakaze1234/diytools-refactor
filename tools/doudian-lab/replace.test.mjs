@@ -230,10 +230,15 @@ function buildFixtureHtml({
   </script>`;
 }
 
+// 模拟工作台下发整链的有效配置图位，不能从局部目标重新编号。
+function orderBasis(probe, positions) {
+  const bindingOwners=probe.detailItems.map((_,i)=>positions.includes(i+1)?'c'+(positions.indexOf(i+1)+1):null);
+  return {bindingOwners,recordDetailKeys:probe.detailItems.map(x=>x.url)};
+}
 test('离线全链路：1:1 单规格 + 滑动窗口换配置图 + SKU 覆盖 + 表单改动体检', async () => {
   const preflightJs = await readFile(new URL('replace-preflight.js', import.meta.url), 'utf8');
   const detailJs = await readFile(new URL('replace-detail.js', import.meta.url), 'utf8');
-  const skuJs = await readFile(new URL('replace-sku.js', import.meta.url), 'utf8');
+  const skuJs = await readFile(new URL('replace-sku-batch.js', import.meta.url), 'utf8');
   const browser = await chromium.launch(process.platform === 'win32' ? {channel: 'msedge'} : {});
   try {
     const context = await browser.newContext({serviceWorkers: 'block'});
@@ -258,14 +263,15 @@ test('离线全链路：1:1 单规格 + 滑动窗口换配置图 + SKU 覆盖 + 
       doudianProductId: '3797540741002166472',
       linkedOriginalSpu: '',
       expectedDetailKeys: probe.detailItems.map(x => x.url),
+      frozenBasis:orderBasis(probe,[3,4,6]),
       targets: [
-        {configId: 'c1', name: '配置1', skuId: '500000000001', position: 3},
-        {configId: 'c3', name: '配置3', skuId: '500000000003', position: 6}
+        {configId: 'c1', name: '配置1', position: 3, specIndex:0, specCount:3, wantSku:true},
+        {configId: 'c3', name: '配置3', position: 6, specIndex:2, specCount:3, wantSku:true}
       ]
     };
     const pf = preflightDoudianPage(frozenPlan, probe, {
       detailOps: frozenPlan.targets.map(t => ({configId: t.configId, name: t.name, position: t.position, expectedOldDetailKey: probe.detailItems[t.position - 1].url})),
-      skuOps: frozenPlan.targets.map(t => ({configId: t.configId, name: t.name, skuId: t.skuId}))
+      skuOps: frozenPlan.targets
     });
     assert.equal(pf.ok, true, pf.blockers.join('；'));
 
@@ -282,14 +288,13 @@ test('离线全链路：1:1 单规格 + 滑动窗口换配置图 + SKU 覆盖 + 
       assert.equal(r.totalCount, 34);
     }
 
-    // 逐张覆盖替换 SKU 图
-    for (const s of pf.skuPlan) {
-      const r = await page.evaluate(
-        ({script, arg}) => eval(script)(arg),
-        {script: skuJs, arg: {skuId: s.skuId, specValueId: s.specValueId, domGroupId: s.domGroupId, specValueName: s.specValueName, expectedOldImgKey: s.expectedOldImgKey, base64: skuPng, fileName: `sku_${s.skuId}.png`}}
-      );
-      assert.equal(r.ok, true, r.error);
-    }
+    // 与原生端共用批写脚本，从绑定的第 3、6 张分别取规格第 1、3 行。
+    const uploaded = await page.evaluate(
+      ({script, arg}) => eval(script)(arg),
+      {script: skuJs, arg: {ops:pf.skuPlan.map(s=>({...s,base64:skuPng,fileName:'sku_'+s.configId+'.png'}))}}
+    );
+    assert.equal(uploaded.ok, true, uploaded.error);
+    assert.deepEqual(uploaded.results.map(r=>[r.configId,r.specIndex]),[['c1',0],['c3',2]]);
 
     // 编辑态体检：仅 description 和 spec_detail 变更，price/stock 未变且无错误
     const afterProbe = await page.evaluate(`(${preflightJs})('editing')`);
@@ -364,8 +369,9 @@ test('离线异常注入：多规格共用图、活动图锁、Fiber 缺失与�
     const sharedPf = preflightDoudianPage({
       shop: '英特尔官方旗舰店', doudianProductId: '3797540741002166472', linkedOriginalSpu: '',
       expectedDetailKeys: sharedProbe.detailItems.map(x => x.url),
-      targets: [{configId: 'c1', name: '配置1', skuId: '500000000001', position: 1}]
-    }, sharedProbe, {detailOps: [], skuOps: [{configId: 'c1', name: '配置1', skuId: '500000000001'}]});
+      frozenBasis:orderBasis(sharedProbe,[1,2,3]),
+      targets:[{configId:'c1',position:1,wantSku:true}]
+    }, sharedProbe, {detailOps: [], skuOps: [{configId: 'c1', name: '配置1', position:1,specCount:3,specIndex:0}]});
     assert.equal(sharedPf.ok, false);
     assert.ok(sharedPf.blockers.some(b => b.includes('多规格共用图跳过')));
 
@@ -377,8 +383,9 @@ test('离线异常注入：多规格共用图、活动图锁、Fiber 缺失与�
       const lockPf = preflightDoudianPage({
         shop: '英特尔官方旗舰店', doudianProductId: '3797540741002166472', linkedOriginalSpu: '',
         expectedDetailKeys: lockProbe.detailItems.map(x => x.url),
-        targets: [{configId: 'c1', name: '配置1', skuId: '500000000001', position: 1}]
-      }, lockProbe, {detailOps: [], skuOps: [{configId: 'c1', name: '配置1', skuId: '500000000001'}]});
+        frozenBasis:orderBasis(lockProbe,[1,2,3]),
+        targets:[{configId:'c1',position:1,wantSku:true}]
+      }, lockProbe, {detailOps: [], skuOps: [{configId: 'c1', name: '配置1', position:1,specCount:3,specIndex:0}]});
       assert.equal(lockPf.ok, false);
       assert.ok(lockPf.blockers.some(b => b.includes(keyword)));
     }
@@ -977,14 +984,23 @@ test('replace-sku-batch.js：小并发多行 SKU 图同步覆盖（非本批零�
     // 1. 一次并发替换配置1 与 配置3（保留非本批的配置2 原图零改动、SKU 映射零改动）
     const p0 = await page.evaluate(`(${preflightJs})('initial')`);
     const v2Before = p0.formSpecGroups[0].values.find(v => v.id === 'val_2').imgKey;
+    // 序位被压缩、缺失或越界时首写前停止，即使配置名和原素材都正确也不能补猜。
+    for (const change of [{specCount:2},{specIndex:0},{specIndex:undefined},{specIndex:3}]) {
+      const op = {configId:'c1', specIndex:2,specCount:3, specValueId:'val_3',domGroupId:'skuValue-配置',
+        specValueName:'配置3',base64:skuPng2,fileName:'bad-order.png',...change};
+      const bad=await page.evaluate(({script,op})=>eval(script)({ops:[op]}),{script:skuBatchJs,op});
+      assert.equal(bad.ok,false);
+    }
+    const still=await page.evaluate(`(${preflightJs})('initial')`);
+    assert.deepEqual(still.formSpecGroups,p0.formSpecGroups);
     const rBatch = await page.evaluate(
       ({script, arg}) => eval(script)(arg),
       {
         script: skuBatchJs,
         arg: {
           ops: [
-            {skuId: '500000000001', specValueId: 'val_1', domGroupId: 'skuValue-配置', specValueName: '配置1', expectedOldImgKey: 'https://p3-aio.ecombdimg.com/ecom-shop-material/sku_1.png', base64: skuPng1, fileName: 'sku_1.png'},
-            {skuId: '500000000003', specValueId: 'val_3', domGroupId: 'skuValue-配置', specValueName: '配置3', expectedOldImgKey: 'https://p3-aio.ecombdimg.com/ecom-shop-material/sku_3.png', base64: skuPng2, fileName: 'sku_3.png'}
+            {configId: 'c3', specIndex:0, specCount:3, specValueId: 'val_1', domGroupId: 'skuValue-配置', specValueName: '配置1', expectedOldImgKey: 'https://p3-aio.ecombdimg.com/ecom-shop-material/sku_1.png', base64: skuPng1, fileName: 'sku_1.png'},
+            {configId: 'c1', specIndex:2, specCount:3, specValueId: 'val_3', domGroupId: 'skuValue-配置', specValueName: '配置3', expectedOldImgKey: 'https://p3-aio.ecombdimg.com/ecom-shop-material/sku_3.png', base64: skuPng2, fileName: 'sku_3.png'}
           ],
           stableGapMs: 50
         }
@@ -992,8 +1008,7 @@ test('replace-sku-batch.js：小并发多行 SKU 图同步覆盖（非本批零�
     );
     assert.equal(rBatch.ok, true, rBatch.error);
     assert.equal(rBatch.results.length, 2);
-    assert.equal(rBatch.results[0].skuId, '500000000001');
-    assert.equal(rBatch.results[1].skuId, '500000000003');
+    assert.deepEqual(rBatch.results.map(x=>[x.configId,x.specIndex]),[['c3',0],['c1',2]]);
     assert.notEqual(rBatch.results[0].newImgKey, rBatch.results[0].oldImgKey);
     assert.notEqual(rBatch.results[1].newImgKey, rBatch.results[1].oldImgKey);
     const pAfter = await page.evaluate(`(${preflightJs})('editing')`);
@@ -1007,7 +1022,7 @@ test('replace-sku-batch.js：小并发多行 SKU 图同步覆盖（非本批零�
         script: skuBatchJs,
         arg: {
           ops: [
-            {skuId: '500000000002', specValueId: 'val_2', domGroupId: 'skuValue-配置', specValueName: '配置2', expectedOldImgKey: v2Before, base64: badRatioPng, fileName: 'bad.png'}
+            {configId: 'c2', specIndex:1, specCount:3, specValueId: 'val_2', domGroupId: 'skuValue-配置', specValueName: '配置2', expectedOldImgKey: v2Before, base64: badRatioPng, fileName: 'bad.png'}
           ]
         }
       }
@@ -1026,7 +1041,7 @@ test('replace-sku-batch.js：小并发多行 SKU 图同步覆盖（非本批零�
         script: skuBatchJs,
         arg: {
           ops: [
-            {skuId: '500000000001', specValueId: 'val_1', domGroupId: 'skuValue-配置', specValueName: '配置1', expectedOldImgKey: 'https://p3-aio.ecombdimg.com/ecom-shop-material/sku_1.png', base64: skuPng1, fileName: 'sku_1.png'}
+            {configId: 'c3', specIndex:0, specCount:3, specValueId: 'val_1', domGroupId: 'skuValue-配置', specValueName: '配置1', expectedOldImgKey: 'https://p3-aio.ecombdimg.com/ecom-shop-material/sku_1.png', base64: skuPng1, fileName: 'sku_1.png'}
           ]
         }
       }
@@ -2295,11 +2310,12 @@ test('事项 #450 试用反馈回归：A冲榜新链接 ID 一致但上市时间
         expectedSpu: linkId,
         linkedOriginalSpu: '',
         expectedDetailKeys: probe.detailItems.map(x => x.url),
-        targets: [{configId: 'c1', name: '配置1', skuId: '500000000001', position: 3}]
+        frozenBasis:orderBasis(probe,[3,4,6]),
+        targets:[{configId:'c1',position:3,wantSku:true}]
       };
       const pf = preflightDoudianPage(frozenPlan, probe, {
         detailOps: [{configId: 'c1', name: '配置1', position: 3, expectedOldDetailKey: probe.detailItems[2].url}],
-        skuOps: [{configId: 'c1', name: '配置1', skuId: '500000000001'}]
+        skuOps: [{configId: 'c1', name: '配置1', position:3,specCount:3,specIndex:0}]
       });
       assert.equal(pf.ok, true, `上市时间为 "${listingSpu}" 时不得阻断换图：${pf.blockers.join('；')}`);
       assert.deepEqual(pf.blockers, []);

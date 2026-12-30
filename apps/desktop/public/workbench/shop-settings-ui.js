@@ -2,7 +2,7 @@
 import {bindRuntimeBanner,runtimeBannerHtml} from './erp-runtime-ui.js';
 import {defaultErpExtrasForShop,normalizeErpDefaultExtras} from './erp-default-extras.js';
 import {renderPoster} from './poster.js';
-import {SHOP_DEFAULT_META,shopUpgradeColor} from './poster-theme.js';
+import {SHOP_DEFAULT_META} from './poster-theme.js';
 import {
  POSTER_BRAND_TEXT_MAX,
  POSTER_FOOTER_TEXT_MAX,
@@ -13,10 +13,9 @@ import {
  POSTER_UPGRADE_SIZE_MAX,
  POSTER_UPGRADE_SIZE_MIN,
  applyShopPosterTemplateToConfig,
- defaultShopPosterPalette,
  defaultShopPosterTemplate,
  normalizePosterShopName,
- normalizeShopPosterTemplate
+ normalizeShopPosterTemplate,validBrandPng,BRAND_PNG_MAX_BYTES
 } from './shop-poster-template.js';
 
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -53,7 +52,7 @@ export function shopSettingsHeaderHtml({shopId,name}){
 
 /** 渲染店铺设置 V2 四分区内容与统一底栏。 */
 export function shopSettingsHtml({shopId='intel',name,settings={},serviceText='',pricingHtml='',erpShopId='',extrasCount=0}){
- const meta=SHOP_DEFAULT_META[shopId]||SHOP_DEFAULT_META.intel;
+ const meta=SHOP_DEFAULT_META[shopId]||{name:''};
  const posterShopName=normalizePosterShopName(settings?.posterShopName);
  const tpl=normalizeShopPosterTemplate(shopId,settings?.posterTemplate);
  const erpNameDisplay=String(settings?.erpShopName||'').trim()||'尚未填写 ERP 店铺名称';
@@ -199,7 +198,7 @@ export function shopSettingsHtml({shopId='intel',name,settings={},serviceText=''
          <div class="ss-erp-val" id="shop-poster-erp-ref">${esc(erpNameDisplay)}</div>
          <div class="field-subhint" style="margin-top:3px;">修改图片店名不会影响 ERP 映射</div>
         </div>
-        <div class="ss-grid-2">
+        <div>
          <label class="field">
           <span class="field-label-row">
            <span>图片显示店名</span>
@@ -207,10 +206,7 @@ export function shopSettingsHtml({shopId='intel',name,settings={},serviceText=''
           </span>
           <input id="shop-poster-shop-name" type="text" maxlength="${POSTER_SHOP_NAME_MAX}" placeholder="${esc(meta.name)}" value="${esc(posterShopName)}">
          </label>
-         <label class="field">
-          <span class="field-label-row"><span>品牌标识 (brandText)</span><span class="field-subhint">上限 ${POSTER_BRAND_TEXT_MAX} 字</span></span>
-          <input id="shop-poster-brand-text" type="text" maxlength="${POSTER_BRAND_TEXT_MAX}" placeholder="${esc(meta.brandText)}" value="${esc(tpl.brandText)}">
-         </label>
+
         </div>
        </div>
       </div>
@@ -219,15 +215,22 @@ export function shopSettingsHtml({shopId='intel',name,settings={},serviceText=''
        <div class="ss-section-head">
         <div>
          <h3>本店默认图片样式</h3>
-         <p class="ss-hint">全店统一采用本店默认样式出图，保存后对清单图、SKU 补白与 SKU 专用图即时生效。</p>
+         <p class="ss-hint">链接指定主题时优先使用该主题。浅深模板分别保存品牌标识、配色和升级字色，其余设置共用。</p>
         </div>
-        <button type="button" id="shop-poster-reset-palette">恢复本店主题配色</button>
+        <button type="button" id="shop-poster-reset-palette">恢复当前配色</button>
        </div>
 
+       <label class="field">
+        <span>默认出图主题</span>
+        <select id="shop-poster-default-theme">
+         <option value="light">浅色</option>
+         <option value="dark"${tpl.theme==='dark'?' selected':''}>深色</option>
+        </select>
+       </label>
        <div class="ss-grid-3" style="margin-bottom:10px;">
         <div class="field">
-         <span>默认图片主题</span>
-         <div class="ss-seg-group" role="group" aria-label="默认图片主题">
+         <span>当前编辑模板</span>
+         <div class="ss-seg-group" role="group" aria-label="当前编辑模板">
           <button type="button" data-poster-theme="light" aria-pressed="${String(tpl.theme==='light')}">浅色</button>
           <button type="button" data-poster-theme="dark" aria-pressed="${String(tpl.theme==='dark')}">深色</button>
          </div>
@@ -247,6 +250,20 @@ export function shopSettingsHtml({shopId='intel',name,settings={},serviceText=''
         </div>
        </div>
 
+       <div id="shop-brand-editor" style="margin-bottom:12px">
+        <div class="ss-grid-3">
+         <label class="field"><span>图片品牌标识</span><select id="shop-brand-mode">
+          <option value="default">沿用本店标识</option><option value="text">自定义文字</option>
+          <option value="png">上传 PNG</option><option value="off">关闭</option>
+         </select></label>
+         <label class="field" data-brand-text><span>品牌文字</span><input id="shop-poster-brand-text" maxlength="${POSTER_BRAND_TEXT_MAX}"></label>
+         <label class="field" data-brand-text><span>品牌字体</span><select id="shop-brand-font">${POSTER_TEMPLATE_FONTS.map(f=>`<option>${esc(f)}</option>`).join('')}</select></label>
+         <label class="field" data-brand-text><span>文字颜色</span><input type="color" id="shop-brand-color"></label>
+         <label class="field" data-brand-png><span id="shop-brand-status">透明 PNG · 256 KiB 内</span><input type="file" accept="image/png" id="shop-brand-file"></label>
+         <label class="field" data-brand-size><span id="shop-brand-size-label">字号</span><input type="number" min="10" max="96" id="shop-brand-size"></label>
+        </div>
+        <p class="ss-hint">只影响当前主题的图片标识，位置可在排版工具中调整。</p>
+       </div>
        <div class="field">
         <span>整体配色（对应真实色板，修改即时生效）</span>
         <div class="ss-palette-grid">
@@ -363,7 +380,7 @@ export function bindShopSettings(root,{
  const $=selector=>root.querySelector(selector);
  const $$=selector=>[...root.querySelectorAll(selector)];
  const status=$('#shop-extra-status');
- const meta=SHOP_DEFAULT_META[shopId]||SHOP_DEFAULT_META.intel;
+ const meta=SHOP_DEFAULT_META[shopId]||{name:''};
  const effectiveShopName=shopName||meta.name;
 
  let rows=normalizeErpDefaultExtras(extras);
@@ -394,13 +411,8 @@ export function bindShopSettings(root,{
   hasSavedTemplate:initialHasSavedTemplate
  };
 
- // 会话内按主题暂存色板，切浅/深主题不丢失本次未保存微调；点「恢复本店主题配色」始终还原真实默认值。
- const draftThemePalettes={
-  [savedState.posterTemplate.theme]:{
-   palette:{...savedState.posterTemplate.palette},
-   upgradeColor:savedState.posterTemplate.upgradeColor
-  }
- };
+ // 当前编辑侧只属于界面，不参与脏状态、持久化或全店出图。
+ let editingTheme=savedState.posterTemplate.theme;
  let draftTemplate=structuredClone(savedState.posterTemplate);
  let activeTab='erp';
 
@@ -450,21 +462,61 @@ export function bindShopSettings(root,{
   catch{return rows;}
  }
 
+ // 仅用户实际修改品牌时升级旧模板，避免首次打开即出现未保存提示。
+ let uploadId=0;
+ function brandFor(theme){
+  return draftTemplate.brands?.[theme]??{mode:'default',text:draftTemplate.brandText,fontFamily:draftTemplate.fontFamily,color:draftTemplate.themes[theme].palette.accent,size:44,png:''};
+ }
+ function showBrandFields(mode){
+  for(const field of $$('[data-brand-text]'))field.style.display=mode==='text'?'':'none';
+  $('[data-brand-png]').style.display=mode==='png'?'':'none';
+  $('[data-brand-size]').style.display=['text','png'].includes(mode)?'':'none';
+  $('#shop-brand-size-label').textContent=mode==='png'?'最大高度 · 等比':'字号';
+ }
+ function showPngStatus(png){
+  $('#shop-brand-status').textContent=png?'已载入 PNG · 可重新选择':'透明 PNG · 256 KiB 内';
+  $('#shop-brand-file').dataset.ready=String(Boolean(png));
+ }
+ function writeBrand(){
+  uploadId++;
+  const b=brandFor(editingTheme);
+  $('#shop-brand-file').value='';
+  $('#shop-brand-mode').value=b.mode;
+  $('#shop-poster-brand-text').value=b.text;
+  $('#shop-brand-font').value=b.fontFamily;
+  $('#shop-brand-color').value=b.color;
+  $('#shop-brand-size').value=b.size;
+  showBrandFields(b.mode);
+  showPngStatus(b.png);
+ }
+ function updateBrand(png=brandFor(editingTheme).png){
+  const mode=$('#shop-brand-mode').value;
+  draftTemplate.brands??={light:brandFor('light'),dark:brandFor('dark')};
+  draftTemplate.brands[editingTheme]={mode,text:$('#shop-poster-brand-text').value,fontFamily:$('#shop-brand-font').value,
+   color:$('#shop-brand-color').value,size:Number($('#shop-brand-size').value),png};
+  showBrandFields(mode);
+  showPngStatus(png);
+  syncDirty();schedulePreview();
+ }
  function readDraftTemplate(){
   const palette={};
   for(const key of POSTER_PALETTE_KEYS){
-   palette[key]=String($(`#shop-pal-${key}`)?.value||draftTemplate.palette[key]).toLowerCase();
+   palette[key]=String($(`#shop-pal-${key}`)?.value||draftTemplate.themes[editingTheme].palette[key]).toLowerCase();
   }
   const rawSize=Number($('#shop-poster-upgrade-size')?.value);
   const upgradeSize=Number.isFinite(rawSize)?rawSize:draftTemplate.upgradeSize;
   const upgradeWeight=Number($('#shop-poster-upgrade-weight')?.value)||draftTemplate.upgradeWeight;
+  const theme=$('#shop-poster-default-theme').value;
+  const upgradeColor=$('#shop-poster-upgrade-color').value.toLowerCase();
+  const themes={...draftTemplate.themes,[editingTheme]:{palette,upgradeColor}};
   return {
-   brandText:String($('#shop-poster-brand-text')?.value??'').trim(),
-   theme:draftTemplate.theme,
+   brandText:draftTemplate.brandText,
+   ...(draftTemplate.brands?{brands:draftTemplate.brands}:{}),
+   theme,
    fontFamily:$('#shop-poster-font')?.value||POSTER_TEMPLATE_FONTS[0],
    skuMode:draftTemplate.skuMode,
-   palette,
-   upgradeColor:String($('#shop-poster-upgrade-color')?.value||draftTemplate.upgradeColor).toLowerCase(),
+   themes,
+   ...themes[theme],
    upgradeSize,
    upgradeWeight,
    caseVisible:Boolean($('#shop-poster-case-visible')?.checked),
@@ -477,16 +529,10 @@ export function bindShopSettings(root,{
 
  function writeTemplateToDom(tpl){
   draftTemplate=structuredClone(tpl);
-  $('#shop-poster-brand-text').value=tpl.brandText;
-  $$('[data-poster-theme]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn.dataset.posterTheme===tpl.theme)));
+  $('#shop-poster-default-theme').value=tpl.theme;
+  writeEditingColors();
   $('#shop-poster-font').value=tpl.fontFamily;
   $$('[data-poster-sku-mode]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn.dataset.posterSkuMode===tpl.skuMode)));
-  for(const key of POSTER_PALETTE_KEYS){
-   const input=$(`#shop-pal-${key}`);
-   if(input)input.value=tpl.palette[key];
-  }
-  $('#shop-poster-upgrade-color').value=tpl.upgradeColor;
-  $('#shop-poster-upgrade-hex').textContent=tpl.upgradeColor;
   $('#shop-poster-upgrade-size').value=String(tpl.upgradeSize);
   $('#shop-poster-upgrade-weight').value=String(tpl.upgradeWeight);
   $('#shop-poster-case-visible').checked=tpl.caseVisible;
@@ -494,6 +540,16 @@ export function bindShopSettings(root,{
   $('#shop-poster-show-addons').checked=tpl.showAddons;
   $('#shop-poster-show-service').checked=tpl.showService;
   $('#shop-poster-footer').value=tpl.footerText;
+ }
+
+ // 仅回填当前侧颜色，避免重写正在输入的共享字段。
+ function writeEditingColors(){
+  writeBrand();
+  const tpl=draftTemplate.themes[editingTheme];
+  $$('[data-poster-theme]').forEach(btn=>btn.setAttribute('aria-pressed',String(btn.dataset.posterTheme===editingTheme)));
+  for(const key of POSTER_PALETTE_KEYS)$('#shop-pal-'+key).value=tpl.palette[key];
+  $('#shop-poster-upgrade-color').value=tpl.upgradeColor;
+  $('#shop-poster-upgrade-hex').textContent=tpl.upgradeColor;
  }
 
  function computeDirtyTabs(){
@@ -718,7 +774,27 @@ export function bindShopSettings(root,{
 
  // Tab 4 控件绑定
  $('#shop-poster-shop-name').oninput=()=>{syncDirty();schedulePreview();};
- $('#shop-poster-brand-text').oninput=()=>{syncDirty();schedulePreview();};
+ writeBrand();
+ for(const input of $$('#shop-brand-editor input:not([type=file]),#shop-brand-editor select'))input.oninput=()=>{
+  if(input.id==='shop-brand-mode')uploadId++;
+  updateBrand();
+ };
+ $('#shop-brand-file').onchange=async event=>{
+  const file=event.target.files[0],id=++uploadId;
+  if(!file)return;
+  try{
+   if(file.size>BRAND_PNG_MAX_BYTES)throw Error('PNG 请控制在 256 KiB 内');
+   const src=await new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(Error('读取失败'));
+    reader.readAsDataURL(file);
+   });
+   if(!validBrandPng(src))throw Error('请选择宽高均不超过 2048 的 PNG');
+   const image=new Image();image.src=src;await image.decode();
+   // 切换主题或放弃后忽略迟到的读取结果。
+   if(id===uploadId)updateBrand(src);
+  }catch(error){if(id===uploadId){event.target.value='';onToast(error.message);}}
+ };
  $('#shop-poster-font').onchange=()=>{syncDirty();schedulePreview();};
  $('#shop-poster-upgrade-size').oninput=()=>{syncDirty();schedulePreview();};
  $('#shop-poster-upgrade-weight').onchange=()=>{syncDirty();schedulePreview();};
@@ -728,30 +804,22 @@ export function bindShopSettings(root,{
  }
  for(const key of POSTER_PALETTE_KEYS){
   $(`#shop-pal-${key}`).oninput=()=>{
-   draftTemplate=readDraftTemplate();
-   draftThemePalettes[draftTemplate.theme]={palette:{...draftTemplate.palette},upgradeColor:draftTemplate.upgradeColor};
    syncDirty();
    schedulePreview();
   };
  }
  $('#shop-poster-upgrade-color').oninput=event=>{
   $('#shop-poster-upgrade-hex').textContent=String(event.target.value||'').toLowerCase();
-  draftTemplate=readDraftTemplate();
-  draftThemePalettes[draftTemplate.theme]={palette:{...draftTemplate.palette},upgradeColor:draftTemplate.upgradeColor};
   syncDirty();
   schedulePreview();
  };
 
- // 浅色 / 深色主题切换：按店切换对应主题真实色板，同时缓存当前草稿色板
+ $('#shop-poster-default-theme').onchange=()=>{syncDirty();};
  $$('[data-poster-theme]').forEach(btn=>btn.onclick=()=>{
-  const nextTheme=btn.dataset.posterTheme;
-  if(nextTheme===draftTemplate.theme)return;
-  const currentTpl=readDraftTemplate();
-  draftThemePalettes[currentTpl.theme]={palette:{...currentTpl.palette},upgradeColor:currentTpl.upgradeColor};
-  const cached=draftThemePalettes[nextTheme];
-  const nextPalette=cached?{...cached.palette}:defaultShopPosterPalette(shopId,nextTheme);
-  const nextUpgrade=cached?cached.upgradeColor:shopUpgradeColor(shopId,nextTheme,nextPalette).toLowerCase();
-  writeTemplateToDom({...currentTpl,theme:nextTheme,palette:nextPalette,upgradeColor:nextUpgrade});
+  if(btn.dataset.posterTheme===editingTheme)return;
+  draftTemplate=readDraftTemplate();
+  editingTheme=btn.dataset.posterTheme;
+  writeEditingColors();
   syncDirty();
   schedulePreview();
  });
@@ -768,13 +836,12 @@ export function bindShopSettings(root,{
  // 恢复本店当前主题默认真实色板
  $('#shop-poster-reset-palette').onclick=()=>{
   const cur=readDraftTemplate();
-  const basePalette=defaultShopPosterPalette(shopId,cur.theme);
-  const baseUpgrade=shopUpgradeColor(shopId,cur.theme,basePalette).toLowerCase();
-  draftThemePalettes[cur.theme]={palette:{...basePalette},upgradeColor:baseUpgrade};
-  writeTemplateToDom({...cur,palette:basePalette,upgradeColor:baseUpgrade});
+  cur.themes[editingTheme]=defaultShopPosterTemplate(shopId).themes[editingTheme];
+  draftTemplate={...cur,...cur.themes[cur.theme]};
+  writeEditingColors();
   syncDirty();
   schedulePreview();
-  onToast(`已恢复${effectiveShopName}${cur.theme==='dark'?'深色':'浅色'}主题默认配色`);
+  onToast(`已恢复${effectiveShopName}${editingTheme==='dark'?'深色':'浅色'}主题默认配色`);
  };
 
  // 右侧预览台：下拉仅读取当前店铺真实在用配置列表（严禁硬编码样本）
@@ -823,6 +890,7 @@ export function bindShopSettings(root,{
 
  function formatConfigForPreview(baseConfig,shopSettingsObj,serviceCopy,{forceApply,overrideServiceText=false}){
   const applied=applyShopPosterTemplateToConfig(baseConfig,shopSettingsObj,{
+   previewTheme:editingTheme,
    serviceText:serviceCopy,
    overrideServiceText,
    forceApply,
@@ -899,8 +967,8 @@ export function bindShopSettings(root,{
     const beforeConfig=formatConfigForPreview(
      baseConfig,
      savedShopSettings,
-     savedState.hasSavedTemplate?savedState.serviceText:undefined,
-     {forceApply:savedState.hasSavedTemplate,overrideServiceText:false}
+     savedState.serviceText,
+     {forceApply:true,overrideServiceText:false}
     );
     const beforeInfo=await paintCanvas($('#shop-preview-canvas-before'),beforeConfig,renderWidth,token);
     if(!beforeInfo||!root.isConnected||token!==previewToken)return;
@@ -951,6 +1019,7 @@ export function bindShopSettings(root,{
    writePricingRule(savedState.pricingRule);
   }
   $('#shop-poster-shop-name').value=savedState.posterShopName;
+  editingTheme=savedState.posterTemplate.theme;
   writeTemplateToDom(savedState.posterTemplate);
   syncErpReference();
   syncDirty();

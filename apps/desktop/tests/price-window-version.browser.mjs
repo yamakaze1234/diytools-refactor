@@ -22,10 +22,10 @@ const source=(await readFile(new URL('../public/workbench/app.js',import.meta.ur
   ?window.failPriceEdit():preparePriceEdit(ids,options),`);
 const browser=await chromium.launch({channel:'msedge',headless:true});
 
-async function fixture(run){
+async function fixture(run,{localErpSql=false}={}){
  const context=await browser.newContext({viewport:{width:1600,height:1000},bypassCSP:true});
  const docs=new Map(),receipts=new Map(),writes=[],events=[],queries=[],errors=[];
- let revision=1,beforeRead,beforeWrite,rejectDependency,loseReceipt=false;
+ let revision=1,beforeRead,beforeWrite,rejectDependency,loseReceipt=false,viewer=false;
  const product={id:'link',name:'隔离价格链接',shopId:'intel'};
  for(let i=0;i<11;i++){
   const id='config-'+i;
@@ -57,14 +57,14 @@ async function fixture(run){
   const path=url.pathname.replace('/api/native-nas',''),page=request.frame().page(),label=new URL(page.url()).searchParams.get('case');
   const ok=data=>route.fulfill({json:{ok:true,data}});
   const fault=(error,details,status=409)=>route.fulfill({status,json:{ok:false,error,details}});
-  if(path==='/settings')return route.fulfill({json:{configured:true,main_editor:true,endpoint_id:actor[0]}});
+  if(path==='/settings')return route.fulfill({json:{configured:true,main_editor:true,endpoint_id:actor[0],local_erp_sql:localErpSql}});
   if(!path.startsWith('/api/v1/'))return ok({});
   // 大部分用例沿用旧 NAS 的顶层能力；切店用例另提供店铺级权限。
-  if(path==='/api/v1/me'&&label==='S'){
+  if(path==='/api/v1/me'&&(label==='S'||localErpSql)){
    const shops=['intel','jonsbo'];
    return route.fulfill({json:{ok:true,uid:actor[2],workspace_id:actor[1],
-    shops:shops.map(shop_id=>({shop_id,role:'operations'})),
-    shop_capabilities:Object.fromEntries(shops.map(shop=>[shop,{data_source:shop+'_live',configuration_writes:true}]))}});
+    shops:shops.map(shop_id=>({shop_id,role:localErpSql&&(viewer||shop_id==='jonsbo')?'viewer':'operations'})),
+    shop_capabilities:Object.fromEntries(shops.map(shop=>[shop,{data_source:shop+'_live',configuration_writes:true,...(localErpSql?{workspace_writes:true}:{})}]))}});
   }
   if(path==='/api/v1/me')return route.fulfill({json:{ok:true,uid:actor[2],workspace_id:actor[1],
    data_source:'intel_live',configuration_writes:true,workspace_writes:true,shops:[{shop_id:'intel',role:'operations'}]}});
@@ -73,7 +73,7 @@ async function fixture(run){
    if(path.endsWith('/workspace-catalog'))return ok({sourceCatalog:[],costSource:[],shopSettings:{jonsbo:{coupon:0}}});
   }
   if(path.endsWith('/workspace-index'))return ok({revision:String(revision),summaries:[...docs.values()].map(row=>({...summaryOf(row.document),nasVersion:row.version}))});
-  if(path.endsWith('/workspace-catalog'))return ok({sourceCatalog:[],costSource:[],shopSettings:{intel:{coupon:0}}});
+  if(path.endsWith('/workspace-catalog'))return ok({sourceCatalog:[],costSource:localErpSql?[{goodsId:'1001',tax:0}]:[],shopSettings:{intel:{coupon:0}}});
   if(method==='POST'&&path.endsWith('/workspace/source-usage'))return ok([]);
   const id=path.match(/\/configurations\/([^/]+)$/)?.[1];
   if(id&&method==='GET'){
@@ -103,18 +103,19 @@ async function fixture(run){
   if(method==='GET')return ok([]);
   throw Error('意外写入隔离 NAS：'+method+' '+path);
  });
- async function open(label){
+ async function open(label,query){
   const page=await context.newPage();page.setDefaultTimeout(12000);
   page.on('pageerror',error=>errors.push(error.message));page.on('dialog',dialog=>dialog.accept());
   await page.exposeFunction('recordPriceUpdate',update=>events.push({label,update}));
   await page.addInitScript(()=>{window.workbenchPriceWindow={updated:update=>window.recordPriceUpdate(update)};});
-  await page.goto(origin+'/workbench/price-version-fixture?workspace=nas&case='+label+(label==='A'?'':'&window=price-profit'));
+  await page.goto(origin+'/workbench/price-version-fixture?workspace=nas&case='+label+(query??(label==='A'?'':'&window=price-profit')));
   await page.waitForFunction(()=>window.workbenchReady);
+  if(query!==undefined)return page;
   if(label==='A')await page.evaluate(()=>priceProbe.open());
   await cell(page,'config-10').waitFor();return page;
  }
  try{
-  await run({open,docs,writes,events,queries,advance,
+  await run({open,docs,writes,events,queries,advance,revoke:()=>{viewer=true;},
    holdRead:fn=>{beforeRead=fn;},holdWrite:fn=>{beforeWrite=fn;},dependency:field=>{rejectDependency=field;},dropReceipt:()=>{loseReceipt=true;}});
   assert.deepEqual(errors,[]);
  }finally{await context.close();}
@@ -151,6 +152,65 @@ async function checkCrossWindow(page,advance){
 }
 
 try{
+ // 使用同一身份的真实窗口和详情缓存，检查原账号模式的切店、撤权及旧链接恢复。
+ await fixture(async({open,docs,writes,revoke})=>{
+  const denied=async page=>{
+   await page.evaluate(async()=>{document.querySelector('#price-profit-open').click();await workbenchPriceProfitView.show({resume:true});});
+   assert.equal(await page.locator('.price-profit-active,#price-profit-page:not([hidden]),#pp-rows tr,.rail-nav-button[title="价格与利润"]').count(),0);
+   assert.equal(new URL(page.url()).searchParams.has('show_price'),false);
+  };
+  const first=await open('P','&window=price-profit');
+  await cell(first,'config-10').waitFor();
+  await first.locator('#pp-shop').selectOption('jonsbo');
+  await first.waitForURL(url=>url.searchParams.get('nas_shop')==='jonsbo');
+  await first.waitForFunction(()=>window.workbenchReady);
+  await denied(first);
+  const current=await open('P','&show_price=1');
+  await cell(current,'config-10').waitFor();
+  assert.equal(new URL(current.url()).searchParams.has('show_price'),false);
+  await current.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})));
+  await cell(current,'config-10').waitFor();
+  const cached=await open('P','&window=price-profit');
+  await cell(cached,'config-10').waitFor();
+  revoke();
+  await current.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await current.locator('#price-profit-page').waitFor({state:'hidden'});
+  await denied(current);
+  await cached.evaluate(()=>window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})));
+  await cached.locator('#price-profit-open[hidden]').waitFor({state:'attached'});
+  await denied(cached);
+  await cached.evaluate(()=>workbenchPriceCloseCheck());
+  // 即使浏览响应误带完整金额，也不能依据金额推断权限。
+  for(const row of docs.values())row.document.actualParts=[{slot:'CPU',goodsId:'1001',qty:1,tax:0}];
+  const restored=await open('P','&show_price=1');
+  await denied(restored);
+  await restored.locator('[data-product-toggle]').first().click();
+  await restored.locator('.ov-config').first().waitFor();
+  assert.equal(await restored.locator('.overview-tax-count,.overview-manual-tax').count(),0);
+  assert.equal(writes.length,0);
+  console.log('通过：运营恢复、独立窗切到浏览店、撤权、旧地址及库存返回均按当前权限展示，无写入');
+ },{localErpSql:true});
+
+ // 全部实际配件为零成本、单套改价、缺核算数据分别走不同的总表提示。
+ await fixture(async({open,docs,advance,writes})=>{
+  const part={slot:'CPU',name:'测试处理器',goodsId:'1001',qty:1,tax:0};
+  const check=async text=>{
+   const page=await open('P','');
+   await page.locator('[data-product-toggle]').first().click();
+   await page.waitForFunction(text=>document.querySelector('.overview-tax-count')?.textContent===text,text);
+   await page.close();
+  };
+  await check('核算价资料不全，无法统计差异');
+  for(const id of docs.keys())advance(id,{actualParts:[part]});
+  await check('0 套配置核算价有差异');
+  advance('config-0',{actualParts:[{...part,tax:8,taxOverride:{goodsId:'1001',base:0,value:8}}]});
+  await check('1 套配置核算价有差异');
+  advance('config-0',{actualParts:[{...part,tax:null}]});
+  await check('核算价资料不全，无法统计差异');
+  assert.equal(writes.length,0);
+  console.log('通过：运营无核算数据、核算价为零、单套差异和部分缺价不会混淆');
+ },{localErpSql:true});
+
  await fixture(async({open,docs,writes,events,holdRead})=>{
   const a=await open('A'),b=await open('B'),id='config-0';
   assert.equal(await baseline(b,id),'1');

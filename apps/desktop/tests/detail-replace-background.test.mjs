@@ -135,6 +135,8 @@ test('静态隔离守卫：app.js 切店/关窗/刷新/退号守卫均在 DETAIL
  const stripped=appJs
   .replace(/\/\* DETAIL_LAB_ONLY \*\/[\s\S]*?\/\* END_DETAIL_LAB_ONLY \*\//g,'')
   .replace(/ *\/\/ DETAIL_LAB_BEGIN[\s\S]*?\/\/ DETAIL_LAB_END/,'')
+  // 主机模板复制时主动剔除原链接的图位字段，字段黑名单不是功能入口。
+  .replace("'doudianProductId','detailMap','nasVersion'])delete row[key]", "'doudianProductId','nasVersion'])delete row[key]")
   .replaceAll('detailPending()','false');
  assert.equal(/DETAIL_LAB|detailLab|detailMap|detailReplace|notifyDetailReplaceSaved|详情图定位/.test(stripped),false,'纯正式剥离后 app.js 仍有残留引用');
 
@@ -309,7 +311,9 @@ test('Playwright 全链路：转后台/关闭/Esc 保活、浮条实时进度与
       afterUrls[op.position-1]=newUrl;
       return {position:op.position,oldKey:beforeKeys[op.position-1],newKey:replaceImageKey(newUrl),newUrl};
      });
-     const skuReplaced=(req.skuOps||[]).map(op=>({
+     // 模拟实际表单根据规格序号回传业务 SKU 清单，换图指令不携带 SKU 编号。
+     const actual=allConfigs.filter(c=>c.productId===req.workbenchProductId).map(c=>c.skuId);
+     const skuReplaced=(req.skuOps||[]).map(op=>({...op,skuId:actual[op.specIndex]})).map(op=>({
       skuId:op.skuId,
       specValueId:`val-${op.skuId}`,
       specValueName:op.name,
@@ -324,10 +328,10 @@ test('Playwright 全链路：转后台/关闭/Esc 保活、浮条实时进度与
       afterDetailKeys:afterKeys,
       detailReplaced,
       skuReplaced,
-      expectedSkuIds:req.expectedSkuIds||[],
-      expectedSkus:(req.expectedSkuIds||[]).map(sid=>({skuId:sid,specDetailIds:[`val-${sid}`]}))
+      expectedSkuIds:actual,
+      expectedSkus:(actual).map(sid=>({skuId:sid,specDetailIds:[`val-${sid}`]}))
      };
-     onlineAfterByPid.set(req.workbenchProductId,{afterUrls,skuReplaced,expectedSkuIds:req.expectedSkuIds||[]});
+     onlineAfterByPid.set(req.workbenchProductId,{afterUrls,skuReplaced,expectedSkuIds:actual});
      takeoverJobIds.set(req.workbenchProductId,req.jobId||'');
      return await new Promise(resolve=>{
       pendingTakeovers.set(req.workbenchProductId,override=>resolve(override||defaultResult));

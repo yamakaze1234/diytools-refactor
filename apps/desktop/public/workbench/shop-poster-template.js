@@ -1,7 +1,7 @@
 /** 本店默认图片样式与图片显示店名纯辅助模块：统一校验、归一化与出图投影，按店严格隔离并与 ERP 店铺名解耦。 */
 import {posterModules} from './core.js';
 import {usesTemplateService} from './service-promises.js';
-import {SHOP_DEFAULT_META,SHOP_IDS,shopPalette,shopServiceColor,shopServiceTextColor,shopUpgradeColor} from './poster-theme.js';
+import {SHOP_DEFAULT_META,shopPalette,shopServiceColor,shopServiceTextColor,shopUpgradeColor} from './poster-theme.js';
 
 export const POSTER_SHOP_NAME_MAX=60;
 export const POSTER_BRAND_TEXT_MAX=32;
@@ -14,7 +14,7 @@ export const POSTER_TEMPLATE_SKU_MODES=Object.freeze(['padded','dedicated']);
 export const POSTER_TEMPLATE_UPGRADE_WEIGHTS=Object.freeze([400,500,600,700]);
 export const POSTER_PALETTE_KEYS=Object.freeze(['bg','panel','text','accent','muted','line','serviceBg']);
 export const POSTER_TEMPLATE_KEYS=Object.freeze([
- 'brandText','theme','fontFamily','skuMode','palette',
+ 'brandText','brands','theme','fontFamily','skuMode','palette','themes',
  'upgradeColor','upgradeSize','upgradeWeight',
  'caseVisible','showUpgrades','showAddons','showService','footerText'
 ]);
@@ -26,7 +26,40 @@ const ALLOWED_PALETTE_KEYS=new Set(POSTER_PALETTE_KEYS);
 const FORBIDDEN_PROTO_KEYS=new Set(['__proto__','constructor','prototype']);
 
 const isPlainObject=value=>Boolean(value&&typeof value==='object'&&!Array.isArray(value)&&Object.getPrototypeOf(value)===Object.prototype);
-const shopMeta=shopId=>SHOP_DEFAULT_META[shopId]||SHOP_DEFAULT_META[SHOP_IDS.intel];
+const shopMeta=shopId=>Object.hasOwn(SHOP_DEFAULT_META,shopId)?SHOP_DEFAULT_META[shopId]:{id:shopId,name:'',brandText:'',defaultTheme:'light'};
+
+// 只允许内嵌 PNG，限制解码尺寸，避免引用本机路径或远程地址。
+export const BRAND_PNG_MAX_BYTES=256*1024;
+const PNG_PREFIX='data:image/png;base64,';
+export function validBrandPng(src){
+ if(typeof src!=='string'||src.length>PNG_PREFIX.length+4*Math.ceil(BRAND_PNG_MAX_BYTES/3)||!src.startsWith('data:image/png;base64,iVBORw0KGgo'))return false;
+ try{
+  // 边界相邻的文件可能有相同编码长度，按解码字节数判定，并拒绝非标准编码。
+  const encoded=src.slice(PNG_PREFIX.length),bytes=atob(encoded);
+  if(bytes.length>BRAND_PNG_MAX_BYTES||btoa(bytes)!==encoded)return false;
+  const view=new DataView(Uint8Array.from(bytes.slice(0,24),c=>c.charCodeAt(0)).buffer);
+  return bytes.slice(12,16)==='IHDR'&&bytes.slice(-8,-4)==='IEND'&&[16,20].every(i=>view.getUint32(i)>0&&view.getUint32(i)<=2048);
+ }catch{return false;}
+}
+function normalizeBrands(raw,strict){
+ if(raw===undefined)return {};
+ const brands={};
+ if(isPlainObject(raw)&&Object.keys(raw).every(k=>POSTER_TEMPLATE_THEMES.includes(k))){
+  for(const key of POSTER_TEMPLATE_THEMES){
+   const b=raw[key];
+   if(!isPlainObject(b)||Object.keys(b).some(k=>!['mode','text','fontFamily','color','size','png'].includes(k))
+    ||!['default','text','png','off'].includes(b.mode)
+    ||typeof b.text!=='string'||CONTROL_CHAR_RE.test(b.text)||b.text.length>POSTER_BRAND_TEXT_MAX
+    ||(b.mode==='text'&&!b.text.trim())||!POSTER_TEMPLATE_FONTS.includes(b.fontFamily)
+    ||!isValidHexColor(b.color)||!Number.isInteger(b.size)||b.size<10||b.size>96
+    ||(b.png!==''&&!validBrandPng(b.png))||(b.mode==='png'&&!b.png))continue;
+   brands[key]={mode:b.mode,text:b.text,fontFamily:b.fontFamily,color:b.color,size:b.size,png:b.png};
+  }
+ }
+ if(brands.light&&brands.dark)return {brands};
+ if(strict)throw Error('请检查两套品牌标识的文字、字体、颜色、大小（10–96）及 PNG 图片');
+ return {};
+}
 
 /** 校验合法 6 位十六进制颜色 `#rrggbb`。 */
 export function isValidHexColor(value){
@@ -86,18 +119,58 @@ export function defaultShopPosterPalette(shopId,theme='light'){
  };
 }
 
+/** 两套模板只分开保存颜色，其余字段由店铺共用。 */
+function normalizeColors(raw,defaults,strict){
+ // 6 色板 + serviceBg
+ const palette={...defaults.palette};
+ if(raw.palette!==undefined){
+  if(!isPlainObject(raw.palette)){
+   if(strict)throw Error('配色色板必须为对象');
+  }else{
+   if(strict){
+    for(const key of Object.keys(raw.palette)){
+     if(FORBIDDEN_PROTO_KEYS.has(key)||!ALLOWED_PALETTE_KEYS.has(key)){
+      throw Error(`配色色板包含不允许的字段：${key}`);
+     }
+    }
+   }
+   for(const key of POSTER_PALETTE_KEYS){
+    if(Object.hasOwn(raw.palette,key)){
+     palette[key]=normalizeHexColor(raw.palette[key],defaults.palette[key],strict,`配色 ${key}`);
+    }else if(strict){
+     throw Error(`配色色板缺少必填颜色：${key}`);
+    }
+   }
+  }
+ }else if(strict){
+  throw Error('本店默认图片样式缺少配色色板');
+ }
+
+ // 升级说明文字色
+ const upgradeColor=Object.hasOwn(raw,'upgradeColor')
+  ? normalizeHexColor(raw.upgradeColor,defaults.upgradeColor,strict,'升级说明字色')
+  : (strict?normalizeHexColor(undefined,defaults.upgradeColor,true,'升级说明字色'):defaults.upgradeColor);
+
+ return {palette,upgradeColor};
+}
+
+function defaultColors(shopId,theme){
+ const palette=defaultShopPosterPalette(shopId,theme);
+ return {palette,upgradeColor:shopUpgradeColor(shopId,theme,palette).toLowerCase()};
+}
+
 /** 生成指定店铺的默认图片样式对象（对齐工作台真实主题与色板，无虚构预设）。 */
 export function defaultShopPosterTemplate(shopId,theme){
  const meta=shopMeta(shopId);
  const safeTheme=POSTER_TEMPLATE_THEMES.includes(theme)?theme:meta.defaultTheme;
- const palette=defaultShopPosterPalette(meta.id,safeTheme);
+ const themes={light:defaultColors(meta.id,'light'),dark:defaultColors(meta.id,'dark')};
  return {
   brandText:meta.brandText,
   theme:safeTheme,
   fontFamily:POSTER_TEMPLATE_FONTS[0],
   skuMode:POSTER_TEMPLATE_SKU_MODES[0],
-  palette,
-  upgradeColor:shopUpgradeColor(meta.id,safeTheme,palette).toLowerCase(),
+  themes,
+  ...themes[safeTheme],
   upgradeSize:15,
   upgradeWeight:500,
   caseVisible:true,
@@ -178,35 +251,23 @@ export function normalizeShopPosterTemplate(shopId,raw,{strict=false}={}){
   }
  }
 
- // 6 色板 + serviceBg
- const palette={...defaults.palette};
- if(raw.palette!==undefined){
-  if(!isPlainObject(raw.palette)){
-   if(strict)throw Error('配色色板必须为对象');
-  }else{
-   if(strict){
-    for(const key of Object.keys(raw.palette)){
-     if(FORBIDDEN_PROTO_KEYS.has(key)||!ALLOWED_PALETTE_KEYS.has(key)){
-      throw Error(`配色色板包含不允许的字段：${key}`);
-     }
-    }
+ // 旧数据只有默认侧，另一侧按本店内置配色补齐。新版以 themes 为准，顶层始终镜像默认侧。
+ const legacy=normalizeColors(raw,defaults.themes[theme],strict);
+ const themes=defaults.themes;
+ themes[theme]=legacy;
+ if(raw.themes!==undefined){
+  if(strict&&(!isPlainObject(raw.themes)||Object.keys(raw.themes).some(k=>!POSTER_TEMPLATE_THEMES.includes(k))))throw Error('主题配色格式无效');
+  for(const key of POSTER_TEMPLATE_THEMES){
+   const side=raw.themes?.[key];
+   if(!isPlainObject(side)){
+    if(strict)throw Error('缺少主题配色：'+key);
+    continue;
    }
-   for(const key of POSTER_PALETTE_KEYS){
-    if(Object.hasOwn(raw.palette,key)){
-     palette[key]=normalizeHexColor(raw.palette[key],defaults.palette[key],strict,`配色 ${key}`);
-    }else if(strict){
-     throw Error(`配色色板缺少必填颜色：${key}`);
-    }
-   }
+   if(strict&&Object.keys(side).some(k=>k!=='palette'&&k!=='upgradeColor'))throw Error('主题配色包含不允许的字段');
+   themes[key]=normalizeColors(side,themes[key],strict);
   }
- }else if(strict){
-  throw Error('本店默认图片样式缺少配色色板');
  }
-
- // 升级说明文字色、字号、字重
- const upgradeColor=Object.hasOwn(raw,'upgradeColor')
-  ? normalizeHexColor(raw.upgradeColor,defaults.upgradeColor,strict,'升级说明字色')
-  : (strict?normalizeHexColor(undefined,defaults.upgradeColor,true,'升级说明字色'):defaults.upgradeColor);
+ const {palette,upgradeColor}=themes[theme];
 
  let upgradeSize=defaults.upgradeSize;
  if(Object.hasOwn(raw,'upgradeSize')){
@@ -266,9 +327,11 @@ export function normalizeShopPosterTemplate(shopId,raw,{strict=false}={}){
 
  return {
   brandText,
+  ...normalizeBrands(raw.brands,strict),
   theme,
   fontFamily,
   skuMode,
+  themes,
   palette,
   upgradeColor,
   upgradeSize,
@@ -295,14 +358,19 @@ function resolveServiceModuleText(existingText,serviceText,{overrideServiceText=
  return typeof existingText==='string'?existingText:'';
 }
 
+/** 自动填入的 theme 只在店铺没有默认模板时使用。 */
+export function resolvePosterTheme(config,template,previewTheme=null){
+ return [previewTheme,config.productTheme,template?.theme,config.theme].find(value=>POSTER_TEMPLATE_THEMES.includes(value));
+}
+
 /**
  * 将已保存或草稿中的本店默认图片样式与图片显示店名应用到配置绘图副本，不修改调用方原对象。
  * 兼容旧行为：若店铺未保存过 `posterShopName` 与 `posterTemplate` 且未传 `forceApply`/`overrideServiceText`，保持原配置（含单独保存的服务承诺）100% 不变。
  */
-export function applyShopPosterTemplateToConfig(config,shopSettings,{serviceText,overrideServiceText=false,forceApply=false,skuMode=null}={}){
+export function applyShopPosterTemplateToConfig(config,shopSettings,{serviceText,overrideServiceText=false,forceApply=false,skuMode=null,previewTheme=null}={}){
  if(!config||typeof config!=='object')return config;
  const next=structuredClone(config);
- const shopId=next.shopId||SHOP_IDS.intel;
+ const shopId=next.shopId;
  const meta=shopMeta(shopId);
  const customShopName=normalizePosterShopName(shopSettings?.posterShopName);
  const hasCustomName=customShopName.length>0;
@@ -330,8 +398,20 @@ export function applyShopPosterTemplateToConfig(config,shopSettings,{serviceText
  }
 
  if(hasSavedTemplate||forceApply){
-  const tpl=normalizeShopPosterTemplate(shopId,shopSettings?.posterTemplate);
-  next.brandText=tpl.brandText||meta.brandText;
+  const saved=normalizeShopPosterTemplate(shopId,shopSettings?.posterTemplate);
+  const theme=resolvePosterTheme(next,saved,previewTheme);
+  const tpl={...saved,theme,...saved.themes[theme]};
+  // 品牌只存在于绘图副本，保留排版工具的位置与变换。
+  const brand=tpl.brands?.[theme];
+  next.brandText=brand?.mode==='text'?brand.text:tpl.brandText||meta.brandText;
+  if(brand&&brand.mode!=='default'){
+   next.posterBrand={...brand,shopId};
+   for(const field of ['textStyles','skuTextStyles']){
+    const styles=next[field]??={},old=styles['header.brand']||{};
+    const position=Object.fromEntries(['x','y','width'].filter(k=>Number.isFinite(old[k])).map(k=>[k,old[k]]));
+    styles['header.brand']={...position,fontFamily:brand.fontFamily,color:brand.color,size:brand.size};
+   }
+  }else delete next.posterBrand;
   next.theme=tpl.theme;
   // 同步绘图副本上的链接主题，避免 poster.js 内 productPosterConfig 回切为旧主题。
   if('productTheme' in next)next.productTheme=tpl.theme;

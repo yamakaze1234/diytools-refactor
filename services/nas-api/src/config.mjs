@@ -118,13 +118,16 @@ export function settings(env=process.env){
  const authMode=production&&writable&&tls&&additionalShops.length===2?'local':'disabled';
  requireValue(!env.NAS_AUTH_MODE||authMode==='local','LOCAL_AUTH_REQUIRES_THREE_STORE_TLS');
  const companyAccess=env.NAS_COMPANY_ACCESS_MAPPING_FILE;
- const companyLegacyReadOnly=env.NAS_COMPANY_ACCESS_LEGACY_READ_ONLY==='true';
- requireValue(companyAccess===undefined&&!companyLegacyReadOnly||production&&tls&&additionalShops.length===2&&
-  (companyAccess===undefined||companyLegacyReadOnly&&isAbsolute(companyAccess)),
+ // 只有正式三店本地认证与扫码映射共存时，才接受显式 false。缺项或拼错不能放开旧账号。
+ const legacyMode=env.NAS_COMPANY_ACCESS_LEGACY_READ_ONLY;
+ const companyLegacyReadOnly=legacyMode==='true';
+ const legacyShopRoles=legacyMode==='false'&&authMode==='local'&&env.WORKSPACE_ID==='workbench-main'&&!!companyAccess;
+ requireValue(companyAccess===undefined&&legacyMode===undefined||production&&tls&&additionalShops.length===2&&
+  (companyLegacyReadOnly||legacyShopRoles)&&(companyAccess===undefined||isAbsolute(companyAccess)),
   'COMPANY_ACCESS_REQUIRES_THREE_STORE_TLS');
  return {authMode,workspace:env.WORKSPACE_ID,port,dataset,writable,clientOrigins,profile,deploymentId,batch,additionalShops,lanCaseGallery,lanSalesSnapshot,hostTaxToken,customPriceSync,sharedGallery,sharedSources,
   imagesRoot:env.NAS_IMAGE_ROOT||null,imagesWriteRoot:catalogWritable?env.NAS_IMAGE_WRITE_ROOT||null:null,catalogWritable,workspaceWritable,retention,
   companyAccess:companyAccess?readFileSync(companyAccess,'utf8'):null,
-  companyLegacyReadOnly,beforeCommitAuthReuseMs,httpRequestTimeoutMs,
+  companyLegacyReadOnly,legacyShopRoles,beforeCommitAuthReuseMs,httpRequestTimeoutMs,
   host:env.LISTEN_HOST||'0.0.0.0',tls,pg};
 }

@@ -1,4 +1,4 @@
-// 正式内网准入只使用公司已核验权限和服务端批准的项目组规则，不采用商品写权限。
+// 扫码使用已核验项目组和店权的交集，旧账号使用同一请求内核验的 NAS 会话及本店有效角色。
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
@@ -60,7 +60,7 @@ export function parseCompanyAccess(raw){
 }
 
 export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy,storeFor,projectDb,
- beforeCommitReuseMs=0,now=()=>Date.now(),
+ localSession=null,beforeCommitReuseMs=0,now=()=>Date.now(),
  verify=mapping&&createCompanyIdentity({workspacePath:mapping.workspacePath,projectAccess:mapping.projectAccess})}){
  if(mapping?.projectAccess)requireValue(workspace===mapping.workspace&&deploymentId===mapping.deploymentId&&projectDb,
   'INVALID_COMPANY_ACCESS_MAPPING');
@@ -109,6 +109,9 @@ export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy
    companyGroups:[...new Set([...groups].map(normalized))].sort()};
  };
  const roles=(member,shop,current)=>{
+  // 仅认可当前请求从本地会话查出的成员，不从客户端字段或缺失的公司权限推断身份。
+  const request=context.getStore();
+  if(request?.readLocal&&request.member===member)return current.filter(row=>row.shop_id===shop);
   const role=member.companyRights?.[shop];
   if(member.companyRights&&!role)return [];
   // DB 验证活动成员与原表权限。不把现有旧账号等同于同名公司身份。
@@ -122,8 +125,13 @@ export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy
   async authenticate(header,options){
    const incoming=options.headers;
    if(!incoming?.apikey){
-    const member=await legacy(header,{...options,fresh:true});
+    const readLocal=localSession?.(header);
+    const member=readLocal?await readLocal():await legacy(header,{...options,fresh:true});
     if(member.uid?.startsWith('cq360:'))throw deny();
+    if(readLocal){
+     if(!member.uid||member.workspaceId!==workspace||member.companyRights||!context.getStore())throw deny();
+     Object.assign(context.getStore(),{readLocal,member});
+    }
     return member;
    }
    if(!mapping)throw new Fault('COMPANY_SESSION_REJECTED',401);
@@ -142,6 +150,14 @@ export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy
    if(rows[0]?.accepted!==true)throw deny();
   },
   async authorizeImage(member,shop){return (await available(member,shop)).length>0;},
+  async beforeShared(){
+   // 旧的同步预览函数只检查发起店，却会返回三店成本。旧账号须先有完整三店运营权。
+   const request=context.getStore();
+   if(!request?.readLocal)return;
+   for(const shop of stores.values()){
+    if(!(await available(request.member,shop)).some(row=>row.role==='operations'))throw deny();
+   }
+  },
   filter(roles,path){
    if(roles.some(row=>row.role==='operations'))return null;
    if(path.startsWith('/api/v1/operations/costs/'))throw deny();
@@ -151,12 +167,21 @@ export function createFormalCompanyAccess(mapping,{workspace,deploymentId,legacy
    const request=context.getStore();
    // 系统巡检无 HTTP 请求，沿用原数据库账户和事务；旧客户端业务写须经新边界。
    if(!request)return;
-   if(!request.proof)throw deny();
-   const elapsed=Number.isFinite(request.verifiedAt)?now()-request.verifiedAt:Infinity;
-   const reuseRecent=beforeCommitReuseMs>0&&request.fresh===true&&elapsed>=0&&elapsed<beforeCommitReuseMs;
-   const current=reuseRecent?request.member:await resolve(request.proof);
-   if(!reuseRecent&&(current.uid!==request.member.uid||!isDeepStrictEqual(current.companyGroups,request.member.companyGroups)||
-      !isDeepStrictEqual(current.companyRights,request.member.companyRights)))throw deny();
+   const current=request.member;
+   if(request.readLocal){
+    // 本地写入不复用公司验票窗口。仅英特尔连接可查 nas_auth，其余店沿用认证池。
+    const checked=await request.readLocal(shop==='intel'?db:undefined);
+    if(checked.uid!==current.uid||checked.workspaceId!==current.workspaceId||checked.memberId!==current.memberId)throw deny();
+   }else{
+    if(!request.proof)throw deny();
+    const elapsed=Number.isFinite(request.verifiedAt)?now()-request.verifiedAt:Infinity;
+    const reuseRecent=beforeCommitReuseMs>0&&request.fresh===true&&elapsed>=0&&elapsed<beforeCommitReuseMs;
+    if(!reuseRecent){
+     const checked=await resolve(request.proof);
+     if(checked.uid!==current.uid||!isDeepStrictEqual(checked.companyGroups,current.companyGroups)||
+        !isDeepStrictEqual(checked.companyRights,current.companyRights))throw deny();
+    }
+   }
    const targets=mode==='shared'?[...stores.values()]:[shop];
    for(const target of targets){
     const local=target===shop?(await db.query(`SELECT r.shop_id,r.role FROM nas_business.members m

@@ -169,6 +169,69 @@ pub(crate) fn active_directory(data: &Path) -> Result<PathBuf, String> {
     }
     Ok(dir)
 }
+
+// 库存只读协议已用此版本核过固定查询、读意向和返回值。只信任签名清单中的同一程序。
+#[cfg(feature = "local-erp-sql")]
+mod inventory {
+    use super::*;
+
+    const WORKER: &str = "erp-worker.exe";
+    const APPROVED: &str = "3d20ffad96144113dc156cf84e499a938f3d5568a0a7964f706c95919bb92e1d";
+
+    fn approved(c: &Component) -> bool {
+        c.version == "0.2.87" && c.files[WORKER].sha256 == APPROVED
+    }
+
+    // 每次使用前核验签名、用途和单文件，不信任旧版散放的未签名程序。
+    fn verified(dir: &Path, key: &VerifyingKey) -> Result<PathBuf, String> {
+        let c = verify(&read_record(&dir.join(RECORD))?, key)?;
+        let exe = dir.join(WORKER);
+        plain_path(&exe)?;
+        let meta = fs::metadata(&exe).map_err(|_| "缺少 ERP 库存读取组件")?;
+        if !approved(&c) || !meta.is_file() || meta.len() != c.files[WORKER].size
+            || hash_file(&exe)? != APPROVED
+        {
+            return Err("ERP 库存读取组件校验失败，请通过 ERP 组件更新修复".into());
+        }
+        Ok(dir.to_owned())
+    }
+
+    pub(crate) fn directory(data: &Path) -> Result<PathBuf, String> {
+        let key = public_key()?;
+        let (dir, signed) = selection(data, &config(data)?)?;
+        if signed && approved(&verify_installed(&dir, &key)?) {
+            return Ok(dir);
+        }
+        let runtime = checked_dir(data, "runtime")?;
+        let cache = runtime.join(format!("sql-reader-{APPROVED}"));
+        if cache.try_exists().map_err(|_| "无法检查 ERP 库存读取组件")? {
+            return verified(&cache, &key);
+        }
+
+        // 新装与旧版仅替换 EXE 时按需取得同一已签组件。不改匹配组件指针、域名和回退配置。
+        let http = client()?;
+        let (envelope, c) = remote(&http)?;
+        if !approved(&c) {
+            return Err("ERP 签名通道没有当前工作台已验证的库存读取组件".into());
+        }
+        let mut temp = NamedTempFile::new_in(&runtime).map_err(|_| "无法暂存组件压缩包")?;
+        archive(&http, &c, temp.as_file_mut())?;
+        let unpack = TempDir::new_in(&runtime).map_err(|_| "无法暂存 ERP 组件")?;
+        extract(temp.reopen().map_err(|_| "无法读取组件包")?, unpack.path(), &c)?;
+        // 仅保留只读查询需要的程序与签名记录，核验完整后才一次性切入独立缓存。
+        let stage = TempDir::new_in(&runtime).map_err(|_| "无法暂存库存读取组件")?;
+        fs::rename(unpack.path().join(WORKER), stage.path().join(WORKER))
+            .map_err(|_| "无法写入库存读取组件")?;
+        atomic_json(&stage.path().join(RECORD), &envelope)?;
+        if fs::rename(stage.path(), &cache).is_err() && !cache.is_dir() {
+            return Err("无法安装库存读取组件".into());
+        }
+        verified(&cache, &key)
+    }
+}
+#[cfg(feature = "local-erp-sql")]
+pub(crate) use inventory::directory as inventory_directory;
+
 fn read_record(path: &Path) -> Result<Envelope, String> {
     serde_json::from_value(load_json(path, MAX_METADATA)?)
         .map_err(|_| "本机组件签名记录无效".into())

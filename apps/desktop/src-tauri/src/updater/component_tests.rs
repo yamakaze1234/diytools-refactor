@@ -203,4 +203,42 @@ fn installer_accepts_the_locally_provided_release_candidate() {
             .join("erp-worker.exe")
             .is_file()
     );
+    #[cfg(feature = "local-erp-sql")]
+    {
+        // 旧端已有签名运行时直接复用。文件被改动后拒绝启动，不回落未签名目录。
+        let selected = active_directory(install.path()).unwrap();
+        assert_eq!(inventory_directory(install.path()).unwrap(), selected);
+        fs::write(selected.join("erp-worker.exe"), b"invalid").unwrap();
+        assert!(inventory_directory(install.path()).is_err());
+    }
+}
+
+// 真实通道只在显式指定本机测试时读取。首装无需安装匹配适配器，也不能修改本机已有配置。
+#[cfg(feature = "local-erp-sql")]
+#[test]
+#[ignore = "仅连接 ERP 签名下载通道，全部验证在空白临时目录完成"]
+fn inventory_bootstrap_verifies_cache_and_preserves_settings() {
+    let root = TempDir::new().unwrap();
+    let data = root.path();
+    let settings = data.join("integrations.json");
+    let original = br#"{"version":1,"unrelated":true}"#;
+    fs::write(&settings, original).unwrap();
+    let dir = inventory_directory(data).unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(inventory_directory(data).unwrap(), dir);
+    let record = dir.join(RECORD);
+    let signed = fs::read(&record).unwrap();
+    let mut invalid = read_record(&record).unwrap();
+    invalid.signature = STANDARD.encode([0_u8; 64]);
+    atomic_json(&record, &invalid).unwrap();
+    assert!(inventory_directory(data).is_err());
+    fs::write(record, signed).unwrap();
+    let exe = dir.join("erp-worker.exe");
+    let mut bytes = fs::read(&exe).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&exe, bytes).unwrap();
+    assert!(inventory_directory(data).is_err());
+    fs::rename(&exe, dir.join("missing-worker")).unwrap();
+    assert!(inventory_directory(data).is_err());
+    assert_eq!(fs::read(&settings).unwrap(), original);
 }

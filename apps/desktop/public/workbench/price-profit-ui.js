@@ -725,7 +725,7 @@ export function mountPriceProfit(root,api){
   }).catch(()=>{});
  }
  function commitInput(el,started){
-  if(readOnly){el.value=el.defaultValue;return true;}
+  if(readOnly||api.canViewCost?.()===false){el.value=el.defaultValue;return true;}
   if(pendingInputs.has(el))return false;
   if(!isEdited(el))return true;
   inputRejected=null;
@@ -1458,7 +1458,17 @@ export function mountPriceProfit(root,api){
   },0);
  }
  progress.querySelector('button').onclick=()=>{beginDetails();refresh();};
- function show({resume=false}={}){
+ let openingTicket=0;
+ async function show({resume=false}={}){
+  // 侧栏、独立窗、旧地址以及从库存页返回均按当前店铺核权。
+  if(api.canViewCost?.()===false)return;
+  if(!visible()&&api.verifyPriceAccess){
+   // 明细全在缓存时不会走加载流程的身份复核，开页前仍需核对。切店或返回后丢弃迟到的结果。
+   const ticket=++openingTicket;
+   try{await api.verifyPriceAccess();}
+   catch(error){if(ticket===openingTicket)announce(api.errorText(error));return;}
+   if(ticket!==openingTicket||!api.canViewCost())return;
+  }
   // 大店保留完整筛选范围，首次只在当前链接下创建配置行。
   if(!visible()&&!resume){
    shop=api.activeShop();product='';sort=null;grouped=true;activeLink='';selections.clear();chosen=selectionFor(shop);clearRange();collapsed.clear();expanded.clear();
@@ -1478,17 +1488,28 @@ export function mountPriceProfit(root,api){
    if(visible())refresh({force:true,restoreFocus:false});
   });
  }
+ function deactivate(){
+  cancelDetails();root.hidden=true;workspace.classList.remove('price-profit-active');pointerDown=false;rangePointer=null;
+  if(partPanel.matches(':popover-open'))partPanel.hidePopover();
+  for(const id of cards.keys())releaseCard(id);
+  pruneUnverifiedInputs();
+ }
+ // 切店、撤权不触发失焦提交，清掉上一个身份的明细行。
+ function revoke(){
+  openingTicket++;
+  formulaRowId=null;
+  deactivate();
+  body.replaceChildren();
+ }
  let leaving=false;
  async function hide(target){
+  openingTicket++;
   if(!visible()||leaving)return;
   leaving=true;
   try{
    // 先提交当前输入并等待已入队的失焦写入，再交还焦点或定位配置。
    await flush();
-   if(partPanel.matches(':popover-open'))partPanel.hidePopover();
-   for(const id of cards.keys())releaseCard(id);
-   cancelDetails();root.hidden=true;workspace.classList.remove('price-profit-active');pointerDown=false;rangePointer=null;
-   pruneUnverifiedInputs();
+   deactivate();
    await api.onClose();
    if(target)await api.locate(target);
   }catch(error){announce(api.errorText?.(error)||error.message);}
@@ -1515,7 +1536,7 @@ export function mountPriceProfit(root,api){
  }
  // 只读仍共用工具栏更新逻辑，隐藏的写按钮不保留动作回调。
  if(readOnly)for(const id of writeControls)$('#'+id).onclick=null;
- return {show,hide,visible,refresh,refreshFromWindow,hasInput,historyButtons,saveStatus,cancelDetails,detailsPending:waiting,selectedIds:()=>[...chosen.keys()],
+ return {show,hide,revoke,visible,refresh,refreshFromWindow,hasInput,historyButtons,saveStatus,cancelDetails,detailsPending:waiting,selectedIds:()=>[...chosen.keys()],
   sheetBusy:()=>sheet?.busy()===true,refreshSheetIndicator,openPriceSheet,openActiveShopSheet:()=>sheet?.open(api.activeShop(),false),flush,clearCaches:()=>{
   for(const id of cards.keys())releaseCard(id);
   pruneUnverifiedInputs();

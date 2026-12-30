@@ -1,7 +1,7 @@
 /** 店铺设置 V2 与全店按唯一 SPU 固定每批 30 链接分批导出单元测试（纯合成夹具，不触碰生产与真实平台）。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {blankConfig} from '../public/workbench/core.js';
+import {blankConfig,applyPosterStyle} from '../public/workbench/core.js';
 import {normalizeWorkspaceState,shopPalette,shopServiceColor,shopUpgradeColor} from '../public/workbench/shops.js';
 import {
  POSTER_PALETTE_KEYS,
@@ -770,4 +770,44 @@ test('失效令牌恢复回归：isExpiredExportSessionError 精准识别且默�
  const recovered2=await runner2.retryFailed();
  assert.equal(openCalls2,3);
  assert.equal(recovered2.completed,true);
+});
+
+test('三店旧模板迁移、显式链接和主机模板选择与编辑侧预览',()=>{
+ for(const shopId of ['intel','gigabyte','jonsbo']){
+  const {themes,...legacy}=defaultShopPosterTemplate(shopId,'dark');
+  legacy.palette.bg='#112244';
+  legacy.upgradeColor='#aa3344';
+  const posterTemplate=normalizeShopPosterTemplate(shopId,legacy,{strict:true});
+  assert.deepEqual(posterTemplate.themes.dark,{palette:legacy.palette,upgradeColor:legacy.upgradeColor});
+  assert.deepEqual(posterTemplate.themes.light,themes.light);
+  posterTemplate.themes.light.palette.bg='#fffafa';
+  posterTemplate.themes.light.upgradeColor='#331122';
+  const base={shopId,theme:'light',modules:[]};
+  for(const isTemplate of [true,false]){
+   const config={...base,isTemplate};
+   const render=previewTheme=>applyShopPosterTemplateToConfig(config,{posterTemplate},{previewTheme});
+   assert.equal(render().palette.bg,'#112244');
+   assert.equal(render().upgradeColor,'#aa3344');
+   config.productTheme='light';
+   assert.equal(render().palette.bg,'#fffafa');
+   assert.equal(render().upgradeColor,'#331122');
+   assert.equal(render('dark').palette.bg,'#112244');
+   assert.equal(config.productTheme,'light');
+  }
+ }
+});
+
+test('跨店套用样式保留目标品牌格式与位置，未知店铺没有默认品牌',()=>{
+ assert.equal(defaultShopPosterTemplate('other').brandText,'');
+ const source=syntheticConfig({shopId:'intel',id:'source'});
+ const target=syntheticConfig({shopId:'gigabyte',id:'target'});
+ for(const c of [source,target]){
+  c.textStyles={'header.brand':{color:c===source?'#ff0000':'#0000ff'}};
+  c.skuTextStyles=structuredClone(c.textStyles);
+  c.textTransforms={long:{'header.brand':{x:c===source?1:20}}};
+ }
+ applyPosterStyle(source,target);
+ for(const field of ['textStyles','skuTextStyles'])assert.equal(target[field]['header.brand'].color,'#0000ff');
+ assert.equal(target.textTransforms.long['header.brand'].x,20);
+ assert.equal(target.posterBrand,undefined);
 });

@@ -1,4 +1,3 @@
-import {runShipmentBatch} from './cq360-saved-preview.js';
 import {isProductDraft} from './product-drafts.js';
 import {pendingCrossBatchProducts} from './nas-operation-plan.js';
 import {isLegacyTemplateConfig} from './template-library.js';
@@ -289,7 +288,6 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
   const requested=new Map(selected.map(row=>[row.productId,latestProduct(row)]));
   if([...requested.values()].some(row=>!row.freeze_id||!row.task_id||row.members.some(member=>typeof member.spu!=='string')))
    throw Error('服务端尚未提供待办版本，请更新工作台服务后再同步。');
-  let unchangedProducts=0;
   const eligible=new Set(entries.keys()),attempts=new Map(),proofs=new Map(),confirmed=new Map();
   let restage=new Set(eligible);
   const progress=(text)=>{
@@ -339,20 +337,7 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
     const mismatches=toWrite.filter(proof=>!verified.has(proof.product_id)).map(proof=>proof.product_id);
     if(mismatches.length)throw Object.assign(Error('轻量维护表回读版本与销售候选不一致，请核对绑定表格后重试。'),
      {code:'LITE_SALES_VERIFY',products:mismatches});
-    // 维护表已核对、销售冻结尚未解除。公司未确认时保留待办，重试先查已落地内容。
-    if(api.publishCompany){
-     // 本轮销售预约完成或退出即释放，跨批次重新核对。
-     const cache=new Map();
-     const hits=api.compareCompanyGroups&&toWrite.length>1?await api.publishCompany(toWrite,cache,result.shipmentToken):new Map();
-     let done=hits.size;
-     unchangedProducts=[...hits.values()].filter(hit=>hit.skipped).length;
-     await runShipmentBatch(toWrite.filter(row=>!hits.has(row.product_id)),cache,async proof=>{
-      progress('本机表格已更新，正在同步公司数据库，最多 3 路，未变跳过 '+unchangedProducts+'，已处理 '+done+' / '+toWrite.length+' 个商品');
-      try{const receipt=await api.publishCompany(proof,cache,result.shipmentToken);if(receipt?.skipped)unchangedProducts++;done++;}
-      catch(error){throw Error('公司同步未完成（'+(entries.get(proof.product_id)?.productName||proof.product_id)+'）。'+
-        (error?.message||String(error))+' 已通过的公司商品保留，再次同步会先查重。');}
-     });
-    }
+    // 旧预约恢复同样仅处理工作台销售事务，保留已有冻结和失败记录。
    }catch(error){
     const outcome=await resolveLatest();
     if(outcome==='complete')throw Error('原操作已提交销售端，请刷新并核对原维护表记录。');
@@ -400,11 +385,10 @@ export function createPendingImageSync(api,{shop,deployment,scope=deployment,sto
   state.complete=!hasPending(state)&&!failed&&confirmed.size>0;
   const missing=[...entries].filter(([id])=>!state.pending.has(id)&&!confirmed.has(id));
   const details=missing.map(([id,row])=>`${row.productName||id}：${state.issues.get(id)?.text??'请刷新后核对。'}`);
-  message(`已同步 ${confirmed.size} 条链接和本机轻量维护表${api.publishCompany&&confirmed.size?(globalThis.document?.getElementById?.('nas-pilot-badge')?'，试点本机回读一致，未向公司上传':unchangedProducts?'，无变化跳过 '+unchangedProducts+' 件，公司商品回读确认 '+(confirmed.size-unchangedProducts)+' 件':'，公司商品回读一致'):''}${skipped.length?`，跳过草稿 ${skipped.length} 条`:''}${failed?`，${failed} 条未完成，请查看行内原因`:''}。${details.join(' ')}`,failed?'error':'success');
+  message(`已同步 ${confirmed.size} 条链接和本机轻量维护表${skipped.length?`，跳过草稿 ${skipped.length} 条`:''}${failed?`，${failed} 条未完成，请查看行内原因`:''}。${details.join(' ')}`,failed?'error':'success');
  }
  async function sync(){
   if(state.busy)return;
-  if(api.mainWindowRequired){message('请切回工作台主窗口同步至销售端。','error');return;}
   state.busy=true;state.needsBinding=false;state.complete=false;
   const lock=api.lock??(run=>run());
   try{await lock(async()=>{

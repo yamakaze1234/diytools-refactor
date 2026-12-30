@@ -72,7 +72,7 @@ fn check_company_project_membership() {
 
 impl CloudRuntime {
     // 仅用于本机回环核验，不加载任何现用启动配置。
-    #[cfg(all(test,feature="company-nas-client",feature="detail-lab"))]
+    #[cfg(all(test,any(feature="company-nas-client",feature="local-erp-sql"),feature="detail-lab"))]
     pub(crate) fn detail_fixture(transport:CloudTransport,base:reqwest::Url)->Self {
         Self {
             transport:Arc::new(transport),startup_reads:Default::default(),nas:Some(base),
@@ -500,7 +500,7 @@ impl CloudRuntime {
             if !matches!(shop,"shop_id=intel"|"shop_id=gigabyte"|"shop_id=jonsbo")||
                 nonce.is_some_and(|nonce|nonce.len()!=36||uuid::Uuid::parse_str(nonce).is_err()){return Err(403);}
             url.set_query(Some(shop));
-        }else if cfg!(feature="company-nas-client"){return Err(403);}
+        }else if cfg!(any(feature="company-nas-client",feature="local-erp-sql")){return Err(403);}
         self.transport.check_nas_deployment(base).map_err(|(status,_)|status)?;
         let bytes = self.transport.nas_image(url, mime)?;
         let signature = if mime=="image/png" { &b"\x89PNG\r\n\x1a\n"[..] } else { &b"\xff\xd8\xff"[..] };
@@ -732,7 +732,7 @@ pub async fn nas_native_request(
         } else if cfg!(feature="dingtalk-project-test") {
             "dingtalk-project-test-local".into()
         } else {nas_endpoint_id(url,runtime.nas_deployment.as_deref())});
-        let settings=json!({"configured":runtime.nas.is_some(),"endpoint_id":endpoint_id,"main_editor":runtime.nas_main,"deployment_id":runtime.nas_deployment,"acceptance":cfg!(any(feature="nas-acceptance",feature="company-nas-pilot")),"dingtalk_test":cfg!(feature="dingtalk-project-test"),"company_erp":cfg!(all(feature="company-shipment-sync",not(any(feature="company-nas-pilot",feature="ff07-company-trial",feature="dingtalk-project-test")))),"company_inventory":cfg!(feature="company-inventory-test"),"company_local_edits":cfg!(feature="company-workbench-acceptance"),"shipment_sync":cfg!(all(feature="company-shipment-sync",not(feature="ff07-company-trial")))&&!runtime.saved_sku_audit_read_only(),"company_nas":cfg!(feature="company-nas-client")});
+        let settings=json!({"configured":runtime.nas.is_some(),"endpoint_id":endpoint_id,"main_editor":runtime.nas_main,"deployment_id":runtime.nas_deployment,"local_erp_sql":cfg!(feature="local-erp-sql"),"acceptance":cfg!(any(feature="nas-acceptance",feature="company-nas-pilot")),"dingtalk_test":cfg!(feature="dingtalk-project-test"),"company_erp":cfg!(all(feature="company-shipment-sync",not(any(feature="company-nas-pilot",feature="ff07-company-trial",feature="dingtalk-project-test")))),"company_inventory":cfg!(feature="company-inventory-test"),"company_local_edits":cfg!(feature="company-workbench-acceptance"),"company_nas":cfg!(feature="company-nas-client")});
         #[cfg(feature="company-inventory-test")]
         let settings={
             let mut isolated=settings;
@@ -1272,6 +1272,16 @@ pub async fn nas_erp_read(
     runtime: tauri::State<'_, Arc<CloudRuntime>>,
     worker: tauri::State<'_, crate::erp_session::ErpSessionState>,
 ) -> Result<ApiResponse,String>{
+    read_erp_for_actor(kind,shop_id,goods_ids,connection,require_sync_snapshot,expected_actor,
+        Arc::clone(runtime.inner()),worker.inner()).await
+}
+
+// 登录、范围和读后复核与 IPC 共用同一入口，隔离验收不注入固定身份或伪造查询结果。
+async fn read_erp_for_actor(
+    kind:String,shop_id:Option<String>,goods_ids:Vec<String>,connection:Option<Value>,
+    require_sync_snapshot:Option<bool>,expected_actor:(String,String),
+    runtime:Arc<CloudRuntime>,worker:&crate::erp_session::ErpSessionState,
+)->Result<ApiResponse,String>{
     // 只开放固定只读查询和原生文件选择；英特尔对外报价表不用于其他店铺。
     let shop=shop_id.unwrap_or_else(||"intel".into());
     // 共用同步用三店成本并集，本机读取器仍按明确货号过滤结果。
@@ -1283,7 +1293,6 @@ pub async fn nas_erp_read(
         goods_ids.iter().any(|id|id.is_empty()||id.len()>20||!id.bytes().all(|c|c.is_ascii_digit())) {
         return Err("ERP 查询范围无效".into());
     }
-    let runtime=Arc::clone(runtime.inner());
     #[cfg(feature="company-workbench-acceptance")]
     {
         // 验收版真实 ERP 走独立库存桥接。原生成本表入口仅启动只读文件读取器。
@@ -1318,7 +1327,6 @@ pub async fn nas_erp_read(
     // 英特尔保留既有连接范围；新店独立存储连接与所选工作簿。
     let scope_bytes=if shop=="intel" { serde_json::to_vec(&scope_data) } else { serde_json::to_vec(&(scope_data,&shop)) };
     let scope=format!("{:x}",Sha256::digest(scope_bytes.map_err(|_|"本机连接范围无效")?));
-    let worker=worker.inner();
     if matches!(kind.as_str(),"erp-status"|"erp-clear") {
         let action=if kind=="erp-status"{"sql_credentials_status"}else{"sql_credentials_clear"};
         let value=worker.nas_form_request(&scope,json!({"action":action})).await?;
@@ -2671,4 +2679,63 @@ fn formal_erp_readonly_roundtrip() {
         println!("{shop} rows={count} usable={usable} elapsed={:?}",started.elapsed());
         assert!(usable>0);
     }
+}
+
+// 仅在独立测试目录用回环 HTTPS、合成成员与 TDS 服务验证正式账号路径，不访问真实凭据。
+#[cfg(all(test,windows,feature="local-erp-sql"))]
+#[test]
+#[ignore="需要合成 NAS、只读 SQL 样本及签名组件通道"]
+fn operations_native_sql_contract() {
+    let exe=std::env::current_exe().unwrap();
+    let root=exe.parent().unwrap();
+    assert!(root.ends_with("ops-local-fixture") && root.join("local-fixture-only").is_file());
+    let port=std::env::var("MOCK_AUTH_PORT").unwrap().parse::<u16>().unwrap();
+    let sql=std::env::var("TRIAL_TEST_SQL_PORT").unwrap().parse::<u16>().unwrap();
+    let base=reqwest::Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+    let transport=CloudTransport::unconfigured().unwrap()
+        .with_nas_ca(&std::fs::read(root.join("test-ca.pem")).unwrap()).unwrap()
+        .with_nas_deployment("test-nas".into()).unwrap().with_local_nas_auth(&base).unwrap();
+    let cloud=Arc::new(CloudRuntime::detail_fixture(transport,base.clone()));
+    let temp=tempfile::tempdir().unwrap();
+    let worker=crate::erp_session::ErpSessionState::default();
+    worker.configure_vault(temp.path().join("sql-credentials.dpapi.json")).unwrap();
+    let auth=&cloud.transport;
+    let secret=uuid::Uuid::new_v4().to_string();
+    auth.login("simulation",&secret).unwrap();
+    let actor=auth.nas_actor().unwrap();
+    let call=|kind:&str,shop:&str,input:Option<Value>|{
+        let ids=if matches!(kind,"erp"|"erp-form"){vec!["100001".into()]}else{vec![]};
+        tauri::async_runtime::block_on(read_erp_for_actor(kind.into(),Some(shop.into()),ids,input,
+            Some(true),actor.clone(),cloud.clone(),&worker)).map(|res|{
+            assert_eq!(res.status,200);
+            let body:Value=serde_json::from_str(&res.body).unwrap();
+            assert!(body.get("password").is_none() && body["settings"].get("password").is_none());
+            body
+        })
+    };
+    cloud.check_nas_profile().unwrap();
+    assert!(auth.check_nas_deployment(&reqwest::Url::parse("https://127.0.0.1:1/").unwrap()).is_err());
+    let (_,me)=auth.nas_request(base.join("/api/v1/me").unwrap(),reqwest::Method::GET,None,Some(actor.clone())).unwrap();
+    assert_eq!(me["name"],"样本运营");
+    let png=b"\x89PNG\r\n\x1a\n";
+    let path=format!("/images/{:x}.png",Sha256::digest(png));
+    assert!(cloud.nas_image(&path,None).is_err());
+    assert_eq!(cloud.nas_image(&path,Some("shop_id=intel")).unwrap().1,png);
+    assert!(call("erp-catalog","gigabyte",None).is_err());
+    assert!(call("erp-status","jonsbo",None).is_err());
+    assert_eq!(call("erp-status","intel",None).unwrap()["saved"],false);
+    let form=json!({"settings":{"server":"127.0.0.1","user":"fixture","port":sql,"database":"fixture",
+        "encrypt":false,"trustServerCertificate":false},"password":uuid::Uuid::new_v4().to_string(),"remember":true});
+    let data=call("erp-form","intel",Some(form)).unwrap();
+    assert_eq!(data["rows"][0]["stockAvailable"].as_f64(),Some(-2.0));
+    assert_eq!(data["rows"][0]["stockIncomingAvailable"].as_f64(),Some(4.0));
+    assert_eq!(data["rows"][0]["erp"].as_f64(),Some(101.25));
+    assert_eq!(call("erp-status","intel",None).unwrap()["saved"],true);
+    assert_eq!(call("erp","intel",None).unwrap()["rows"],data["rows"]);
+    assert_eq!(call("erp-catalog","intel",None).unwrap()["total"],2);
+    // 夹具在下一次查询发出后撤回本店运营权限，不能交付成本，也不能清除连接。
+    assert!(call("erp","intel",None).is_err());
+    assert!(call("erp-clear","intel",None).is_err());
+    auth.logout().unwrap();
+    assert!(call("erp-catalog","intel",None).is_err());
 }

@@ -1,9 +1,9 @@
-import {autoSkippedConfigIds} from './detail-map-model.js';
+import {autoSkippedConfigIds,restoreSlotOwners} from './detail-map-model.js';
 import {buildFrozenLinkPlan,createReplaceJob,isLiveBatchAllowed,LINK_STATES,TASK_SOURCES,validateRenderedAsset} from './detail-replace-model.js';
 
 const sources=new Set(['global_batch','link_parts','text_override','inventory_replace','source_follow','draft_batch_save']);
 const formal=c=>c&&!c.deletedAt&&!c.archived&&!c.productDraft&&!c.emptyLinkDraft&&!c.isTemplate&&c.productCategory!=='主机模板';
-const identity=c=>[c?.shopId,c?.productId,c?.spu,c?.id,c?.skuId];
+const identity=c=>[c?.shopId,c?.productId,c?.spu,c?.id,c?.skuId??''];
 const key=c=>JSON.stringify(identity(c));
 const check=(ok,reason)=>{if(!ok)throw Error(reason);};
 const positive=v=>typeof v==='string'&&/^[1-9]\d*$/.test(v);
@@ -67,7 +67,7 @@ export function verifyBatchAssets(link,assets,batchId,proof=null){
    const asset=assets.get(kind+':'+t.configId);
    check(asset?.kind===kind&&validateRenderedAsset(asset).ok&&asset.batchId===batchId&&
     asset.shopId===link.shopId&&asset.productId===link.workbenchProductId&&asset.spu===link.expectedSpu&&
-    asset.configId===t.configId&&asset.skuId===t.skuId,'本批配置图和 SKU 图不齐或归属不符');
+    asset.configId===t.configId&&(asset.skuId??'')===t.skuId,'本批配置图和 SKU 图不齐或归属不符');
    pair[kind]=asset.sha256;
    if(proof)check(proof.some(p=>p.configId===t.configId&&p.skuId===t.skuId&&p[kind]===asset.sha256),'图片与本批出图摘要不一致，请重新核对');
    else check(/^[a-f0-9]{64}$/.test(asset.previousHash||''),'缺少修改前图片摘要');
@@ -112,12 +112,14 @@ export async function linkSavedBatch(plan,{shop,store,readLink,render,dirty,sett
     LINK_STATES.unknownOutcome,LINK_STATES.reconcileOnly,LINK_STATES.preflight,LINK_STATES.replacing,
     LINK_STATES.underReview,LINK_STATES.readyForTakeover,LINK_STATES.submittedPendingVerify
    ].includes(l.status))),'已有在途或待核验发布记录');
-   const {product,full,record,addonSnapshot}=await readLink(shopId,pid);
+   const {product,full,record:raw,addonSnapshot}=await readLink(shopId,pid);
+   // 手绑加购在冻结前就要筛掉保护图，先恢复可信归属，避免把旧格式误判为整链无图。
+   const record=restoreSlotOwners(raw);
    active();
    check(product?.shopId===shopId&&product.workbenchProductId===pid&&product.spu&&!product.simulatedOnly&&
     (record?.actualSpu||record?.spu)===product.spu&&!record.associationConflict,'定位缺失或店铺、SPU、链接不符');
    track(record.doudianProductId||record.productId,pid);
-   // 整链加购只展开有独立详情图且未被定位显式跳过的配置。正常缺号仍交身份校验拒绝。
+   // 整链加购只展开有独立详情图且未被定位显式跳过的配置。普通配置无需 SKU 编号。
    if(source==='addon_pack_change'){
     const skips=record.skippedConfigIds||[],omit=new Set([...skips,...autoSkippedConfigIds(product)]);
     if(record.manualBindings?.length){
@@ -129,18 +131,17 @@ export async function linkSavedBatch(plan,{shop,store,readLink,render,dirty,sett
     if(!changes.length){changes=group;result('跳过','没有独立可配对的图片');continue;}
    }
    const configIds=changes.map(r=>r.after.id);
+   // 保存前后业务身份必须稳定，图片归属只认配置 ID 和已生效图位。
    for(const {before,after,version,baseVersion,settingsVersion:settings} of changes){
     const live=full.filter(c=>c.id===after.id);
-    check(identity(after).every(v=>typeof v==='string'&&v.trim())&&key(before)===key(after)&&live.length===1&&
+    check(identity(after).slice(0,4).every(v=>typeof v==='string'&&v.trim())&&key(before)===key(after)&&live.length===1&&
      formal(live[0])&&key(live[0])===key(after)&&after.spu===product.spu&&positive(version)&&live[0].nasVersion===version&&
      (settings?settingsVersion()===settings:positive(baseVersion)&&before.nasVersion===baseVersion),'配置身份或保存版本已变化');
-    check(full.filter(c=>c.skuId===after.skuId&&!c.deletedAt).length===1&&
-     record.skus?.filter(s=>s.skuId===after.skuId).length===1,'SKU 映射不唯一或未定位');
    }
    const frozen=buildFrozenLinkPlan({product,fullConfigs:full,savedRecord:record,dirtyDraftIds:dirty(),addonSnapshot,
     candidate:{configIds,allConfigs:false,operationIds:[...new Set(changes.map(r=>r.op))],sources:[source]}});
    check(frozen.eligible&&isLiveBatchAllowed(shopId,frozen.doudianProductId)&&frozen.targets.length===configIds.length&&
-    frozen.targets.every(t=>t.wantDetail&&t.wantSku&&changes.some(r=>r.after.id===t.configId&&r.after.skuId===t.skuId)),
+    frozen.targets.every(t=>t.wantDetail&&t.wantSku&&changes.some(r=>r.after.id===t.configId&&(r.after.skuId??'')===t.skuId)),
     frozen.blockedReasons.join('、')||'定位不能完整配对');
    const assets=await render({shopId,workbenchProductId:pid,targets:frozen.targets,batchId:id,changes});
    active();

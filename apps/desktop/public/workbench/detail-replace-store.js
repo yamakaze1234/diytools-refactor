@@ -1,4 +1,4 @@
-import {closedReplaceTask as closed,normalizeStoredTask,sortReplaceTasks} from './detail-replace-model.js';
+import {closedReplaceTask as closed,LINK_STATES,normalizeStoredTask,sortReplaceTasks,stableDigest} from './detail-replace-model.js';
 
 export const RETENTION_MS=30*24*60*60*1000;
 // 独立的数组键与旧候选清单字符串店铺键互不相交，无需升级或重建旧库。
@@ -10,6 +10,20 @@ export function resolvedLink(l,shopId,settled){
  return {...l,commitIntent:null,lastReconcileOutcome:null,status:'blocked',blockers:['此发布操作已在其他任务核对解锁，请重新检查']};
 }
 const cleanupKey=['replace-history','lastSweep'];
+// 删除标记和任务位于同一表；旧窗口即使仍有任务内存副本，也无法保存或重新接续它。
+const deletedKey=id=>['removed-task',id];
+export function canDeleteReplaceJob(job){
+ return !!job?.links?.length&&job.links.every(l=>!(
+  [LINK_STATES.preflight,LINK_STATES.replacing,LINK_STATES.readyForTakeover,LINK_STATES.submittedPendingVerify,
+   LINK_STATES.unknownOutcome,LINK_STATES.reconcileOnly,LINK_STATES.underReview].includes(l.status)||
+  l.commitIntent&&l.status!==LINK_STATES.committed
+ ));
+}
+const deletedError=()=>Object.assign(Error('本机换图任务已删除，请刷新任务列表'),{code:'REPLACE_TASK_DELETED'});
+const sameLink=(a,b)=>!!a&&!!b&&stableDigest({...a,allTargets:a.allTargets||a.targets||[]})===
+ stableDigest({...b,allTargets:b.allTargets||b.targets||[]});
+const changedError=()=>Error('任务已变化，请重新打开核对');
+
 // 只有本机观察到的结案转换才能计时。旧行读取和再次保存都不把更新时间当作结束时间。
 function stampClosed(next,previous,now){
  delete next.endedAt;
@@ -40,29 +54,67 @@ function mergeBatch(existing,incoming){
  return merged;
 }
 
+function mergeTaskLink(before,job,{previous,valid}){
+ if(!valid()||before?.shopId!==job.shopId)throw changedError();
+ const id=previous.workbenchProductId;
+ const next=job.links.find(l=>l.workbenchProductId===id);
+ const idx=before.links.findIndex(l=>l.workbenchProductId===id);
+ if(!next||idx<0||!sameLink(before.links[idx],previous))throw changedError();
+ const links=[...before.links];
+ links[idx]=next;
+ return {...before,links,updatedAt:job.updatedAt};
+}
+
+// 合并同一任务的独立链接。旧窗口未编辑的链接采用已存记录，同一链接两边改动则拒写。
+function mergeTaskChanges(before,incoming,base){
+ if(!base)return incoming;
+ if(!before||before.shopId!==incoming.shopId)throw changedError();
+ const key=l=>l.workbenchProductId;
+ const prior=new Map(base.links.map(l=>[key(l),l]));
+ const latest=new Map(before.links.map(l=>[key(l),l]));
+ const wanted=new Map(incoming.links.map(l=>[key(l),l]));
+ for(const id of new Set([...prior.keys(),...wanted.keys()])){
+  const a=prior.get(id),b=wanted.get(id),c=latest.get(id);
+  if(a===b||sameLink(a,b))continue;
+  if(c!==a&&!sameLink(c,a)&&c!==b&&!sameLink(c,b))throw changedError();
+  if(b)latest.set(id,b);
+  else latest.delete(id);
+ }
+ return {...incoming,links:[...latest.values()]};
+}
+
 // 批量自动换图任务持久化存储（按分店独立隔离，容量不跟随界面显示条数；IndexedDB + 内存存储用于离线单测）。
 export function createMemoryReplaceStore(defaultShopId=''){
  const jobs=new Map();
  const candidates=new Map();
+ const deleted=new Set();
  return {
   async addBatchLinks(job){
+   if(deleted.has(job.jobId))throw deletedError();
    const merged=mergeBatch(jobs.get(job.jobId),job);
    jobs.set(job.jobId,structuredClone(merged));
    return structuredClone(merged);
   },
-  async saveJob(job){
+  async saveJob(job,{updateLink=null,base=null}={}){
    const norm=normalizeStoredTask(job,defaultShopId);
    if(!norm)throw Error('无效的换图任务记录');
-   stampClosed(norm,jobs.get(norm.jobId),Date.now());
-   jobs.set(norm.jobId,structuredClone(norm));
-   return structuredClone(norm);
+   if(deleted.has(norm.jobId))throw deletedError();
+   const before=jobs.get(norm.jobId);
+   const next=updateLink?mergeTaskLink(before,norm,updateLink):mergeTaskChanges(before,norm,base);
+   stampClosed(next,before,Date.now());
+   jobs.set(next.jobId,structuredClone(next));
+   return structuredClone(next);
   },
   async getJob(jobId){
    return jobs.has(jobId)?normalizeStoredTask(jobs.get(jobId),defaultShopId):null;
   },
-  async deleteJob(jobId){
+  async deleteJob(jobId,{expectedUpdatedAt}={}){
+   const before=jobs.get(jobId);
+   if(!before||!canDeleteReplaceJob(before)||expectedUpdatedAt!==undefined&&before.updatedAt!==expectedUpdatedAt)throw changedError();
    jobs.delete(jobId);
+   deleted.add(jobId);
   },
+  async isDeleted(jobId){return deleted.has(jobId);},
   async listJobs(shopId=defaultShopId){
    return sortReplaceTasks([...jobs.values()].filter(j=>!shopId||j.shopId===shopId));
   },
@@ -138,8 +190,10 @@ export function createReplaceStore(shopId,{dbFactory=typeof indexedDB!=='undefin
    if(!job.batchId||job.jobId!==job.batchId||job.shopId!==shopId)throw Error('批次或店铺不符');
    let merged;
    await tx('jobs',true,(s,abort)=>{
+    const tombstone=s.get(deletedKey(job.jobId));
     const previous=s.get(job.jobId);
     previous.onsuccess=()=>{
+     if(tombstone.result){abort(deletedError());return;}
      // IDB 事件回调内的业务异常必须显式回滚，避免冒泡为未捕获 AbortError。
      try{
       merged=mergeBatch(previous.result,job);
@@ -150,28 +204,66 @@ export function createReplaceStore(shopId,{dbFactory=typeof indexedDB!=='undefin
    return structuredClone(merged);
   },
   settled:async()=>new Set(await tx('candidates',false,s=>s.get(settledKey))),
-  saveJob:async(job,{settle=null}={})=>{
+  saveJob:async(job,{settle=null,resume=null,updateLink=null,base=null}={})=>{
    const norm=normalizeStoredTask(job,shopId);
    if(!norm)throw Error('无效的换图任务记录');
    if(norm.shopId!==shopId)throw Error('换图任务店铺不匹配');
+   let stored=norm;
    await tx('jobs',true,(s,abort,t)=>{
+    const tombstone=s.get(deletedKey(norm.jobId));
+    tombstone.onsuccess=()=>{if(tombstone.result)abort(deletedError());};
     if(settle){
      const meta=t.objectStore('candidates'),old=meta.get(settledKey);
      old.onsuccess=()=>meta.put([...new Set([...(old.result||[]),settle])],settledKey);
     }
+     if(resume){
+      // 接续不是新建任务。与正在发布的链接互斥，且不得覆盖其他窗口已变更的任务。
+      const all=s.getAll();
+      all.onsuccess=()=>{
+       const {idx,stamp,cur,valid,isLocked}=resume;
+       const before=all.result.find(j=>j.jobId===norm.jobId);
+       const link=before?.links?.[idx];
+       const locked=all.result.some(j=>j.shopId===shopId&&j.links?.some(l=>
+        l.workbenchProductId===cur.workbenchProductId&&isLocked(l)));
+        // 同一任务已变化时不得继续整单落盘。另一任务的发布锁只影响本行。
+        const staleTask=!valid()||!link||before.updatedAt!==stamp||
+         JSON.stringify({...link,allTargets:link.allTargets||link.targets||[]})!==JSON.stringify({...cur,allTargets:cur.allTargets||cur.targets||[]});
+        if(locked||staleTask){
+         abort(Object.assign(Error('任务、权限或发布状态已变化，请重新核对'),{staleTask}));
+        return;
+       }
+       const links=[...before.links];
+       links[idx]=norm.links[idx];
+       s.put({...before,links,updatedAt:norm.updatedAt},norm.jobId);
+      };
+      return;
+     }
     const previous=s.get(norm.jobId);
     previous.onsuccess=()=>{
-     stampClosed(norm,previous.result,now());
-     s.put(norm,norm.jobId);
+     try{
+      stored=updateLink?mergeTaskLink(previous.result,norm,updateLink):mergeTaskChanges(previous.result,norm,base);
+      stampClosed(stored,previous.result,now());
+      s.put(stored,stored.jobId);
+     }catch(err){abort(err);}
     };
    },settle?['candidates']:[]);
-   return structuredClone(norm);
+   return structuredClone(stored);
   },
   getJob:async jobId=>{
    const raw=await tx('jobs',false,s=>s.get(jobId));
    return raw?normalizeStoredTask(raw,shopId):null;
   },
-  deleteJob:jobId=>tx('jobs',true,s=>s.delete(jobId)),
+  deleteJob:(jobId,{expectedUpdatedAt}={})=>tx('jobs',true,(s,abort)=>{
+   const request=s.get(jobId);
+   request.onsuccess=()=>{
+    const row=request.result;
+    if(!row||row.shopId!==shopId||!canDeleteReplaceJob(row)||
+       expectedUpdatedAt!==undefined&&row.updatedAt!==expectedUpdatedAt){abort(changedError());return;}
+    s.put(true,deletedKey(jobId));
+    s.delete(jobId);
+   };
+  }),
+  isDeleted:async jobId=>Boolean(await tx('jobs',false,s=>s.get(deletedKey(jobId)))),
   listJobs:async(sid)=>{
    const targetShop=sid||shopId;
    if(targetShop!==shopId)return [];

@@ -40,7 +40,7 @@ for(const n of [10,15,17])test(`${n}+1 配置默认跳过无 SKU 升级包，反
  assert.deepEqual(counts,[5,n-5]);
  const map=validate(p,dataFor(s,counts,{skippedConfigIds:skipped}));
  assert.deepEqual(map.skippedConfigIds,skipped);
- assert.deepEqual(map.mappedConfigs.map(c=>c.skuId),p.skuIds.slice(0,-1));
+ assert.deepEqual(map.mappedConfigs.map(c=>c.id),p.configs.slice(0,-1).map(c=>c.id));
  assert.deepEqual(map.mappedConfigs.map(c=>[c.position,c.role,c.number]),map.detail
   .filter(r=>r.number!==null).map(r=>[r.position,r.role,r.number]));
  assert.throws(()=>validate(p,dataFor(s,p.counts,{skippedConfigIds:skipped})),/参与配置数量/);

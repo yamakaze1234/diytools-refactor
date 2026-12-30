@@ -357,9 +357,6 @@ async function install(targetWindow: WorkbenchWindow, options: WorkbenchBridgeOp
         },
       };
     }
-    // 只开放固定的公司商品命令，凭据和请求地址留在原生层。
-    (targetWindow as Window & {workbenchCompanyProduct?: (input:Record<string,unknown>)=>Promise<unknown>}).workbenchCompanyProduct =
-      input => invoke('company_saved_product',input);
     (targetWindow as Window & {workbenchCompanyInventory?: (input:unknown)=>Promise<WorkbenchResponse>}).workbenchCompanyInventory =
       input => invoke('cq360_inventory_page', input as Record<string,unknown>);
     // 维护表在桌面 iframe 内沿用当前宿主，只开放固定命令。

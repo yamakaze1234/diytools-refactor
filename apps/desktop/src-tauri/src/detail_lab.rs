@@ -828,6 +828,12 @@ fn compute_record_version(record: &Value) -> String {
     obj.insert("doudianProductId".into(), Value::String(doudian_id));
     obj.insert("start".into(), record.get("start").cloned().unwrap_or(Value::Null));
     obj.insert("counts".into(), counts);
+    // 与前端 computeRecordVersion 对齐。单段也有几何含义，旧记录空数组仍按无分段处理。
+    if let Some(bands) = record.get("layoutBands").and_then(Value::as_array) {
+        if !bands.is_empty() {
+            obj.insert("layoutBands".into(), Value::Array(bands.clone()));
+        }
+    }
     obj.insert("skippedConfigIds".into(), Value::Array(skipped));
     if let Some(mb) = record.get("manualBindings").and_then(Value::as_array) {
         if !mb.is_empty() {
@@ -2941,6 +2947,23 @@ mod tests {
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         cmd
+    }
+
+    #[test]
+    fn detail_digest_keeps_nonempty_layout_bands() {
+        // 同一条记录仅补图位配置 ID 不应改变版本，调整间隔必须改变版本。
+        let mut row = json!({"version":9,"start":9,"counts":[10,0],"productId":"3838185672468987992"});
+        let legacy = compute_record_version(&row);
+        row["layoutBands"] = json!([]);
+        assert_eq!(legacy, compute_record_version(&row));
+        row["layoutBands"] = json!([{"gapAfter":0,"count":10}]);
+        let single = compute_record_version(&row);
+        assert_eq!(single, r#"{"confirmedAt":"","counts":[10,0],"detailKeys":[],"doudianProductId":"3838185672468987992","layoutBands":[{"count":10,"gapAfter":0}],"skippedConfigIds":[],"start":9,"updatedAt":"","version":"9"}"#);
+        row["layoutBands"] = json!([{"count":5,"gapAfter":1},{"count":5,"gapAfter":0}]);
+        let multi = compute_record_version(&row);
+        assert_ne!(single, multi);
+        row["layoutBands"][0]["gapAfter"] = json!(2);
+        assert_ne!(multi, compute_record_version(&row));
     }
 
     #[test]

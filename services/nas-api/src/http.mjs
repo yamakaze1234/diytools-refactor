@@ -199,6 +199,8 @@ export function createHandler({monitor=null,authenticate,store:defaultStore,shop
     if(formalAccess&&member.companyRights&&typeof member.uid==='string'&&member.uid.startsWith('cq360:'))
      await syncLoginActorDirectory(member,roles.map(role=>role.shop_id));
     return send(200,{ok:true,uid:member.uid,workspace_id:member.workspaceId,shops:roles,...(deploymentId?{deployment_id:deploymentId}:{}),
+     // 账号版只回传当前已验证成员的姓名，店权、草稿和回执仍使用原 UID。
+     ...(localAuth&&!formalAccess&&!accessPolicy&&member.name?{name:member.name}:{}),
      ...(expected!==undefined?{company_name:member.name}:{}),
      ...(accessPolicy&&member.sampleScope?{sample_scope:member.sampleScope}:{}),...(live?{
      workspace_views:1,...capabilities(shopStores?shopStores.get('intel'):defaultStore,roles.some(r=>r.shop_id==='intel'&&r.role==='operations'),'intel_live'),

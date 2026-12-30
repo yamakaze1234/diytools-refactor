@@ -66,6 +66,8 @@ function WorkbenchNavigation({doc}:{doc:Document}) {
   const tools=doc.getElementById('workspace-tools');if(!tools)return;
   const observer=new MutationObserver(()=>setToolsTick(n=>n+1));
   observer.observe(tools,{childList:true,subtree:true,attributes:true,attributeFilter:['hidden','disabled']});
+  // 首次挂载时店铺权限可能已回填，补读按钮状态以免错过隐藏通知。
+  setToolsTick(n=>n+1);
   return()=>observer.disconnect();
  },[doc]);
  const changeMenu=(next:string|null)=>{setOpen(next);if(next)setShown(next);};
@@ -102,7 +104,7 @@ function WorkbenchNavigation({doc}:{doc:Document}) {
  const totalMaintBadge=alert.count+(import.meta.env.VITE_DETAIL_LAB==='1'?detailPending:0);
  return <div ref={nav} className="rail-navigation"><strong>D·</strong>
   <button className="rail-nav-button" title="返回当前配置" onClick={()=>run('[data-nav="configs"]')}><LayoutGrid/>配置</button>
-  <button className="rail-nav-button" title="价格与利润" onClick={()=>run('#price-profit-open')}><ChartNoAxesCombined/>价格</button>
+  {!doc.getElementById('price-profit-open')?.hidden&&<button className="rail-nav-button" title="价格与利润" onClick={()=>run('#price-profit-open')}><ChartNoAxesCombined/>价格</button>}
   {groups.map(({label,Icon})=><button key={label} className="rail-nav-button" aria-label={label} aria-describedby={label==='维护'&&totalMaintBadge?'rail-source-count':undefined} aria-expanded={open===label} aria-controls="rail-tool-panel" onClick={()=>changeMenu(open===label?null:label)}>
    <Icon/>{label}{label==='维护'&&totalMaintBadge>0&&<span id="rail-source-count" className="rail-alert-pill" aria-label={`待确认 ${totalMaintBadge}`}>{totalMaintBadge>99?'99+':totalMaintBadge}</span>}
   </button>)}

@@ -39,11 +39,24 @@ struct Worker {
 
 impl Worker {
     // 启动常驻 worker 并建立独立管道；凭据文件位置仅由宿主初始化传入。
-    fn spawn(vault: Option<&std::path::PathBuf>, cost: bool, selected_read_vault: Option<&std::path::Path>) -> Result<Self, String> {
+    async fn spawn(vault: Option<&std::path::PathBuf>, cost: bool, selected_read_vault: Option<&std::path::Path>) -> Result<Self, String> {
         let data_dir = vault
             .and_then(|path| path.parent())
             .ok_or("ERP_RUNTIME_UNAVAILABLE: 本机数据目录尚未配置")?;
-        let mut command = if cost {erp_runtime::cost_command(data_dir)?} else {erp_runtime::command(data_dir)?};
+        // 在阻塞线程读取签名通道，避免下载占住异步请求线程；匹配、回执和 Excel 保持原运行时。
+        #[cfg(feature = "local-erp-sql")]
+        let inventory = selected_read_vault.is_some();
+        #[cfg(not(feature = "local-erp-sql"))]
+        let inventory = false;
+        let root = data_dir.to_owned();
+        let mut command = tokio::task::spawn_blocking(move || {
+            #[cfg(feature = "local-erp-sql")]
+            if inventory {
+                return erp_runtime::nas_inventory_command(&root);
+            }
+            let _ = inventory;
+            if cost { erp_runtime::cost_command(&root) } else { erp_runtime::command(&root) }
+        }).await.map_err(|_| "ERP 组件准备未完成")??;
         // 所有 ERP worker 共用本机操作锁和回执；路径由宿主固定，页面不得指定。
         command.env("DIYTOOLS_ERP_OPERATIONS",data_dir.join("runtime").join("erp-matching"));
         command.env_remove("DIYTOOLS_SQL_VAULT");
@@ -152,7 +165,7 @@ impl ErpSessionState {
         if std::fs::symlink_metadata(&vault).is_ok_and(|value|value.file_type().is_symlink()){
             return Err("独立连接文件不能是链接".into());
         }
-        let mut worker=Worker::spawn(self.vault.get(),false,Some(&vault))?;
+        let mut worker=Worker::spawn(self.vault.get(),false,Some(&vault)).await?;
         let reply=tokio::time::timeout(std::time::Duration::from_secs(75),worker.exchange(&bytes,maximum))
             .await.map_err(|_|"ERP 只读查询超时，请检查公司网络后重试。")??;
         unpack_response(reply,&id)
@@ -178,7 +191,7 @@ impl ErpSessionState {
         let id=uuid::Uuid::new_v4().to_string();
         let mut bytes=serde_json::to_vec(&json!({"id":id,"action":"sql_read_nas"})).map_err(|_|"ERP 请求格式无效")?;
         bytes.push(b'\n');
-        let mut worker=Worker::spawn(self.vault.get(),false,Some(path))?;
+        let mut worker=Worker::spawn(self.vault.get(),false,Some(path)).await?;
         let response=tokio::time::timeout(std::time::Duration::from_secs(75),worker.exchange(&bytes,32*1024*1024))
             .await.map_err(|_|"ERP 只读查询超时，请检查公司网络后重试。")??;
         unpack_response(response,&id)
@@ -257,7 +270,7 @@ impl ErpSessionState {
             .try_lock()
             .map_err(|_| "ERP 正在处理请求，请稍后重试")?;
         if state.is_none() {
-            *state = Some(Worker::spawn(self.vault.get(),file_action,None)?);
+            *state = Some(Worker::spawn(self.vault.get(),file_action,None).await?);
         }
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(75),

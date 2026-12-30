@@ -23,7 +23,9 @@ export async function reviewTransfer(db,member,shop,id,mode,input,prior,targets,
  if((!former.length)!==Boolean(purgedRelease)||former.some(c=>!c.archived_at))throw changed();
  const oldState=purgedRelease?'released_purged':'archived';
  const scope={shop,external:body.productId,old:prior.internal_id,target:id,oldVersion:prior.version,expected:null,
-  orderDigest:digest(targets),oldState,oldDigest:digest([oldState,prior.external_id,former]),selectionDigest:digest(body)};
+  orderDigest:digest(targets),oldState,oldDigest:digest([oldState,prior.external_id,former]),
+  // 预检至确认仅允许复核标记改变，正文、图位、版本和旧归属仍逐项绑定。
+  selectionDigest:digest({...body,reviewedDifferences:true})};
  const fingerprint=digest(scope);
  if(mode==='inspect')return {...scope,fingerprint,count:targets.length};
  if(review?.fingerprint!==fingerprint)throw changed();
@@ -37,9 +39,15 @@ export async function reviewTransfer(db,member,shop,id,mode,input,prior,targets,
   return rows[0].created_at;
  }
  if(mode==='approve'){
-  requireValue(review.allMachinesChecked===true&&review.noOutstanding===true&&review.oldClientsStopped===true,'DETAIL_REVIEW_REQUIRED',409);
+  // 旧客户端仍按原声明核验，新版仅记录本人对当前商品和图序的复核。
+  const legacy=['allMachinesChecked','noOutstanding','oldClientsStopped'];
+  const manual=review.method==='manual_v1';
+  requireValue(manual?review.manualReviewed===true&&legacy.every(k=>!Object.hasOwn(review,k)):
+   !Object.hasOwn(review,'method')&&!Object.hasOwn(review,'manualReviewed')&&legacy.every(k=>review[k]===true),'DETAIL_REVIEW_REQUIRED',409);
+  const evidence=manual?{method:review.method,manualReviewed:true,spu:body.spu,start:body.start,
+   end:body.start+targets.length-1,count:targets.length}:{allMachinesChecked:true,noOutstanding:true,oldClientsStopped:true};
   const grant=randomUUID();
-  const at=await append(grant,'detail_transfer_approved',{consume:randomUUID(),allMachinesChecked:true,noOutstanding:true,oldClientsStopped:true});
+  const at=await append(grant,'detail_transfer_approved',{consume:randomUUID(),...evidence});
   return {grant,fingerprint,expiresAt:new Date(+new Date(at)+300000).toISOString()};
  }
  if(mode!=='takeover'||!uuid.test(review.grant))throw changed();
