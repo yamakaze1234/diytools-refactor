@@ -1,5 +1,6 @@
 import {extractClaimedMemory,resolveConfigMemory} from './memory-consistency.js';
 import {partCapacity,capacityText} from './component-capacity.js';
+import {categoryFromName,observedErpCategory} from './component-category.js';
 /** 配置命名兼容规则：解析旧编号、压缩 CPU/GPU 和容量名称，提供批量命名建议。 */
 // Naming functions extracted read-only from user supplied V5.0 HTML.
     /** 从旧配置名称识别顺序编号，供命名和排序复用。 */
@@ -148,7 +149,7 @@ import {partCapacity,capacityText} from './component-capacity.js';
 
 
     /** 缩短 ERP 配件描述，生成适合列表和图片展示的名称。 */
-    function compactErpConfigName(pkg) {
+    function compactErpConfigName(pkg, rows) {
       const parts = pkg.parts || {};
       const cpu = compactCpuText(pkg.cpuShort
         || (typeof shortCpu === "function" ? shortCpu((parts.CPU || {}).display) : "")
@@ -162,7 +163,7 @@ import {partCapacity,capacityText} from './component-capacity.js';
       // 人工简称按原文显示，保留专业卡后缀及用户填写的显存。
       gpuText = pkg.gpuManual ? gpuText : compactGpuText(gpuText);
       const memory = compactPartCapacity(pkg, "内存") || "内存";
-      const storage = compactPartCapacity(pkg, "硬盘") || "固态";
+      const storage = compactStorage(pkg, rows) || "固态";
       const version = String(pkg.version || "").trim();
       const body = `${cpu}+${gpuText}+${memory}+${storage}`;
       return `${arabicConfigName(pkg.name) || "配置"}：${version ? `${body}丨${version}` : body}`;
@@ -177,10 +178,23 @@ function automaticPrefix(name,memory){
  return name.trim().match(/^配置(?:[0-9０-９]+|[一二三四五六七八九十]+)/)?.[0]||'配置';
 }
 
+// 仅格式二的单条硬盘行显示双盘规格。先检查原始行，避免同槽被覆盖后误判混搭。
+function compactStorage(pkg, rows) {
+ const disk=pkg.parts.硬盘;
+ if(Number(disk?.qty)===2 && [500,512].includes(disk.capacityGb)){
+  const disks=rows.filter(p=>p.slot==='硬盘'||(observedErpCategory(p.erpCategory)||categoryFromName(p.slot)||categoryFromName(p.name))==='硬盘');
+  // 多容量名称和套装仍走原来的总量展示，数量只认配置行。
+  const name=String(disk.display||'').normalize('NFKC');
+  if(disks.length===1 && (name.match(/\d+(?:\.\d+)?\s*[GT]B?(?![A-Z])/ig)||[]).length<=1 &&
+     !/(?:[GT]B?\s*[x×*]\s*\d+|\d+\s*[x×*]\s*\d+\s*[GT])/i.test(name))return `${disk.capacityGb}*2`;
+ }
+ return compactPartCapacity(pkg,'硬盘');
+}
+
 /** 按选定命名格式返回建议名称，不直接覆盖手工名称。 */
 export function suggestedName(c,format="compact",memory=resolveConfigMemory(c,{side:'display'})) {
  const parts=Object.fromEntries((c.parts||[]).map(p=>[p.slot,{id:p.goodsId||"0",display:p.name,qty:p.qty,capacityGb:partCapacity(p,p.slot==='内存'?'memoryGb':p.slot==='硬盘'?'storageGb':'vramGb')}]));
  // 按所有展示行合计一次，不让同名槽或配件列丢失，也不拿多档位的最后一档充当标配。
  if(memory.status==='resolved')parts.内存={capacityGb:memory.totalGb,qty:1};
  else delete parts.内存;
- const g=parts.显卡?.id!=="0" ? gpuInfo(parts.显卡?.display||"") : {model:"无卡",vram:"无"}; const manualGpu=c.parts.find(p=>p.slot==='显卡')?.hardwareOverrides?.gpuName?.trim(); if(manualGpu&&parts.显卡?.id!=="0"){g.model=manualGpu;g.vram="";} if(!manualGpu&&/5060\s*TI/i.test(g.model))g.vram=parts.显卡?.capacityGb===16?'16GB':''; const pkg={name:automaticPrefix(c.name,memory),version:c.version,parts,cpuShort:(c.parts.find(p=>p.slot==='CPU')?.hardwareOverrides?.cpuName||c.parts.find(p=>p.slot==='CPU')?.hardwareFacts?.cpuName||shortCpu(parts.CPU?.display||"")),gpu:g.model,gpuManual:!!manualGpu,vram:g.vram,erpConfigNameRaw:""}; return format==="compact"?compactErpConfigName(pkg):normalizedErpConfigName(pkg); }
+ const g=parts.显卡?.id!=="0" ? gpuInfo(parts.显卡?.display||"") : {model:"无卡",vram:"无"}; const manualGpu=c.parts.find(p=>p.slot==='显卡')?.hardwareOverrides?.gpuName?.trim(); if(manualGpu&&parts.显卡?.id!=="0"){g.model=manualGpu;g.vram="";} if(!manualGpu&&/5060\s*TI/i.test(g.model))g.vram=parts.显卡?.capacityGb===16?'16GB':''; const pkg={name:automaticPrefix(c.name,memory),version:c.version,parts,cpuShort:(c.parts.find(p=>p.slot==='CPU')?.hardwareOverrides?.cpuName||c.parts.find(p=>p.slot==='CPU')?.hardwareFacts?.cpuName||shortCpu(parts.CPU?.display||"")),gpu:g.model,gpuManual:!!manualGpu,vram:g.vram,erpConfigNameRaw:""}; return format==="compact"?compactErpConfigName(pkg,c.parts):normalizedErpConfigName(pkg); }

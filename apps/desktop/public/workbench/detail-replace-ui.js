@@ -2,14 +2,14 @@ import {canDeleteReplaceJob,intentKey,resolvedLink} from './detail-replace-store
 import {verifyBatchAssets} from './detail-replace-batch-link.js';
 import {inspectRelocateSku,withRelocateReader} from './detail-relocate-reader.js';
 import {
- analyzeRelocateDrift,AUTO_LINK_BATCH_EDIT_TASKS,buildFrozenLinkPlan,buildRelocatedRecordDraft,classifyDetailBaselineDrift,classifyRelocateItems,
+ automaticShiftDraft,shiftSessionIssue,analyzeRelocateDrift,AUTO_LINK_BATCH_EDIT_TASKS,buildFrozenLinkPlan,buildRelocatedRecordDraft,classifyDetailBaselineDrift,classifyRelocateItems,
  collectManualExportTargets,collectReplaceCandidates,computeRecordVersion,createReplaceJob,evaluateExternalAutoPublishPolicy,
  formatTaskTime,isLiveBatchAllowed,LINK_STATES,matchExternalExportFolder,MAX_HISTORY_TASKS,MAX_RECENT_TASKS,mergeLinkCandidates,normalizeStoredTask,
  planCasDetailMapUpdate,projectTaskLists,sortReplaceTasks,reconcileUnknownOutcome,recordCommitIntent,replaceImageKey,specOperation,stableDigest,
  classifyLinkException,summarizeHistoryTask,summarizeLinkExceptions,summarizeTaskCard,TASK_SOURCES,transitionLinkState,validateRenderedAsset,verifyFrozenLinkPlan
 } from './detail-replace-model.js';
 import {createMemoryReplaceStore,createReplaceStore} from './detail-replace-store.js';
-import {activeConfigs,activeCounts,activeVersionCounts,activeVersionRuns,bandsTotal,bindingDiff,unchangedSlotOwners,buildDoudianEditUrl,defaultLayoutBands,extractNasVersion,formatDetailLabError,hasInterleavedVersionRuns,layoutBandsOf,normalizeLayoutBands,plan as planDetailSlots,validate as validateDetailMapRecord} from './detail-map-model.js';
+import {activeConfigs,activeCounts,activeVersionCounts,activeVersionRuns,bandsTotal,bindingDiff,inspectDetailShift,buildDoudianEditUrl,defaultLayoutBands,extractNasVersion,formatDetailLabError,hasInterleavedVersionRuns,layoutBandsOf,normalizeLayoutBands,plan as planDetailSlots,validate as validateDetailMapRecord} from './detail-map-model.js';
 import {computeExportConfigDigest} from './image-export-manifest.js';
 
 const STATE_LABELS={
@@ -84,7 +84,7 @@ export function createReplaceTaskController({
  readFullConfigs=null,
  readDirtyDraftIds=null,
  readLiveSnapshot=null,
- readRelocationIndex=null,
+ overviewBusy=()=>false,readRelocationIndex=null,
  readExternalFolderSource=null,
  ensureLinkLoaded=null,
  readAddonSnapshot=null,
@@ -2713,7 +2713,7 @@ export function createReplaceTaskController({
     retryOne.onclick=async()=>{
      if(currentJob!==job||running||exportingManual||shop()?.id!==job.shopId)return;
      const cur=job.links[idx];
-     if(!cur||cur.commitIntent||(cur.status!==LINK_STATES.blocked&&cur.status!==LINK_STATES.queued))return;
+     if(!cur||cur.commitIntent||cur.receipt||cur.detailDone||cur.skuDone||(cur.status!==LINK_STATES.blocked&&cur.status!==LINK_STATES.queued))return;
       if(resume)return executeQueue({onlyIndex:idx,includeLegacy:true});
      // 重试前若检测到本地定位已更新，自动按最新定位重建该条冻结计划（兼顾外部文件夹与内置任务），杜绝沿用旧定位撞墙。
      const readerFn=activeReadSavedRecord();
@@ -3154,7 +3154,18 @@ export function createReplaceTaskController({
    Array.isArray(ids)&&ids.length&&new Set(ids).size===ids.length&&link.frozenBasis&&
    link.frozenDigest===stableDigest(link.frozenBasis));
  }
- const canResumePosition=(job,link)=>canResumeLegacy(job,link)||canResumeRelocated(job,link);
+ // 只认读取器明确返回的写前图序拦截，不从普通错误、部分成功或未知结果推断未写。
+ const onlySequence=reasons=>Array.isArray(reasons)&&reasons.length>0&&reasons.every(text=>
+  /^详情图总数已变更（原 [0-9]+ 张，现 [0-9]+ 张），请去「详情图定位」重新定位$/.test(text)||
+  /^详情图第 [0-9]+ 张与本地定位不一致（图序已变动），请先重新定位$/.test(text)||
+  /^第 [0-9]+ 张详情图与本地定位不一致$/.test(text));
+ const untouched=link=>!isLockedLink(link)&&!link.commitIntent&&!link.receipt&&!link.detailDone&&!link.skuDone&&
+  !link.manualExported&&!link.manualExportedCount&&!link.manualExportPartial&&!link.clearIntentWarning;
+ const resumeSequence=link=>link.status===LINK_STATES.blocked&&untouched(link)&&!link.shiftAttempted&&
+  link.targets?.length&&link.frozenBasis&&link.frozenDigest===stableDigest(link.frozenBasis)&&(
+   onlySequence(link.blockers)||link.liveDriftSnapshot?.source==='preflight'&&link.blockers?.length===1&&
+    /^(非配置图位置已变更|检测到配置图跨位置调序或复用旧图|详情图总数已变更)/.test(link.blockers[0]));
+ const canResumePosition=(job,link)=>canResumeLegacy(job,link)||canResumeRelocated(job,link)||resumeSequence(link);
 
  async function resumeLegacy(job,idx,cur,active){
   const stamp=job.updatedAt;
@@ -3165,7 +3176,11 @@ export function createReplaceTaskController({
   const version=computeRecordVersion(saved);
   if(version!==cur.recordVersion){
    // 重开或下一次批量读取已落盘的人工确认。只重新冻结定位相关部分，配置版本和原选区须完全一致。
-   if(!canResumeRelocated(job,cur)||saved.reviewedDifferences!==true||!saved.confirmedAt||
+   // 外部目录行可能已在总览或定位页更新。复用本次运行冻结的目录，不能改用全目录或内置出图。
+   const external=resumeSequence(cur)&&(job.source===TASK_SOURCES.externalFolder||cur.externalRetry);
+   const eligible=external?activeRunExternalSnapshot&&extractNasVersion(saved):
+    canResumeRelocated(job,cur)&&saved.reviewedDifferences===true;
+   if(!eligible||!saved.confirmedAt||
       saved.productId!==cur.doudianProductId||saved.shopId!==cur.shopId||
       saved.workbenchProductId!==cur.workbenchProductId)throw Error('定位或配置已变化，请核对并确认此链接的新图位');
    const live=await activeReadLiveSnapshot()?.(cur);
@@ -3175,12 +3190,28 @@ export function createReplaceTaskController({
     ...(saved.manualBindings?.length?{manualBindings:saved.manualBindings}:{})};
    if(!valid()||!live||live.hasDirtyDraft||live.writebackError||stableDigest(live.frozenBasis)!==stableDigest(expected))
     throw Error(live?.writebackError||'已保存配置或定位归属已变化，请重新核对');
-   const rebuilt=rebuildLinkFromSavedRecord(job,idx,saved,{relocatedReadyNote:''});
+   let automatic=null;
+   if(external){
+    const {prod:product,error}=relocationProduct(cur,await relocationIndex(cur,valid));
+    if(error||!Array.isArray(live.fullConfigs))throw Error(error||'无法核对已保存配置');
+    automatic={product,fullConfigs:live.fullConfigs};
+   }
+   const rebuilt=rebuildLinkFromSavedRecord(job,idx,saved,{relocatedReadyNote:'',automatic});
    const next=rebuilt.link;
-   if(!rebuilt.eligible||next.frozenDigest!==stableDigest(expected)||next.targets.length!==cur.requestedConfigIds.length||
-      next.targets.some(t=>!cur.requestedConfigIds.includes(t.configId)||t.wantSku!==cur.wantSku||t.wantDetail!==cur.wantDetail))
+   const selected=external?cur.targets:cur.requestedConfigIds.map(configId=>({configId,wantSku:cur.wantSku,wantDetail:cur.wantDetail}));
+   if(!rebuilt.eligible||next.frozenDigest!==stableDigest(expected)||next.targets.length!==selected.length||
+      selected.some(t=>!next.targets.some(n=>n.configId===t.configId&&n.wantSku===t.wantSku&&n.wantDetail===t.wantDetail)))
     throw Error('新定位不能完整承接原任务选区，请核对本链接');
+   if(external){
+    await checkShiftLocks(job,idx,cur,valid);
+    next.shiftAttempted=true;
+   }
    await persistRelocatedLink(job,idx,cur,next,valid);
+   return;
+  }
+  // 旧任务仅回到原计划重新执行完整预检，旧提示本身不能触发保存。
+  if(resumeSequence(cur)){
+   await persistRelocatedLink(job,idx,cur,{...cur,status:LINK_STATES.queued,blockers:[]},valid);
    return;
   }
   if(!canResumeLegacy(job,cur))throw Error('此链接图位待核对，请确认并保存一次');
@@ -3259,20 +3290,20 @@ export function createReplaceTaskController({
  }
 
  // 使用最新已存定位重建单条链接，外部文件夹缺图绝不补内置出图。
- function rebuildLinkFromSavedRecord(job,idx,freshSaved,{relocatedReadyNote='已重新定位，可点击「重试」执行换图',externalRetry=null}={}){
+ function rebuildLinkFromSavedRecord(job,idx,freshSaved,{relocatedReadyNote='已重新定位，可点击「重试」执行换图',externalRetry=null,automatic=null}={}){
   const cur=job?.links?.[idx];
   if(!cur||!freshSaved)return {ok:false,reason:'缺少链接或最新定位记录'};
   const pid=cur.workbenchProductId;
-  const prod=latestProductsById.get(pid);
+  const prod=automatic?{...automatic.product}:latestProductsById.get(pid);
   if(!prod)return {ok:false,reason:'未找到当前商品缓存，请重新打开自动换图任务'};
   prod.record=freshSaved;
-  const isExternalJob=Boolean(externalRetry)||job.source===TASK_SOURCES.externalFolder;
-  const curExt=isExternalJob?activeExternalFolderFor(job.shopId,job.jobId):null;
+  const isExternalJob=Boolean(externalRetry||automatic&&cur.externalRetry)||job.source===TASK_SOURCES.externalFolder;
+  const curExt=automatic?activeRunExternalSnapshot:isExternalJob?activeExternalFolderFor(job.shopId,job.jobId):null;
   const extBucket=externalRetry?.bucket||curExt?.matchedByProduct?.get(pid)||null;
   if(isExternalJob&&!extBucket){
    return {ok:false,reason:'外部导出文件夹快照已失效或不包含该商品，请重新选择文件夹'};
   }
-  const liveConfigs=externalRetry?.configs||(isDemoMode()
+  const liveConfigs=automatic?.fullConfigs||externalRetry?.configs||(isDemoMode()
    ? (sandboxState?.fullConfigs||[])
    : (readFullConfigs?readFullConfigs():[]));
   const cfgs=liveConfigs.length
@@ -3280,10 +3311,10 @@ export function createReplaceTaskController({
    : (prod.configs||[]).map(c=>({...c,shopId:prod.shopId,productId:prod.workbenchProductId,spu:prod.spu}));
   const dirtyIds=isDemoMode()?[]:(readDirtyDraftIds?readDirtyDraftIds():[]);
   const addonSnapshot=isDemoMode()?null:(readAddonSnapshot?readAddonSnapshot(prod.shopId,pid):null);
-  const wantD=isExternalJob&&!externalRetry?Boolean(dialog?.querySelector('#ddr-want-detail')?.checked??job.wantDetail):Boolean(cur.wantDetail);
-  const wantS=isExternalJob&&!externalRetry?Boolean(dialog?.querySelector('#ddr-want-sku')?.checked??job.wantSku):Boolean(cur.wantSku);
+  const wantD=isExternalJob&&!externalRetry&&!automatic?Boolean(dialog?.querySelector('#ddr-want-detail')?.checked??job.wantDetail):Boolean(cur.wantDetail);
+  const wantS=isExternalJob&&!externalRetry&&!automatic?Boolean(dialog?.querySelector('#ddr-want-sku')?.checked??job.wantSku):Boolean(cur.wantSku);
   const originalIds=cur.requestedConfigIds?.length?[...cur.requestedConfigIds]:(cur.targets||[]).map(t=>t.configId);
-  const requestedIds=externalRetry?originalIds.filter(id=>extBucket.matchedConfigIds.has(id)):
+  const requestedIds=automatic?cur.targets.map(t=>t.configId):externalRetry?originalIds.filter(id=>extBucket.matchedConfigIds.has(id)):
    isExternalJob?[...extBucket.matchedConfigIds]:originalIds;
   const cand={
    shopId:job.shopId,
@@ -4005,7 +4036,11 @@ export function createReplaceTaskController({
    if(!prod)continue;
    const savedRecord=await readerFn(link).catch(()=>null);
    if(!savedRecord)continue;
-   const hasCached=Boolean((link.liveDriftSnapshot||link.inPlaceRefreshCandidate)?.liveDetailItems?.length);
+   // 体检缓存只有图序。首图可能移动时补抓完整身份与加载状态，不能凭缓存代勾。
+   const cached=(link.liveDriftSnapshot||link.inPlaceRefreshCandidate)?.liveDetailItems;
+   const key=replaceImageKey(savedRecord.detail?.[savedRecord.start-1]?.url);
+   const moved=key&&cached?.some((r,i)=>i+1!==savedRecord.start&&replaceImageKey(r?.url)===key);
+   const hasCached=Boolean(cached?.length&&!moved);
    entries.push({
     idx,
     link,
@@ -4014,7 +4049,7 @@ export function createReplaceTaskController({
     expectedVer:computeRecordVersion(savedRecord),
     fetchState:hasCached?'ready':'pending',
     fetchError:'',
-    liveSnapshot:hasCached?{source:'preflight',liveDetailItems:(link.liveDriftSnapshot||link.inPlaceRefreshCandidate).liveDetailItems,fullCapture:null}:null,
+    liveSnapshot:hasCached?{source:'preflight',liveDetailItems:cached,fullCapture:null}:null,
     analysis:null,
     draftStart:Math.max(1,Number(savedRecord.start||1)),
     draftBands:layoutBandsOf(savedRecord).length?layoutBandsOf(savedRecord):defaultLayoutBands(prod,savedRecord.skippedConfigIds||[]),
@@ -4045,6 +4080,9 @@ export function createReplaceTaskController({
    const items=entry.liveSnapshot.fullCapture?.detail||entry.liveSnapshot.liveDetailItems||[];
    if(!entry.analysis){
     entry.analysis=analyzeRelocateDrift(entry.savedRecord,items,entry.prod);
+    // 头尾推荐仅用于人工微调，默认勾选必须使用完整采图证据。
+    const shift=inspectDetailShift(entry.prod,entry.savedRecord,entry.liveSnapshot.fullCapture,entry.draftSkipped);
+    if(shift.pure)Object.assign(entry.analysis,{suggestedStart:shift.start,layoutBands:shift.bands,remappedManualBindings:shift.bindings});
     entry.draftStart=entry.analysis.suggestedStart;
     entry.draftBands=entry.analysis.layoutBands?.length?entry.analysis.layoutBands.map(b=>({...b})):[{count:Math.max(1,entry.analysis.counts?.[0]||1),gapAfter:0}];
     entry.draftCounts=[bandsTotal(entry.draftBands),0];
@@ -4083,7 +4121,8 @@ export function createReplaceTaskController({
      }
      validateRelocation(entry.prod,entry.savedRecord,draft,entry.indexError);
      // 可以由用户勾选保存，不代表可以代勾。图位不明、配置变化或所选规格图待核均须本人核对。
-     entry.defaultChecked=unchangedSlotOwners(entry.prod,entry.savedRecord,draft)&&
+     entry.shift=inspectDetailShift(entry.prod,entry.savedRecord,entry.liveSnapshot.fullCapture,entry.draftSkipped,draft);
+     entry.defaultChecked=entry.shift.pure&&!entry.manualAdjusted&&
       (!entry.link.wantSku||!entry.skuInfo.skuBlocker);
      entry.validateOk=true;
      entry.validateError='';
@@ -4150,7 +4189,7 @@ export function createReplaceTaskController({
    const headLeft=el('div','dd-batch-reloc-head-left');
    headLeft.append(
     el('strong','',`批量重新定位确认（共 ${entries.length} 条）`),
-    el('span','dd-tag-soft ok',`可一键确认 ${readyEntries.length} 条`),
+    el('span','dd-tag-soft ok',`整段位移可一键确认 ${readyEntries.length} 条`),
     ...[[checkedEntries.length-readyEntries.length,'已勾选'],[entries.filter(e=>e.autoReady&&!e.checked).length,'待勾选'],[pendingCount,'未抓取'],[entries.filter(e=>e.fetchState==='fetching').length,'抓取中'],[failedCount,'读取失败'],[manualCount,'需微调'],[savedCount,'已保存']]
      .filter(([count])=>count).map(([count,label])=>el('span','dd-tag-soft '+(label==='已保存'?'ok':'warn'),`${label} ${count} 条`))
    );
@@ -4234,7 +4273,7 @@ export function createReplaceTaskController({
      sumText=`有 ${entry.unmatchedBindings.length} 条旧手工绑定图片失配，需人工微调确认后才可保存`;
      badgeText='需人工微调';badgeTone='warn';
     }else{
-     const baseSum=entry.analysis?.summaryText||`建议首图 #${entry.draftStart}`;
+     const baseSum=entry.shift?.summary||entry.analysis?.summaryText||`建议首图 #${entry.draftStart}`;
      sumText=entry.manualAdjusted?`已人工确认 · 首图 #${entry.draftStart} · ${baseSum}`:baseSum;
      badgeText=entry.checked?(entry.manualAdjusted?'已人工确认':entry.defaultChecked?'可一键确认':'已勾选'):
       entry.manualAdjusted?'已核对，待勾选':entry.defaultChecked?'未勾选':'请核对后勾选';
@@ -4245,6 +4284,13 @@ export function createReplaceTaskController({
      if(entry.skuInfo.skuBlocker&&entry.link.wantSku)sumText+='，已选 SKU 图的换图任务将保留并暂停';
     }
     const sumEl=el('div','dd-batch-reloc-summary',sumText);
+    if(entry.shift?.details.length&&entry.validateOk&&!entry.saveState){
+     const box=el('details');
+     box.open=!!li.querySelector('details[open]');
+     box.append(el('summary','',sumText));
+     for(const line of entry.shift.details)box.append(el('div','',line));
+     sumEl.replaceChildren(box);
+    }
     const badgeEl=el('span',`dd-tag-soft ${badgeTone}`,badgeText);
 
     const tuneBtn=entry.tuneBtn??=el('button','plain-btn');
@@ -4288,6 +4334,10 @@ export function createReplaceTaskController({
     }
    }
 
+   // 仅调整视觉分组，保留读取顺序、焦点与实际保存次序。
+   if(!fetchingBatch&&!savingBatch){
+    for(const e of entries)e.row.style.order=e.defaultChecked&&e.autoReady?'-1':'0';
+   }
    const foot=el('footer','dd-batch-reloc-foot');
    const kCount=checkedEntries.length;
    const footMsg=el('span','dd-batch-reloc-foot-msg',
@@ -4692,7 +4742,79 @@ export function createReplaceTaskController({
   return unk;
  }
 
- async function executeGrayscaleLink(job,idx,stillActive){
+ // 原任务、落盘防重凭证和同商品在途任务均须明确可执行。读取失败时全局停队。
+ async function checkShiftLocks(job,idx,link,valid){
+  let disk,jobs;
+  try{
+   disk=await invoke({action:'replace-read-intents',shopId:link.shopId});
+   jobs=await activeStore(link.shopId).listJobs(link.shopId);
+   if(!Array.isArray(disk?.intents)||disk.intents.some(row=>!row?.workbenchProductId||!row.jobId)||
+      !Array.isArray(jobs))throw Error();
+  }catch{
+   paused=job.paused=true;
+   throw Error('防重记录读取失败，队列已暂停');
+  }
+  const same=row=>row?.workbenchProductId===link.workbenchProductId||row?.doudianProductId===link.doudianProductId;
+  if(disk.intents.some(row=>same(row)&&!settledIntents.has(intentKey(link.shopId,row.workbenchProductId,row.jobId)))||
+     jobs.some(other=>other.jobId!==job.jobId&&other.links.some(row=>same(row)&&
+      (isLockedLink(row)||[LINK_STATES.preflight,LINK_STATES.replacing].includes(row.status))))){
+   paused=job.paused=true;
+   throw Error('同一商品可能已有发布或在途任务，队列已暂停');
+  }
+  const stored=await activeStore(link.shopId).getJob(job.jobId);
+  const digest=row=>row&&stableDigest({...row,allTargets:row.allTargets||row.targets||[]});
+  if(!valid()||!untouched(link)||digest(stored?.links[idx])!==digest(link))throw Error('原任务、权限或提交状态已变化');
+ }
+
+ async function realignBeforeRetry(job,idx,stillActive){
+  const link=job.links[idx],actor=account();
+  const valid=()=>stillActive()&&!paused&&job.links[idx]===link&&account()===actor;
+  const guard=()=>checkShiftLocks(job,idx,link,valid);
+  await guard();
+  const {prod:product,error}=relocationProduct(link,await relocationIndex(link,valid));
+  if(error)throw Error(error);
+  const saved=await readSavedRecord(link);
+  if(!valid()||!saved||!extractNasVersion(saved)||computeRecordVersion(saved)!==link.recordVersion)
+   throw Error('采集前定位版本已变化');
+  const capture=await invoke(buildBackgroundCapturePayload(link));
+  if(!valid())throw Error('任务或店铺已变化');
+  if(shiftSessionIssue(capture,product)){
+   paused=job.paused=true;
+   throw Error('店铺或登录状态异常，队列已暂停');
+  }
+  const result=automaticShiftDraft(product,saved,capture);
+  if(!result)throw Error('补采未能确认整段位移');
+  const {draft,shift}=result;
+  const specs=inspectDraftSpecs(link,product,saved,capture,draft);
+  if(specs.error||link.wantSku&&specs.skuBlocker)throw Error(specs.error||specs.skuBlocker);
+  const live=await readLiveSnapshot(link);
+  const check=verifyFrozenLinkPlan(link,live);
+  if(!check.ok)throw Error(check.reason);
+  // 只改变定位相关字段。严禁从当前复选框或整个外部目录扩展原任务选区。
+  const identity=({recordVersion,recordDetailKeys,bindingOwners,manualBindings,...rest})=>stableDigest(rest);
+  const rebuild=record=>{
+   const rebuilt=rebuildLinkFromSavedRecord(job,idx,record,{automatic:{product,fullConfigs:live.fullConfigs},relocatedReadyNote:''});
+   checkRebuiltSpecs(rebuilt,specs);
+   const next=rebuilt.link;
+   if(!rebuilt.eligible||next.doudianProductId!==link.doudianProductId||identity(next.frozenBasis)!==identity(link.frozenBasis)||
+      next.targets.length!==link.targets.length||!link.targets.every(t=>next.targets.some(n=>n.configId===t.configId&&
+       n.wantDetail===t.wantDetail&&n.wantSku===t.wantSku&&n.expectedOldDetailKey===t.expectedOldDetailKey&&
+       n.position===t.position+shift.shift&&n.specIndex===t.specIndex)))
+    throw Error(rebuilt.reason||next?.blockers?.[0]||'不能完整保留原目标、来源及规格');
+   return next;
+  };
+  rebuild(draft);
+  const fresh=await saveDetailMapRecord(link,draft,{sourceKind:'auto_realign',expectedRecordVersion:link.recordVersion,
+   expectedVersion:extractNasVersion(saved),automatic:{product,actor,valid,capture,beforeWrite:guard}});
+  if(!fresh||extractNasVersion(fresh)===extractNasVersion(saved)||!extractNasVersion(fresh)||
+     !inspectDetailShift(product,saved,capture,draft.skippedConfigIds,fresh).pure)throw Error('保存后的定位与预期不一致');
+  await guard();
+  const next=transitionLinkState({...rebuild(fresh),shiftAttempted:true,autoRefreshNote:shift.summary},{type:'start-preflight'});
+  await persistRelocatedLink(job,idx,link,next,valid);
+  latestProductsById.get(link.workbenchProductId).record=fresh;
+ }
+
+ async function executeGrayscaleLink(job,idx,stillActive,onSequence=null){
   const st=getStore(job.shopId);
   {
    let link=job.links[idx];
@@ -4895,8 +5017,12 @@ export function createReplaceTaskController({
       return transitionLinkState(link,{type:'block',reasons:['本地详情图定位在准备期间已变更，已中止写入']});
      }
 
+    if(link.shiftAttempted)await checkShiftLocks(job,idx,link,()=>stillActive()&&!paused);
+    const previous=link;
     link=transitionLinkState(link,{type:'start-replace'});
-    job.links[idx]=link;await st.saveJob(job);if(stillActive())renderJob();
+    if(link.shiftAttempted)await persistRelocatedLink(job,idx,previous,link,()=>stillActive()&&!paused);
+    else{job.links[idx]=link;await st.saveJob(job);}
+    if(stillActive())renderJob();
      if(!stillActive()||paused)return transitionLinkState(link,{type:'block',reasons:['任务已暂停或账号、权限已变化，未开始换图']});
 
     // 调起 DoudianLab 模式 A 可见接管：自动检查+逐张换图+终审+暴露窗口前先落盘防丢凭证，再由主人人工点「发布商品」
@@ -4996,6 +5122,15 @@ export function createReplaceTaskController({
       toast?.('当前登录店铺与工作台不符，已暂停队列');
       return {...transitionLinkState(link,{type:'block',reasons:rawBlockers}),inPlaceRefreshCandidate:null};
      }
+     if(res.stage==='preflight'&&(res.exposedToUser||res.commitIntent||res.receipt||res.detailReplaced?.length||
+        res.skuReplaced?.length||res.detailDone||res.skuDone||res.outcome)){
+      // 回包同时声明了写入迹象，按结果未知锁定，禁止把矛盾回包用于补采续换。
+      paused=job.paused=true;
+      return transitionLinkState(link,{type:'submit-unknown',reason:'换前检查回执存在写入迹象，请先核验发布状态'});
+     }
+     if(onSequence&&autoRefreshInPlaceDrift&&!link.shiftAttempted&&untouched(link)&&
+        res.stage==='preflight'&&onlySequence(res.blockers)&&!res.error&&!res.errorCode&&
+        readSavedRecord&&saveDetailMapRecord)onSequence();
      if(res.driftCandidate?.liveDetailItems&&readSavedRecord){
       const latestSaved=await readSavedRecord(link).catch(()=>null);
       const drift=classifyDetailBaselineDrift(
@@ -5113,7 +5248,7 @@ export function createReplaceTaskController({
 
  async function executeQueue({onlyIndex=null,onlyIndices=null,includeLegacy=false}={}){
   const job=currentJob;
-  if(running||exportingManual||deletingTask||!job)return;
+  if(overviewBusy()||running||exportingManual||deletingTask||!job)return;
   const actor=account();
   if(!allowed()||shop()?.id!==job.shopId){toast?.('任务或权限已变化，请重新核对');return;}
   const onlyIndexSet=Array.isArray(onlyIndices)&&onlyIndices.length
@@ -5223,7 +5358,27 @@ export function createReplaceTaskController({
     }else if(runner?.runLink){
      link=await runner.runLink(link);
     }else if(runMode==='phase2-grayscale'){
-     try{link=await executeGrayscaleLink(job,i,stillActive);}
+     let sequence=false;
+     try{
+      link=await executeGrayscaleLink(job,i,stillActive,()=>{sequence=true;});
+      if(sequence&&stillActive()&&!paused){
+       try{
+        await realignBeforeRetry(job,i,stillActive);
+        // 第二次从渲染开始完整复检，不再传入补采回调，避免重复更新或发布。
+        if(stillActive()&&!paused)link=await executeGrayscaleLink(job,i,stillActive);
+        else throw Error('已暂停，需核对最新图位');
+       }catch(error){
+        const current=job.links[i];
+        if(!untouched(current))throw error;
+        link={...transitionLinkState(current,{type:'block',reasons:[error.message+'，请先重新定位']}),shiftAttempted:true};
+       }
+       if(stillActive()&&link.status===LINK_STATES.blocked){
+        try{await persistRelocatedLink(job,i,job.links[i],link,stillActive);}
+        catch(error){canPersistPause=false;toast?.(error.message);return;}
+        renderJob();continue;
+       }
+      }
+     }
      catch(e){link=transitionLinkState(job.links[i],{type:'fail',reason:e?.message||String(e)});}
     }else{
      const liveBeforeRender=readLiveSnapshot?await readLiveSnapshot(link):null;
@@ -5277,6 +5432,7 @@ export function createReplaceTaskController({
  }
 
  async function openDialog({productsList=[],selectedProductIds=[],candidates=null,fullConfigs=null,dirtyDraftIds=null,batchOptions=null}){
+  if(overviewBusy())throw Error('请先停止总览更新定位');
   if(running||exportingManual){
    reopenDialog();
    return {job:currentJob,restored:true};

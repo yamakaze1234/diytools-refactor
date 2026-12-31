@@ -143,8 +143,15 @@ export const layout=`<dialog id="doudian-detail-dialog" aria-labelledby="dd-dial
       </div>
       <div class="dd-overview-actions">
         <button type="button" class="primary" id="dd-overview-batch">一键分批采集未定位 (0)</button>
+        <button type="button" id="dd-overview-update" disabled>一键更新定位</button>
         <button type="button" id="dd-overview-replace" disabled aria-describedby="dd-overview-note">批量换图（已选 0 个 · 离线演练）</button>
         <span id="dd-overview-note">仅已定位商品可勾选，当前测试版只读不写线上抖店</span>
+      </div>
+      <div id="dd-update-progress" class="dd-overview-actions">
+        <span id="dd-update-status" role="status"></span>
+        <button type="button" id="dd-update-pause">暂停</button>
+        <button type="button" id="dd-update-stop">停止</button>
+        <details id="dd-update-review"><summary>需人工核对</summary><ol id="dd-update-errors" style="max-height:120px;overflow:auto"></ol></details>
       </div>
       <ul id="dd-overview-list" aria-label="本店商品定位清单"></ul>
     </section>

@@ -193,6 +193,9 @@ async function setup(page,opts={}){
    if(!id||req.batchId!==id||req.shopId!==shop.id)throw Error('读取器不属于本批');
    const i=index(req.workbenchProductId);
    const result=structuredClone(get(i).record);
+   // 读取器返回前移一张的完整图集。只有非零整段位移才允许代勾。
+   result.detail=result.detail.slice(1).map((r,j)=>({position:j+1,url:r.url}));
+   result.loaded=result.detail.length;
    if(req.doudianProductId!==result.productId)throw Error('错误目标');
    if(opts.busyRead===i){delete opts.busyRead;log.busy++;throw Error(busy);}
    log.reads.push(i);

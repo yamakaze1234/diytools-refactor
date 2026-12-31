@@ -708,21 +708,80 @@ export function retainedCaptureBindings(p,saved,detail,skips=[],start=saved?.sta
  return {bindings,retainedCount:bindings.length,matched,unmatched};
 }
 
-// 批量默认勾选只允许整段平移。逐图核对归属和保护状态，不能仅凭首尾锚点或张数。
-export function unchangedSlotOwners(p,saved,draft){
- saved=restoreSlotOwners(saved);
- if(!saved||bindingDiff(p,saved).issues.length||draft.associationConflict)return false;
- const skipped=draft.skippedConfigIds||[],prior=saved.skippedConfigIds||[];
- if(prior.length!==skipped.length||prior.some(id=>!skipped.includes(id)))return false;
- const {matched,unmatched}=retainedCaptureBindings(p,saved,draft.detail,skipped,draft.start);
- const shift=draft.start-saved.start;
- const owners=matched.filter(b=>b.mode==='config');
- if(!owners.length||unmatched.length||owners.length!==draft.detail.filter(r=>r.configId).length)return false;
- return matched.every(b=>{
-  const slot=draft.detail[b.position-1];
-  return b.position===b.oldPosition+shift&&
-   (b.mode==='config'?slot.configId===b.configId&&!slot.protected:slot.manualBinding===b.mode&&!slot.configId);
- });
+// 用旧布局重放归属，并逐图核实整个受管跨度。净增减不能用来推算位移。
+export function inspectDetailShift(p,saved,capture,skips=[],draft=null){
+ const uncertain={pure:false,summary:'图序或归属证据不足，请人工核对',details:[]};
+ try{
+  // 旧格式允许从有明确图位的映射补回 ID，绝不从配置顺序推断。
+  saved=restoreSlotOwners(saved);
+  const complete=m=>m?.detail?.length&&m.loaded===m.detail.length&&!m.pending&&!m.conflict&&!m.associationConflict&&
+   m.detail.every((r,i)=>r?.position===i+1&&!r.pending&&!r.conflict&&!r.sourceConflict&&
+    replaceImageKey(r.url)&&(!Object.hasOwn(r,'key')||replaceImageKey(r.key)===replaceImageKey(r.url)));
+  const sameSkips=ids=>stableDigest([...(saved.skippedConfigIds||[])].sort())===stableDigest([...ids].sort());
+  if(!complete(saved)||!complete(capture)||!p.shopId||!p.workbenchProductId||
+     saved.shopId!==p.shopId||saved.workbenchProductId!==p.workbenchProductId||
+     capture.manual||capture.warnings?.some(w=>/占位|图序冲突|视图图序不一致|未加载/.test(w))||
+     capture.productId!==saved.productId||capture.detected?.productId!==saved.productId||
+     capture.shop!==p.shop||capture.detected.shop!==p.shop||!!capture.simulated!==!!saved.simulated||
+     capture.shopId&&capture.shopId!==p.shopId||capture.workbenchProductId&&capture.workbenchProductId!==p.workbenchProductId||
+     capture.doudianProductId&&capture.doudianProductId!==saved.productId||
+     [saved.actualSpu,capture.actualSpu].some(id=>id&&id!==p.spu)||
+     !saved.start||bindingDiff(p,saved).issues.length||
+     !sameSkips(skips)||capture.skippedConfigIds&&!sameSkips(capture.skippedConfigIds)||
+     draft&&(!sameSkips(draft.skippedConfigIds||[])||draft.productId!==saved.productId||
+       draft.shopId!==p.shopId||draft.workbenchProductId!==p.workbenchProductId))return uncertain;
+  const active=activeConfigs(p,skips),manual=saved.manualBindings||[];
+  const bands=saved.layoutBands?.length?normalizeLayoutBands(saved.layoutBands):bandsFromCounts(saved.counts);
+  const oldIds=saved.bindingConfigs?.map(c=>c.id)??[...saved.detail.map(r=>r.configId).filter(Boolean),...skips];
+  if(!active.length||bandsTotal(bands)>active.length||!saved.detail.some(r=>r.configId)||
+     saved.layoutBands?.at(-1)?.gapAfter||oldIds.length!==p.configs.length||
+     !p.configs.every(c=>c.id&&oldIds.includes(c.id)))return uncertain;
+  // 禁用历史同位顺序回退，避免按今天的配置顺序错配旧图。
+  const replay=validate(p,saved,null,false,true);
+  if(replay.associationConflict)return uncertain;
+  const expected=applyManualBindings(p,saved.detail,saved.start,bands,skips,manual).detail;
+  const signature=r=>stableDigest([r.configId||null,r.number??null,r.role==='v2'?'v1':r.role,!!r.protected,r.manualBinding||null]);
+  if(expected.some((r,i)=>signature({...r,configId:r.configId??active[r.number-1]?.id})!==signature(saved.detail[i])))return uncertain;
+  const first=Math.min(saved.start,...manual.map(b=>b.position));
+  const last=Math.max(saved.start+bandsSpan(bands)-1,...manual.map(b=>b.position));
+  const index=rows=>{
+   const map=new Map();
+   for(const r of rows){
+    const k=replaceImageKey(r.url);
+    map.set(k,map.has(k)?0:r.position);
+   }
+   return map;
+  };
+  const old=index(saved.detail),live=index(capture.detail),details=[],breaks=[];
+  let shift,previous;
+  for(let pos=first;pos<=last;pos++){
+   const row=saved.detail[pos-1],key=replaceImageKey(row.url),to=live.get(key);
+   if(!old.get(key)||to===0)return {...uncertain,summary:'原第 '+pos+' 张存在重复图，请人工核对'};
+   if(!to){breaks.push('原第 '+pos+' 张未找到原图');continue;}
+   if(previous&&to<=previous)return uncertain;
+   previous=to;
+   if(shift!==undefined&&to-pos!==shift)breaks.push('原第 '+pos+' 张起位移改变（现第 '+to+' 张）');
+   shift=to-pos;
+   details.push('#'+pos+' → #'+to+' '+(row.protected?'保护':row.configId?'配置 '+row.number:row.role==='gap'?'间隔':'原图')+(row.manualBinding?'（手工指定）':''));
+  }
+  if(breaks.length)return details.length>=2?{pure:false,summary:'需人工核对 · '+breaks.join(' · '),details}:uncertain;
+  const start=saved.start+shift;
+  if(!shift)return {pure:false,stationary:true,summary:'受管图位置未变，请人工核对其他素材',details};
+  if(first+shift<1||last+shift>capture.detail.length)return uncertain;
+  const bindings=manual.map(b=>({...b,position:b.position+shift}));
+  // 微调后的草稿必须再次核对，禁止复用采集时的快捷确认资格。
+  if(draft&&(draft.start!==start||stableDigest(layoutBandsOf(draft))!==stableDigest(bands)||draft.associationConflict||
+     canonicalManualBindingsKey(bindings)!==canonicalManualBindingsKey(draft.manualBindings)||
+     draft.detail.length!==capture.detail.length||draft.detail.some((r,i)=>{
+      const prior=saved.detail[i-shift];
+      return replaceImageKey(r.url)!==replaceImageKey(capture.detail[i].url)||
+       (prior?signature(prior)!==signature(r):!!(r.configId||r.protected||r.manualBinding||r.role!=='original'));
+     })))return uncertain;
+  const delta=capture.detail.length-saved.detail.length;
+  const summary='已核实整段'+(shift>0?'后移':'前移')+Math.abs(shift)+' 张 · 首图 #'+saved.start+' → #'+start+
+   ' · 共 '+saved.detail.length+' → '+capture.detail.length+' 张（'+(delta?(delta>0?'净增':'净减')+Math.abs(delta)+' 张':'总数不变')+'）';
+  return {pure:true,summary,details,start,bands,bindings,shift};
+ }catch{return uncertain;}
 }
 // 导入、配对、浏览器、队列和数据库回读共用；截图编号只表示图序，不反推 SKU。
 export function validate(p,m,saved,raw=false,previewOnly=false,confirmedIngest=false){

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
-import {plan as planDetailSlots,products,validate} from '../public/workbench/detail-map-model.js';
+import {plan as planDetailSlots,products,validate,inspectDetailShift} from '../public/workbench/detail-map-model.js';
 import {
  analyzeRelocateDrift,classifyDetailBaselineDrift,AUTO_LINK_BATCH_EDIT_TASKS,buildRelocatedRecordDraft,classifyRelocateItems,
  computeRecordVersion,replaceImageKey
@@ -91,6 +91,41 @@ function makeLinkFixture({
  const validated=validate(p,record,baseRecord);
  return {spu,rows,product:{...p,record:validated},record:validated};
 }
+
+test('整段位移 · CR680 合成图序、间隔、手绑保护、断点与回读体检',()=>{
+ // 用合成图键与配置 ID 验证几何关系，不依赖店铺或生产记录。
+ for(const manualBindings of [[],[{position:9,mode:'config',configId:'demo-c1'},{position:32,mode:'protect'}]]){
+  const {product:p,record:saved}=makeLinkFixture({pid:'demo',name:'CR680',v1:10,v2:10,total:42,manualBindings});
+  const extra=Array.from({length:7},(_,i)=>({url:'https://p3-aio.ecombdimg.com/ecom-shop-material/add'+i}));
+  const rows=[saved.detail[0],...extra,...saved.detail.slice(1)];
+  const capture=list=>({...saved,detail:list.map(({url},i)=>({position:i+1,url})),loaded:list.length});
+  const live=capture(rows),check=list=>inspectDetailShift(p,saved,capture(list));
+  const result=check(rows);
+  assert.equal(result.pure,true,result.summary);
+  assert.equal(result.start,16);
+  assert.match(result.summary,/净增7/);
+  assert.equal(check(rows.slice(0,-7)).shift,7);
+  assert.equal(check([...saved.detail.slice(2),...extra]).shift,-2);
+  const draft=buildRelocatedRecordDraft({savedRecord:saved,product:p,liveSnapshot:{fullCapture:live},
+   start:result.start,layoutBands:result.bands,manualBindings:result.bindings});
+  const read=validate(p,structuredClone(draft),saved);
+  assert.ok(inspectDetailShift(p,saved,live,[],read).pure);
+  assert.equal(read.detail[25].role,'gap');
+  assert.equal(read.manualBindings?.length||0,manualBindings.length);
+  assert.equal(!!read.detail[38].protected,!!manualBindings.length);
+  assert.deepEqual(read.detail.filter(r=>r.configId).map(r=>r.configId),p.configs.map(c=>c.id));
+  assert.equal(classifyDetailBaselineDrift(read,live.detail).kind,'exact');
+  assert.equal(classifyDetailBaselineDrift(saved,live.detail).kind,'shifted_or_count_changed');
+  for(const bad of [rows.toSpliced(25,1),rows.toSpliced(19,0,{url:extra[0].url+'new'}),
+   rows.toSpliced(25,1,{url:extra[0].url+'new'}),[...rows,rows[25]],saved.detail])assert.equal(check(bad).pure,false);
+  assert.match(check(rows.toSpliced(19,1,{url:extra[0].url+'new'})).summary,/原第 13 张未找到/);
+  for(const bad of [{loaded:48},{pending:true},{productId:'123'},{shopId:'other'}])
+   assert.equal(inspectDetailShift(p,saved,{...live,...bad}).pure,false);
+  assert.equal(inspectDetailShift(p,saved,live,['demo-c1']).pure,false);
+  assert.equal(inspectDetailShift({...p,configs:p.configs.slice(1)},saved,live).pure,false);
+  assert.equal(inspectDetailShift(p,saved,live,[],{...read,start:15}).pure,false);
+ }
+});
 
 test('单元 ① · 集中开关 AUTO_LINK_BATCH_EDIT_TASKS 开启已确认批次关联',()=>{
  assert.equal(AUTO_LINK_BATCH_EDIT_TASKS,true);

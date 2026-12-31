@@ -111,3 +111,23 @@ test('输出源批量容量、改名、差异同步和跟随都刷新，忽略�
  assert.equal(sourceFollowPlan([c],[row],['name'],'intel',{action:'ignore'}).changes[0].after.posterSubtitle,c.posterSubtitle);
  assert.match(c.shortName,/\+32G\+/);
 });
+
+// 硬盘的双盘写法仅影响格式二，混搭和套装保留原容量规则。
+test('单行双盘简称按单盘规格展示，保留其他数量与混搭',()=>{
+ const disk=(name,qty=1,slot='硬盘')=>part(slot,source('4',name),qty);
+ for(const [rows,expected] of [
+  [[disk('512G',2)],'512*2'],[[disk('500GB',2)],'500*2'],
+  [[disk('1T')],'1T'],[[disk('512G*2')],'1T'],[[disk('500G',3)],'1500G'],
+  [[disk('500G'),disk('512G',2)],'1T'],[[disk('500G',2),disk('SSD 512G',1,'配件1')],'1000G'],
+  [[disk('1T+512G',2)],'1T']
+ ]){
+  const c=sample();
+  c.parts.push(...rows);
+  syncAutoShortName(c);
+  assert.ok(c.shortName.endsWith('+32G+'+expected+'丨豪华版'),c.shortName);
+  c.shortNameAuto=false;
+  c.shortName='手工简称';
+  syncAutoShortName(c);
+  assert.equal(c.shortName,'手工简称');
+ }
+});

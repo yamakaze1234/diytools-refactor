@@ -92,7 +92,7 @@ async function open(browser,setup=()=>{}){
       if(x.relationFailure)throw Error('模拟关联读取失败');
       return [];
      case 'read-preset':return null;
-     case 'replace-read-intents':return [];
+     case 'replace-read-intents':return {intents:x.intents||[]};
      case 'read-many':return {records:{[x.key]:structuredClone(x.record),...x.extraRecords}};
       case 'read':return structuredClone(x.returnOld??rec);
       case 'replace-stage-asset':return {ok:true,fileName:req.fileName,sha256:req.sha256};
@@ -105,6 +105,17 @@ async function open(browser,setup=()=>{}){
         return {ok:true,fileName:req.fileName,sha256:req.expectedSha256};
       case 'replace-cleanup-staging':case 'replace-clear-intent':return {ok:true};
       case 'replace-takeover':{
+       if(x.preflight){
+        const n=x.calls.filter(c=>c.action==='replace-takeover').length;
+        if(n===1||x.repeat){
+         if(x.sequence)return {stage:'preflight',status:'blocked',blockers:['详情图第 2 张与本地定位不一致（图序已变动），请先重新定位'],driftCandidate:{liveDetailItems:x.fresh.detail}};
+         if(x.lock)x.intents=[{workbenchProductId:pid,jobId:'other'}];
+         const blockers=['详情图总数已变更（原 42 张，现 49 张），请去「详情图定位」重新定位'];
+         if(x.other)blockers.push('规格异常');
+         if(x.evidence)return {stage:'preflight',status:'blocked',blockers,receipt:{partial:true}};
+         return {stage:'preflight',status:'blocked',blockers};
+        }
+       }
        if(x.blocks?.[pid])return {status:'blocked',blockers:[x.blocks[pid]]};
        const urls=rec.detail.map(r=>r.url),beforeDetailKeys=urls.map(replaceImageKey);
        const detailReplaced=req.detailOps.map(op=>{
@@ -129,13 +140,20 @@ async function open(browser,setup=()=>{}){
      case 'probe-login':return {logged:true,shop:x.shop.name,hasProfile:true};
      case 'open-reader-batch':return {batchId:'offline'};
      case 'close-reader-batch':return {closed:true};
-     case 'background':return structuredClone(x.fresh);
+     case 'background':
+      if(x.hold)await new Promise(resolve=>{x.release=resolve;});
+      return structuredClone(x.captures?.[pid]||x.fresh);
      case 'save':{
       if(x.fail)throw Error(x.fail);
       if(x.staleRead)x.returnOld=structuredClone(x.record);
        if(req.expectedVersion!==rec.nasVersion||x.failWrite===pid)throw Error('{"code":"VERSION_CONFLICT","status":409}');
       const version=String(Number(req.expectedVersion)+1);
        const stored={...structuredClone(req.map),version,nasVersion:version,updatedByName:'离线样例',updatedAt:'2026-12-30T03:10:00Z'};
+       if(x.taskConflict&&req.sourceKind==='auto_realign'){
+        const changed=await x.store.getJob(x.before.id);
+        changed.links[0].receipt={protected:true};
+        await x.store.saveJob(changed);
+       }
        if(pid===x.key)x.record=stored;
        else x.extraRecords[pid]=stored;
        return {stored:structuredClone(stored),backfill:{urlUpdated:false,spuUpdated:false,urlSkipped:'local-only',spuSkipped:'local-only'}};
@@ -161,9 +179,9 @@ const state=page=>page.evaluate(()=>{
 
 // 20 套同链接只导出配置 16 的两张图，另覆盖全量目录和晚到的真实变动。
 test('CR680 外部目录以最新快照冻结，开关可见且只向接管传入核准图种',async t=>{
- const browser=await chromium.launch({channel:'msedge',headless:true});
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
  t.after(()=>browser.close());
- for(const scenario of ['局部双图','全量缩单套','重关联','过期图只隔离','真正修改','准备前另一个配置变化','首写前另一个配置变化',
+ for(const scenario of ['旧任务开','旧任务关','旧任务防重','旧任务二次漂移','位移续换','局部双图','全量缩单套','重关联','过期图只隔离','真正修改','准备前另一个配置变化','首写前另一个配置变化',
   '准备前读取失败','首写前读取失败','有未保存草稿']){
   await t.test(scenario,async()=>{
    const page=await open(browser,x=>{
@@ -173,6 +191,12 @@ test('CR680 外部目录以最新快照冻结，开关可见且只向接管传�
     const skus=x.rows.map(c=>({skuId:c.skuId,names:[c.name],images:[]}));
     const detail=plan(x.record.detail,6,[20,0]).map(slot=>({...slot,configId:x.rows[slot.number-1]?.id??null}));
     Object.assign(x.record,{counts:[20,0],layoutBands:[{count:20,gapAfter:0}],skus,detail});
+    if(scenario==='位移续换'){
+     x.preflight=true;
+     const before=detail.slice(0,7).map(r=>({url:r.url.replace('old','new')}));
+     Object.assign(x.fresh,{skuImagesEnabled:true,loaded:41,detail:[...before,...detail].map(({url},i)=>({position:i+1,url})),
+      skus:skus.map(r=>({...r,images:[detail[0].url]})),specs:skus.map(r=>({group:'配置',name:r.names[0]}))});
+    }
    });
    try{
     await page.locator('#dd-close-foot').click();
@@ -216,7 +240,7 @@ test('CR680 外部目录以最新快照冻结，开关可见且只向接管传�
      await page.locator('.dd-replace-ext-confirm input').check();
      assert.ok(!(await toggle.isChecked()));
     }
-    const auto=!all&&scenario!=='过期图只隔离';
+    const auto=!all&&scenario!=='过期图只隔离'&&scenario!=='旧任务关';
     if(scenario==='过期图只隔离')assert.ok(await toggle.isDisabled());
     else{
      assert.ok(await toggle.isEnabled());
@@ -232,6 +256,11 @@ test('CR680 外部目录以最新快照冻结，开关可见且只向接管传�
     assert.equal(await page.evaluate(()=>fixture.rows.find(row=>row.id==='c16').nasVersion),'3');
     await page.evaluate(scenario=>{
      const x=window.fixture;
+     if(scenario.startsWith('旧任务')){
+      x.blocks={[x.key]:'详情图总数已变更（原 34 张，现 41 张），请去「详情图定位」重新定位'};
+      const cb=x.el('ddr-auto-refresh-drift');
+      cb.checked=scenario==='旧任务开';cb.dispatchEvent(new Event('change'));
+     }
      if(scenario==='重关联')x.blocks={[x.key]:'模拟首次预检拦截'};
      if(scenario==='真正修改'){
       const change=rows=>rows.map(row=>row.id==='c16'?{...row,nasVersion:'5',price:2500}:row);
@@ -258,6 +287,37 @@ test('CR680 外部目录以最新快照冻结，开关可见且只向接管传�
      historyExports:fixture.historyExports}));
     await run();
     let observed=await result();
+    if(scenario.startsWith('旧任务')){
+     // 进入旧版预检阻断行后，模拟另一窗口在定位页保存，外部目录选择和图种保持不变。
+     await page.evaluate(async scenario=>{
+      const x=fixture;
+      x.blocks=null;
+      if(scenario==='旧任务二次漂移')x.preflight=x.repeat=true;
+      if(scenario==='旧任务防重')x.intents=[{jobId:'other',workbenchProductId:x.key}];
+      x.rows=[...x.remote].reverse();
+      const {plan}=await import('/workbench/detail-map-model.js');
+      const images=x.record.detail.map(({url})=>({url}));
+      images.unshift(...images.slice(0,7).map(r=>({url:r.url.replace('old','new')})));
+      Object.assign(x.record,{version:'2',nasVersion:'2',start:13,loaded:41,reviewedDifferences:scenario==='旧任务关',
+       detail:plan(images,13,[20,0]).map(slot=>({...slot,configId:x.rows[slot.number-1]?.id??null}))});
+     },scenario);
+     await page.locator('.dd-replace-act-btn').filter({hasText:/^重试$/}).first().evaluate(button=>button.onclick());
+     await page.waitForFunction(()=>!detailReplaceTasks.isRunning());
+     observed=await result();
+     const calls=observed.calls.filter(c=>c.action==='replace-takeover');
+     if(scenario==='旧任务防重'){
+      assert.equal(calls.length,1);
+      assert.equal(observed.job.links[0].status,'blocked');
+      assert.ok(observed.job.paused);
+      return;
+     }
+     assert.deepEqual(calls.map(c=>c.detailOps.map(o=>o.position)),[[21],[28]],JSON.stringify(observed.job.links[0].blockers));
+     assert.deepEqual(calls.map(c=>c.autoPublish),[auto,auto]);
+     assert.deepEqual(calls.map(c=>c.skuOps.map(o=>o.specIndex)),[[15],[15]]);
+     assert.ok(!observed.calls.some(c=>c.action==='replace-stage-asset'||c.action==='background'));
+     assert.equal(observed.job.links[0].status,scenario==='旧任务二次漂移'?'blocked':'committed');
+     return;
+    }
     if(scenario==='重关联'){
      const guide=page.locator('#ddr-history-export [data-external-export-help]');
      assert.ok(await guide.isVisible());
@@ -282,6 +342,13 @@ test('CR680 外部目录以最新快照冻结，开关可见且只向接管传�
     }
     const takeovers=observed.calls.filter(call=>call.action==='replace-takeover');
     const stages=observed.calls.filter(call=>call.action==='replace-stage-external-asset');
+    if(scenario==='位移续换'){
+     assert.deepEqual(takeovers.map(c=>c.detailOps.map(o=>o.position)),[[21],[28]],JSON.stringify(observed.job.links[0].blockers));
+     assert.deepEqual(takeovers.map(c=>c.skuOps.map(o=>o.specIndex)),[[15],[15]]);
+     assert.deepEqual(stages.map(c=>c.assetId),['asset-0','asset-1','asset-0','asset-1']);
+     assert.ok(!observed.calls.some(c=>c.action==='replace-stage-asset'));
+     return;
+    }
     if(scenario.includes('读取失败')||scenario==='有未保存草稿'){
      assert.equal(takeovers.length,0);
      assert.equal(stages.length,scenario.startsWith('首写前')?2:0);
@@ -319,7 +386,7 @@ test('CR680 外部目录以最新快照冻结，开关可见且只向接管传�
 });
 
 test('补导保留纯内置目标，内置历史任务重新关联外部图片后显示重选指引',async t=>{
- const browser=await chromium.launch({channel:'msedge',headless:true});
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
  t.after(()=>browser.close());
  const page=await open(browser,x=>{x.external=true;});
  try{
@@ -504,9 +571,186 @@ test('旧图位记录在原任务直接继续，成功核实后一次回写，�
  assert.equal(await page.evaluate(()=>window.fixture.calls.filter(c=>c.action==='replace-takeover').length),6);
 });
 
+function shiftFixture(x){
+   // 仅模拟用户描述的布局，配置 ID、图键和间隔位置均为测试值。
+   x.rows=Array.from({length:20},(_,i)=>({...x.rows[0],id:'c'+(i+1),name:'配置'+(i+1),
+    skuId:String(7000000000001+i),workspaceOrder:i,product:'CR680 '+x.record.spu}));
+   const skus=x.rows.map(c=>({skuId:c.skuId,names:[c.name],images:[]}));
+   const images=Array.from({length:42},(_,i)=>({url:'https://p3-aio.ecombdimg.com/ecom-shop-material/old-'+(i+1)+'.png'}));
+   const bands=[{count:10,gapAfter:1},{count:10,gapAfter:0}];
+   Object.assign(x.record,{skus,loaded:42,start:9,layoutBands:bands,counts:[20,0],bindingConfigs:x.rows.map(({id})=>({id})),
+    detail:plan(images,9,bands).map(r=>({...r,configId:x.rows[r.number-1]?.id??null}))});
+   const extra=images.slice(0,7).map(r=>({url:r.url.replace('old','new')}));
+   Object.assign(x.fresh,{skus,loaded:49,detail:[images[0],...extra,...images.slice(1)].map((r,i)=>({...r,position:i+1}))});
+}
+
+test('换图预检仅数量变化，自动更新一次再按新图位复检',async t=>{
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
+ t.after(()=>browser.close());
+ for(const flag of ['normal','legacy','sequence','other','repeat','staleRead','taskConflict','lock','sku','conflict','changed','evidence','mixed']){
+  await t.test(flag,async t=>{
+   const page=await open(browser,x=>{
+    shiftFixture(x);
+    x.preflight=true;x[flag]=true;
+    if(flag==='conflict')x.failWrite=x.key;
+    if(flag==='sequence'){x.fresh.detail.length=42;x.fresh.loaded=42;}
+    if(flag==='changed'||flag==='mixed')x.fresh.detail[15].url=x.fresh.detail[15].url.replace('old','changed');
+   });
+   t.after(()=>page.close());
+   await act(page,'dd-close-foot');
+   await page.evaluate(async()=>{
+    const x=fixture;
+    const {createReplaceStore}=await import('/workbench/detail-replace-store.js');
+    const {buildFrozenLinkPlan,createReplaceJob}=await import('/workbench/detail-replace-model.js');
+    const {products}=await import('/workbench/detail-map-model.js');
+    const [product]=products(x.rows,x.shop);
+    const plan=buildFrozenLinkPlan({product,fullConfigs:x.rows,savedRecord:x.record,
+     candidate:{allConfigs:false,configIds:['c1','c11']},wantDetail:true,wantSku:!!x.sku});
+    if(!plan.eligible)throw Error(plan.blockedReasons.join('；'));
+    const plans=[plan];
+    if(x.mixed){
+     const spu='3000000000000000002',pid='second';
+     const cfgs=x.rows.map(c=>({...c,id:'other-'+c.id,productId:pid,spu}));
+     const record=structuredClone(x.record);
+     Object.assign(record,{spu,productId:spu,workbenchProductId:pid,doudianProductId:spu,detected:{...record.detected,spu,productId:spu}});
+     for(const row of record.detail)if(row.configId)row.configId='other-'+row.configId;
+     for(const row of record.bindingConfigs)row.id='other-'+row.id;
+     x.rows.push(...cfgs);x.extraRecords={[pid]:record};
+     plans.push(buildFrozenLinkPlan({product:products(cfgs,x.shop)[0],fullConfigs:cfgs,savedRecord:record,
+      candidate:{allConfigs:false,configIds:['other-c1']},wantDetail:true,wantSku:false}));
+    }
+    const job=createReplaceJob({shopId:x.shop.id,shop:x.shop.name,plans,title:'位移隔离'});
+    if(x.legacy)Object.assign(job.links[0],{status:'blocked',blockers:['详情图总数已变更（原 42 张，现 49 张），请去「详情图定位」重新定位']});
+    x.store=createReplaceStore(x.shop.id);x.before=job;
+    await x.store.saveJob(job);
+    await window.openDoudianReplaceTasks([]);
+   });
+   await runOld(page);
+   const {row,ops,saves,reads}=await page.evaluate(async()=>{
+    const x=fixture,job=await x.store.getJob(x.before.id);
+    return {row:job.links[0],ops:x.calls.filter(c=>c.action==='replace-takeover').map(c=>c.detailOps.map(o=>o.position)),
+     saves:x.calls.filter(c=>c.action==='save').map(c=>c.sourceKind),reads:x.calls.filter(c=>c.action==='background').length};
+   });
+   if(flag==='mixed'){
+    assert.deepEqual(ops,[[9,20],[9]]);
+    assert.deepEqual(saves,['replace_commit']);
+    assert.equal(row.status,'blocked');
+    return;
+   }
+   if(flag==='evidence'){
+    assert.equal(ops.length,1);assert.equal(reads,0);assert.equal(saves.length,0);
+    assert.match(row.status,/unknown/i);return;
+   }
+   const ok=['normal','legacy','sequence'].includes(flag);
+   assert.deepEqual(ops,ok||flag==='repeat'?[[9,20],[16,27]]:[[9,20]],JSON.stringify(row.blockers));
+   assert.equal(reads,['lock','other'].includes(flag)?0:1);
+   assert.deepEqual(saves,ok?['auto_realign','replace_commit']:['other','lock','sku','changed'].includes(flag)?[]:['auto_realign']);
+   if(flag==='taskConflict')assert.ok(row.receipt.protected);
+   else assert.equal(row.status,ok?'committed':'blocked',JSON.stringify(row.blockers));
+  });
+ }
+});
+
+test('总览一键更新只采集已选隐藏商品，保存回读后再次运行未变跳过',async t=>{
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
+ t.after(()=>browser.close());
+ const page=await open(browser,shiftFixture);
+ await page.locator('#tab-overview').click();
+ const button=page.locator('#dd-overview-update');
+ await page.locator('.dd-overview-check input').check();
+ await page.locator('#dd-overview-search').fill('隐藏已选');
+ assert.match(await button.textContent(),/已选1 个，含隐藏 1 个/);
+ for(let i=1;i<=2;i++){
+  await button.click();
+  await page.waitForFunction(()=>!fixture.el('dd-overview-update').disabled);
+  const status=await page.locator('#dd-update-progress').textContent();
+  assert.match(status,i===1?/已更新 1/:/未变 1/);
+ }
+ const result=await page.evaluate(()=>({start:fixture.record.start,actions:fixture.calls.map(c=>c.action)}));
+ assert.equal(result.start,16);
+ assert.equal(result.actions.filter(a=>a==='save').length,1);
+ assert.equal(result.actions.filter(a=>a==='close-reader-batch').length,2);
+ assert.ok(!result.actions.some(a=>a.startsWith('replace-')));
+});
+
+test('总览串行混批保留手绑和保护，暂停释放读取器，继续不重复保存',async t=>{
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
+ t.after(()=>browser.close());
+ const page=await open(browser,x=>{
+  shiftFixture(x);
+  const [product]=products(x.rows,x.shop);
+  const manual=[{position:9,mode:'config',configId:'c1'},{position:32,mode:'protect'}];
+  Object.assign(x.record,applyManualBindings(product,x.record.detail,9,x.record.layoutBands,[],manual));
+  const other='3000000000000000002';
+  x.rows.push({...x.rows[0],id:'extra',productId:'extra',product:'异常',spu:other},
+   {...x.rows[0],id:'missing',productId:'missing',product:'未定位',spu:'3000000000000000003'});
+  x.extraRecords={extra:{...x.record,workbenchProductId:'extra',productId:other,doudianProductId:other,spu:other}};
+  x.hold=true;
+ });
+ await page.locator('#tab-overview').click();
+ const button=page.locator('#dd-overview-update');
+ assert.match(await button.textContent(),/全店2 个/);
+ await button.click();
+ await page.waitForFunction(()=>!!fixture.release);
+ await page.locator('#dd-update-pause').click();
+ await page.evaluate(()=>{fixture.hold=false;fixture.release();});
+ await page.waitForFunction(()=>fixture.el('dd-update-pause').textContent==='继续');
+ assert.ok(await button.isDisabled());
+ assert.ok(await page.locator('#dd-overview-batch').isDisabled());
+ await page.locator('#dd-overview-search').fill('不存在');
+ await page.locator('#dd-update-pause').click();
+ await page.waitForFunction(()=>fixture.el('dd-update-stop').hidden);
+ assert.match(await page.locator('#dd-update-status').textContent(),/已完成 2.2.*已更新 1.*待核对 1/);
+ const result=await page.evaluate(()=>({bindings:fixture.record.manualBindings,calls:fixture.calls.map(c=>c.action)}));
+ assert.deepEqual(result.bindings.map(r=>[r.position,r.mode]),[[16,'config'],[39,'protect']]);
+ assert.equal(result.calls.filter(a=>a==='save').length,1);
+ assert.equal(result.calls.filter(a=>a==='close-reader-batch').length,2);
+ assert.ok(await button.isDisabled());
+});
+
+test('更新定位等待期间停止或失权，晚回包不写入',async t=>{
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
+ t.after(()=>browser.close());
+ for(const flag of ['stop','lost','shop']){
+  const page=await open(browser,x=>{shiftFixture(x);x.hold=true;});
+  await page.locator('#tab-overview').click();
+  await page.locator('#dd-overview-update').click();
+  await page.waitForFunction(()=>!!fixture.release);
+  if(flag==='stop')await page.locator('#dd-update-stop').click();
+  await page.evaluate(flag=>{
+   if(flag==='lost')fixture.allowed=false;
+   if(flag==='shop')fixture.shop={id:'other',name:'其他店铺'};
+   fixture.release();
+  },flag);
+  await page.waitForFunction(()=>fixture.el('dd-update-stop').hidden);
+  const {actions}=await state(page);
+  assert.ok(!actions.includes('save')&&actions.includes('close-reader-batch'));
+  await page.close();
+ }
+});
+
 test('旧定位重新采集与人工确认',async t=>{
  const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
  t.after(()=>browser.close());
+ await t.test('CR680 合成 42→49 张，确认一次保存并回读 20 个顺位和一个间隔',async t=>{
+  const page=await open(browser,shiftFixture);
+  t.after(()=>page.close());
+  await act(page,'refresh');
+  const preview=await state(page);
+  assert.match(preview.alert,/整段后移7 张.*#9 → #16.*净增7/);
+  assert.ok(!preview.saveDisabled&&!preview.actions.includes('save'));
+  await page.locator('#dd-alerts summary').click();
+  assert.match(preview.alert,/#19 → #26 间隔/);
+  await act(page,'btn-save-db');
+  const stored=await page.evaluate(()=>fixture.record);
+  assert.equal(stored.start,16);
+  assert.equal(stored.detail[25].role,'gap');
+  assert.equal(stored.manualBindings?.length||0,0);
+  assert.deepEqual(stored.detail.filter(r=>r.configId).map(r=>r.configId),Array.from({length:20},(_,i)=>'c'+(i+1)));
+  const {actions}=await state(page);
+  assert.equal(actions.filter(a=>a==='save').length,1);
+  assert.ok(actions.lastIndexOf('read')>actions.lastIndexOf('save'));
+ });
  await t.test('34 图中第 6 张已更换，反序的 13 个 SKU 保持业务数据原样',async t=>{
   const page=await open(browser);
   t.after(()=>page.close());
@@ -875,7 +1119,7 @@ test('X400CG 旧脚本无 ID 选区沿用原图位，不将名单、争位或重
  }
 });
 test('X400CG 维护补全、重采与全店总览共用可信归属，旧图不留白',async t=>{
- const browser=await chromium.launch({channel:'msedge',headless:true});
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
  t.after(()=>browser.close());
  for(const kind of 'ABCDEF')await t.test(kind,async t=>{
   const page=await open(browser,x=>x400(x,kind));t.after(()=>page.close());
@@ -904,7 +1148,7 @@ test('X400CG 维护补全、重采与全店总览共用可信归属，旧图不�
  });
 });
 test('X400CG 跳过升级包后沿用原任务局部图位，发前预验、换后回读及版本锁',async t=>{
- const browser=await chromium.launch({channel:'msedge',headless:true});
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
  t.after(()=>browser.close());
  for(const kind of ['A','B','C','D','E','F','409','SKU','另存'])await t.test(kind,async t=>{
   const page=await open(browser,x=>{
@@ -932,8 +1176,8 @@ test('X400CG 跳过升级包后沿用原任务局部图位，发前预验、换�
  });
 });
 
-test('X400CG 重定位单条批量校验一致，唯一顺移可代勾，真实变化需本人核对',async t=>{
- const browser=await chromium.launch({channel:'msedge',headless:true});
+test('X400CG 重定位单条批量校验一致，顺位重排或原位手绑需本人核对',async t=>{
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
  t.after(()=>browser.close());
  for(const batch of [false,true])for(const mode of ['顺移','手绑','陌生SKU','错店','待核','重复','换图','错序']){
   await t.test((batch?'批量':'单条')+mode,async t=>{
@@ -958,7 +1202,9 @@ test('X400CG 重定位单条批量校验一致，唯一顺移可代勾，真实�
     await page.locator('#ddr-reloc-batch-update').click();
     await page.waitForFunction(()=>fixture.calls.some(c=>c.action==='close-reader-batch'));
     const cb=page.locator('.dd-batch-reloc-cb');
-    assert.equal(await cb.isChecked(),safe,await page.locator('.dd-batch-reloc-item').textContent());
+    // D 的顺位已重排，F 的手绑未移动。两者均须人手勾选，保留后续保存归属验证。
+    assert.equal(await cb.isChecked(),false,await page.locator('.dd-batch-reloc-item').textContent());
+    if(safe)await cb.check();
     assert.equal(await cb.isDisabled(),blocked);
    }else{
     await page.locator('.dd-replace-relocate-btn').first().click();
@@ -978,7 +1224,7 @@ test('X400CG 重定位单条批量校验一致，唯一顺移可代勾，真实�
 });
 
 test('旧队列重定位按最新索引核对，读取失败或他端增删逐条停用，保存前仍复查',async t=>{
- const browser=await chromium.launch({channel:'msedge',headless:true});
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
  t.after(()=>browser.close());
  for(const batch of [false,true])for(const change of ['新增','删除','失败','关联失败','正常','预览后新增']){
   await t.test((batch?'批量':'单条')+change,async t=>{
@@ -1000,7 +1246,9 @@ test('旧队列重定位按最新索引核对，读取失败或他端增删逐�
     await page.locator('#ddr-reloc-batch-update').click();
     await page.waitForFunction(()=>fixture.calls.some(c=>c.action==='close-reader-batch'));
     const box=page.locator('.dd-batch-reloc-cb');
-    assert.equal(await box.isChecked(),valid,await page.locator('.dd-batch-reloc-item').textContent());
+    // 未发生位移仍可人工确认，保存时须再次核对索引。
+    assert.equal(await box.isChecked(),false,await page.locator('.dd-batch-reloc-item').textContent());
+    if(valid)await box.check();
     assert.equal(await box.isDisabled(),!valid);
    }else{
     await page.locator('.dd-replace-relocate-btn').first().click();
@@ -1022,7 +1270,7 @@ test('旧队列重定位按最新索引核对，读取失败或他端增删逐�
 });
 
 test('旧队列关闭、换店、切任务或重新打开后，晚回包不再弹窗或发起采集',async t=>{
- const browser=await chromium.launch({channel:'msedge',headless:true});
+ const browser=await chromium.launch(process.platform==='win32'?{channel:'msedge',headless:true}:{headless:true});
  t.after(()=>browser.close());
  for(const batch of [false,true])for(const action of ['关闭','换店','新任务','重开','重开并再次定位']){
   await t.test((batch?'批量':'单条')+action,async t=>{

@@ -1,4 +1,4 @@
-import {replaceImageKey,computeRecordVersion,stableDigest,restoreSlotOwners,retainedCaptureBindings,bindingDiff,activeConfigs,applyManualBindings,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,imageKey,imageUrl,isLayoutBandsInput,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan as planDetailSlots} from './detail-map-model.js';
+import {inspectDetailShift,validate as validateMap,replaceImageKey,computeRecordVersion,stableDigest,restoreSlotOwners,retainedCaptureBindings,bindingDiff,activeConfigs,applyManualBindings,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,imageKey,imageUrl,isLayoutBandsInput,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan as planDetailSlots} from './detail-map-model.js';
 import {computeExportConfigDigest,normalizeManifestRelativePath} from './image-export-manifest.js';
 
 export const DETAIL_IMAGE_MAX_COUNT=50;
@@ -1563,6 +1563,40 @@ export function analyzeRelocateDrift(savedRecord,liveDetailItems,product=null){
   ...classified,
   summaryText:summaryParts.join('；')
  };
+}
+
+// 登录、错店等全局异常应停队，单品数据异常则保留给人工处理。
+export function shiftSessionIssue(capture,product){
+ return capture?.errorCode==='NOT_LOGGED_IN'||capture?.wrongShop||capture?.reason==='wrong-shop'||
+  capture?.needsLogin||capture?.session||[capture?.shop,capture?.detected?.shop].some(name=>name&&name!==product.shop);
+}
+
+// 自动更新只接受完整原始采集。先按旧布局找位，再用正式保存规则重放新布局。
+export function automaticShiftDraft(product,savedRecord,capture){
+ const skips=savedRecord.skippedConfigIds||[];
+ if(!capture||capture.schema!=='doudian.detail-map.v1'||capture.error||capture.errorCode||capture.pending||capture.cancelled||capture.simulated||
+    capture.manual||capture.wrongShop||capture.skuImageSwitchConflict||capture.loaded!==capture.detail?.length||
+    savedRecord.simulated||savedRecord.pending||savedRecord.loaded!==savedRecord.detail.length)
+  throw Error('采集不完整或来源冲突，请人工核对');
+ const raw=validateMap(product,{...capture,skippedConfigIds:skips},savedRecord,true,true);
+ if(raw.associationConflict||raw.differences.length||bindingDiff(product,savedRecord).issues.length||
+    capture.detail.some(r=>r.sourceConflict||r.key&&replaceImageKey(r.key)!==replaceImageKey(r.url)))
+  throw Error('配置、规格或图序存在差异，请人工核对');
+ const shift=inspectDetailShift(product,savedRecord,capture,skips);
+ if(!shift.pure){
+  if(shift.stationary&&
+     savedRecord.detail.length===capture.detail.length&&
+     savedRecord.detail.every((r,i)=>replaceImageKey(r.url)===replaceImageKey(capture.detail[i].url)))return null;
+  throw Error(shift.summary);
+ }
+ const draft=buildRelocatedRecordDraft({product,savedRecord,liveSnapshot:{fullCapture:capture},start:shift.start,
+  layoutBands:shift.bands,manualBindings:shift.bindings,skippedConfigIds:skips});
+ // 自动采集不能冒充手动确认，来源由 auto_realign 单独记录。
+ draft.reviewedDifferences=false;
+ const normalized=validateMap(product,draft,savedRecord);
+ if(normalized.differences.length||!inspectDetailShift(product,savedRecord,capture,skips,normalized).pure)
+  throw Error('新图位与旧归属不符，请人工核对');
+ return {draft:normalized,shift};
 }
 
 /**
