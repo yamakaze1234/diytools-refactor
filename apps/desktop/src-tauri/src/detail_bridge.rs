@@ -7,6 +7,32 @@ type Reply = std::sync::mpsc::Sender<Value>;
 static WAITING: Mutex<Option<(String, Reply)>> = Mutex::new(None);
 // 待核对只留在当前进程，按账号与店铺隔离，不写入正式定位。
 static REVIEWS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+// 页签只取当前操作人本店快照。读取不轮转、不删除，旧入口继续兼容逐项查询。
+pub(super) fn pending_snapshot(uid: &str, shop: &str) -> Result<Value, String> {
+    let list = REVIEWS.lock().map_err(|_| "暂存不可用")?;
+    Ok(Value::Array(list.iter().filter(|v| v["uid"] == uid && v["shop"] == shop).cloned().collect()))
+}
+
+// 只保留识别冲突所需的枚举和版本。旧内部键仅供本机复核，不传给网页。
+fn review_conflict(raw: &Value) -> (&'static str, Value) {
+    let (code, reason) = match raw["code"].as_str() {
+        Some("VERSION_CONFLICT") => ("VERSION_CONFLICT", "定位版本已变化，请刷新核对"),
+        Some("EXTERNAL_ID_CONFLICT") if raw["details"]["pending_review"] == true =>
+            ("EXTERNAL_ID_CONFLICT", "商品曾绑定其他链接，请复核归属"),
+        Some("EXTERNAL_ID_CONFLICT") => ("EXTERNAL_ID_CONFLICT", "商品编号已由本店其他链接占用"),
+        Some("EXTERNAL_ID_MISMATCH") => ("EXTERNAL_ID_MISMATCH", "当前链接的商品编号已变化"),
+        _ => ("DETAIL_REVIEW_CHANGED", "定位记录或商品绑定已变化，请重新核对"),
+    };
+    let mut safe = json!({"status":409,"code":code});
+    if code == "EXTERNAL_ID_CONFLICT" {
+        safe["details"] = json!({"pending_review":raw["details"]["pending_review"] == true,
+            "internal_id":raw["internalId"].as_str().filter(|id| valid_internal_id(id))});
+    } else if code == "VERSION_CONFLICT" {
+        safe["current"] = json!({"version":raw["current"]["version"].as_str()
+            .filter(|s| s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))});
+    }
+    (reason, safe)
+}
 pub(super) fn pending(uid: &str, shop: &str) -> Result<Value, String> {
     let mut list = REVIEWS.lock().map_err(|_| "暂存不可用")?;
     let Some(i) = list
@@ -20,10 +46,15 @@ pub(super) fn pending(uid: &str, shop: &str) -> Result<Value, String> {
     Ok(value)
 }
 pub(super) fn clear_review(uid: &str, shop: &Value, id: &Value) {
-    REVIEWS
-        .lock()
-        .unwrap()
-        .retain(|v| v["uid"] != uid || &v["shop"] != shop || &v["payload"]["productId"] != id);
+    clear_at(uid,shop,id,None);
+}
+pub(super) fn review_time(uid: &str, shop: &Value, id: &Value) -> Option<u64> {
+    REVIEWS.lock().ok()?.iter().find(|v| v["uid"] == uid && &v["shop"] == shop &&
+        &v["payload"]["productId"] == id)?["receivedAtMs"].as_u64()
+}
+pub(super) fn clear_at(uid: &str, shop: &Value, id: &Value, time: Option<u64>) {
+    REVIEWS.lock().unwrap().retain(|v| v["uid"] != uid || &v["shop"] != shop ||
+        &v["payload"]["productId"] != id || time.is_some_and(|t| v["receivedAtMs"] != t));
 }
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 pub(super) struct Bridge {
@@ -336,7 +367,8 @@ impl Bridge {
                             let conflict=detail_error(e.clone());
                             if conflict["status"]!=409{return Err(denied(e))}
                             status="pending_review".into();
-                            decision["reason"]=json!("定位记录或商品绑定已变化，请重新核对");
+                            let (reason, conflict)=review_conflict(&conflict);
+                            decision["reason"]=json!(reason);
                             decision["conflict"]=conflict;
                             decision["map"]=Value::Null;
                         }
@@ -345,6 +377,9 @@ impl Bridge {
                     store_before(&self.root,&json!({"action":"save","shopId":shop,"workbenchProductId":id,"map":map,"bridgeExpected":records.get(id)}),Some(end)).map_err(denied)?;
                 }
         }
+        // 时间在响应该次回传时生成，页面重开补拉也保留原时间。
+        let received = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as u64;
         match status.as_str() {
             "saved"=>clear_review(&op.uid,&json!(shop),&data["payload"]["productId"]),
             "pending_review" => {
@@ -357,13 +392,18 @@ impl Bridge {
                 if list.len() >= 32 {
                     return Err(denied("待核对列表已满，请先处理".into()));
                 }
-                list.push(json!({"uid":op.uid,"shop":shop,"payload":data["payload"],"id":decision["id"],"reason":decision["reason"],"conflict":decision["conflict"]}));
+                list.push(json!({"uid":op.uid,"shop":shop,"receivedAtMs":received,
+                    "scriptVersion":data["scriptVersion"],"workbenchVersion":WORKBENCH_APP_VERSION,
+                    "matchedProductName":decision["matchedProductName"],"configCount":decision["configCount"],
+                    "payload":data["payload"],"id":decision["id"],"reason":decision["reason"],"conflict":decision["conflict"]}));
             }
             "unmatched" => {}
             _ => return Err(denied("未能读取店铺商品索引，请检查登录和连接".into())),
         }
         Ok(
-            json!({"local":{"shopId":shop,"payload":data["payload"],"id":decision["id"],"map":decision["map"]},"ok":status!="unmatched","status":status,"reason":decision["reason"],"conflict":decision["conflict"],"matchedProductName":decision["matchedProductName"],"shopName":shop_display_name(shop),"configCount":decision["configCount"],"imageCount":data["payload"]["detail"].as_array().map(Vec::len),"workbenchVersion":WORKBENCH_APP_VERSION,"accountDisplayName":op.display_name}),
+            json!({"receivedAtMs":received,"scriptVersion":data["scriptVersion"],
+                "productId":data["payload"]["productId"],"storage":if self.remote.is_some() {"nas"} else {"local"},
+                "local":{"accountUid":op.uid,"shopId":shop,"payload":data["payload"],"id":decision["id"],"map":decision["map"]},"ok":status!="unmatched","status":status,"reason":decision["reason"],"conflict":decision["conflict"],"matchedProductName":decision["matchedProductName"],"shopName":shop_display_name(shop),"configCount":decision["configCount"],"imageCount":data["payload"]["detail"].as_array().map(Vec::len),"workbenchVersion":WORKBENCH_APP_VERSION,"accountDisplayName":op.display_name}),
         )
     }
 }
@@ -402,6 +442,10 @@ pub(super) fn serve(
                             if method == "POST" && path.starts_with("/bridge/ingest/") {
                                 notify(v.clone());
                                 v.as_object_mut().unwrap().remove("local");
+                                // 网页只需脱敏原因、时间和类型，禁止带出本机归属键或更新人。
+                                if v["conflict"].is_object() {
+                                    v["conflict"] = json!({"status":409,"code":v["conflict"]["code"]});
+                                }
                             }
                         }
                         let _ = tx.send(res);
@@ -522,7 +566,10 @@ mod tests {
             if stale {
                 assert!(result.unwrap_err().2.contains("回读"));
             } else {
-                assert_eq!(result.unwrap()["status"],"saved");
+                let receipt=result.unwrap();
+                assert_eq!(receipt["status"],"saved");
+                assert_eq!(receipt["storage"],"nas");
+                assert_eq!(receipt["productId"],"123");
             }
         }
     }
@@ -549,8 +596,23 @@ mod tests {
         let result=b.process("POST",&path,&serde_json::to_vec(&data).unwrap(),Instant::now()+Duration::from_secs(5)).unwrap();
         assert_eq!(result["status"],"pending_review");
         assert_eq!(result["conflict"]["current"]["version"],"9");
+        assert!(result["receivedAtMs"].as_u64().unwrap()>0);
+        let items=pending_snapshot("acceptance-operator","intel").unwrap();
+        assert!(items.as_array().unwrap().iter().any(|v|v["payload"]==data["payload"]&&v["receivedAtMs"]==result["receivedAtMs"]));
+        for (who,store) in [("other","intel"),("acceptance-operator","jonsbo")] {
+            assert!(!pending_snapshot(who,store).unwrap().as_array().unwrap().iter().any(|v|v["payload"]==data["payload"]));
+        }
+        let (_,safe)=review_conflict(&json!({"code":"EXTERNAL_ID_CONFLICT","internalId":"from-old",
+            "details":{"pending_review":true,"product_name":"private"},"current":{"updated_by_name":"private"}}));
+        assert!(!safe.to_string().contains("private"));
+        assert_eq!(safe["details"]["internal_id"],"from-old");
         assert!(REVIEWS.lock().unwrap().iter().any(|v|v["payload"]==data["payload"]));
-        clear_review("acceptance-operator",&json!("intel"),&json!("987654"));
+        let key=json!("987654");
+        let time=review_time("acceptance-operator",&json!("intel"),&key).unwrap();
+        clear_at("acceptance-operator",&json!("intel"),&key,Some(time-1));
+        assert_eq!(review_time("acceptance-operator",&json!("intel"),&key),Some(time));
+        clear_at("acceptance-operator",&json!("intel"),&key,Some(time));
+        assert_eq!(review_time("acceptance-operator",&json!("intel"),&key),None);
         assert!(!tmp.path().join("detail-lab/intel/maps").exists());
     }
 

@@ -87,6 +87,10 @@ export const layout=`<dialog id="doudian-detail-dialog" aria-labelledby="dd-dial
     </section>
     <div id="dd-background" hidden>正在后台读取详情图 <button id="dd-cancel-reader">取消读取</button></div>
     <div id="dd-companion" hidden>请在抖店窗口操作，完成后返回工作台</div>
+    <div id="dd-pending-error" class="dd-pending-notice" role="alert" hidden>
+      <span>读取脚本待核对失败，当前内容已保留。请核对登录账号和店铺后重试。</span>
+      <button id="dd-pending-retry" type="button">重新读取待核对</button>
+    </div>
     <div id="dd-pending-notice" class="dd-pending-notice" role="status" hidden>
       <span id="dd-pending-notice-text"></span>
       <div class="dd-pending-notice-actions">
@@ -115,7 +119,7 @@ export const layout=`<dialog id="doudian-detail-dialog" aria-labelledby="dd-dial
     <section id="dd-pending-empty" class="dd-pending-empty" aria-labelledby="tab-pending" hidden>
       <article class="dd-pending-empty-card">
         <h3>当前没有需要人工核对的脚本回传项</h3>
-        <p>脚本回传的无冲突项已自动保存；只有遇到张数变化、首图偏移或未匹配到本店商品时，才会出现在这里等待人工确认。</p>
+        <p>仅显示当前账号、本店、本次工作台进程收到的待核对项。退出工作台后暂存清空，保存结果请在全店总览核对。</p>
         <button id="dd-pending-empty-overview" type="button" class="primary">查看全店总览</button>
       </article>
     </section>

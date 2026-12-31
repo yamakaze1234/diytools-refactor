@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
-const USERSCRIPT_PATH = 'D:\\orca\\抖店运营自动化\\numbfish\\详情图定位\\抖店详情图定位.user.js';
+const USERSCRIPT_PATH = process.env.DETAIL_USER_SCRIPT || 'D:\\orca\\抖店运营自动化\\numbfish\\详情图定位\\抖店详情图定位.user.js';
 
 test('外置油猴脚本 v0.3.x 元数据、语法与双向账号/版本握手协议离线验证', async t => {
   if (!fs.existsSync(USERSCRIPT_PATH)) {
@@ -67,7 +67,7 @@ test('外置油猴脚本 v0.3.x 元数据、语法与双向账号/版本握手�
         const body = JSON.parse(raw);
         receivedEnvelopes.push(body);
         return sendJson(200, {
-          status:'saved',shopName:body.payload.shop,imageCount:1,matchedProductName:'样本',configCount:1,accountDisplayName:'测试运营',
+          status:'saved',storage:'nas',productId:body.payload.productId,shopName:body.payload.shop,imageCount:1,matchedProductName:'样本',configCount:1,accountDisplayName:'测试运营',
           ok: true,
           receivedAt: new Date().toISOString(),
           workbenchVersion: '0.2.90',
@@ -166,7 +166,7 @@ test('外置油猴脚本 v0.3.x 元数据、语法与双向账号/版本握手�
   assert.equal(receivedEnvelopes[0].scriptVersion, '0.3.1');
   assert.equal(receivedEnvelopes[0].confirmedAccountUid, 'op-1');
   assert.equal(receivedEnvelopes[0].confirmedWorkbenchVersion, '0.2.90');
-  assert.match(accepted.messages.at(-1), /已保存.*v0\.2\.90/);
+  assert.match(accepted.messages.at(-1), source.includes('工作台正式保存成功')?/工作台正式保存成功/:/已保存.*v0\.2\.90/);
 });
 
 test('正式工作台测试版 UI：无黄色隔离标签、标注「测试版」、一级「脚本持久配对码」与核验横幅展示', async t => {
@@ -218,6 +218,7 @@ test('正式工作台测试版 UI：无黄色隔离标签、标注「测试版�
     };
     install({
       product: () => 'wb-1',
+      account: () => 'op-1',
       shop: () => shop,
       readIndex: async () => ({ summaries: rows }),
       allowed: () => true,
@@ -230,7 +231,7 @@ test('正式工作台测试版 UI：无黄色隔离标签、标注「测试版�
         if (req.action === 'read' || req.action === 'read-preset') return null;
         if (req.action === 'probe-login') return { logged: true, hasProfile: true, shop: shop.name };
         if(req.action==='bridge-info')return {code:'本机模拟',displayName:'测试运营',version:'0.2.90'};
-        if(req.action==='bridge-pending')return {id:'wb-1',payload:samplePayload,reason:'需核对图序'};
+        if(req.action==='bridge-pending')return [{uid:'op-1',shop:shop.id,id:'wb-1',payload:samplePayload,reason:'需核对图序'}];
         if (req.action === 'cancel') return null;
         return null;
       }

@@ -15,7 +15,7 @@ export async function checkOperator(db,member,shop){
 }
 
 // 既有收据只允许本人查询和追加。独立动作与随机操作键隔离通用回执，核销采用签发时预留的唯一键。
-export async function reviewTransfer(db,member,shop,id,mode,input,prior,targets,purgedRelease){
+export async function reviewTransfer(db,member,shop,id,mode,input,prior,targets,purgedRelease,range){
  const {body,review={}}=input;
  const {rows:former}=await db.query(`SELECT configuration_id,version::text,archived_at FROM intel_live.configurations
   WHERE shop_id=$1 AND product_id=$2 ORDER BY configuration_id FOR UPDATE`,[shop,prior.internal_id]);
@@ -31,7 +31,7 @@ export async function reviewTransfer(db,member,shop,id,mode,input,prior,targets,
  if(review?.fingerprint!==fingerprint)throw changed();
  const actor=[member.workspaceId,member.uid];
  async function append(key,action,extra){
-  const result={detailTransfer:action,...scope,...extra};
+  const result={detailTransfer:action,...scope,...range,...extra};
   const {rows}=await db.query(`INSERT INTO intel_live.workspace_receipts(workspace_id,actor_uid,operation_id,shop_id,kind,request_sha256,result,created_at)
    VALUES($1,$2,$3,$4,'configurations',$5,$6,clock_timestamp()) RETURNING created_at`,[...actor,key,shop,fingerprint,JSON.stringify(result)]);
   await db.query(`INSERT INTO intel_live.workspace_audit(workspace_id,actor_uid,operation_id,position,resource_id,action,previous_version,next_version,request_id)
@@ -44,8 +44,7 @@ export async function reviewTransfer(db,member,shop,id,mode,input,prior,targets,
   const manual=review.method==='manual_v1';
   requireValue(manual?review.manualReviewed===true&&legacy.every(k=>!Object.hasOwn(review,k)):
    !Object.hasOwn(review,'method')&&!Object.hasOwn(review,'manualReviewed')&&legacy.every(k=>review[k]===true),'DETAIL_REVIEW_REQUIRED',409);
-  const evidence=manual?{method:review.method,manualReviewed:true,spu:body.spu,start:body.start,
-   end:body.start+targets.length-1,count:targets.length}:{allMachinesChecked:true,noOutstanding:true,oldClientsStopped:true};
+  const evidence=manual?{method:review.method,manualReviewed:true,spu:body.spu}:{allMachinesChecked:true,noOutstanding:true,oldClientsStopped:true};
   const grant=randomUUID();
   const at=await append(grant,'detail_transfer_approved',{consume:randomUUID(),...evidence});
   return {grant,fingerprint,expiresAt:new Date(+new Date(at)+300000).toISOString()};

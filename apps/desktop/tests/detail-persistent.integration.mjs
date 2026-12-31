@@ -62,8 +62,35 @@ try{
     // 0.3.8 切换选项立即生效。
    }
   }
+  // 仅新版脚本检查四类状态。模拟回执不访问 NAS，真实环回请求次数保持不变。
+  if(script.includes('工作台正式保存成功')&&id==='111'&&start===2){
+   assert.match(await page.locator('#sync-info').innerText(),/已读取工作台配置/);
+   await page.locator('#preview').click();
+   await page.locator('#ok').check();
+   await page.locator('#save').click();
+   assert.match(await page.locator('#note').innerText(),/已保存到脚本本地/);
+   assert.equal(statuses.length,2);
+   await page.evaluate(()=>{
+    const request=window.GM_xmlhttpRequest;
+    window.GM_xmlhttpRequest=o=>{
+     if(!o.url.includes('/ingest/')||!window.mockReceipt)return request(o);
+     const {payload,confirmedWorkbenchVersion}=JSON.parse(o.data);
+     o.onload({status:200,responseText:JSON.stringify({ok:true,status:'saved',storage:'nas',
+      workbenchVersion:confirmedWorkbenchVersion,shopName:payload.shop,imageCount:payload.detail.length,
+      productId:payload.productId,...window.mockReceipt})});
+    };
+   });
+   for(const [mock,expected] of [[{productId:'999'},'未确认正式保存'],[{storage:null},'未确认正式保存'],
+    [{status:'pending_review',reason:'定位版本已变化'},'退出工作台后暂存清空'],[{},'工作台正式保存成功']]){
+    await page.evaluate(v=>{window.mockReceipt=v;},mock);
+    await page.locator('#send').click();
+    await page.locator('#note').filter({hasText:expected}).waitFor();
+   }
+   await page.evaluate(()=>{window.mockReceipt=null;});
+  }
   await page.locator('#send').click();
-  await page.locator('#note').filter({hasText:expected}).waitFor({timeout:11000});
+  const message=script.includes('工作台正式保存成功')&&expected==='已保存'?'工作台本地已保存':expected;
+  await page.locator('#note').filter({hasText:message}).waitFor({timeout:11000});
  }
  assert.equal(prompts,1);assert.equal(confirms,1);
  assert.deepEqual(statuses,['saved','saved','saved','pending_review','unmatched']);

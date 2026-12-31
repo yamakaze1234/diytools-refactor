@@ -163,12 +163,14 @@ async function exerciseBrowser(api,request,setup){
  const browser=await chromium.launch({channel:'msedge',headless:true});
  const input=new PassThrough(),output=new PassThrough();
  try{
-  // 合成 GT502 白，旧 16 套归档后，当前 36 张仅确认第 10–24 张。
+  // 浏览器实点复核，验证 20 张配置图跨过第 23 张原图，确认框与 NAS 正文一致。
   const oldId='pipeOld',id='pipeNew',external='9700000000000000517';
-  await setup(oldId,16,1000);await setup(id,15,2000);
+  await setup(oldId,16,1000);await setup(id,20,2000);
   await api.db.query("UPDATE intel_live.configurations SET spu=$1 WHERE product_id IN ('pipeOld','pipeNew')",[external]);
   const sample=(key,n,base)=>({...request(key,n,base,10,36).body,productId:external,spu:external});
-  const map=sample(id,15,2000);
+  const map={...request(id,20,2000,9,50).body,productId:external,spu:external,
+   layoutBands:[{count:14,gapAfter:1},{count:6,gapAfter:0}]};
+  map.detail=plan(map.detail,map.start,map.layoutBands).map(r=>({...r,configId:r.number?id+'-'+r.number:null}));
   await trialMap(api.db,'intel',oldId,sample(oldId,16,1000));
   await api.db.exec("UPDATE intel_live.configurations SET archived_at=now() WHERE product_id='pipeOld'");
   await attach({...api,input,output,trial:await import('./detail-owner-fixture.mjs')});
@@ -218,13 +220,13 @@ async function exerciseBrowser(api,request,setup){
   assert.deepEqual(blocked,Array(17).fill(true));
   const result=page.evaluate(async({id,map,oldId})=>{
    const {transferMap}=await import('/detail-map-transfer.js');
-   const item={name:'合成 GT502白',shopId:'intel',workbenchProductId:id,configs:map.detail.filter(r=>r.configId).map(r=>({id:r.configId}))};
+   const item={name:'合成 GT502白',shopId:'intel',workbenchProductId:id,configs:map.detail.filter(r=>r.configId).map(r=>({id:r.configId,skuId:map.skus[r.number-1].skuId}))};
    return transferMap(item,map,window.pipeCall,async()=>({intents:[]}),()=>true,oldId);
   },{id,map,oldId});
   const button=page.getByRole('button',{name:/确认并更新定位/});
   await Promise.race([button.waitFor({timeout:5000}),result]);
   const notice=await page.locator('dialog').innerText();
-  assert.match(notice,/第 10–24 张，共 15 套/);
+  assert.match(notice,/第 9–29 张，共 20 套，间隔原图 23/);
   assert.match(notice,/合成 GT502白/);
   assert.doesNotMatch(notice,/签发|接管|pipeOld|pipeNew/);
   assert.equal(await page.getByRole('checkbox').count(),0);

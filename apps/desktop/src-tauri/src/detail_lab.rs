@@ -1531,9 +1531,13 @@ async fn detail_command(app:tauri::AppHandle,webview:tauri::Webview,input:Value)
             shop_index(&shop)?;
             return tauri::async_runtime::spawn_blocking(move||{
                 let actor=cloud.verify_nas_operator(Some(&shop))?;
+                // 普通保存和归属接管成功后只消费提交前的那一条，保留并发到达的新回传。
+                let pending=if matches!(input["action"].as_str(),Some("save"|"transfer-takeover")) {
+                    bridge::review_time(&actor.uid,&input["shopId"],&input["map"]["productId"])
+                } else { None };
                 let result=nas_execute(&move|a,p,b|cloud.detail_request(a,p,b),&actor,&input)?;
-                if input["action"]=="save" {
-                    bridge::clear_review(&actor.uid,&input["shopId"],&input["map"]["productId"]);
+                if let Some(time)=pending {
+                    bridge::clear_at(&actor.uid,&input["shopId"],&input["map"]["productId"],Some(time));
                 }
                 Ok(result)
             }).await.map_err(|_|"定位服务中断")?;
@@ -1557,7 +1561,16 @@ async fn detail_command(app:tauri::AppHandle,webview:tauri::Webview,input:Value)
     }
     let op=verify_formal_operator_if_needed(&app, requested_shop).await?;
     if action=="bridge-pending" {
-        return bridge::pending(&op.ok_or("请先登录")?.uid,requested_shop.ok_or("请选择店铺")?);
+        let actor=op.ok_or("请先登录")?;
+        let shop=requested_shop.ok_or("请选择店铺")?;
+        if input["all"]==true {
+            // 防止异步切号或切店时将另一操作人的队列带回旧窗口。
+            if input["accountUid"]!=actor.uid || actor.active_shop_id!=shop || !actor.writable_shops.iter().any(|id|id==shop) {
+                return Err("账号、店铺或权限已变化，请重新打开".into());
+            }
+            return bridge::pending_snapshot(&actor.uid,shop);
+        }
+        return bridge::pending(&actor.uid,shop);
     }
 
     if action == "open-reader-batch" {

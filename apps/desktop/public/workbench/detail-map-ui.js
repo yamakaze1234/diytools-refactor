@@ -755,6 +755,15 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
  }
  async function mode(next,targetPendingKey=null){
   const snap=snapshotView();
+  if(next==='pending'){
+   if(!await syncFromBridgePending(snap)||!sameDraft(snap))return;
+   if(pendingMode&&!targetPendingKey){
+    // 重试只更新列表，不能重新加载活跃草稿。
+    if(activePendingKey){renderPendingRail();stage();status('已读取本店待核对列表，当前编辑内容已保留','脚本待核对');}
+    else await selectPendingItem(null,{force:true});
+    return;
+   }
+  }
   const currentTab=pendingMode?'pending':overview?'overview':publishing;
   if(currentTab===next&&!(next==='pending'&&targetPendingKey&&targetPendingKey!==activePendingKey))return;
   if(!await leave(true)||!sameDraft(snap))return;
@@ -806,6 +815,7 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
   }
   if(!retry&&lockedShop)closeView();
   const selected=product();
+  $('dd-pending-error').hidden=true;
   openedBy=currentAccount();
   lastOpenFullShop=Boolean(fullShop);
   epoch++;opening=true;lockedShop=shop();publishing=logged=false;overview=fullShop;pendingMode=false;activePendingKey=null;pendingUnbound=false;capture=null;
@@ -1699,9 +1709,9 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
   const latest=list.find(it=>it.key===activePendingKey)||list[0];
   txt('dd-pending-rail-time',latest?.receivedTimeText?latest.receivedTimeText+' 收到':'');
   const autoSaved=pendingStore.autoSavedCount(currentAccount(),lockedShop.id);
-  txt('dd-pending-rail-foot',autoSaved>0
+  txt('dd-pending-rail-foot','仅当前账号、本店、本次工作台进程有效，退出后清空。'+(autoSaved>0
    ? `提示：无冲突的 ${autoSaved} 条已自动保存，这里只列需要你确认的少数项。`
-   : '提示：无冲突项已自动保存，这里只列需要你确认的少数项。');
+   : '请核对后再保存。'));
   $('dd-pending-list').replaceChildren(...list.map(entry=>{
    const isSelected=entry.key===activePendingKey;
    const isUnmatched=entry.status==='unmatched';
@@ -1934,7 +1944,7 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
   $('dd-body').classList.toggle('pending-mode',hasPendingItems);
   $('dd-body').classList.toggle('pending-empty-mode',showPendingEmpty);
   $('dd-overview').hidden=!overview;
-  $('dd-pending-empty').hidden=!showPendingEmpty;
+  $('dd-pending-empty').hidden=!showPendingEmpty||!$('dd-pending-error').hidden;
   $('dd-pending-rail').hidden=!hasPendingItems;
   $('dd-pending-banner').hidden=!hasPendingItems;
   $('dd-pending-controls').hidden=!hasPendingItems;
@@ -2817,7 +2827,8 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
   }
  },result=>{
   const local=result?.local||{};
-  const acct=currentAccount();
+  const acct=local.accountUid||currentAccount();
+  if(acct!==currentAccount())return;
   // 仅信任工作台决策经原生桥回传的专用原因，不读取网页 payload 自报的模板标记。
   // 此处必须早于入队，否则模板会挤掉真正未匹配的商品并触发绑定提示。
   if(result.status==='unmatched'&&result.reason===TEMPLATE_ONLY_REASON)return;
@@ -2899,30 +2910,35 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
  on('bridge-reset',()=>{if(confirm('重置后旧码立即失效，所有脚本需要重新绑定。'))return showPair(true);});
  on('bridge-close',()=>$('bridge-box').close());
  $('bridge-box').onclose=()=>{pairRequest++;$('bridge-code').value='';};
- async function syncFromBridgePending(shopId){
-  const acct=currentAccount();
-  const seen=new Set();
-  let added=0;
-  for(let i=0;i<32;i++){
-   const v=await invoke({action:'bridge-pending',shopId}).catch(()=>null);
-   if(!v||typeof v!=='object')break;
-   const k=String(v.payload?.productId||v.id||'');
-   if(!k||seen.has(k))break;
-   seen.add(k);
-   const res=pendingStore.upsertLegacyPending(acct,shopId,v);
-   if(res.added)added++;
+ // 离开编辑页之前拉取快照，失败保留原草稿，不能把读取失败当作空列表。
+ let pendingRequest=0;
+ async function syncFromBridgePending(snap){
+  idle(true);
+  const request=++pendingRequest,accountUid=currentAccount(),shopId=lockedShop.id;
+  const current=()=>request===pendingRequest&&sameDraft(snap)&&accountUid===openedBy&&
+   accountUid===currentAccount()&&shopId===shop().id&&allowed();
+  if(!accountUid||accountUid!==openedBy)throw Error('登录账号已变化，请重新打开');
+  try{
+   const list=await invoke({action:'bridge-pending',shopId,accountUid,all:true});
+   if(!current())return false;
+   if(!Array.isArray(list)||list.some(v=>v?.uid!==accountUid||v.shop!==shopId||!v.payload?.productId))
+    throw Error('待核对回执无效');
+   // 仅补入缺项，不能用旧快照覆盖正在核对的内容。
+   for(const item of list)pendingStore.upsertLegacyPending(accountUid,shopId,item);
+   $('dd-pending-error').hidden=true;
+   syncPendingBadge();
+   return true;
+  }catch{
+   if(current()){
+    $('dd-pending-error').hidden=false;
+    $('dd-pending-empty').hidden=true;
+    status('待核对读取失败，请重试','读取失败');
+   }
+   return false;
   }
-  if(added>0)syncPendingBadge();
-  return added;
  }
- // 「更多 ▾」内改为快捷跳转「脚本待核对」页签，不再盲目轮转替换当前编辑商品。
- on('bridge-load',async()=>{
-  idle(true);const snap=snapshotView();
-  await syncFromBridgePending(lockedShop.id);
-  if(!sameDraft(snap))return;
-  if(!pendingStore.count(currentAccount(),lockedShop.id))toast('本店暂无待核对项');
-  return mode('pending');
- });
+ on('bridge-load',()=>mode('pending'));
+ on('dd-pending-retry',()=>mode('pending'));
  // 仅采集未定位原链接。异常保留现场，手动跳过后才释放快照。
  function pausedStatus(note=''){
   const reason=queue.find(job=>job.sessionReason)?.error;

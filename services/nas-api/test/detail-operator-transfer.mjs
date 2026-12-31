@@ -6,7 +6,7 @@ import {plan,formatDetailLabError} from '../../../apps/desktop/public/workbench/
 export async function exerciseOperatorTransfer({db,base,deploymentId,uid,setIntel,revokeOnCommit}){
  for(const name of ['036-sales-link-freeze','038-sales-pending-image','042-detail-maps'])
   await db.exec(await readFile(new URL('../sql/'+name+'.sql',import.meta.url),'utf8'));
- const external='9700000000000000517';
+ let external='9700000000000000517';
  async function link(id,count){
   await db.query("INSERT INTO intel_live.products(shop_id,product_id) VALUES('intel',$1)",[id]);
   await db.query(`INSERT INTO intel_live.configurations(configuration_id,shop_id,product_id,name,sku,spu,workspace_order,workbench_price_cents,fields,design)
@@ -85,4 +85,44 @@ export async function exerciseOperatorTransfer({db,base,deploymentId,uid,setInte
  const done=await snapshot();
  await call('current/takeover',consume,409);
  assert.equal(await snapshot(),done);
+
+ // 第二个合成商品保留 23 号原图，旧归属先归档。用实际 HTTP 三阶段及回读验证，而非只比预览。
+ external='9700000000000000520';
+ const previous=await link('history',19),candidate=await link('replacement',20);
+ await call('history',previous,200);
+ await db.exec(`UPDATE intel_live.configurations SET archived_at=now() WHERE product_id='history';
+  UPDATE intel_live.detail_maps SET external_id='archived:'||external_id||':history',version=4 WHERE internal_id='history'`);
+ const body=candidate.body;
+ body.start=9;
+ body.layoutBands=[{count:14,gapAfter:1},{count:6,gapAfter:0}];
+ body.detail=plan(Array.from({length:50},(_,i)=>({url:'https://fixture.invalid/gap/'+i})),9,body.layoutBands)
+  .map(r=>({...r,configId:r.number?'replacement'+r.number:null}));
+ const unchanged=await snapshot();
+ for(const mutate of [
+  b=>delete b.layoutBands,b=>b.detail[22].role='original',b=>b.detail[23].number=16,
+  b=>b.detail[24].configId='replacement15',b=>b.skus[0].skuId=b.skus[1].skuId,
+  b=>b.skippedConfigIds=['replacement2'],b=>b.layoutBands[0].gapAfter=200,
+  b=>b.detail[29].role='gap',b=>b.detail[23].position=23,b=>b.detail[22].configId='replacement15'
+ ]){
+  const bad=structuredClone(candidate);mutate(bad.body);
+  await call('replacement/inspect',bad,409);
+ }
+ assert.equal(await snapshot(),unchanged);
+ const inspect=async input=>(await call('replacement/inspect',input,200)).data;
+ const first=await inspect(candidate);
+ const approve=info=>({...candidate,review:{method:'manual_v1',manualReviewed:true,fingerprint:info.fingerprint}});
+ // 并发改动使旧预检失效，即使图序没有变化也必须重新核对。
+ await db.exec("UPDATE intel_live.configurations SET version=version+1 WHERE product_id='replacement'");
+ await call('replacement/approve',approve(first),409);
+ const {data:ticket}=await call('replacement/approve',approve(await inspect(candidate)),200);
+ const take={...candidate,review:ticket};
+ await call('replacement/takeover',take,200);
+ await call('replacement/takeover',take,409);
+ const row=(await call('replacement',null,200)).data;
+ assert.deepEqual(row.body,body);
+ assert.deepEqual(row.body.detail.filter(r=>r.configId).map(r=>r.position),Array.from({length:20},(_,i)=>9+i+(i>=14?1:0)));
+ const evidence=await db.query(`SELECT result FROM intel_live.workspace_receipts r JOIN intel_live.workspace_audit a
+  USING(workspace_id,operation_id) WHERE r.result->>'target'='replacement'`);
+ assert.equal(evidence.rows.length,2);
+ for(const {result:r} of evidence.rows)assert.deepEqual([r.start,r.end,r.count,r.gaps],[9,29,20,[23]]);
 }

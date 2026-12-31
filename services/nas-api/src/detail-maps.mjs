@@ -87,6 +87,46 @@ function conflict(row,state,pending=false){
  throw new Fault('EXTERNAL_ID_CONFLICT',409,{internal_id:row.internal_id,product_name:state?.name||'',pending_review:pending});
 }
 
+// 在店铺写锁内逐位验证，不用客户端声称的已选范围填补缺口。旧双段只允许一个固定间隔。
+export function transferRange(body,targets){
+ const {start,counts:[a,b],detail,layoutBands}=body;
+ const legacy=layoutBands===undefined;
+ const bands=legacy?(b?[{count:a,gapAfter:1},{count:b,gapAfter:0}]:[{count:a,gapAfter:0}]):layoutBands;
+ const reject=()=>{throw new Fault('DETAIL_REVIEW_CHANGED',409);};
+ if(!Array.isArray(bands)||!bands.length||!start||a+b!==targets.length||(!legacy&&b)||
+    (body.skippedConfigIds!==undefined&&(!Array.isArray(body.skippedConfigIds)||body.skippedConfigIds.length)))reject();
+ // 旧记录可缺少辅助映射；若提供，必须与实际配置及图位一致，防止回读时出现不同归属。
+ for(const field of ['bindingConfigs','mappedConfigs']){
+  const list=body[field];
+  if(list===undefined)continue;
+  if(!Array.isArray(list)||list.length!==targets.length||list.some((c,i)=>{
+   const target=targets[i];
+   return c?.id!==target.configuration_id||(c.skuId!=null&&c.skuId!==target.sku)||
+    (field==='mappedConfigs'&&(c.number!==i+1||detail[c.position-1]?.number!==i+1));
+  }))reject();
+ }
+ const gaps=[];
+ let offset=start-1,index=0;
+ for(const [i,part] of bands.entries()){
+  const {count,gapAfter=0}=part||{};
+  if(!Number.isSafeInteger(count)||count<=0||!Number.isSafeInteger(gapAfter)||gapAfter<0||
+    (i===bands.length-1&&gapAfter)||offset+count+gapAfter>detail.length)reject();
+  for(let k=0;k<count;k++){
+   const row=detail[offset++],target=targets[index++];
+   if(!target||row.role!==(legacy&&i?'v2':'v1')||row.number!==index||row.configId!==target.configuration_id||
+      (row.skuId!=null&&row.skuId!==target.sku))reject();
+  }
+  for(let k=0;k<gapAfter;k++){
+   if(detail[offset].role!=='gap')reject();
+   gaps.push(++offset);
+  }
+ }
+ if(index!==targets.length||detail.some((row,i)=>row.position!==i+1||row.pending||
+   ((i<start-1||i>=offset||row.role==='gap')&&
+    (row.role!==(i<start-1||i>=offset?'original':'gap')||row.configId!=null||row.number!=null||row.skuId!=null))))reject();
+ return {start,end:offset,gaps,count:index};
+}
+
 // 普通保存、脚本和导入不消费确认。只有独立接管入口核清旧归属与新选区后才能写入。
 async function checkOwner(db,shop,id,current,values,body,mode,member,input){
  const {rows:targets}=await db.query(`SELECT configuration_id,sku,spu,version::text,fields->>'productUrl' AS url
@@ -120,15 +160,14 @@ async function checkOwner(db,shop,id,current,values,body,mode,member,input){
  if(!Array.isArray(body.skus)||(!targets.some(t=>t.url)&&values.external_id!==values.spu&&prior.spu!==values.spu)||others.rows.length||matches.length!==1||targets.length!==slots.length||body.skus?.length!==slots.length||
    new Set(targets.map(t=>t.sku)).size!==targets.length||targets.some((t,i)=>!t.sku||!t.spu||t.spu!==values.spu||
     !body.skus.some(s=>s?.skuId===t.sku)||slots[i].number!==i+1||slots[i].configId!==t.configuration_id||
-    slots[i].position!==i+body.start||body.detail[i+body.start-1]!==slots[i]||
     t.url&&urlId(t.url)!==values.external_id))conflict(prior,old,true);
- requireValue(body.start>0&&body.counts[0]===targets.length&&body.counts[1]===0&&!body.skippedConfigIds?.length&&
-  body.detail.every((r,i)=>r.position===i+1&&!r.pending&&(!r.configId||slots.includes(r)))&&
+ const range=transferRange(body,targets);
+ requireValue(
   (!body.actualSpu||body.actualSpu===values.spu)&&
   !body.associationConflict&&!body.simulated&&!body.pending&&
   // 新版预检尚未人工确认，仅预检允许 false，批准和写入必须已经确认。
   (body.reviewedDifferences===true||mode==='inspect'&&input.review?.method==='manual_v1'&&body.reviewedDifferences===false),'DETAIL_REVIEW_CHANGED',409);
- const result=await reviewTransfer(db,member,shop,id,mode,input,prior,targets,purgedRelease);
+ const result=await reviewTransfer(db,member,shop,id,mode,input,prior,targets,purgedRelease,range);
  if(mode!=='takeover')return result;
  await releaseArchivedMap(db,shop,prior.internal_id);
 }

@@ -426,7 +426,11 @@ async function pendingPage(t){
      savedStore.set(req.shopId+'|'+req.workbenchProductId,structuredClone(req.map));
      return {stored:structuredClone(req.map),backfill:{urlSkipped:'local-only'}};
     }
-    if(req.action==='bridge-pending')return null;
+    if(req.action==='bridge-pending'){
+     if(harness.pullError)throw Error('模拟队列读取失败');
+     if(harness.pausePull)await new Promise(resolve=>{harness.resumePull=resolve;});
+     return harness.snapshot||[];
+    }
     return null;
    }
   });
@@ -1389,4 +1393,58 @@ test('同号普通商品优先，模板按本店编辑链接和外部编号识�
  for(const row of [{...template,shopId:'gigabyte'},{...template,productUrl:'',spu:'987'},{...template,productUrl:'',spu:''}]){
   assert.match(bridgeDecision(request,[row]).reason,/手动指定/);
  }
+});
+
+test('补拉只读本店快照，区分失败、空列表和补入，重试保留草稿，切店丢弃迟到回包',async t=>{
+ const page=await pendingPage(t);
+ page.setDefaultTimeout(5500);
+ await page.click('#doudian-detail-map-sidebar-open');
+ const tab=page.locator('#tab-pending'),retry=page.locator('#dd-pending-retry');
+ await page.evaluate(()=>{window.pendingTest.pullError=true;});
+ await tab.click();
+ await retry.waitFor();
+ assert.equal(await page.locator('#dd-pending-empty').isVisible(),false);
+ assert.equal(await tab.getAttribute('aria-selected'),'false');
+ await page.evaluate(()=>{window.pendingTest.pullError=false;});
+ await retry.click();
+ await page.locator('#dd-pending-empty').waitFor();
+ assert.match(await page.locator('#dd-pending-empty').innerText(),/退出工作台/);
+ await page.evaluate(()=>{
+  const h=window.pendingTest,spu='3899000011112222333';
+  const payload=h.makeBridgePayload({productId:spu,spu,totalImages:12,start:2,counts:[4,0],wbId:'wb-4',seed:'pull'});
+  h.snapshot=[{uid:h.account,shop:h.shop.id,payload,id:'wb-4',receivedAtMs:new Date(2026,11,31,11,10).getTime(),
+   reason:'定位版本已变化',scriptVersion:'0.3.9',conflict:{code:'VERSION_CONFLICT',status:409}}];
+ });
+ await tab.click();
+ await page.locator('.dd-pending-card').waitFor();
+ assert.match(await page.locator('#dd-pending-rail-time').innerText(),/11:10/);
+ assert.match(await page.locator('#dd-pending-banner-reason').innerText(),/定位版本/);
+ await page.locator('.dd-thumb').nth(3).click();
+ const range=await page.locator('#dd-range-badge').innerText();
+ assert.match(range,/4/);
+ await page.evaluate(()=>{window.pendingTest.pullError=true;});
+ await tab.click();await retry.waitFor();
+ await page.evaluate(()=>{window.pendingTest.pullError=false;});
+ await retry.click();await retry.waitFor({state:'hidden'});
+ assert.equal(await page.locator('#dd-range-badge').innerText(),range);
+ assert.equal(await page.locator('.dd-pending-card').count(),1);
+ const request=await page.evaluate(()=>window.pendingTest.calls.find(c=>c.action==='bridge-pending'));
+ assert.deepEqual([request.accountUid,request.shopId,request.all],['op-1','intel',true]);
+ await page.evaluate(()=>{window.pendingTest.pausePull=true;});
+ await tab.click();
+ await page.waitForFunction(()=>!!window.pendingTest.resumePull);
+ await page.evaluate(()=>{
+  const h=window.pendingTest;
+  h.switchShop({id:'gigabyte',name:'技嘉旗舰店'});h.resumePull();
+ });
+ assert.equal(await page.evaluate(()=>document.body.dataset.detailLabPendingCount),'0');
+ assert.equal(await page.evaluate(()=>window.pendingTest.calls.some(c=>['save','transfer-takeover'].includes(c.action))),false);
+});
+
+test('重启不从本地存储复活待核对，原接收时间不会被补拉覆盖',()=>{
+ const queue=createPendingReviewStore();
+ const entry={id:'x',payload:{productId:'123'},receivedAtMs:1798686600000};
+ queue.upsertLegacyPending('a','intel',entry);
+ assert.equal(queue.list('a','intel')[0].receivedAt,new Date(entry.receivedAtMs).toISOString());
+ assert.equal(createPendingReviewStore().count('a','intel'),0);
 });

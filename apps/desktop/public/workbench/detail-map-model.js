@@ -937,7 +937,9 @@ export function createPendingReviewStore(visible=()=>true){
   const productId=String(payload?.productId||raw.productId||'').trim();
   const workbenchProductId=raw.status==='unmatched'?'':String(raw.workbenchProductId||raw.id||'').trim();
   const key=productId||workbenchProductId||('pending-'+(++seq));
-  const when=now instanceof Date?now:new Date();
+  // 补拉仍显示原回传时间；旧工作台无时间戳时沿用首次接收时间。
+  const when=Number.isSafeInteger(raw.receivedAtMs)&&raw.receivedAtMs>0&&raw.receivedAtMs<=8640000000000000
+   ?new Date(raw.receivedAtMs):now instanceof Date?now:new Date();
   const imageCount=Number(payload?.detail?.length??raw.imageCount??0);
   const configCount=Number(raw.configCount??0);
   const setCount=inferPayloadSetCount(payload,configCount);
@@ -1002,6 +1004,7 @@ export function createPendingReviewStore(visible=()=>true){
      shopName:result.shopName,
      configCount:result.configCount,
      imageCount:result.imageCount,
+     receivedAtMs:result.receivedAtMs,
      scriptVersion:result.scriptVersion||result.bridgeMeta?.scriptVersion,
      workbenchVersion:result.workbenchVersion,
      accountDisplayName:result.accountDisplayName
@@ -1030,6 +1033,8 @@ export function createPendingReviewStore(visible=()=>true){
     status:wbId?'pending_review':'unmatched',
     id:wbId,
     payload:legacyItem.payload,
+    receivedAtMs:legacyItem.receivedAtMs,scriptVersion:legacyItem.scriptVersion,
+    workbenchVersion:legacyItem.workbenchVersion,configCount:legacyItem.configCount,
     reason:legacyItem.reason,
     conflict:legacyItem.conflict||null,
     matchedProductName:legacyItem.matchedProductName||'',

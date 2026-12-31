@@ -327,6 +327,7 @@ test('实机 Playwright ① · NAS CAS 契约、409/503 明文化与刷新、预
    readIndex:async()=>({summaries}),
    invoke:async req=>{
     calls.push(structuredClone(req));
+    if(req.action==='bridge-pending'&&req.all)return [];
     if(req.action==='runtime-info')return {mode:'formal-local-beta',storage:'nas',acceptance:false,appVersion:'0.2.92'};
     if(req.action==='relations')return [];
     if(req.action==='probe-login')return {logged:true,hasProfile:true,shop:shop.name};
