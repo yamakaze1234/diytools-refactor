@@ -153,17 +153,82 @@
       new Set(values.map(([, v]) => v.name)).size === op.specCount &&
       values.every(([, v]) => v.name && 'skuValue-' + v.groupName === op.domGroupId);
   };
-  const locateRow = op => {
+  // 两个脚本独立注入，末行判定须完全一致。只截去唯一的末尾空输入，绝不压缩中间行。
+  const businessRows = (rows, values, pendingPreview = null) => {
+    if (!values.length || rows.length !== values.length + 1) return rows;
+    const tail = rows.at(-1);
+    const inputs = tail.querySelectorAll('input');
+    const text = inputs[0];
+    if (!visible(tail) || inputs.length !== 1 || !text.matches('input[type="text"]') ||
+        !visible(text) || text.value !== '' || text.defaultValue !== '' || tail.textContent.trim() !== '' ||
+        tail.querySelector('img,picture,source,video,canvas,textarea,select,[contenteditable="true"],[class*="imgWrapper"],[data-src],[data-url]')) return rows;
+    for (const node of [tail, ...tail.querySelectorAll('*')]) {
+      if (findImageOwner(node).found || node.matches('[data-spec-id],[data-spec-value-id],[data-sku-id],[data-img-url]') ||
+          getComputedStyle(node).backgroundImage.includes('url(')) return rows;
+      const props = getFiber(node)?.memoizedProps;
+      if (props && ['imgList','img_url','imageUrl','specValueId','spec_value_id','skuId','sku_id'].some(k => k in Object(props))) return rows;
+    }
+    // 业务行没有名称或图键、顺序不一致时不推断为空行。可见性另由等待及严校逐行复核。
+    if (!values.every((v,i) => {
+      const r = rows[i], img = r.querySelector('picture img') || r.querySelector('img');
+      return v.name && v.imgKey && plain(r.querySelector('input[type="text"]')?.value) === v.name &&
+        (keyOf(img?.currentSrc || img?.src || img?.getAttribute('src') || '') === v.imgKey || pendingPreview?.(i,img,v));
+    })) return rows;
+    return rows.slice(0, -1);
+  };
+  // 仅在错峰派发阶段，允许同批已派发项展示临时 blob。最终回读从不使用此豁免。
+  const dispatched = new Map();
+  const pendingPreview = (i, img, value) => {
+    const sent = dispatched.get(i);
+    const src = img?.currentSrc || img?.src || '';
+    if (!sent || sent.settledKey) return false;
+    // 正式图地址与表单可能先后到达。这里只识别等待条件，不代表允许发包。
+    const domKey = keyOf(src);
+    if (domKey && value.imgKey && (domKey === sent.beforeDomKey) !== (value.imgKey === sent.beforeDomKey)) {
+      const arriving = domKey === sent.beforeDomKey ? value.imgKey : domKey;
+      if (sent.arriving && sent.arriving !== arriving) return false;
+      sent.arriving = arriving;
+      return true;
+    }
+    if (sent.arriving || value.imgKey !== sent.beforeDomKey || !src.startsWith('blob:')) return false;
+    if (sent.preview && sent.preview !== src) return false;
+    sent.preview = src;
+    return true;
+  };
+  const locateRow = (op, form, dispatching = false) => {
     const groups = [...document.querySelectorAll('[id]')].filter(el => el.id === op.domGroupId && visible(el));
     if (groups.length !== 1) return { ok: false, error: `未找到唯一可见规格组容器 ${op.domGroupId}（命中 ${groups.length} 个）` };
     const group = groups[0];
-    const rows = [...group.children].filter(r => r.querySelector('input[type="text"],input[type="file"]'));
+    const rawRows = [...group.children].filter(r => r.querySelector('input[type="text"],input[type="file"]'));
+    const values = form?.valMap ? [...form.valMap.values()] : [];
+    const rows = businessRows(rawRows, values, dispatching ? pendingPreview : null);
     const hits = rows.filter(r => plain(r.querySelector('input[type="text"]')?.value || '') === plain(op.specValueName));
     if (hits.length !== 1) return { ok: false, error: `规格值「${op.specValueName}」匹配到 ${hits.length} 行（须严格唯一）` };
     const row = hits[0];
     if (rows.length !== op.specCount || rows[op.specIndex] !== row || !visible(row) ||
         rows.some((r,i) => !visible(r) || plain(r.querySelector('input[type="text"]')?.value) !== orderedNames[i])) {
       return { ok: false, error: '可见规格行数或顺序与全链图位不符' };
+    }
+    // 每次发包前核对全链。未派发项和非目标行即使表单与 DOM 同时变化也必须止损。
+    if (dispatching) {
+      const original = [...beforeForm.valMap.values()];
+      let waiting = false;
+      for (const [i, value] of values.entries()) {
+        const sent = dispatched.get(i);
+        const image = rows[i].querySelector('picture img') || rows[i].querySelector('img');
+        const key = keyOf(image?.currentSrc || image?.src || '');
+        if (!value.imgKey || (!sent && value.imgKey !== original[i].imgKey) ||
+            (sent?.settledKey && sent.settledKey !== value.imgKey) ||
+            (key !== value.imgKey && !pendingPreview(i, image, value))) {
+          return { ok: false, error: '规格行原图或预览状态发生变化' };
+        }
+        if (sent?.arriving) {
+          if (key !== value.imgKey) { waiting = true; continue; }
+          if (key !== sent.arriving) return { ok: false, error: '已派发规格的新图地址再次改变' };
+        }
+        if (sent && key && key === value.imgKey && key !== sent.beforeDomKey) sent.settledKey = key;
+      }
+      if (waiting) return { ok: false, waiting: true };
     }
     const input = row.querySelector('input[type="file"]');
     if (!input) return { ok: false, error: `规格「${op.specValueName}」上传控件缺失` };
@@ -212,7 +277,7 @@
     if ('skuValue-' + beforeVal.groupName !== op.domGroupId || beforeVal.name !== plain(op.specValueName)) {
       return fail('locate', '表单规格组/规格名与指令不一致，已止损');
     }
-    const located = locateRow(op);
+    const located = locateRow(op, beforeForm);
     const itemTrace = {
       configId: op.configId, specIndex: op.specIndex,
       specValueId: op.specValueId,
@@ -257,13 +322,22 @@
   // 2. 依次错峰 20ms 触发本批各独立行原生上传（每次触发前重取活节点，防止 React 重渲染导致旧 input 失联）
   for (let i = 0; i < prepared.length; i++) {
     const item = prepared[i];
-    const editor = findEditor();
-    const live = editor && readFormState(editor);
-    if (!checkOrder(live, item.op) || orderSignature(live) !== baseline || live.errorFields.length ||
-        JSON.stringify(live.skus) !== beforeSkuSnapshot || live.valMap.get(item.op.specValueId).imgKey !== item.beforeDomKey) {
-      return fail('drift', '上传前规格组或原图发生变化，已止损');
+    // 等待期间每次重新读取表单、DOM、锁及原下标。沿用整批预算，绝不重复派发已发送项。
+    let fresh;
+    while (Date.now() < deadline) {
+      const editor = findEditor();
+      const live = editor && readFormState(editor);
+      if (!checkOrder(live, item.op) || orderSignature(live) !== baseline || live.errorFields.length ||
+          JSON.stringify(live.skus) !== beforeSkuSnapshot || live.valMap.get(item.op.specValueId).imgKey !== item.beforeDomKey) {
+        return fail('drift', '上传前规格组或原图发生变化，已止损');
+      }
+      fresh = locateRow(item.op, live, true);
+      if (!fresh.waiting) break;
+      await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
     }
-    const fresh = locateRow(item.op);
+    if (!fresh || fresh.waiting || Date.now() >= deadline) {
+      return fail('upload-timeout', '已派发规格图与表单未在预算内同步，后续行未发送');
+    }
     if (!fresh.ok || !fresh.unlocked || fresh.domKey !== item.beforeDomKey) {
       return fail('locate', `规格「${item.op.specValueName}」上传前状态失效：${fresh.error || '已锁定'}`);
     }
@@ -272,6 +346,7 @@
     fresh.input.files = dt.files;
     fresh.input.dispatchEvent(new Event('change', { bubbles: true }));
     item.dispatchedInput = fresh.input;
+    dispatched.set(item.op.specIndex, item);
     if (i + 1 < prepared.length) await sleep(20);
   }
 
@@ -291,7 +366,7 @@
     const curMap = new Map();
 
     for (const item of prepared) {
-      const curLoc = locateRow(item.op);
+      const curLoc = locateRow(item.op, curForm);
       const curVal = curForm?.valMap?.get(item.op.specValueId) || null;
       const obs = {
         atMs: Date.now() - startedAt,
@@ -311,7 +386,7 @@
       }
       const itemOk = Boolean(
         curLoc.ok && curLoc.unlocked && curLoc.domUrl && curLoc.domKey &&
-        curLoc.domKey !== item.beforeDomKey && curVal?.imgKey === curLoc.domKey
+        curLoc.domKey !== item.beforeDomKey && (!item.settledKey || item.settledKey === curLoc.domKey) && curVal?.imgKey === curLoc.domKey
       );
       if (!itemOk) allReady = false;
       else {

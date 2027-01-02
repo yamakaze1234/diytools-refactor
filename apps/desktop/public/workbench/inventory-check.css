@@ -8,38 +8,22 @@ body:has(.inventory-check-active) {
 }
 body.has-reui-rail:has(.inventory-check-active) { padding-left:57px }
 body:has(.inventory-check-active) .reui-rail { width:57px }
-/* 查看历史时，后台任务占用独立底栏的实际高度，不覆盖卡片与滚动条。 */
-#workbench-background-tasks { display:contents }
-body:has(.inventory-check-active #stock-history:not([hidden])) {
- & #workbench-background-tasks:has(> :not([hidden])) {
-  display:flex;flex:none;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;
-  max-height:40dvh;overflow:auto;padding:6px 12px;
-  background:var(--pib-panel);border-top:1px solid var(--pib-line);
- }
- & #workbench-background-tasks > :is(#image-task-center-toggle,#image-task-center,.erp-match-floating) {
-  position:static;max-width:100%;
- }
- & #workbench-background-tasks > #image-task-center {
-  order:1;flex:1 1 240px;max-width:min(440px,100%);max-height:24dvh;
- }
- & .erp-match-floating {flex-wrap:wrap;gap:6px 12px;padding:6px 10px}
+/* 任务占用真实底栏高度，窄屏允许换行并在底栏内部滚动。 */
+body:has(#workbench-background-tasks > :not([hidden])) {
+ display:flex;flex-direction:column;height:100dvh;
+ & > .topbar {flex:none}
+ & > .workspace {flex:1;min-height:0;height:auto}
 }
-/* 底栏宽度不足以单行显示三项时，让图片详情与进度按钮并排。 */
-@media (max-width:1050px) {
- body:has(.inventory-check-active #stock-history:not([hidden])) {
-  & #workbench-background-tasks:has(> #image-task-center:not([hidden])) {
-   display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 8px;
-  }
-  & #workbench-background-tasks > :is(#image-task-center-toggle,.erp-match-floating) {grid-column:1;justify-self:end}
-  & #workbench-background-tasks > #image-task-center {grid-column:2;grid-row:1 / span 2;justify-self:end;width:100%}
- }
+#workbench-background-tasks {
+ display:flex;flex-wrap:wrap;flex:none;min-width:0;gap:8px;align-items:center;justify-content:end;
+ max-height:42dvh;overflow:auto;box-sizing:border-box;
+ background:var(--ui-panel,#fff);color:var(--ui-ink,#171717);
 }
-@media (max-width:520px) {
- body:has(.inventory-check-active #stock-history:not([hidden])) {
-  & #image-task-center-toggle {padding:6px 8px}
-  & .erp-match-floating {padding:4px 6px;gap:4px}
-  & .erp-match-floating button {padding:3px 6px}
- }
+#workbench-background-tasks:has(> :not([hidden])) {padding:8px 12px;border-top:1px solid var(--ui-line,#ddd)}
+#workbench-background-tasks [hidden] {display:none!important}
+#workbench-background-tasks > :not([hidden]) {position:static;flex:1 1 310px;min-width:0;max-width:540px;width:100%;justify-self:end;box-sizing:border-box}
+#workbench-background-tasks > #image-task-center {
+ flex-basis:100%;order:3;max-height:23dvh;overflow:auto;overflow-wrap:anywhere;
 }
 body .workspace.inventory-check-active > :not(#inventory-check-page), #inventory-check-page[hidden], #inventory-check-page [hidden] { display:none!important }
 :is(#inventory-check-page,#pp-stock-badge,.batch-records) {
@@ -361,7 +345,10 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
  .history-tip {padding:7px 9px;background:var(--wb-control);border:1px solid var(--wb-rule);border-radius:2px;color:var(--wb-muted);font-size:11px}
  .history-card {border:1px solid var(--wb-line);border-radius:2px;background:var(--wb-panel)}
  .history-card-head {padding:8px 10px;background:var(--wb-control);border-bottom:1px solid var(--wb-rule)}
- .history-card-head>div {justify-content:flex-start;gap:6px;flex-wrap:wrap}
+ .history-card-head>div {justify-content:flex-start;gap:6px;flex-wrap:wrap;min-width:0}
+ .history-card-head:has(.stock-save-progress) {flex-wrap:wrap}
+ .history-card-head .stock-save-progress,.stock-link-progress {max-width:100%;white-space:normal;overflow-wrap:anywhere;height:auto;line-height:1.5}
+ .stock-link-progress {font-weight:600}
  .history-card-body {display:grid;gap:7px;padding:9px 10px;font-size:11.5px;overflow-wrap:anywhere}
  .history-item-box {display:grid;gap:4px;padding:7px 8px;background:var(--wb-control);border:1px solid var(--wb-rule);border-radius:2px}
  .history-item-box small {display:inline}
@@ -371,11 +358,48 @@ html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,#pp-stock
  .history-card .history-export-note.is-warn {border-color:var(--wb-low-line);background:var(--wb-low-bg);color:var(--wb-low-ink)}
  .history-card .history-export-note.is-error {border-color:var(--wb-out-line);background:var(--wb-out-bg);color:var(--wb-out-ink)}
  .history-card .history-save-error {padding:5px 7px;border:1px solid var(--wb-out-line);border-radius:2px;background:var(--wb-out-bg);color:var(--wb-out-ink);font-size:11px}
- .history-card .history-reexport-box {display:grid;gap:6px;padding:7px 8px;border:1px solid var(--wb-rule);border-radius:2px;background:var(--wb-control)}
- .history-card .history-reexport-row {display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
- .history-card .history-reexport-settings {display:grid;gap:5px;padding-top:5px;border-top:1px dashed var(--wb-rule)}
- .history-card .history-reexport-settings select {height:25px;font-size:11px;padding:0 6px}
- .history-card .history-failure-list {margin:4px 0 0;padding-left:18px;display:grid;gap:2px;color:var(--wb-out-ink);font-size:11px}
+ .history-card .history-reexport-box {display:grid;gap:6px;padding:7px 8px;border:1px solid var(--wb-rule);border-radius:2px;background:var(--wb-control);min-width:0}
+ .history-card .history-reexport-row {display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;min-width:0}
+ .history-card .history-reexport-btns {display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+ .history-card .history-reexport-status {display:grid;gap:5px;padding:7px 8px;border:1px solid var(--wb-transit-line);border-radius:2px;background:var(--wb-transit-bg);color:var(--wb-transit-ink);font-size:11px;min-width:0;overflow-wrap:anywhere}
+ .history-card .history-reexport-status.is-completed {border-color:var(--wb-ok-line);background:var(--wb-ok-bg);color:var(--wb-ok-ink)}
+ .history-card .history-reexport-status.is-partial {border-color:var(--wb-low-line);background:var(--wb-low-bg);color:var(--wb-low-ink)}
+ .history-card .history-reexport-status.is-empty {border-color:var(--wb-unk-line);background:var(--wb-unk-bg);color:var(--wb-unk-ink)}
+ .history-card .history-reexport-status.is-failed {border-color:var(--wb-out-line);background:var(--wb-out-bg);color:var(--wb-out-ink)}
+ .history-card .reexport-status-head {display:flex;align-items:center;justify-content:space-between;gap:4px 8px;flex-wrap:wrap;min-width:0}
+ .history-card .reexport-status-title {display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
+ .history-card .reexport-origin-tag {display:inline-flex;align-items:center;padding:1px 5px;border:1px solid color-mix(in srgb,currentColor 34%,transparent);border-radius:2px;background:color-mix(in srgb,currentColor 10%,transparent);font-size:10.5px;font-weight:700;white-space:nowrap}
+ .history-card .reexport-counter {font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+ .history-card .reexport-meta-line {font-size:10.5px;opacity:.85;line-height:1.35}
+ .history-card .reexport-progress-track {position:relative;height:6px;border-radius:2px;background:color-mix(in srgb,currentColor 18%,transparent);overflow:hidden}
+ .history-card .reexport-progress-bar {height:100%;border-radius:2px;background:currentColor;transition:width .16s ease}
+ .history-card .reexport-progress-bar.is-indeterminate {width:36%;animation:stock-reexport-indeterminate 1.15s ease-in-out infinite}
+ .history-card .reexport-current-line {font-size:11px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+ .history-card .reexport-message-line {font-size:11px;line-height:1.4;opacity:.92;overflow-wrap:anywhere}
+ .history-card .reexport-output-line {font-size:10.5px;line-height:1.45;overflow-wrap:anywhere}
+ .history-card .reexport-output-line code {font-family:ui-monospace,'Cascadia Mono',Consolas,monospace;font-size:10.5px;word-break:break-all;padding:1px 4px;border-radius:2px;background:color-mix(in srgb,currentColor 10%,transparent)}
+ .history-card .reexport-output-line.is-zip {font-weight:600}
+ .history-card .reexport-error-line {padding:4px 6px;border-radius:2px;background:color-mix(in srgb,currentColor 10%,transparent);font-size:11px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+ .history-card .reexport-details {padding-top:2px;border-top:1px dashed color-mix(in srgb,currentColor 26%,transparent)}
+ .history-card .reexport-details > .history-links-toggle {color:inherit}
+ .history-card .history-reexport-settings {display:grid;gap:5px;padding-top:5px;border-top:1px dashed var(--wb-rule);min-width:0}
+ .history-card .history-reexport-settings label {display:grid;grid-template-columns:minmax(0,1fr);gap:3px;min-width:0;color:var(--wb-muted)}
+ .history-card .history-reexport-settings select {width:100%;min-width:0;max-width:100%;height:25px;font-size:11px;padding:0 6px}
+ .history-card .history-failure-list {margin:4px 0 0;padding-left:18px;display:grid;gap:2px;color:var(--wb-out-ink);font-size:11px;overflow-wrap:anywhere}
+ .history-card .history-skipped-list {margin:4px 0 0;padding-left:18px;display:grid;gap:2px;color:var(--wb-low-ink);font-size:11px;overflow-wrap:anywhere}
+}
+/* 深色模式下区分「本机重导进行中」状态块与外层控制面板底色，确保阶段标签和进度条对比度清晰。 */
+html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,.batch-records) .history-card .history-reexport-status.is-running {
+ border-color:#3d6d8f;background:#1b2c38;color:#b7ddf5;
+}
+html:is(.dark,[data-workbench-theme="dark"]) :is(#inventory-check-page,.batch-records) .history-card .history-reexport-status.is-running .badge-transit {
+ border-color:#4c83aa;background:#243c4d;color:#d6eefc;
+}
+@keyframes stock-reexport-indeterminate {
+ 0% {transform:translateX(-100%)}
+ 100% {transform:translateX(300%)}
+}
+:is(#inventory-check-page,.batch-records) {
  .history-card .history-op-ids {color:var(--wb-muted);font-size:10.5px;word-break:break-all}
  .history-card details {margin:0;padding:0;border:0;background:transparent}
  .history-card .history-links-toggle {display:inline-block;padding:0;border:0;background:transparent;color:var(--wb-muted);font-size:11px;text-decoration:underline;cursor:pointer}

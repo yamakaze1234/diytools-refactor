@@ -2333,3 +2333,146 @@ test('事项 #450 试用反馈回归：A冲榜新链接 ID 一致但上市时间
     await browser.close();
   }
 });
+
+// 使用实际预检和批写脚本，所有输入事件仅落在内存替身，固定二十个真实规格。
+test('规格末尾占位：仅单个可见纯空行可忽略，写前与回读保留原下标', async () => {
+ const pre=await readFile(new URL('replace-preflight.js',import.meta.url),'utf8');
+ const batch=await readFile(new URL('replace-sku-batch.js',import.meta.url),'utf8');
+ const browser=await chromium.launch({channel:'msedge'});
+ try{
+  const page=await browser.newPage();
+  const html=buildFixtureHtml({detailCount:38}).replace('length: 3}', 'length: 20}')
+   .replace('const descHtml =', "state.skus=state.specs[0].spec_values.map((v,i)=>({sku_id:String(i+1),spec_detail_ids:[v.id]})); const descHtml =")
+   .replace('group.append(row);', "group.append(row); if(val.id==='val_20'&&window.keepTail)group.append(window.tail.cloneNode(true));");
+  await page.route('**/*',r=>r.fulfill({body:r.request().url().includes('fixture.invalid/ffa')?html:'',contentType:'text/html; charset=utf-8'}));
+  await page.goto('https://fixture.invalid/ffa/g/create?product_id=3797540741002166472');
+  const png=await makePngBase64(page,100,100);
+  const probe=stage=>page.evaluate(({pre,stage})=>eval(pre)(stage),{pre,stage});
+  const plan=async(indices=[0,3,5,7,14,19])=>{
+   const p=await probe('initial');
+   const ops=indices.map(i=>({configId:'c'+i,specIndex:i,specCount:20,specValueId:'val_'+(i+1),
+    specValueName:'配置'+(i+1),domGroupId:'skuValue-配置',fileName:'fixture.png',base64:png,
+    expectedOldImgKey:p.formSpecGroups[0].values[i].imgKey}));
+   return {p,ops};
+  };
+  const upload=ops=>page.evaluate(({batch,ops})=>eval(batch)({ops,deadlineMs:4000}),{batch,ops});
+  // 宿主对两个阶段各自注入独立脚本，防止判空条件只改一侧。
+  const rule=script=>script.match(/const businessRows = [\s\S]*?\n  \};/)[0].replaceAll('\r','');
+  assert.equal(rule(pre),rule(batch));
+  // 模拟上传时先在 DOM 展示 blob，表单稍后更新并重绘。所有请求仅在替身页面内处理。
+  for(const [mode,count,expected] of [['lagPlain',3,true],['lagTail',3,true],['lagReverse',3,true],['lagNever',3,false],['lagWrong',3,false],['noTail',2,true],['preview',2,true],['redraw',4,true],
+      ['other',2,false],['unissued',2,false],['tailChange',2,false],['never',2,false]]){
+   await page.reload();
+   await page.evaluate(mode=>{
+    const g=document.getElementById('skuValue-配置');
+    window.changes=[];window.keepTail=mode!=='noTail'&&mode!=='lagPlain';
+    window.tail=document.createElement('div');window.tail.innerHTML='<input type="text">';
+    if(window.keepTail)g.append(window.tail.cloneNode(true));
+    g.addEventListener('change',e=>{
+     if(e.target.simulated)return;
+     e.stopImmediatePropagation();
+     const row=e.target.parentNode,idx=[...g.children].indexOf(row);
+     window.changes.push(idx);
+     // 模拟 HTTPS 图片地址与表单分别先到，变化期间不允许派发下一行。
+     if(mode.startsWith('lag')){
+      const v=window.__fixtureState.specs[0].spec_values[idx],img=row.querySelector('img');
+      const next='https://p3-aio.ecombdimg.com/ecom-shop-material/next_'+idx+'.png';
+      if(mode==='lagReverse')v.img_url=next;
+      else img.src=next;
+      if(mode!=='lagNever')setTimeout(()=>{
+       v.img_url=img.src=mode==='lagWrong'?next.replace('next','wrong'):next;
+      },80);
+      return;
+     }
+     row.querySelector('img').src=URL.createObjectURL(e.target.files[0]);
+     if(mode==='other'||mode==='unissued'){
+      const j=mode==='other'?10:1;
+      const src='https://p3-aio.ecombdimg.com/ecom-shop-material/drift.png';
+      g.children[j].querySelector('img').src=src;
+      window.__fixtureState.specs[0].spec_values[j].img_url=src;
+     }
+     if(mode==='tailChange')g.lastChild.firstChild.value='新规格';
+     if(mode==='redraw')g.lastChild.replaceWith(g.lastChild.cloneNode(true));
+     if(mode!=='never')setTimeout(()=>{
+      e.target.simulated=true;
+      e.target.dispatchEvent(new Event('change',{bubbles:true}));
+     },120);
+    },true);
+   },mode);
+   const selected=mode.startsWith('lag')?[0,9,19]:[0,1,2,3];
+   const {ops}=await plan(selected);
+   const result=await upload(ops.slice(0,count));
+   const sent=await page.evaluate(()=>window.changes);
+   assert.deepEqual(sent,expected||mode==='never'?selected.slice(0,count):[0],mode+' '+result.error);
+   assert.equal(result.ok,expected,mode+' '+result.error);
+  }
+  await page.reload();
+  await page.evaluate(()=>{
+   window.tail=document.createElement('div');window.tail.innerHTML='<input type="text">';
+  });
+  const normal=await plan();
+  assert.equal(normal.p.domSpecGroups[0].rows.length,20);
+  const control=await upload(normal.ops);assert.equal(control.ok,true,control.error);
+  await page.evaluate(()=>document.getElementById('skuValue-配置').append(window.tail));
+  const blank=await plan(), original=await upload(blank.ops);
+  assert.equal(original.ok,true,original.error);
+  for(const kind of ['middle','double','hidden','partial','picture','owner','identity','file','missing','swap','hiddenReal','duplicate']){
+   await page.reload();
+   await page.evaluate(kind=>{
+    const g=document.getElementById('skuValue-配置'),r=document.createElement('div');
+    r.innerHTML='<input type="text">';g.append(r);window.changes=[];
+    g.addEventListener('change',()=>window.changes.push(1),true);
+    if(kind==='middle')g.insertBefore(r,g.children[2]);
+    if(kind==='double')g.append(r.cloneNode(true));
+    if(kind==='hidden')r.style.display='none';
+    if(kind==='partial')r.firstChild.value='待填写';
+    if(kind==='picture')r.append(document.createElement('img'));
+    if(kind==='owner')r.__reactFiber$x={memoizedProps:{url:'',imgList:[],onDelete(){}}};
+    if(kind==='identity')r.dataset.specValueId='pending';
+    if(kind==='file')r.insertAdjacentHTML('beforeend','<input type="file">');
+    if(kind==='missing')g.children[10].remove();
+    if(kind==='swap')g.insertBefore(g.children[1],g.children[0]);
+    if(kind==='hiddenReal')g.children[10].style.display='none';
+    if(kind==='duplicate')r.firstChild.value='配置1';
+   },kind);
+   const {p,ops}=await plan();
+   if(kind==='hiddenReal')assert.equal(p.domSpecGroups[0].rows[10].visible,false);
+   else assert.equal(p.domSpecGroups[0].tailPlaceholder,false,kind);
+   assert.equal((await upload(ops)).ok,false,kind);
+   assert.deepEqual(await page.evaluate(()=>window.changes),[],kind);
+  }
+  await page.reload();
+  await page.evaluate(()=>{
+   const g=document.getElementById('skuValue-配置');
+   window.tail=document.createElement('div');window.keepTail=true;window.tail.innerHTML='<input type="text">';g.append(window.tail);
+   window.changes=[];g.addEventListener('change',e=>window.changes.push([...g.children].indexOf(e.target.parentNode)),true);
+  });
+  // 业务行迟显时仍保留原位置，由可见性护栏阻断。恢复后无需改变下标。
+  await page.evaluate(()=>{document.getElementById('skuValue-配置').children[10].style.display='none';});
+  const waiting=await plan();
+  assert.equal(waiting.p.domSpecGroups[0].rows[10].visible,false);
+  assert.equal((await upload(waiting.ops)).ok,false);
+  await page.evaluate(()=>{document.getElementById('skuValue-配置').children[10].style.display='';});
+  const {p,ops}=await plan();
+  assert.equal(p.domSpecGroups[0].tailPlaceholder,true);
+  assert.equal(p.domSpecGroups[0].rawRowCount,21);
+  assert.equal(p.domSpecGroups[0].rows.length,20);
+  assert.equal(p.skuImagesEnabled,undefined);
+  // 解码后、实际派发前，行状态变化必须重新识别，不能复用预检结果。
+  await page.evaluate(()=>{
+   const decode=window.createImageBitmap;
+   window.createImageBitmap=async file=>{
+    window.tail.firstChild.value='新规格';
+    window.createImageBitmap=decode;
+    return decode(file);
+   };
+  });
+  assert.equal((await upload(ops.slice(0,1))).ok,false);
+  assert.deepEqual(await page.evaluate(()=>window.changes),[]);
+  await page.evaluate(()=>{window.tail.firstChild.value='';});
+  const result=await upload(ops);
+  assert.equal(result.ok,true,result.error);
+  assert.deepEqual(await page.evaluate(()=>window.changes),[0,3,5,7,14,19]);
+  for(const stage of ['editing','post-submit'])assert.equal((await probe(stage)).domSpecGroups[0].rows.length,20);
+ }finally{await browser.close();}
+});

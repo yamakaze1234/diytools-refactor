@@ -78,7 +78,7 @@ export function verifyBatchAssets(link,assets,batchId,proof=null){
  return pairs;
 }
 
-export async function linkSavedBatch(plan,{shop,store,readLink,render,dirty,settingsVersion,canUse}){
+export async function linkSavedBatch(plan,{shop,store,readLink,render,dirty,settingsVersion,canUse,onProgress,incremental}){
  const {shopId,source}=plan.replaceBasis;
  const active=()=>check(shop()?.id===shopId&&canUse(),'店铺或权限变化，待核');
  active();
@@ -101,24 +101,46 @@ export async function linkSavedBatch(plan,{shop,store,readLink,render,dirty,sett
   owners.get(key).add(pid);
  };
  for(const l of existing?.links||[])track(l.doudianProductId,l.workbenchProductId);
+ // 进度只反映正在处理的链接，最终以事务成功落盘的任务为准。
+ const progress=(stage,pid)=>{try{onProgress?.({stage,pid,processed:report.length,total:groups.size});}catch{/* 展示异常不影响任务 */}};
+ // 库存后台先核对整批商品归属，防止第一条已落盘后才发现一对多冲突。
+ const prepared=new Map();
+ let saved=existing;
+ if(incremental)for(const pid of groups.keys()){
+  active();
+  if(previous.has(pid))continue;
+  progress('核对定位',pid);
+  try{
+   const input=await incremental.step(()=>readLink(shopId,pid));
+   track(input.record?.doudianProductId||input.record?.productId,pid);
+   prepared.set(pid,input);
+  }catch(error){prepared.set(pid,{error});}
+ }
  for(const [pid,group] of groups){
+  active();
+  progress('核对定位',pid);
   let changes=group;
   const result=(status,reason)=>report.push({pid,spu:changes[0].after.spu,status,reason});
-  if(previous.has(pid)){result('已有','沿用已建任务');continue;}
-  if(changes.some(r=>!formal(r.after)||!formal(r.before))){result('跳过','模板、草稿、归档或缺少原配置');continue;}
   try{
+   if(previous.has(pid)){result('已有','沿用已建任务');continue;}
+   if(changes.some(r=>!formal(r.after)||!formal(r.before))){result('跳过','模板、草稿、归档或缺少原配置');continue;}
    active();
    check(!pending.some(j=>j.links.some(l=>l.workbenchProductId===pid&&[
     LINK_STATES.unknownOutcome,LINK_STATES.reconcileOnly,LINK_STATES.preflight,LINK_STATES.replacing,
     LINK_STATES.underReview,LINK_STATES.readyForTakeover,LINK_STATES.submittedPendingVerify
    ].includes(l.status))),'已有在途或待核验发布记录');
-   const {product,full,record:raw,addonSnapshot}=await readLink(shopId,pid);
+   const input=incremental?prepared.get(pid):await readLink(shopId,pid);
+   if(input.error)throw input.error;
+   const {product,full,record:raw,addonSnapshot}=input;
+   if(incremental)await incremental.step(()=>input.load?.());
+   active();
    // 手绑加购在冻结前就要筛掉保护图，先恢复可信归属，避免把旧格式误判为整链无图。
    const record=restoreSlotOwners(raw);
    active();
    check(product?.shopId===shopId&&product.workbenchProductId===pid&&product.spu&&!product.simulatedOnly&&
     (record?.actualSpu||record?.spu)===product.spu&&!record.associationConflict,'定位缺失或店铺、SPU、链接不符');
    track(record.doudianProductId||record.productId,pid);
+   if(incremental)check(owners.get(record.doudianProductId||record.productId)?.size===1,'同一后台商品对应多个工作台链接');
    // 整链加购只展开有独立详情图且未被定位显式跳过的配置。普通配置无需 SKU 编号。
    if(source==='addon_pack_change'){
     const skips=record.skippedConfigIds||[],omit=new Set([...skips,...autoSkippedConfigIds(product)]);
@@ -143,7 +165,10 @@ export async function linkSavedBatch(plan,{shop,store,readLink,render,dirty,sett
    check(frozen.eligible&&isLiveBatchAllowed(shopId,frozen.doudianProductId)&&frozen.targets.length===configIds.length&&
     frozen.targets.every(t=>t.wantDetail&&t.wantSku&&changes.some(r=>r.after.id===t.configId&&(r.after.skuId??'')===t.skuId)),
     frozen.blockedReasons.join('、')||'定位不能完整配对');
-   const assets=await render({shopId,workbenchProductId:pid,targets:frozen.targets,batchId:id,changes});
+   progress('生成并核对图片',pid);
+   const draw=signal=>render({shopId,workbenchProductId:pid,targets:frozen.targets,batchId:id,changes,signal,loadedIds:incremental?new Set(full.map(c=>c.id)):null});
+   const assets=incremental?await incremental.step(draw):await draw();
+   if(incremental)await incremental.step(()=>input.verify?.());
    active();
    check(!dirty().some(cid=>full.some(c=>c.id===cid)),'出图期间有未保存编辑');
    const pairs=verifyBatchAssets(frozen,assets,id);
@@ -151,12 +176,24 @@ export async function linkSavedBatch(plan,{shop,store,readLink,render,dirty,sett
    const ids=pairs.map(p=>p.configId);
    frozen.targets=frozen.targets.filter(t=>ids.includes(t.configId));
    frozen.requestedConfigIds=ids;
-   proofs.set(pid,pairs);
-   plans.push(frozen);
+   if(incremental){
+    const job=createReplaceJob({shopId,shop:shop().name,plans:[frozen],jobId:id,mode:'phase2-grayscale',source:TASK_SOURCES.batchParts});
+    job.links[0].batchProof=pairs;
+    active();
+    saved=await store.addBatchLinks({...job,batchId:id},{guard:active,signal:incremental.signal});
+    check(saved?.links?.some(l=>l.workbenchProductId===pid),'未确认任务落盘');
+   }else{
+    proofs.set(pid,pairs);
+    plans.push(frozen);
+   }
    result('关联',ids.length+' 套'+(ids.length<changes.length?'，同图跳过 '+(changes.length-ids.length)+' 套':''));
   }catch(error){result('待查',error.message);}
+  finally{
+   if(incremental){active();await incremental.checkpoint([...report]);}
+  }
  }
  active();
+ if(incremental)return {jobId:saved?.jobId,shopId,productIds:saved?.links.map(l=>l.workbenchProductId)||[],report};
  // 同一抖店商品若被两个内部键同时指向，不允许重复占用后台链接。
  const conflicts=new Set(plans.filter(p=>owners.get(p.doudianProductId)?.size>1).map(p=>p.workbenchProductId));
  for(const r of report)if(conflicts.has(r.pid)){r.status='待查';r.reason='同一后台商品对应多个工作台链接';}
@@ -164,6 +201,7 @@ export async function linkSavedBatch(plan,{shop,store,readLink,render,dirty,sett
  const job=eligible.length?createReplaceJob({shopId,shop:shop().name,plans:eligible,jobId:id,mode:'phase2-grayscale',
   source:['text_override','addon_pack_change'].includes(source)?TASK_SOURCES.batchAddons:TASK_SOURCES.batchParts}):null;
  if(job)for(const link of job.links)link.batchProof=proofs.get(link.workbenchProductId);
+ progress('保存关联结果');
  const stored=job?await store.addBatchLinks({...job,batchId:id,batchReport:report}):existing;
  return {jobId:stored?.jobId,shopId,productIds:stored?.links.map(l=>l.workbenchProductId)||[],report};
 }

@@ -1178,10 +1178,10 @@ html body #dialog.activity-dialog .activity-operators button {border-radius:999p
 .activity-empty {padding:12px 8px;color:var(--activity-muted)}
 
 /* 图片任务中心是非模态面板，使用当前工作台的主题色。 */
-#image-task-center-toggle {position:fixed;right:18px;bottom:88px;z-index:10020;padding:10px 16px;border-radius:8px;background:#1769aa;color:white}
+
 #image-task-center {position:fixed;right:18px;bottom:134px;width:min(440px,90vw);max-height:min(65vh,calc(100vh - 180px));overflow:auto;z-index:10020;padding:18px;border-radius:10px;box-shadow:0 8px 32px #0003;background:#fff;color:#172b4d;border:1px solid #ccd7e3}
 #image-task-center>div {border-top:1px solid #e2e8f0;margin-top:12px;padding-top:12px}
-html.dark #image-task-center-toggle {background:#2e2e2e!important;color:#ededed!important;border-color:#3f3f3f!important}
+
 html.dark #image-task-center {background:#1f1f1f;color:#ededed;border-color:#353535}
 html.dark #image-task-center>div {border-color:#2b2b2b}
 .cost-row-actions{display:flex;flex-wrap:wrap;gap:4px}
@@ -1582,3 +1582,53 @@ dialog.saved-template-dialog[data-no-preview="true"] .saved-template-shell { gri
 @media (max-height: 540px) {
  .saved-template-shell { overflow: auto; }
 }
+
+/* 常驻任务沿用换图卡片的尺寸和层级，导出卡整体仍为原生按钮。 */
+#workbench-background-tasks {
+ --card-bg:#fff;--card-text:#171717;--card-sub:#505969;--card-accent:#4568ff;--card-track:#e5e6e9;
+}
+:is(html.dark,html[data-workbench-theme=dark]) #workbench-background-tasks {
+ background:#171717;--card-bg:#202020;--card-text:#f4f4f4;--card-sub:#c3c7d1;--card-accent:#839dff;--card-track:#40424a;
+}
+#workbench-background-tasks :is(#image-task-center-toggle,.erp-match-floating:not(.is-done-toast)) {
+ display:flex;align-items:center;gap:10px;padding:10px 12px;min-height:0;height:auto;
+ box-shadow:0 3px 10px #0001;
+ text-align:left;
+ font-size:12px;line-height:1.45;font-weight:400;
+}
+#workbench-background-tasks .is-attention {--card-accent:#b46a0c}
+#workbench-background-tasks .task-card-pill {
+ flex:none;background:#3458d5;color:white;font-weight:700;font-size:11px;padding:2px 8px;border-radius:99px;
+}
+#workbench-background-tasks .is-attention .task-card-pill {background:#925009}
+.task-card-body {flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+.task-card-title,.task-card-sub {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.task-card-title {font-size:12px;font-weight:700}
+.task-card-sub {color:var(--card-sub);font-size:11.5px}
+.task-card-track {height:4px;background:var(--card-track);overflow:hidden;border-radius:99px}
+.task-card-fill {display:block;height:100%;background:var(--card-accent);border-radius:99px;transition:width .2s ease}
+.task-card-actions {flex:none;display:flex;align-items:center;gap:5px}
+#workbench-background-tasks :is(.task-card-open,.task-card-dismiss) {
+ display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;white-space:nowrap;
+ min-height:28px;padding:4px 10px;font-size:12px;font-weight:700;
+}
+#workbench-background-tasks .task-card-dismiss {padding:4px 7px}
+/* 宿主主题的全局按钮规则使用分层 !important，卡片单独保留圆角和状态色。 */
+@layer workbench-interaction {
+#workbench-background-tasks :is(#image-task-center-toggle,.erp-match-floating:not(.is-done-toast)) {
+ border:1px solid var(--card-accent)!important;border-radius:10px!important;clip-path:none!important;
+ background:var(--card-bg)!important;color:var(--card-text)!important;
+}
+#workbench-background-tasks :is(.task-card-open,.task-card-dismiss) {
+ border:0!important;border-radius:7px!important;clip-path:none!important;
+ background:var(--card-text)!important;color:var(--card-bg)!important;
+}
+#workbench-background-tasks .task-card-dismiss {color:var(--card-sub)!important;background:var(--card-track)!important}
+#workbench-background-tasks :is(.task-card-open:hover,.task-card-dismiss:hover,#image-task-center-toggle:hover .task-card-open) {background:#3458d5!important;color:#fff!important}
+
+}
+
+/* 无确定分母时保留活动指示，减少动态效果模式下静止。 */
+.task-card-fill.is-indeterminate {width:36%;animation:task-slide 1.25s ease-in-out infinite}
+@keyframes task-slide {from{transform:translateX(-100%)}to{transform:translateX(280%)}}
+@media(prefers-reduced-motion:reduce){.task-card-fill.is-indeterminate{animation:none}}

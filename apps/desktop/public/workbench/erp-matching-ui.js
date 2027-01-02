@@ -1,3 +1,4 @@
+import {createTaskCard} from './task-card.js';
 import {scanStockBindings} from './stock-match-picker.js';
 import {releaseStockMatch} from './inventory-check-history.js';
 /** 匹配任务独立于价格表；关闭弹窗可继续后台处理同一份冻结快照。 */
@@ -203,6 +204,7 @@ export function createErpMatchingUi(api){
  };
  const partName=id=>api.partName?.(String(id));
  // 提示只播放一次，普通轮询和表格勾选变化都不能重新开始四秒计时。
+ let matchCard;
  function hideNotice(){
   clearTimeout(noticeTimer);
   if(!noticeElement)return;
@@ -228,6 +230,7 @@ export function createErpMatchingUi(api){
    message=reason==='running'?`已取消剩余 ${remaining} 套（已核验完成 ${total-remaining} 套），匹配界面已清空。`:
     ['preview','previewing'].includes(reason)?'已取消本次预览快照，匹配界面已清空。':'已取消本次匹配任务，匹配界面已清空。';
   }
+  if(element===floating){matchCard=null;floating.classList.remove('is-running','is-attention','is-done');}
   element.dataset.kind=reason?'cancelled':'done';
   element.classList.toggle('is-done-toast',!modal);
   element.innerHTML=`<strong>${esc(message)}</strong>${modal?'':`<span>${esc(summary)}</span>`}<small>自动收起</small><div class="erp-notice-bar"></div>`;
@@ -496,7 +499,6 @@ export function createErpMatchingUi(api){
  function visibleJob(){return cancelling?.phase==='previewing'?null:job;}
  function publishFloatState(task,source){
   const hub=floatHub();
-  if(!hub)return;
   if(task&&!(dismissed&&dismissed.id===task.id)){
    doneNoticeSnapshot=null;
    const recovering=task.phase==='recovering';
@@ -518,7 +520,19 @@ export function createErpMatchingUi(api){
    const subtitle=child?(orderRepairMessage(repair)||task.message||'请核对订单修复受理回执。'):source
     ?(source.label+(source.message?' · '+source.message:''))
     :(task.message||(task.phase==='needs_review'?'存在待只读核验项，请确认原批次':task.active?'后台匹配进行中':(phases[task.phase]??'请查看任务状态')));
-   hub.publish('erp-matching',{
+   if(noticeElement!==floating){
+    if(!matchCard){
+     matchCard=createTaskCard(floating,{dismissLabel:'关闭匹配提示'});
+     matchCard.open.dataset.erpTask='';
+     matchCard.close.dataset.erpDismiss='';
+    }
+    // 直接保留预览、核验与部分完成的阶段说明，统计优先于来源时间显示。
+    const label=task.active&&!child?title:(child?title+' · ':'ERP 匹配 · ')+progressLabel(task);
+    const summary=source?.message||subtitle;
+    const detail=summary.replace(/^已绑定候选 (\d+) 套 · 未绑定 (\d+) 套 · 异常 (\d+) 套$/,'候选 $1 · 未绑 $2 · 异常 $3');
+    matchCard.update({kind,pill:badge,title:label,sub:detail,pct:progress,dismissible:true,tooltip:subtitle});
+   }
+   hub?.publish('erp-matching',{
     taskId:task.id||'erp-current',
     kind,
     badge,
@@ -531,7 +545,7 @@ export function createErpMatchingUi(api){
    });
    return;
   }
-  hub.publish('erp-matching',doneNoticeSnapshot);
+  hub?.publish('erp-matching',doneNoticeSnapshot);
  }
  function update(){
   const task=visibleJob();
@@ -542,8 +556,9 @@ export function createErpMatchingUi(api){
   if(noticeElement===floating&&job)hideNotice();
   const source=background&&(background.id===job?.id||!background.id)?background:null;
   if(noticeElement!==floating){
-   floating.hidden=!task||Boolean(dismissed&&dismissed.id===job.id);
-   floating.innerHTML=task?`<strong>${esc(progressLabel(job))}</strong>${source?'<small>'+esc(source.label)+(source.message?' · '+esc(source.message):'')+'</small>':''}<button data-erp-task type="button">查看任务</button><button data-erp-dismiss aria-label="关闭匹配提示" type="button">×</button>`:'';
+   const hide=!task||Boolean(dismissed&&dismissed.id===job.id);
+   if(floating.hidden!==hide)floating.hidden=hide;
+   if(!task&&matchCard){floating.replaceChildren();matchCard=null;floating.classList.remove('is-running','is-attention','is-done');}
   }
   publishFloatState(task,source);
   if(panel?.isConnected)renderJob();

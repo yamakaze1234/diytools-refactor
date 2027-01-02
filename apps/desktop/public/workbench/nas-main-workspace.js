@@ -28,6 +28,23 @@ const equal=(a,b)=>{
  return false;
 };
 export const sameNasDocument=equal;
+
+// NAS 编辑器将保存版本与正文分开存放。仅在原版本、已确认原文和显示投影一致时给导出副本补版本。
+export function freezeLinkExport(rows,{shop,product,versions},workspace,summaries){
+ const indexed=new Map(summaries.map(c=>[c.id,c]));
+ if(!product||versions.size!==rows.length||new Set(rows.map(c=>c.id)).size!==rows.length)
+  throw Error('导出选区不完整，请重新勾选');
+ return rows.map(row=>{
+  const {id}=row,version=versions.get(id),base=workspace.acceptedBaseRef(id),index=indexed.get(id);
+  // 小批保存后列表摘要可落后。控制器已确认的原文与最新服务端观测必须同版，广播有新版时拒绝旧缓存。
+  if(!id||!versionNumber(version)||workspace.configurationVersion(id)!==version||workspace.conflict(id)||
+     workspace.serverVersion(id)!==version||!versionNumber(index?.nasVersion)||newer(index.nasVersion,version)||
+     ![base,row,index].every(c=>c?.id===id&&c.shopId===shop&&c.productId===product&&
+       (c===index||c.nasVersion==null||c.nasVersion===version))||!equal(workspace.documentFor(row),base))
+   throw Error('无法确认「'+row.name+'」的保存内容或版本已变化，请核对保存状态并刷新后重新导出');
+  return {...dup(row),nasVersion:version};
+ });
+}
 export const visibleNasAddons=(list,fallback)=>Array.isArray(list)&&list.length===fallback.length?list.map(row=>dup(row.addon)):fallback;
 const itemId=value=>obj(value)?(value.lineId??value.id):undefined;
 const keyed=array=>array.length>0&&array.every(x=>typeof itemId(x)==='string'&&itemId(x))&&new Set(array.map(itemId)).size===array.length;
@@ -1265,6 +1282,8 @@ export function createNasMainWorkspace({nativeRequest:transportRequest,storage,d
 /* DETAIL_LAB_ONLY */  // 定位只使用已保存索引，不切换主表商品或加载、覆盖编辑草稿。
   detailMapIndex:(target,options)=>{
    // 直传只查询对应店铺。当前已载入的索引直接复用，不触发切店；仅在明确要求强制刷新时拉取远端最新索引。
+   // 库存换图收尾优先读取轻量版本，不支持时回退完整索引。
+   if(target===shopId&&options?.revisionOnly&&member?.workspace_views===1)return call(()=>client.workspaceRevision());
    if(target===shopId&&index?.summaries&&!options?.forceFresh)return index;
    const reader=!target||target===shopId?client:createClient({nativeRequest,shopId:target});
    return call(()=>reader.workspaceIndex());

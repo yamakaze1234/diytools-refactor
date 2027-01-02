@@ -18,7 +18,7 @@ export function isProtectedStockRecord(row){
  if(!row)return false;
  if(row.matching?.unknown===true)return true;
  if(row.savePhase==='committing'||row.savePhase==='partial')return true;
- if(row.pendingNasPlanId)return true;
+ if(row.pendingNasPlanId||row.stockPending)return true;
  return false;
 }
 
@@ -85,8 +85,9 @@ export function mergeStockImageReceipt(record,receipt){
 }
 
 /** 旧版同步 localStorage 视图：保留 3 条兼容旧单测与 ERP 取消回执同步桥接。 */
-export function stockHistory(shopId,storage=globalThis.localStorage){
- const key=legacyKey(shopId);
+export function stockHistory(shopId,storage=globalThis.localStorage,owner=null){
+ // 新账号的 ERP 桥接摘要使用独立键，原店铺历史仍由 IndexedDB 兼容读取。
+ const key=legacyKey(shopId)+(owner?':'+owner:'');
  const valid=row=>validRecord(shopId,row);
  const read=()=>{try{const rows=JSON.parse(storage?.getItem(key)??'[]');return Array.isArray(rows)?rows.filter(valid).slice(0,3):[];}catch{return [];}};
  const save=row=>{if(!valid(row))throw Error('替换记录无效');storage?.setItem(key,JSON.stringify([row,...read().filter(old=>old.id!==row.id)].slice(0,3)));};
@@ -157,8 +158,9 @@ function normalizeRecord(shopId,raw){
  * - 自动执行 30 天保留清理，并保护存在未结案 unknown 回执或待确认计划的记录；
  * - 无 IndexedDB 的最小测试环境自动降级到内存双表（仍具备完整 30 天清理与快照能力）。
  */
-export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,legacyStorage=globalThis.localStorage,now=()=>Date.now()}={}){
- const legacy=legacyStorage?stockHistory(shopId,legacyStorage):null;
+export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,legacyStorage=globalThis.localStorage,now=()=>Date.now(),owner=null}={}){
+ const legacy=legacyStorage?stockHistory(shopId,legacyStorage,owner):null;
+ const visible=row=>!row?.stockOwner||row.stockOwner===owner;
  const memRecords=new Map(),memSnapshots=new Map();
  let opened,migrated=false;
 
@@ -187,7 +189,7 @@ export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,leg
   });
  }
 
- const sortRecords=rows=>rows
+ const sortRecords=rows=>rows.filter(visible)
   .map(row=>normalizeRecord(shopId,row))
   .filter(Boolean)
   .sort((a,b)=>(Date.parse(b.savedAt??b.createdAt)||0)-(Date.parse(a.savedAt??a.createdAt)||0));
@@ -198,7 +200,7 @@ export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,leg
    const existing=legacy.read().find(old=>old.id===row.id);
    // 若旧桥接层已由 releaseStockMatch 明确取消同一任务，晚到的异步 IndexedDB 写入不得覆盖取消状态。
    if(existing&&row.matching?.unknown&&existing.cancelledJobs?.includes(row.matching.jobId))return;
-   const compact={id:row.id,shopId:row.shopId,shopName:row.shopName,savedAt:row.savedAt,configs:row.configs,tasks:row.tasks,
+   const compact={id:row.id,shopId:row.shopId,stockOwner:row.stockOwner,shopName:row.shopName,savedAt:row.savedAt,configs:row.configs,tasks:row.tasks,
     directory:row.directory||'',images:row.images||0,
     ...(row.matching?{matching:row.matching}:{}),...(row.omitted?{omitted:row.omitted}:{}),
     ...(row.cancelledJobs?{cancelledJobs:row.cancelledJobs}:{})};
@@ -276,7 +278,7 @@ export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,leg
    if(!r){
     const deletedIds=[],protectedIds=[];
     for(const [id,row] of [...memRecords.entries()]){
-     if(row.shopId!==shopId)continue;
+     if(row.shopId!==shopId||!visible(row))continue;
      if(isProtectedStockRecord(row)){protectedIds.push(id);continue;}
      if(isExpiredStockRecord(row,at)){memRecords.delete(id);memSnapshots.delete(id);deletedIds.push(id);}
     }
@@ -285,7 +287,7 @@ export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,leg
    const all=r.getAll(),out={result:{deletedIds:[],protectedIds:[]}};
    all.onsuccess=()=>{
     for(const row of all.result??[]){
-     if(!row||row.shopId!==shopId)continue;
+     if(!row||row.shopId!==shopId||!visible(row))continue;
      if(isProtectedStockRecord(row)){out.result.protectedIds.push(row.id);continue;}
      if(isExpiredStockRecord(row,at)){
       r.delete(row.id);s.delete(row.id);
@@ -308,16 +310,19 @@ export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,leg
  async function get(id){
   await importLegacyOnce();
   const row=await tx(false,r=>r?r.get(id):{result:memRecords.get(id)??null});
+  if(!visible(row))throw Error('当前账号无法访问该记录');
   return normalizeRecord(shopId,row);
  }
 
  async function getSnapshots(id){
+  if(!await get(id))return null;
   const data=await tx(false,(_,s)=>s?s.get(id):{result:memSnapshots.get(id)??null});
   return Array.isArray(data)?data:null;
  }
 
  async function save(record,snapshots=null){
-  if(!validRecord(shopId,record))throw Error('替换记录无效');
+  if(!validRecord(shopId,record)||!visible(record))throw Error('替换记录无效');
+  if(owner)record={...record,stockOwner:owner};
   const normalized=normalizeRecord(shopId,{...record,hasSnapshot:Array.isArray(snapshots)?snapshots.length>0:Boolean(record.hasSnapshot)});
   await tx(true,(r,s)=>{
    if(!r){
@@ -333,6 +338,15 @@ export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,leg
   return normalized;
  }
 
+ // 多窗口回读按已确认操作号前缀推进，较旧的对话框不能把已结束记录改回挂起。
+ function mergeUpdate(current,fields){
+  if(!visible(current)||!visible(fields))return null;
+  if(fields.stockProgress&&current.nasPlanId){
+   if(current.nasPlanId!==fields.nasPlanId||current.operationIds?.some((op,i)=>fields.operationIds[i]!==op)||
+    (current.stockProgress&&!current.pendingNasPlanId&&fields.pendingNasPlanId))return current;
+  }
+  return normalizeRecord(shopId,{...current,...fields});
+ }
  async function update(id,fields){
   if(legacy&&fields?.matching?.unknown){
    const mirror=legacy.read().find(row=>row.id===id);
@@ -342,7 +356,8 @@ export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,leg
    if(!r){
     const current=memRecords.get(id);
     if(!current)return {result:null};
-    const next=normalizeRecord(shopId,{...current,...fields});
+    const next=mergeUpdate(current,fields);
+    if(!next)return {result:null};
     memRecords.set(id,structuredClone(next));
     return {result:next};
    }
@@ -350,7 +365,8 @@ export function stockHistoryStore(shopId,{indexedDB:idb=globalThis.indexedDB,leg
    req.onsuccess=()=>{
     const current=req.result;
     if(!current)return;
-    const next=normalizeRecord(shopId,{...current,...fields});
+    const next=mergeUpdate(current,fields);
+    if(!next)return;
     r.put(next,id);out.result=next;
    };
    return out;

@@ -115,3 +115,36 @@ Test-Rule 上市时间旧值未变 (Invoke-Guard SpuUnchanged @('384205204480235
 Test-Rule 上市时间被误改必拦 (Invoke-Guard SpuUnchanged @('3842052044802359563','3851140657267737075')) $false
 Test-Rule 上市时间从空被写入必拦 (Invoke-Guard SpuUnchanged @('','3851140657267737075')) $false
 Test-Rule 上市时间被清空必拦 (Invoke-Guard SpuUnchanged @('3842052044802359563','')) $false
+
+# 同一商品部分选中时仍按全量规格等待。页面提前静止、迟载补齐与真实缺行必须分开。
+function Test-SpecSnapshot([int]$rows, [bool]$visible, [int]$skus, [int]$expected, [int]$hidden=0) {
+    $sample = @{
+        formSpecGroups = @(@{ name='配置'; isDefault=$false; values=@(1,2,3) }, @{ name='默认'; isDefault=$true; values=@(0) })
+        formSkus = @(1..$skus)
+        domSpecGroups = @(@{ domId='skuValue-配置'; visible=$visible; rows=@(1..$rows | ForEach-Object { @{visible=($_ -ne $hidden)} }) })
+    }
+    $probe = [Text.Json.JsonDocument]::Parse(($sample | ConvertTo-Json -Depth 8 -Compress)).RootElement
+    $counts = Invoke-Guard ReadSpecCounts @($probe,$expected)
+    $counts.GetType().GetProperty('Complete',[Reflection.BindingFlags]'Instance,NonPublic').GetValue($counts)
+}
+Test-Rule 首次少行 (Test-SpecSnapshot 2 $true 3 3) $false
+Test-Rule 稳定但仍少行 (Test-SpecSnapshot 2 $true 3 3) $false
+Test-Rule 迟载后齐全 (Test-SpecSnapshot 3 $true 3 3) $true
+Test-Rule 容器隐藏 (Test-SpecSnapshot 3 $false 3 3) $false
+Test-Rule 表单缺SKU (Test-SpecSnapshot 3 $true 2 3) $false
+Test-Rule 选区数量不能代替全量 (Test-SpecSnapshot 3 $true 3 1) $false
+Test-Rule 末行挂载未显示 (Test-SpecSnapshot 3 $true 3 3 3) $false
+Test-Rule 末行迟显完成 (Test-SpecSnapshot 3 $true 3 3) $true
+Test-Rule 多出隐藏行不得忽略 (Test-SpecSnapshot 4 $true 3 3 2) $false
+
+# 持续超量可提前交给严校，短暂超量与采样变化不能抢跑。
+$windowType = $guard.GetNestedType('ExcessWindow',[Reflection.BindingFlags]'NonPublic')
+$window = [Activator]::CreateInstance($windowType,$true)
+function Test-ExcessFrame([string]$digest,[long]$ms) {
+    $windowType.GetMethod('Stable',[Reflection.BindingFlags]'Instance,NonPublic').Invoke($window,@($digest,$ms))
+}
+foreach($ms in 0,400,800,1200){ Test-Rule 短暂超量 (Test-ExcessFrame A $ms) $false }
+Test-Rule 内容变化重置 (Test-ExcessFrame B 1600) $false
+foreach($ms in 2000,2400,2800){ Test-Rule 新快照未稳定 (Test-ExcessFrame B $ms) $false }
+Test-Rule 连续稳定超量 (Test-ExcessFrame B 3200) $true
+Test-Rule 采样中断重置 (Test-ExcessFrame B 4000) $false

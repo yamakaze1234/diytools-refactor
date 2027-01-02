@@ -367,10 +367,36 @@
     }
     return { found: false, disabled: true };
   };
+  // 两个脚本独立注入，末行判定须完全一致。只截去唯一的末尾空输入，绝不压缩中间行。
+  const businessRows = (rows, values, pendingPreview = null) => {
+    if (!values.length || rows.length !== values.length + 1) return rows;
+    const tail = rows.at(-1);
+    const inputs = tail.querySelectorAll('input');
+    const text = inputs[0];
+    if (!visible(tail) || inputs.length !== 1 || !text.matches('input[type="text"]') ||
+        !visible(text) || text.value !== '' || text.defaultValue !== '' || tail.textContent.trim() !== '' ||
+        tail.querySelector('img,picture,source,video,canvas,textarea,select,[contenteditable="true"],[class*="imgWrapper"],[data-src],[data-url]')) return rows;
+    for (const node of [tail, ...tail.querySelectorAll('*')]) {
+      if (findImageOwner(node).found || node.matches('[data-spec-id],[data-spec-value-id],[data-sku-id],[data-img-url]') ||
+          getComputedStyle(node).backgroundImage.includes('url(')) return rows;
+      const props = getFiber(node)?.memoizedProps;
+      if (props && ['imgList','img_url','imageUrl','specValueId','spec_value_id','skuId','sku_id'].some(k => k in Object(props))) return rows;
+    }
+    // 业务行没有名称或图键、顺序不一致时不推断为空行。可见性另由等待及严校逐行复核。
+    if (!values.every((v,i) => {
+      const r = rows[i], img = r.querySelector('picture img') || r.querySelector('img');
+      return v.name && v.imgKey && plain(r.querySelector('input[type="text"]')?.value) === v.name &&
+        (keyOf(img?.currentSrc || img?.src || img?.getAttribute('src') || '') === v.imgKey || pendingPreview?.(i,img,v));
+    })) return rows;
+    return rows.slice(0, -1);
+  };
+  const realGroups = formSpecGroups.filter(g => !g.isDefault);
   const domSpecGroups = all(document, '[id^="skuValue-"]').map(g => {
-    const rows = [...g.children].filter(r => r.querySelector('input[type="text"],input[type="file"]'));
+    const rawRows = [...g.children].filter(r => r.querySelector('input[type="text"],input[type="file"]'));
+    const values = realGroups.length === 1 && g.id === 'skuValue-' + realGroups[0].name ? realGroups[0].values : [];
+    const rows = businessRows(rawRows, values);
     return {
-      domId: g.id,
+      domId: g.id, rawRowCount: rawRows.length, tailPlaceholder: rows.length !== rawRows.length,
       visible: visible(g),
       rows: rows.map((r, index) => {
         const textInput = r.querySelector('input[type="text"]');

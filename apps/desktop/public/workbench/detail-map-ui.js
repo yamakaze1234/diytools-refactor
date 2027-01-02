@@ -1,3 +1,4 @@
+import {nasVersionNumber} from './nas-detail-cache.js';
 import {isLegacyTemplateConfig} from './template-library.js';
 import {captureBatchBasis,linkSavedBatch} from './detail-replace-batch-link.js';
 import {transferMap} from './detail-map-transfer.js';
@@ -1371,7 +1372,7 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
    return new Map(products(summaries,current,relations).map(item=>[item.workbenchProductId,item]));
  };
  // 新建与原任务重连都用同批回读的配置和定位匹配清单，再用这批数据冻结计划。
- const readExternalFolderSource=async(shopId,targets,active)=>{
+ const readExternalFolderSource=async(shopId,targets,active,manifests=[])=>{
   const current=shop();
   if(current?.id!==shopId||!active())return null;
   const summaries=replaceSummaries(await readIndex(shopId,{forceFresh:true}));
@@ -1391,9 +1392,26 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
   const configIds=located.flatMap(row=>row.configs.map(c=>c.id));
   if(configIds.length)await ensureLinkLoaded?.(configIds);
   if(!active())return null;
-  return {products:located,fullConfigs:located.flatMap(item=>mergeFullConfigs(summaries,item))};
+  // 读取关联、定位及详情期间可能发生另一次保存。单链接 NAS 清单逐项复核两次索引，不用编辑器旧缓存填补缺版。
+  const entries=manifests.flatMap(m=>Array.isArray(m?.data?.entries)?m.data.entries:[]);
+  const owner=new Map(summaries.map(row=>[row.id,row.productId]));
+  const productIds=new Set(entries.map(row=>row?.productId||owner.get(row?.id)).filter(Boolean));
+  let checkedVersions=null;
+  if(isNasStorage()&&productIds.size===1){
+   const latest=replaceSummaries(await readIndex(shopId,{forceFresh:true}));
+   if(!active())return null;
+   const [pid]=productIds;
+   checkedVersions={pid,versions:confirmedFolderVersions(shopId,pid,summaries,latest)};
+  }
+  return {products:located,fullConfigs:located.flatMap(item=>mergeFullConfigs(summaries,item)),checkedVersions};
  };
- const readLiveSnapshot=async link=>{
+ // 只保留同店、同商品、原版本明确且未漂移的配置。
+ function confirmedFolderVersions(shopId,pid,first,last){
+  const own=c=>c.shopId===shopId&&c.productId===pid&&!c.deletedAt;
+  const latest=new Map(last.filter(own).map(c=>[c.id,c.nasVersion]));
+  return new Map(first.filter(c=>own(c)&&nasVersionNumber(c.nasVersion)&&latest.get(c.id)===c.nasVersion).map(c=>[c.id,c.nasVersion]));
+ }
+ const readLiveSnapshot=async (link,{singleFolder=false}={})=>{
   try{
    const curShop=shop();
    if(!curShop||curShop.id!==link.shopId)return null;
@@ -1407,6 +1425,13 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
     if(linkIds.length)await ensureLinkLoaded(linkIds);
    }
    const latestRecord=restoreSlotOwners(await call('read',latestItem),link);
+   const requireNasVersion=singleFolder&&isNasStorage();
+   if(requireNasVersion){
+    const latest=replaceSummaries(await readIndex(link.shopId,{forceFresh:true}));
+    const versions=confirmedFolderVersions(link.shopId,link.workbenchProductId,summaries,latest);
+    if(!link.targets?.length||link.targets.some(t=>!versions.has(t.configId)))
+     return {writebackError:'所选配置版本缺失或已变化，请重新核对导出图片',frozenBasis:{}};
+   }
    const full=mergeFullConfigs(summaries,latestItem);
    const dirtyIds=readDirtyDraftIds?readDirtyDraftIds():[];
    const hasDirty=dirtyIds.some(id=>full.some(c=>c.id===id));
@@ -1421,7 +1446,7 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
     addonSnapshot,
     dirtyDraftIds:dirtyIds
    });
-   const snapshot={frozenBasis:rebuilt.frozenBasis,hasDirtyDraft:hasDirty,fullConfigs:full};
+   const snapshot={frozenBasis:rebuilt.frozenBasis,hasDirtyDraft:hasDirty,fullConfigs:full,requireNasVersion};
    if(link.wantDetail&&latestRecord){
     try{validateWriteback(latestItem,latestRecord,latestRecord,rebuilt.frozenBasis.bindingOwners);}
     catch(err){snapshot.writebackError='定位回写预验未通过：'+err.message;}
@@ -1581,10 +1606,45 @@ export function install({product,shop,account=()=>'',readIndex:readWorkspaceInde
  replaceSidebar.onclick=()=>openReplaceTasksDirectly([],null);
  window.detailReplaceAutoLinkBatchTasks=()=>AUTO_LINK_BATCH_EDIT_TASKS;
  if(AUTO_LINK_BATCH_EDIT_TASKS){
+  const createReader=ownerCurrent=>{
+   // 整轮共享一次本店索引和主备关系。每链仍重读已存定位及版本，不沿用上轮缓存。
+   let index;
+   const prepare=async(shopId,pid)=>{
+    const identity={shopId,workbenchProductId:pid};
+    index??=(async()=>{
+     const head=await readIndex(shopId,{forceFresh:true}),summaries=replaceSummaries(head);
+     const relations=await call('relations',identity);
+     if(!head.revision||!Array.isArray(relations))throw Error('店铺版本或主备关系待核对');
+     return {summaries,revision:head.revision,byId:new Map(products(summaries,shop(),relations).map(p=>[p.workbenchProductId,p]))};
+    })();
+    const {summaries,revision,byId}=await index;
+    if(!ownerCurrent())throw Error('店铺或账号已变化');
+    const product=byId.get(pid),record=await call('read',identity);
+    if(!product)throw Error('原链接不在最新索引中');
+    const full=[];
+    const load=async()=>{
+     await ensureLinkLoaded?.(product.configs.map(c=>c.id));
+     full.push(...mergeFullConfigs(summaries,product));
+    };
+    const verify=async()=>{
+     const latest=await readWorkspaceIndex(shopId,{forceFresh:true,revisionOnly:true});
+     if(latest.revision!==revision||!ownerCurrent())throw Error('本轮生成期间工作区已更新，请重新核对');
+     const current=await call('read',identity);
+     if(!current||computeRecordVersion(current)!==computeRecordVersion(record))throw Error('生成期间定位已变化');
+    };
+    return {product,full,record,load,verify,addonSnapshot:readAddonSnapshot?.(shopId,pid)??null};
+   };
+   return prepare;
+  };
+  // 补建只读原配置、定位和任务，不能借用普通候选或执行入口。
+  replaceTasks.stockReader=active=>({
+   read:createReader(active),dirty:readDirtyDraftIds,allowed,shop,store:replaceTasks.batchStore(shop().id)
+  });
   replaceTasks.captureBatchBasis=captureBatchBasis;
-  replaceTasks.linkSavedBatch=async plan=>{
+  replaceTasks.linkSavedBatch=async (plan,ownerCurrent=()=>true,onProgress,incremental)=>{
+   const prepare=createReader(ownerCurrent);
    const linked=await linkSavedBatch(plan,{shop,store:replaceTasks.batchStore(plan.replaceBasis.shopId),
-    readLink:readBatchLink,render:renderReplaceAssets,dirty:readDirtyDraftIds,canUse:allowed,settingsVersion});
+    readLink:incremental?prepare:readBatchLink,render:renderReplaceAssets,dirty:readDirtyDraftIds,canUse:()=>allowed()&&ownerCurrent(),settingsVersion,onProgress,incremental});
    replaceTasks.rememberBatchResult(linked);
    return linked;
   };

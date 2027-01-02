@@ -752,7 +752,79 @@ export function inspectDetailShift(p,saved,capture,skips=[],draft=null){
    }
    return map;
   };
-  const old=index(saved.detail),live=index(capture.detail),details=[],breaks=[];
+  const old=index(saved.detail),live=index(capture.detail);
+  const draftMatches=(nextStart,nextBindings,nextShift)=>!draft||(
+   draft.start===nextStart&&
+   stableDigest(layoutBandsOf(draft))===stableDigest(bands)&&
+   !draft.associationConflict&&
+   canonicalManualBindingsKey(nextBindings)===canonicalManualBindingsKey(draft.manualBindings)&&
+   draft.detail.length===capture.detail.length&&
+   draft.detail.every((r,i)=>{
+    const prior=saved.detail[i-nextShift];
+    return replaceImageKey(r.url)===replaceImageKey(capture.detail[i].url)&&
+     (prior?signature(prior)===signature(r):!(r.configId||r.protected||r.manualBinding||r.role!=='original'));
+   })
+  );
+  // 零位移非配置原位换新判定：整段等长、全部配置与保护槽原位同键无歧义、变化严格仅在非配置位且无已知图换位/复用/重复。
+  const inspectNonConfigInPlace=()=>{
+   if(capture.detail.length!==saved.detail.length)return null;
+   const savedKeys=saved.detail.map(r=>replaceImageKey(r.url));
+   const liveKeys=capture.detail.map(r=>replaceImageKey(r.url));
+   const savedKeySet=new Set(savedKeys);
+   const changedNonConfig=[];
+   let configCount=0,nonConfigUnsafe=false;
+   for(let i=0;i<saved.detail.length;i++){
+    const row=saved.detail[i],sk=savedKeys[i],lk=liveKeys[i];
+    if(!sk||!lk)return null;
+    const isConfig=Boolean(row.configId||row.role==='v1'||row.role==='v2');
+    const isProtected=Boolean(row.protected||row.role==='protected'||row.manualBinding==='protect');
+    if(isConfig){
+     // 全部配置槽（含未选配置与手工绑定）必须原位同键且在新旧图集中唯一，缺一即拦截。
+     if(!row.configId||isProtected||sk!==lk||old.get(sk)!==i+1||live.get(lk)!==i+1)return null;
+     configCount++;
+     continue;
+    }
+    if(isProtected){
+     // 固定/共用保护图不允许借非配置原位换新静默改写，必须原位同键且唯一。
+     if(sk!==lk||old.get(sk)!==i+1||live.get(lk)!==i+1)return null;
+     continue;
+    }
+    if(row.role!=='original'&&row.role!=='gap')return null;
+    if(sk!==lk){
+     if(savedKeySet.has(lk)||live.get(lk)!==i+1)nonConfigUnsafe=true;
+     changedNonConfig.push({position:i+1,row});
+    }
+   }
+   if(!configCount||!changedNonConfig.length)return null;
+   if(nonConfigUnsafe)return {matched:false,reason:'非配置图存在已知图片换位、复用或重复，请人工核对'};
+   const nextBindings=manual.map(b=>({...b}));
+   if(!draftMatches(saved.start,nextBindings,0))return {matched:false,reason:uncertain.summary};
+   const labelOf=({position,row})=>row.role==='gap'?'间隔图':(position<saved.start?'头图':'非配置/尾图');
+   const posList=changedNonConfig.slice(0,5).map(x=>'#'+x.position).join('、')+
+    (changedNonConfig.length>5?' 等 '+changedNonConfig.length+' 张':'');
+   const inPlaceDetails=[
+    ...changedNonConfig.map(x=>'#'+x.position+' '+labelOf(x)+'原位换新'),
+    ...saved.detail.filter(r=>r.configId||r.protected).map(r=>
+     '#'+r.position+' → #'+r.position+' '+(r.protected?'保护':'配置 '+r.number)+(r.manualBinding?'（手工指定）':''))
+   ];
+   return {
+    matched:true,
+    result:{
+     pure:true,
+     kind:'nonconfig_inplace',
+     summary:'已核实非配置图原位换新（'+posList+'）· 首图 #'+saved.start+' 不变 · 共 '+saved.detail.length+' 张（全部配置图原位未变）',
+     details:inPlaceDetails,
+     start:saved.start,
+     bands,
+     bindings:nextBindings,
+     shift:0,
+     changedNonConfigPositions:changedNonConfig.map(x=>x.position)
+    }
+   };
+  };
+  const inPlace=inspectNonConfigInPlace();
+  if(inPlace)return inPlace.matched?inPlace.result:{...uncertain,summary:inPlace.reason};
+  const details=[],breaks=[];
   let shift,previous;
   for(let pos=first;pos<=last;pos++){
    const row=saved.detail[pos-1],key=replaceImageKey(row.url),to=live.get(key);
@@ -770,13 +842,7 @@ export function inspectDetailShift(p,saved,capture,skips=[],draft=null){
   if(first+shift<1||last+shift>capture.detail.length)return uncertain;
   const bindings=manual.map(b=>({...b,position:b.position+shift}));
   // 微调后的草稿必须再次核对，禁止复用采集时的快捷确认资格。
-  if(draft&&(draft.start!==start||stableDigest(layoutBandsOf(draft))!==stableDigest(bands)||draft.associationConflict||
-     canonicalManualBindingsKey(bindings)!==canonicalManualBindingsKey(draft.manualBindings)||
-     draft.detail.length!==capture.detail.length||draft.detail.some((r,i)=>{
-      const prior=saved.detail[i-shift];
-      return replaceImageKey(r.url)!==replaceImageKey(capture.detail[i].url)||
-       (prior?signature(prior)!==signature(r):!!(r.configId||r.protected||r.manualBinding||r.role!=='original'));
-     })))return uncertain;
+  if(!draftMatches(start,bindings,shift))return uncertain;
   const delta=capture.detail.length-saved.detail.length;
   const summary='已核实整段'+(shift>0?'后移':'前移')+Math.abs(shift)+' 张 · 首图 #'+saved.start+' → #'+start+
    ' · 共 '+saved.detail.length+' → '+capture.detail.length+' 张（'+(delta?(delta>0?'净增':'净减')+Math.abs(delta)+' 张':'总数不变')+'）';

@@ -388,7 +388,9 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
    const ctrl=createReplaceTaskController({
     mountRoot:root,
     shop:()=>shop,
-    readFullConfigs:()=>allRows,
+    // 保存定位后只剩编辑文档，NAS 版本必须来自实时索引。
+    readFullConfigs:()=>saveCalls.length?allRows.map(({nasVersion,...doc})=>doc):allRows,
+    readRelocationIndex:async()=>prodById,
     readDirtyDraftIds:()=>[],
     readSavedRecord:async link=>structuredClone(savedRecords.get(link.workbenchProductId)),
     saveDetailMapRecord:realSaveRecord,
@@ -400,7 +402,7 @@ test('实机 Playwright · 全闭环：0秒直开/实时拉图、缩略图点选
       candidate:{shopId:'intel',workbenchProductId:prod.workbenchProductId,allConfigs:true,configIds:[]},
       wantDetail:link.wantDetail,wantSku:link.wantSku
      });
-     return {frozenBasis:rebuilt.frozenBasis,hasDirtyDraft:false};
+     return {frozenBasis:rebuilt.frozenBasis,hasDirtyDraft:false,fullConfigs:allRows};
     },
     renderReplaceAssets:async link=>{
      const map=new Map();

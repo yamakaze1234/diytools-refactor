@@ -1,12 +1,13 @@
+import {createTaskCard} from './task-card.js';
 import {canDeleteReplaceJob,intentKey,resolvedLink} from './detail-replace-store.js';
 import {verifyBatchAssets} from './detail-replace-batch-link.js';
 import {inspectRelocateSku,withRelocateReader} from './detail-relocate-reader.js';
 import {
- automaticShiftDraft,shiftSessionIssue,analyzeRelocateDrift,AUTO_LINK_BATCH_EDIT_TASKS,buildFrozenLinkPlan,buildRelocatedRecordDraft,classifyDetailBaselineDrift,classifyRelocateItems,
- collectManualExportTargets,collectReplaceCandidates,computeRecordVersion,createReplaceJob,evaluateExternalAutoPublishPolicy,
- formatTaskTime,isLiveBatchAllowed,LINK_STATES,matchExternalExportFolder,MAX_HISTORY_TASKS,MAX_RECENT_TASKS,mergeLinkCandidates,normalizeStoredTask,
+ automaticShiftDraft,shiftSessionIssue,analyzeRelocateDrift,AUTO_LINK_BATCH_EDIT_TASKS,buildFrozenLinkPlan,buildManualExportSelectionScope,buildRelocatedRecordDraft,classifyDetailBaselineDrift,classifyRelocateItems,
+ collectManualExportTargets,collectReplaceCandidates,collectSafeBatchRetryableLinks,computeRecordVersion,createReplaceJob,evaluateExternalAutoPublishPolicy,evaluateManualExportEligibility,
+ formatTaskTime,isLiveBatchAllowed,isLockedReplaceLink,isSafeBatchRetryableLink,LINK_STATES,matchExternalExportFolder,MAX_HISTORY_TASKS,MAX_RECENT_TASKS,mergeLinkCandidates,normalizeStoredTask,
  planCasDetailMapUpdate,projectTaskLists,sortReplaceTasks,reconcileUnknownOutcome,recordCommitIntent,replaceImageKey,specOperation,stableDigest,
- classifyLinkException,summarizeHistoryTask,summarizeLinkExceptions,summarizeTaskCard,TASK_SOURCES,transitionLinkState,validateRenderedAsset,verifyFrozenLinkPlan
+ classifyLinkException,summarizeHistoryTask,summarizeLinkExceptions,summarizeTaskCard,TASK_SOURCES,transitionLinkState,validateRenderedAsset,verifyFrozenLinkPlan,verifyRelocationVersions
 } from './detail-replace-model.js';
 import {createMemoryReplaceStore,createReplaceStore} from './detail-replace-store.js';
 import {activeConfigs,activeCounts,activeVersionCounts,activeVersionRuns,bandsTotal,bindingDiff,inspectDetailShift,buildDoudianEditUrl,defaultLayoutBands,extractNasVersion,formatDetailLabError,hasInterleavedVersionRuns,layoutBandsOf,normalizeLayoutBands,plan as planDetailSlots,validate as validateDetailMapRecord} from './detail-map-model.js';
@@ -36,6 +37,50 @@ const buildBackgroundCapturePayload=link=>({
  doudianProductId:link.doudianProductId,
  name:link.productName||link.workbenchProductId
 });
+
+// 跨窗/同页独占互斥锁：优先使用浏览器 Web Locks（navigator.locks，支持跨标签页与跨窗口），无 Web Locks 环境降级为进程内集合。
+const FALLBACK_EXCLUSIVE_LOCKS=new Set();
+async function withExclusiveLocks(keys,fn,abortSignal=null){
+ const sorted=[...new Set((keys||[]).filter(Boolean))].sort();
+ const runWithAbort=()=>{
+  const p=Promise.resolve().then(fn);
+  if(!abortSignal)return p;
+  p.catch(()=>{});
+  return Promise.race([
+   p,
+   new Promise(resolve=>{
+    if(abortSignal.aborted)return resolve(undefined);
+    abortSignal.addEventListener('abort',()=>resolve(undefined),{once:true});
+   })
+  ]);
+ };
+ if(!sorted.length)return {acquired:true,value:await runWithAbort()};
+ const locksApi=globalThis?.navigator?.locks;
+ if(typeof locksApi?.request==='function'){
+  const step=async i=>{
+   if(i>=sorted.length)return {acquired:true,value:await runWithAbort()};
+   return locksApi.request(sorted[i],{ifAvailable:true},async lock=>{
+    if(!lock)return {acquired:false,value:undefined};
+    return step(i+1);
+   });
+  };
+  return step(0);
+ }
+ const held=[];
+ for(const key of sorted){
+  if(FALLBACK_EXCLUSIVE_LOCKS.has(key)){
+   for(const k of held)FALLBACK_EXCLUSIVE_LOCKS.delete(k);
+   return {acquired:false,value:undefined};
+  }
+  FALLBACK_EXCLUSIVE_LOCKS.add(key);
+  held.push(key);
+ }
+ try{
+  return {acquired:true,value:await runWithAbort()};
+ }finally{
+  for(const k of held)FALLBACK_EXCLUSIVE_LOCKS.delete(k);
+ }
+}
 
 const el=(tag,cls='',text='')=>{
  const node=document.createElement(tag);
@@ -106,6 +151,43 @@ export function createReplaceTaskController({
  let viewingHistory=false;
  let deletingTask=false;
  let dialog=null,demoModal=null,relocateModal=null,batchRelocateModal=null,currentJob=null,running=false,exportingManual=false,paused=false,runEpoch=0,lockedShopId=null;
+ // 勾选批量导出人工替换图片：独立代次锁、取消控制器、逐条进度与按 (account, shopId, jobId) 隔离的最近结果汇总。
+ let manualExportEpoch=0;
+ let manualExportAbortController=null;
+ let manualExportRunState=null;
+ let pendingManualExportPromise=null;
+ let lastManualExportSummary=null;
+ // 批量「一键重试异常」同步防重锁、冻结进度、跨窗锁中止控制器与在途行安全收敛钩子。
+ let batchRetryLock=false;
+ let batchRetryState=null;
+ let batchRetryAbortController=null;
+ let activeBatchRowCleanup=null;
+ let pendingBatchAbortPersist=null;
+ function abortActiveBatchRetry(reasonKind='dialog_closed'){
+  if(!batchRetryLock&&!batchRetryState)return;
+  const cleanup=activeBatchRowCleanup;
+  activeBatchRowCleanup=null;
+  const abortCtrl=batchRetryAbortController;
+  batchRetryAbortController=null;
+  paused=true;
+  runEpoch++;
+  batchRetryLock=false;
+  batchRetryState=null;
+  running=false;
+  paused=false;
+  activeRunExternalSnapshot=null;
+  stopProgressBridge();
+  liveProgressByKey.clear();
+  floatingDismissedSig='';
+  floatingNoticeSentSig='';
+  // 若当前行已写入 preflight 或已发出 replace-takeover，立即启动单行 CAS 安全回退或收敛为 unknown_outcome，并释放本批跨窗锁。
+  const flush=typeof cleanup==='function'?Promise.resolve().then(()=>cleanup(reasonKind)).catch(()=>{}):Promise.resolve();
+  pendingBatchAbortPersist=flush;
+  flush.finally(()=>{
+   if(pendingBatchAbortPersist===flush)pendingBatchAbortPersist=null;
+   abortCtrl?.abort();
+  });
+ }
  let batchRelocateSession=null,quickRelocateSession=null;
  // 弹窗关闭后即使重开同一任务，旧索引请求也不能唤起采集。只作废定位窗口，不打断在途换图。
  function invalidateRelocation(){
@@ -114,6 +196,7 @@ export function createReplaceTaskController({
   batchRelocateSession=null;
  }
  let backgrounded=false;
+ let floatingCard,floatingSignature;
  let floatingHost=null,floatingRoot=null,floatingBar=null,floatingThemeObserver=null;
  let floatingDismissedSig='';
  let floatingNoticeSentSig='';
@@ -124,6 +207,8 @@ export function createReplaceTaskController({
  let autoPublishEnabled=DEFAULT_AUTO_PUBLISH;
  let activeExceptionFilter='all';
  let activeStatusTab='all';
+ let rightSearchQuery='';
+ let lastPrunedHiddenCount=0;
  let leftCollapsed=false;
  let leftSearchQuery='';
  let activeBatchContext=null;
@@ -151,6 +236,87 @@ export function createReplaceTaskController({
  const elapsedSecByKey=new Map();
  const expandedRows=new Set();
  const selectedRelocateKeys=new Set();
+ // 右侧异常列表人工导图独立勾选集：严格按 (account, shopId, jobId, workbenchProductId) 隔离，绝不读写或联动左侧商品选框。
+ const selectedManualExportKeys=new Set();
+ const manualExportSelectionKey=(job,pid)=>JSON.stringify([
+  String(account()||''),
+  String(job?.shopId||''),
+  String(job?.jobId||''),
+  String(pid||'')
+ ]);
+ const resetManualExportSelectionState=({clearSummary=true,clearSearch=true}={})=>{
+  selectedManualExportKeys.clear();
+  lastPrunedHiddenCount=0;
+  if(clearSearch)rightSearchQuery='';
+  if(clearSummary)lastManualExportSummary=null;
+ };
+ /** 按链接持久化的本次交付去向生成展示文案，区分本地目录与 ZIP 压缩包下载，不将旧目录冒充为本次去向。 */
+ const formatManualExportDestination=link=>{
+  if(!link)return {mode:'',inline:'',detail:'',histDetail:'',title:''};
+  const mode=String(link.manualExportDeliveryMode||'').trim();
+  const zipName=String(link.manualExportArchiveName||'').trim();
+  const dir=String(link.manualExportDir||'').trim();
+  if(mode==='zip'||(!dir&&zipName)){
+   const inline=zipName?`已发起 ZIP 下载（${zipName}）`:'已发起 ZIP 下载';
+   return {
+    mode:'zip',
+    inline,
+    detail:`本次导出方式：${inline}`,
+    histDetail:`历史导出方式：${inline}`,
+    title:zipName?`已发起 ZIP 下载：${zipName}`:'已发起 ZIP 下载'
+   };
+  }
+  if(dir){
+   return {
+    mode:'folder',
+    inline:dir,
+    detail:`导出保存路径：${dir}`,
+    histDetail:`历史导出保存路径：${dir}`,
+    title:`保存目录：${dir}`
+   };
+  }
+  return {mode,inline:'',detail:'',histDetail:'',title:''};
+ };
+ function abortActiveManualExport(reasonText='已取消导出人工替换图片'){
+  if(!exportingManual&&!manualExportAbortController)return;
+  if(manualExportRunState)manualExportRunState.cancelling=true;
+  const ctrl=manualExportAbortController;
+  if(ctrl&&!ctrl.signal.aborted){
+   try{ctrl.abort(new DOMException(reasonText,'AbortError'));}catch{ctrl.abort();}
+  }
+  renderManualExportProgressOnly();
+ }
+ function renderManualExportProgressOnly(){
+  if(!dialog?.open||!manualExportRunState)return;
+  const p=manualExportRunState;
+  const bar=dialog.querySelector('#ddr-manual-export-bar');
+  if(!bar)return;
+  const selBtn=bar.querySelector('#ddr-export-manual-selected');
+  if(selBtn&&p.source==='selected'){
+   selBtn.textContent=p.cancelling?'取消中…':`导出中 (${p.currentIndex}/${p.total})…`;
+  }
+  const cancelBtn=bar.querySelector('#ddr-manual-export-cancel');
+  if(cancelBtn){
+   cancelBtn.hidden=false;
+   cancelBtn.disabled=Boolean(p.cancelling);
+   cancelBtn.textContent=p.cancelling?'取消中…':'取消导出';
+  }
+  const progText=bar.querySelector('.dd-replace-manual-prog-text');
+  const progCount=bar.querySelector('.dd-replace-manual-prog-count');
+  const progFill=bar.querySelector('.dd-replace-manual-prog-fill');
+  if(progText){
+   progText.textContent=p.cancelling
+    ? `正在取消导出（第 ${p.currentIndex}/${p.total} 条：${p.productName}）…`
+    : (p.message||`正在导出第 ${p.currentIndex}/${p.total} 条：${p.productName}`);
+  }
+  if(progCount){
+   progCount.textContent=`第 ${p.currentIndex}/${p.total} 条 · 成功 ${p.succeededLinks} · 失败 ${p.failedLinks}`;
+  }
+  if(progFill){
+   const pct=p.total>0?Math.max(6,Math.min(98,Math.round(((p.succeededLinks+p.failedLinks+0.35)/p.total)*100))):10;
+   progFill.style.width=`${pct}%`;
+  }
+ }
  // 核对失败只在本次窗口显示，不改写历史原文，也不让该行拖住后面的正常任务。
  const legacyErrors=new WeakMap();
  let renderLinkPickerFn=null;
@@ -185,13 +351,16 @@ export function createReplaceTaskController({
   if(!sid||sid!==shop()?.id)return;
   const norm=normalizeStoredTask(job,sid);
   if(!norm)return;
-  if(norm.source===TASK_SOURCES.externalFolder&&externalFolder&&externalFolder.shopId===sid){
+  if(norm.source===TASK_SOURCES.externalFolder&&externalFolder&&externalFolder.shopId===sid&&(!externalFolder.boundJobId||externalFolder.boundJobId===norm.jobId)){
    externalFolder.boundJobId=norm.jobId;
   }
   const merged=[norm,...[...recentTasks,...recoveryTasks].filter(t=>t.jobId!==norm.jobId)];
   refreshTaskLists(merged);
-  activeTaskId=norm.jobId;
-  isDraftNewTask=false;
+  // 仅当回写属于当前任务或尚无选中任务时更新活动任务标识，防止迟到异步回调污染已切换的新任务。
+  if(!currentJob||currentJob.jobId===norm.jobId||isDraftNewTask){
+   activeTaskId=norm.jobId;
+   isDraftNewTask=false;
+  }
  };
  const setLiveProgress=(shopId,pid,patch)=>{
   const k=progressKey(shopId,pid);
@@ -698,14 +867,7 @@ export function createReplaceTaskController({
    if(!demoModal.open)demoModal.showModal();
   });
  }
- const PERSISTENT_LOCKED_STATES=new Set([
-  LINK_STATES.unknownOutcome,
-  LINK_STATES.reconcileOnly,
-  LINK_STATES.underReview,
-  LINK_STATES.readyForTakeover,
-  LINK_STATES.submittedPendingVerify
- ]);
- const isLockedLink=link=>Boolean(link&&(PERSISTENT_LOCKED_STATES.has(link.status)||(link.commitIntent&&link.status!==LINK_STATES.committed&&link.status!==LINK_STATES.failed&&link.status!==LINK_STATES.blocked)));
+ const isLockedLink=link=>isLockedReplaceLink(link);
  const selectedConfigsByLink=new Map();
  const expandedConfigPickers=new Set();
  const linkSelectKey=(shopId,pid)=>`${shopId}::${pid}`;
@@ -780,7 +942,7 @@ export function createReplaceTaskController({
   return 'light';
  };
  const syncFloatingTheme=()=>{
-  if(floatingHost)floatingHost.dataset.workbenchTheme=currentDocumentTheme();
+  if(floatingHost&&floatingHost.dataset.workbenchTheme!==currentDocumentTheme())floatingHost.dataset.workbenchTheme=currentDocumentTheme();
   if(mountRoot?.host)mountRoot.host.dataset.workbenchTheme=currentDocumentTheme();
  };
  const positionFloatingHost=()=>{
@@ -790,6 +952,7 @@ export function createReplaceTaskController({
   const parentDisplay=globalThis.getComputedStyle?getComputedStyle(parent).display:'contents';
   // 库存历史等独立底栏布局中，浮条自动以流式节点并排；默认主工作台使用右下角堆叠避让已有浮条。
   if(parent.id==='workbench-background-tasks'&&parentDisplay!=='contents'){
+   if(floatingHost.style.position==='static')return;
    floatingHost.style.position='static';
    floatingHost.style.right='';
    floatingHost.style.bottom='';
@@ -843,6 +1006,16 @@ export function createReplaceTaskController({
   floatingBar=el('div','dd-replace-floating');
   floatingBar.id='dd-replace-floating';
   floatingBar.setAttribute('role','status');
+  floatingCard=createTaskCard(floatingBar,{prefix:'dd-replace-floating',dismissLabel:'关闭后台换图提示'});
+  floatingCard.open.dataset.ddrFloatingOpen='1';
+  floatingCard.open.onclick=()=>reopenDialog();
+  floatingCard.close.dataset.ddrFloatingDismiss='1';
+  floatingCard.close.onclick=()=>{
+   floatingDismissedSig=floatingSignature;
+   backgrounded=false;
+   if(!running&&!exportingManual&&!dialog?.open)lockedShopId=null;
+   renderFloatingBar();
+  };
   floatingRoot.append(floatingBar);
   container.append(floatingHost);
   if(!floatingThemeObserver&&typeof MutationObserver==='function'&&document.documentElement){
@@ -871,11 +1044,8 @@ export function createReplaceTaskController({
   if(running||exportingManual){
    const liveProg=activeLink?liveProgressByKey.get(progressKey(activeLink.shopId,activeLink.workbenchProductId)):null;
    const linkPct=liveProg?computeProgressPercent(liveProg):0;
-   const overallPct=exportingManual
-    ? 60
-    : total>0
-     ? Math.max(4,Math.min(99,Math.round(((doneOrProcessed+(linkPct/100))/total)*100)))
-     : 10;
+   // 手工导出没有逐张回执时展示不定进度，不预填百分比。
+   const overallPct=exportingManual||!total?null:Math.min(99,Math.round((doneOrProcessed+linkPct/100)/total*100));
    const activeName=activeLink?.productName?'「'+activeLink.productName+'」':'';
    const sub=exportingManual
     ? '正在导出本任务异常替换图片…'
@@ -887,7 +1057,7 @@ export function createReplaceTaskController({
    return {
     kind:'running',
     pill:exportingManual?'导出中':'后台运行中',
-    title:exportingManual?'抖店自动换图 · 正在导出异常图片':`抖店自动换图 · ${activeSeq}/${total}`,
+    title:exportingManual?'抖店自动换图 · 正在导出异常图片':total?`抖店自动换图 · ${activeSeq}/${total}`:'抖店自动换图',
     sub,
     pct:overallPct,
     countText:total>0?`${activeSeq}/${total}`:'',
@@ -1006,43 +1176,9 @@ export function createReplaceTaskController({
   const bar=ensureFloatingBar();
   if(!bar||!floatingHost)return;
   syncFloatingTheme();
-  bar.className=`dd-replace-floating is-${state.kind}`;
-  bar.dataset.state=state.kind;
-  const pill=el('span','dd-replace-floating-pill',state.pill);
-  const body=el('div','dd-replace-floating-body');
-  const titleEl=el('div','dd-replace-floating-title',state.title);
-  titleEl.title=state.title;
-  const subEl=el('div','dd-replace-floating-sub',state.sub);
-  subEl.title=state.sub;
-  body.append(titleEl,subEl);
-  if(state.kind==='running'){
-   const track=el('div','dd-replace-floating-track');
-   const fill=el('div','dd-replace-floating-fill');
-   fill.style.width=`${state.pct}%`;
-   track.append(fill);
-   body.append(track);
-  }
-  const actions=el('div','dd-replace-floating-actions');
-  const openBtn=el('button','dd-replace-floating-open',state.actionLabel);
-  openBtn.type='button';
-  openBtn.dataset.ddrFloatingOpen='1';
-  openBtn.onclick=()=>reopenDialog();
-  actions.append(openBtn);
-  if(state.dismissible){
-   const closeBtn=el('button','dd-replace-floating-dismiss','×');
-   closeBtn.type='button';
-   closeBtn.dataset.ddrFloatingDismiss='1';
-   closeBtn.setAttribute('aria-label','关闭后台换图提示');
-   closeBtn.onclick=()=>{
-    floatingDismissedSig=state.sig;
-    backgrounded=false;
-    if(!running&&!exportingManual&&!dialog?.open)lockedShopId=null;
-    renderFloatingBar();
-   };
-   actions.append(closeBtn);
-  }
-  bar.replaceChildren(pill,body,actions);
-  floatingHost.hidden=false;
+  floatingSignature=state.sig;
+  floatingCard.update(state);
+  if(floatingHost.hidden)floatingHost.hidden=false;
   positionFloatingHost();
  };
  const sendToBackground=()=>{
@@ -1076,7 +1212,13 @@ export function createReplaceTaskController({
 
  function closeForShopChange(){
   invalidateRelocation();
-  if(running){paused=true;runEpoch++;}
+  if(batchRetryLock||batchRetryState)abortActiveBatchRetry('shop');
+  manualExportEpoch++;
+  abortActiveManualExport('店铺已切换，已停止导出');
+  manualExportAbortController=null;
+  manualExportRunState=null;
+  resetManualExportSelectionState({clearSummary:true,clearSearch:true});
+  if(running){paused=true;runEpoch++;running=false;paused=false;}
   stopProgressBridge();
   liveProgressByKey.clear();
   elapsedSecByKey.clear();
@@ -1588,11 +1730,12 @@ export function createReplaceTaskController({
     <div id="ddr-history-export" hidden><select aria-label="本任务补导图型"><option value="both">配置图和 SKU 图</option><option value="detail">配置图</option><option value="sku">SKU 图</option></select>
      <button type="button">按任务补导</button><small data-external-export-help hidden></small><span role="status"></span></div>
     <button type="button" id="ddr-export-manual-all" class="dd-replace-export-btn" hidden>导出本任务异常图</button>
+    <button type="button" id="ddr-retry-exceptions" class="dd-replace-retry-ex-btn" hidden>一键重试异常（0）</button>
     <button type="button" id="ddr-retry-failed" hidden>重试失败项</button>
     <button type="button" id="ddr-back-live" class="dd-replace-back-live" hidden>返回正式换图</button>
     <button type="button" id="ddr-demo-reset" hidden>重置演示</button>
-    <button type="button" id="ddr-pause" hidden>暂停</button>
     <button type="button" id="ddr-run" class="primary">开始换图</button>
+    <button type="button" id="ddr-pause" hidden>暂停</button>
    </div>
   </div>
   <div class="dd-replace-ext-bar" id="ddr-external-bar" hidden></div>
@@ -1602,12 +1745,17 @@ export function createReplaceTaskController({
    <section class="dd-replace-right" id="ddr-right-pane">
     <div class="dd-replace-status-bar" id="ddr-status-bar">
      <div class="dd-replace-status-tabs" id="ddr-status-tabs" role="tablist" aria-label="按任务状态筛选"></div>
-     <span class="dd-replace-status-hint" id="ddr-status-hint">点击顶部卡片可切回前两次任务，点击行右侧可展开单套配置</span>
+     <div class="dd-replace-status-right">
+      <input type="search" id="ddr-right-search" class="dd-replace-right-search" placeholder="搜索商品名 / 抖店 ID / 异常原因" aria-label="搜索右侧商品列表">
+      <span class="dd-replace-status-hint" id="ddr-status-hint">点击顶部卡片可切回前两次任务，点击行右侧可展开单套配置</span>
+     </div>
     </div>
     <div class="dd-replace-ex-bar" id="ddr-exception-bar" hidden></div>
+    <div class="dd-replace-manual-bar" id="ddr-manual-export-bar" hidden></div>
     <div class="dd-replace-batch-reloc-bar" id="ddr-batch-relocate-bar" hidden></div>
     <div class="dd-replace-table-wrap">
      <div class="dd-replace-tbl-head" id="ddr-tbl-head" aria-hidden="true">
+      <span class="is-center dd-replace-th-select" hidden>导出</span>
       <span>状态</span>
       <span>商品链接</span>
       <span class="is-center">套数</span>
@@ -1649,15 +1797,37 @@ export function createReplaceTaskController({
    historySearchQuery=String(e.target.value||'');
    renderHistoryView();
   };
+  dialog.querySelector('#ddr-right-search').oninput=e=>{
+   if(exportingManual){
+    e.target.value=rightSearchQuery;
+    return;
+   }
+   lastPrunedHiddenCount=0;
+   rightSearchQuery=String(e.target.value||'');
+   renderJob();
+  };
   dialog.querySelector('#ddr-toggle-left').onclick=()=>{
    leftCollapsed=!leftCollapsed;
    syncLeftCollapseUi();
   };
   dialog.querySelector('#ddr-background').onclick=()=>{
-   if(running||exportingManual)sendToBackground();
+   if(batchRetryLock||exportingManual)return;
+   if(running)sendToBackground();
   };
   dialog.querySelector('#ddr-close').onclick=()=>{
-   if(running||exportingManual){
+   if(batchRetryLock){
+    abortActiveBatchRetry();
+    invalidateRelocation();
+    dialog.close();
+    return;
+   }
+   if(exportingManual){
+    abortActiveManualExport('任务弹窗已关闭，已取消剩余导出');
+    invalidateRelocation();
+    dialog.close();
+    return;
+   }
+   if(running){
     sendToBackground();
     return;
    }
@@ -1669,7 +1839,15 @@ export function createReplaceTaskController({
    if(menu?.open&&!menu.contains(e.target))menu.open=false;
   });
   dialog.addEventListener('cancel',e=>{
-   if(running||exportingManual){
+   if(batchRetryLock){
+    abortActiveBatchRetry();
+    return;
+   }
+   if(exportingManual){
+    abortActiveManualExport('任务弹窗已关闭，已取消剩余导出');
+    return;
+   }
+   if(running){
     e.preventDefault();
     sendToBackground();
    }
@@ -1678,6 +1856,9 @@ export function createReplaceTaskController({
    // 原生 close 事件可能晚于下一次 showModal，不能取消新窗口的请求。
    if(dialog.open)return;
    invalidateRelocation();
+   // 一键重试异常或批量导图期间弹窗关闭立即中止剩余项，绝不把未完成项误记成功。
+   if(batchRetryLock&&!backgrounded)abortActiveBatchRetry();
+   if(exportingManual&&!backgrounded)abortActiveManualExport('任务弹窗已关闭，已取消剩余导出');
    // 后台运行收起期间必须保留进度事件桥、计时器与锁定店铺，绝不中断进行中任务。
    if(!running&&!exportingManual){
     stopProgressBridge();
@@ -1689,28 +1870,88 @@ export function createReplaceTaskController({
   return dialog;
  }
 
- async function exportManualTargets(job,linkIndex=null,categoryCode=null){
-  if(!job||running||exportingManual)return;
-  if(currentJob!==job||shop()?.id!==job.shopId)return;
-  const summary=collectManualExportTargets(job,{linkIndex,categoryCode});
+ async function exportManualTargets(job,linkIndexOrOptions=null,categoryCodeArg=null){
+  // 严格并发互斥与防双击重入：同步检查，绝不与换图、批量重试、删任务、总览定位并发执行。
+  if(!job||running||exportingManual||batchRetryLock||deletingTask||overviewBusy())return;
+  const actor=account();
+  const startShopId=shop()?.id||'';
+  if(!allowed()||!startShopId||startShopId!==job.shopId||currentJob!==job){
+   renderJob();
+   toast?.('当前账号无导出权限或任务、店铺已变化');
+   return;
+  }
+  const opts=(linkIndexOrOptions&&typeof linkIndexOrOptions==='object'&&!Array.isArray(linkIndexOrOptions))
+   ? linkIndexOrOptions
+   : {linkIndex:linkIndexOrOptions,categoryCode:categoryCodeArg};
+  const linkIndex=opts.linkIndex??null;
+  const categoryCode=opts.categoryCode??null;
+  const linkIndices=opts.linkIndices??null;
+  const source=opts.source||(linkIndices?'selected':(linkIndex!==null&&linkIndex!==undefined?'single':'all'));
+  const summary=collectManualExportTargets(job,{linkIndex,categoryCode,linkIndices});
   if(!summary.totalLinks){
-   toast?.('当前没有需要导出人工替换图片的异常项');
+   toast?.(source==='selected'
+    ? '当前筛选范围内没有可导出的已选异常项'
+    : '当前没有需要导出人工替换图片的异常项');
    return;
   }
   if(isDemoMode()){
+   const demoNextLinks=[...job.links];
+   const demoNow=Date.now();
    for(const item of summary.items){
-    const targetLink=job.links[item.index];
-    if(targetLink){
-     targetLink.manualExported=true;
-     targetLink.manualExportedCount=item.configIds.length;
-     targetLink.manualExportPartial=null;
-     targetLink.updatedAt=Date.now();
+    const cur=demoNextLinks[item.index];
+    if(cur){
+     demoNextLinks[item.index]={
+      ...cur,
+      manualExported:true,
+      manualExportedCount:item.configIds.length,
+      manualExportDeliveryMode:'demo',
+      manualExportArchiveName:'',
+      manualExportPartial:null,
+      manualExportLastError:'',
+      updatedAt:demoNow
+     };
     }
    }
-   job.updatedAt=Date.now();
-   await demoStore.saveJob(job).catch(()=>{});
+   let demoSaveErr='';
+   try{
+    await demoStore.saveJob({...job,links:demoNextLinks,updatedAt:demoNow});
+    job.links=demoNextLinks;
+    job.updatedAt=demoNow;
+    for(const item of summary.items){
+     selectedManualExportKeys.delete(manualExportSelectionKey(job,item.workbenchProductId));
+    }
+   }catch(err){
+    demoSaveErr=String(err?.message||err||'任务回执保存失败');
+   }
+   lastManualExportSummary={
+    actor,
+    shopId:job.shopId,
+    jobId:job.jobId,
+    source,
+    total:summary.totalLinks,
+    succeededLinks:summary.totalLinks,
+    exportedConfigs:summary.totalConfigs,
+    exportedFiles:summary.items.reduce((sum,it)=>sum+it.exports.reduce((s,ex)=>s+ex.configIds.length*(ex.imageKind==='both'?2:1),0),0),
+    failedLinks:0,
+    failedItems:[],
+    cancelled:false,
+    cancelReason:'',
+    deliveryMode:'demo',
+    directory:'',
+    archiveName:'',
+    manifestAttempted:false,
+    manifestSaved:false,
+    manifestError:'',
+    finishError:'',
+    receiptSaved:!demoSaveErr,
+    receiptSaveError:demoSaveErr
+   };
    renderJob();
-   if(linkIndex===null){
+   if(demoSaveErr){
+    toast?.(`演示导出完成，但任务回执保存失败（${demoSaveErr}）`);
+   }else if(source==='selected'){
+    toast?.(`演示完成：仅导出已选 ${summary.totalLinks} 条异常项（共 ${summary.totalConfigs} 套配置），其余商品未导出`);
+   }else if(linkIndex===null){
     toast?.(categoryCode
      ? `演示完成：仅导出当前分类 ${summary.totalLinks} 条异常项（共 ${summary.totalConfigs} 套配置），其余商品未导出`
      : `演示完成：仅导出 ${summary.totalLinks} 条异常项（共 ${summary.totalConfigs} 套配置），已发布商品未导出`);
@@ -1724,80 +1965,327 @@ export function createReplaceTaskController({
    toast?.('当前环境暂不支持直接导出图片，请回到批量维护弹窗导出');
    return;
   }
+  const myEpoch=++manualExportEpoch;
+  const abortCtrl=new AbortController();
+  manualExportAbortController=abortCtrl;
   exportingManual=true;
+  lastManualExportSummary=null;
+  lastPrunedHiddenCount=0;
+  manualExportRunState={
+   jobId:job.jobId,
+   shopId:job.shopId,
+   actor,
+   source,
+   total:summary.items.length,
+   currentIndex:1,
+   productName:summary.items[0]?.productName||summary.items[0]?.workbenchProductId||'',
+   succeededLinks:0,
+   failedLinks:0,
+   exportedFiles:0,
+   cancelling:false,
+   message:`正在导出第 1/${summary.items.length} 条：${summary.items[0]?.productName||''}`
+  };
   renderJob();
+  let finishManualExportPromise=null;
+  const runPromise=new Promise(resolve=>{finishManualExportPromise=resolve;});
+  pendingManualExportPromise=runPromise;
+  const stillValid=()=>Boolean(
+   manualExportEpoch===myEpoch&&
+   currentJob===job&&
+   shop()?.id===startShopId&&
+   account()===actor&&
+   allowed()&&
+   !deletingTask
+  );
   try{
    const statusEl=dialog?.querySelector('#ddr-summary');
    const res=await exportManualImages({
     shopId:job.shopId,
     items:summary.items,
-    status:msg=>{if(statusEl&&currentJob===job&&msg)statusEl.textContent=msg;}
+    signal:abortCtrl.signal,
+    shouldContinue:()=>stillValid()&&!abortCtrl.signal.aborted,
+    onProgress:prog=>{
+     if(manualExportEpoch!==myEpoch)return;
+     if(!stillValid()){
+      abortActiveManualExport('任务、店铺或权限已变化，已停止导出');
+      return;
+     }
+     if(manualExportRunState&&prog&&typeof prog==='object'){
+      manualExportRunState={
+       ...manualExportRunState,
+       currentIndex:Number(prog.currentIndex||manualExportRunState.currentIndex),
+       total:Number(prog.total||manualExportRunState.total),
+       productName:String(prog.productName??manualExportRunState.productName),
+       succeededLinks:Number(prog.succeededLinks??manualExportRunState.succeededLinks),
+       failedLinks:Number(prog.failedLinks??manualExportRunState.failedLinks),
+       exportedFiles:Number(prog.exportedFiles??manualExportRunState.exportedFiles),
+       message:String(prog.message||manualExportRunState.message)
+      };
+      renderManualExportProgressOnly();
+     }
+    },
+    status:msg=>{
+     if(manualExportEpoch!==myEpoch||!stillValid())return;
+     if(statusEl&&currentJob===job&&msg)statusEl.textContent=msg;
+    }
    });
-   if(currentJob!==job||shop()?.id!==job.shopId)return;
+   if(manualExportEpoch!==myEpoch)return;
+   const canCommit=Boolean(shop()?.id===startShopId&&account()===actor&&allowed()&&!deletingTask);
+   const sameJob=currentJob===job;
+   if(!canCommit)return;
+
    const completedIds=Array.isArray(res?.completedLinkIds)
     ? res.completedLinkIds
     : (Array.isArray(res?.exportedLinkIds)?res.exportedLinkIds:null);
    const partialEntries=Array.isArray(res?.partialLinkIds)?res.partialLinkIds:[];
-   const completedSet=completedIds?new Set(completedIds):null;
+   const failedEntries=Array.isArray(res?.failedItems)?res.failedItems:[];
    const partialByPid=new Map(partialEntries.map(x=>[String(x?.workbenchProductId||'').trim(),x]));
+   const failedByPid=new Map(failedEntries.map(x=>[String(x?.workbenchProductId||'').trim(),x]));
+   const completedSet=completedIds?new Set(completedIds.map(x=>String(x||'').trim()).filter(Boolean)):null;
+   const wasCancelled=Boolean(res?.cancelled||abortCtrl.signal.aborted);
+   // 仅对明确收到交付回执的已完成项记账；取消或中止时绝不把未完成项误记为已导出。
    const completedItems=completedSet
-    ? summary.items.filter(it=>completedSet.has(it.workbenchProductId))
-    : (res?.cancelled||partialEntries.length)
+    ? summary.items.filter(it=>completedSet.has(it.workbenchProductId)&&!partialByPid.has(it.workbenchProductId)&&!failedByPid.has(it.workbenchProductId))
+    : (wasCancelled||partialEntries.length||failedEntries.length)
      ? []
      : summary.items;
    const partialItems=summary.items.filter(it=>partialByPid.has(it.workbenchProductId));
+
+   const exportedDir=typeof res?.directory==='string'?res.directory.trim():'';
+   const archiveName=typeof res?.archiveName==='string'?res.archiveName.trim():'';
+   const deliveryMode=res?.deliveryMode==='zip'||(!exportedDir&&archiveName)?'zip':'folder';
+   const manifestAttempted=Boolean(res?.manifestAttempted);
+   const manifestSaved=res?.manifestSaved===true;
+   const manifestError=typeof res?.manifestError==='string'?res.manifestError.trim():'';
+   const finishError=typeof res?.finishError==='string'?res.finishError.trim():'';
+
+   const mergedFailedItems=[];
+   const seenFailPids=new Set();
+   for(const fe of failedEntries){
+    const fpid=String(fe?.workbenchProductId||'').trim();
+    if(!fpid||seenFailPids.has(fpid))continue;
+    seenFailPids.add(fpid);
+    mergedFailedItems.push({
+     workbenchProductId:fpid,
+     productName:String(fe?.productName||summary.items.find(it=>it.workbenchProductId===fpid)?.productName||fpid),
+     succeededFiles:Number(fe?.succeededFiles||0),
+     failedFiles:Number(fe?.failedFiles||0),
+     reason:String(fe?.reason||'图片导出失败')
+    });
+   }
+   for(const item of partialItems){
+    if(seenFailPids.has(item.workbenchProductId))continue;
+    const pe=partialByPid.get(item.workbenchProductId);
+    seenFailPids.add(item.workbenchProductId);
+    mergedFailedItems.push({
+     workbenchProductId:item.workbenchProductId,
+     productName:item.productName,
+     succeededFiles:Number(pe?.succeededFiles||0),
+     failedFiles:Number(pe?.failedFiles||0),
+     reason:String(pe?.reason||`成功 ${Number(pe?.succeededFiles||0)} 张，失败 ${Number(pe?.failedFiles||0)} 张`)
+    });
+   }
+   const failReasonByPid=new Map(mergedFailedItems.map(x=>[x.workbenchProductId,x.reason]));
+
+   // 先在副本上构造任务回执并落盘 IndexedDB：若 saveJob 拒绝，绝不把未持久化标记写入内存 job.links。
+   let receiptSaved=true;
+   let receiptSaveError='';
    if(completedItems.length||partialItems.length){
     const dirsByLink=res?.directoriesByLink&&typeof res.directoriesByLink==='object'?res.directoriesByLink:{};
-    const fallbackDir=typeof res?.directory==='string'?res.directory.trim():'';
+    const nextLinks=[...job.links];
+    const nowTs=Date.now();
     for(const item of completedItems){
-     const targetLink=job.links[item.index];
-     if(targetLink){
-      const savedDir=String(dirsByLink[item.workbenchProductId]||fallbackDir||'').trim();
-      targetLink.manualExported=true;
-      targetLink.manualExportedCount=item.configIds.length;
-      if(savedDir)targetLink.manualExportDir=savedDir;
-      targetLink.manualExportPartial=null;
-      targetLink.updatedAt=Date.now();
+     const prevLink=nextLinks[item.index];
+     if(!prevLink)continue;
+     const nextLink={
+      ...prevLink,
+      manualExported:true,
+      manualExportedCount:item.configIds.length,
+      manualExportDeliveryMode:deliveryMode,
+      manualExportPartial:null,
+      manualExportLastError:'',
+      updatedAt:nowTs
+     };
+     if(deliveryMode==='zip'){
+      // ZIP 交付明确记录压缩包名并清空旧目录字段，防止旧历史目录被冒充为本次去向。
+      nextLink.manualExportArchiveName=archiveName;
+      nextLink.manualExportDir='';
+     }else{
+      const savedDir=String(dirsByLink[item.workbenchProductId]||exportedDir||'').trim();
+      nextLink.manualExportArchiveName='';
+      if(savedDir)nextLink.manualExportDir=savedDir;
      }
+     nextLinks[item.index]=nextLink;
     }
     for(const item of partialItems){
-     const targetLink=job.links[item.index];
+     const prevLink=nextLinks[item.index];
      const pe=partialByPid.get(item.workbenchProductId);
-     if(targetLink){
-      targetLink.manualExported=false;
-      targetLink.manualExportedCount=0;
-      targetLink.manualExportPartial={
-       succeededFiles:Number(pe?.succeededFiles||0),
-       failedFiles:Number(pe?.failedFiles||0)
+     if(!prevLink)continue;
+     const hadPriorExport=Boolean(prevLink.manualExported||prevLink.manualExportedCount>0);
+     const nextPartial={
+      succeededFiles:Number(pe?.succeededFiles||0),
+      failedFiles:Number(pe?.failedFiles||0)
+     };
+     const reasonText=String(failReasonByPid.get(item.workbenchProductId)||pe?.reason||'').trim();
+     if(hadPriorExport){
+      // 已有历史导出记录的商品本次重导失败时，保留原历史导出字段不清零，仅附记本次失败供明确区分展示。
+      nextLinks[item.index]={
+       ...prevLink,
+       manualExportPartial:nextPartial,
+       manualExportLastError:reasonText,
+       updatedAt:nowTs
       };
-      targetLink.updatedAt=Date.now();
+     }else{
+      nextLinks[item.index]={
+       ...prevLink,
+       manualExported:false,
+       manualExportedCount:0,
+       manualExportPartial:nextPartial,
+       manualExportLastError:reasonText,
+       updatedAt:nowTs
+      };
      }
     }
-    job.updatedAt=Date.now();
-    await activeStore(job.shopId).saveJob(job).catch(()=>{});
-    syncRecentTasksInMemory(job);
+    try{
+     const savedJob=await activeStore(job.shopId).saveJob({...job,links:nextLinks,updatedAt:nowTs});
+     job.links=nextLinks;
+     job.updatedAt=savedJob?.updatedAt||nowTs;
+     for(const item of completedItems){
+      selectedManualExportKeys.delete(manualExportSelectionKey(job,item.workbenchProductId));
+     }
+     syncRecentTasksInMemory(savedJob||job);
+    }catch(saveErr){
+     receiptSaved=false;
+     receiptSaveError=String(saveErr?.message||saveErr||'任务回执保存失败');
+    }
    }
-   const exportedDirText=typeof res?.directory==='string'&&res.directory.trim()?`（保存路径：${res.directory.trim()}）`:'';
-   if(partialItems.length){
-    const totalOk=partialItems.reduce((s,it)=>s+Number(partialByPid.get(it.workbenchProductId)?.succeededFiles||0),0);
-    const totalFail=partialItems.reduce((s,it)=>s+Number(partialByPid.get(it.workbenchProductId)?.failedFiles||0),0);
+
+   const exportedCfgCount=res?.exportedConfigs??completedItems.reduce((s,x)=>s+x.configIds.length,0);
+   const exportedFileCount=Number.isFinite(Number(res?.exportedFiles))
+    ? Number(res.exportedFiles)
+    : completedItems.reduce((sum,it)=>sum+it.exports.reduce((s,ex)=>s+ex.configIds.length*(ex.imageKind==='both'?2:1),0),0);
+   const hasManifestIssue=Boolean(manifestError||(manifestAttempted&&!manifestSaved));
+   const hasFinishIssue=Boolean(finishError);
+   const hasReceiptSaveIssue=!receiptSaved;
+
+   if(sameJob){
+    lastManualExportSummary={
+     actor,
+     shopId:job.shopId,
+     jobId:job.jobId,
+     source,
+     total:summary.items.length,
+     succeededLinks:completedItems.length,
+     exportedConfigs:exportedCfgCount,
+     exportedFiles:exportedFileCount,
+     failedLinks:mergedFailedItems.length,
+     failedItems:mergedFailedItems,
+     cancelled:wasCancelled,
+     cancelReason:String(res?.cancelReason||''),
+     deliveryMode,
+     directory:exportedDir,
+     archiveName,
+     manifestAttempted,
+     manifestSaved,
+     manifestError:hasManifestIssue?(manifestError||'未收到导出清单落盘确认回执'):'',
+     finishError,
+     receiptSaved,
+     receiptSaveError
+    };
+   }
+
+   const exportedDirText=deliveryMode==='zip'
+    ? (archiveName?`（已发起 ZIP 下载：${archiveName}）`:'（已发起 ZIP 下载）')
+    : (exportedDir?`（保存路径：${exportedDir}）`:'');
+   const extraWarnings=[];
+   if(hasManifestIssue)extraWarnings.push(`导出清单（导出清单.json）写入失败：${manifestError||'未收到落盘确认'}`);
+   if(hasFinishIssue)extraWarnings.push(`会话收尾异常：${finishError}`);
+
+   if(hasReceiptSaveIssue){
+    const extraPart=extraWarnings.length?`；${extraWarnings.join('；')}`:'';
+    const failPart=mergedFailedItems.length?`，另有 ${mergedFailedItems.length} 条商品图片导出失败`:'';
+    toast?.(`图片文件已写出（${completedItems.length} 条 / ${exportedFileCount} 张）${exportedDirText}${failPart}，但任务回执保存失败（${receiptSaveError}），重开后不会显示已导出状态${extraPart}`);
+   }else if(mergedFailedItems.length){
+    const totalOk=mergedFailedItems.reduce((s,it)=>s+Number(it.succeededFiles||0),0);
+    const totalFail=mergedFailedItems.reduce((s,it)=>s+Number(it.failedFiles||0),0);
+    const firstReason=mergedFailedItems[0]?.reason?`；首个失败：${mergedFailedItems[0].productName}（${mergedFailedItems[0].reason}）`:'';
+    const extraPart=extraWarnings.length?`；${extraWarnings.join('；')}`:'';
     toast?.(completedItems.length
-     ? `已完成 ${completedItems.length} 条异常项导出，另有 ${partialItems.length} 条部分图片导出失败（成功 ${totalOk} 张，失败 ${totalFail} 张），请重新导出或检查失败项`
-     : `部分图片导出失败（成功 ${totalOk} 张，失败 ${totalFail} 张），请重新导出或检查失败项`);
-   }else if(res?.cancelled){
+     ? `已完成 ${completedItems.length} 条异常项导出，另有 ${mergedFailedItems.length} 条失败（部分成功 ${totalOk} 张，失败 ${totalFail} 张）${exportedDirText}${firstReason}${extraPart}`
+     : `部分图片导出失败（成功 ${totalOk} 张，失败 ${totalFail} 张）${firstReason}${extraPart}`);
+   }else if(hasManifestIssue||hasFinishIssue){
+    toast?.(`图片已写入 ${completedItems.length} 条（${exportedFileCount} 张）${exportedDirText}，但${extraWarnings.join('；')}`);
+   }else if(wasCancelled){
     toast?.(completedItems.length
-     ? `已取消剩余导出，已完成 ${completedItems.length} 条异常项导出${exportedDirText}`
+     ? `已取消剩余导出，已实际保存 ${completedItems.length} 条异常项${exportedDirText}，未完成项未记入成功`
      : '已取消导出人工替换图片');
    }else{
     const linkCount=res?.exportedLinks??completedItems.length;
-    const cfgCount=res?.exportedConfigs??completedItems.reduce((s,x)=>s+x.configIds.length,0);
-    toast?.(`已导出 ${linkCount} 条异常项的人工替换图片（共 ${cfgCount} 套配置）${exportedDirText}`);
+    toast?.(`已导出 ${linkCount} 条异常项的人工替换图片（共 ${exportedCfgCount} 套配置）${exportedDirText}`);
    }
   }catch(e){
-   toast?.('导出人工替换图片失败：'+(e?.message||String(e)));
+   if(manualExportEpoch===myEpoch){
+    const isAbort=e?.name==='AbortError'||abortCtrl.signal.aborted;
+    if(isAbort){
+     if(currentJob===job&&shop()?.id===startShopId&&account()===actor&&allowed()){
+      lastManualExportSummary={
+       actor,
+       shopId:job.shopId,
+       jobId:job.jobId,
+       source,
+       total:summary.items.length,
+       succeededLinks:0,
+       exportedConfigs:0,
+       exportedFiles:0,
+       failedLinks:0,
+       failedItems:[],
+       cancelled:true,
+       cancelReason:e?.message||'已取消导出',
+       deliveryMode:'folder',
+       directory:'',
+       archiveName:''
+      };
+     }
+     toast?.('已取消导出人工替换图片');
+    }else{
+     if(currentJob===job&&shop()?.id===startShopId&&account()===actor&&allowed()){
+      lastManualExportSummary={
+       actor,
+       shopId:job.shopId,
+       jobId:job.jobId,
+       source,
+       total:summary.items.length,
+       succeededLinks:0,
+       exportedConfigs:0,
+       exportedFiles:0,
+       failedLinks:summary.items.length,
+       failedItems:summary.items.map(it=>({
+        workbenchProductId:it.workbenchProductId,
+        productName:it.productName,
+        succeededFiles:0,
+        failedFiles:it.configIds.length,
+        reason:e?.message||String(e)
+       })),
+       cancelled:false,
+       cancelReason:'',
+       deliveryMode:'folder',
+       directory:'',
+       archiveName:''
+      };
+     }
+     toast?.('导出人工替换图片失败：'+(e?.message||String(e)));
+    }
+   }
   }finally{
-   exportingManual=false;
-   if(currentJob===job)renderJob();
+   if(manualExportEpoch===myEpoch){
+    exportingManual=false;
+    manualExportAbortController=null;
+    manualExportRunState=null;
+    if(currentJob===job&&dialog?.open)renderJob();
+    else renderFloatingBar();
+   }
+   finishManualExportPromise?.();
+   if(pendingManualExportPromise===runPromise)pendingManualExportPromise=null;
   }
  }
 
@@ -1991,6 +2479,7 @@ export function createReplaceTaskController({
   const bgBtn=dialog.querySelector('#ddr-background');
   const pauseBtn=dialog.querySelector('#ddr-pause');
   const retryBtn=dialog.querySelector('#ddr-retry-failed');
+  const retryExceptionsBtn=dialog.querySelector('#ddr-retry-exceptions');
   const exportAllBtn=dialog.querySelector('#ddr-export-manual-all');
   const historyExport=dialog.querySelector('#ddr-history-export');
    const hasExternalHistory=Boolean(currentJob?.links.some(link=>currentJob.source===TASK_SOURCES.externalFolder||link.externalRetry));
@@ -2024,9 +2513,11 @@ export function createReplaceTaskController({
   const shopPill=dialog.querySelector('#ddr-shop-pill');
   const notice=dialog.querySelector('#ddr-notice');
   const exBar=dialog.querySelector('#ddr-exception-bar');
+  const manualBar=dialog.querySelector('#ddr-manual-export-bar');
   const batchRelocBar=dialog.querySelector('#ddr-batch-relocate-bar');
   const statusTabs=dialog.querySelector('#ddr-status-tabs');
   const statusBar=dialog.querySelector('#ddr-status-bar');
+  const rightSearchInput=dialog.querySelector('#ddr-right-search');
   const tblHead=dialog.querySelector('#ddr-tbl-head');
   const job=currentJob;
   const busy=running||exportingManual;
@@ -2189,7 +2680,7 @@ export function createReplaceTaskController({
    }
   }
   if(bgBtn){
-   bgBtn.hidden=!busy;
+   bgBtn.hidden=!busy||batchRetryLock||exportingManual;
   }
   renderFloatingBar();
   if(wantDetailCb)wantDetailCb.disabled=busy;
@@ -2260,13 +2751,26 @@ export function createReplaceTaskController({
   if(!job){
    activeExceptionFilter='all';
    activeStatusTab='all';
+   resetManualExportSelectionState({clearSummary:true,clearSearch:true});
+   if(rightSearchInput){rightSearchInput.value='';rightSearchInput.disabled=true;}
    if(statusBar)statusBar.hidden=true;
-   if(tblHead)tblHead.hidden=true;
+   if(tblHead){
+    tblHead.hidden=true;
+    tblHead.classList.remove('has-manual-select');
+    const thSel=tblHead.querySelector('.dd-replace-th-select');
+    if(thSel)thSel.hidden=true;
+   }
    if(exBar){exBar.hidden=true;exBar.replaceChildren();}
+   if(manualBar){manualBar.hidden=true;manualBar.replaceChildren();}
    if(batchRelocBar){batchRelocBar.hidden=true;batchRelocBar.replaceChildren();}
    summary.textContent='未选择商品';
    list.replaceChildren(el('li','dd-replace-empty','请在左侧勾选已定位商品，或点击「全选已定位」'));
-   runBtn.disabled=true;pauseBtn.hidden=true;retryBtn.hidden=true;
+   runBtn.hidden=false;runBtn.disabled=true;pauseBtn.hidden=true;pauseBtn.classList.remove('is-batch-pause');retryBtn.hidden=true;
+   if(retryExceptionsBtn){
+    retryExceptionsBtn.hidden=true;
+    retryExceptionsBtn.disabled=true;
+    retryExceptionsBtn.textContent='一键重试异常（0）';
+   }
    if(exportAllBtn){exportAllBtn.hidden=true;exportAllBtn.dataset.exportCategory='';}
    return;
   }
@@ -2306,6 +2810,9 @@ export function createReplaceTaskController({
   const doneOrProcessed=job.links.filter(r=>r.status!==LINK_STATES.queued&&!isRunningStatus(r.status)).length;
   const activeRunSeq=Math.min(total,doneOrProcessed+1);
   const extBlocksRun=Boolean(curExt&&(curExt.totals.links===0||(curExt.requiresScopeConfirm&&!externalScopeConfirmed)));
+  const isBatchRetrying=Boolean(batchRetryState&&batchRetryState.jobId===job.jobId);
+  // 批量重试异常期间保持「导出异常图」与「一键重试异常」原位禁用不移位，并由「暂停」固定接管最右侧「继续换图」槽位，防止同坐标双击误点暂停。
+  runBtn.hidden=isBatchRetrying;
   runBtn.disabled=busy||!hasQueued||extBlocksRun;
   runBtn.textContent=running
    ? (isLive?`换图中 ${activeRunSeq}/${total}`:(isDemo?`演示中 ${activeRunSeq}/${total}`:`检查中 ${activeRunSeq}/${total}`))
@@ -2315,18 +2822,46 @@ export function createReplaceTaskController({
      ? (hasQueued&&isResumable?'继续演示':'开始演示')
      : '开始检查';
   pauseBtn.hidden=!running;
+  pauseBtn.classList.toggle('is-batch-pause',isBatchRetrying);
   pauseBtn.textContent=paused?'暂停中…':'暂停';
   pauseBtn.disabled=paused;
-  retryBtn.hidden=busy||!hasFailed;
+  retryBtn.hidden=(busy&&!isBatchRetrying)||!hasFailed;
+  retryBtn.disabled=busy;
+  const permAllowed=Boolean(allowed()&&shop()?.id===job.shopId);
   if(exportAllBtn){
-   exportAllBtn.hidden=running||allManual.totalLinks===0;
-   exportAllBtn.disabled=busy||exportTargetSummary.totalLinks===0;
+   exportAllBtn.hidden=(running&&!isBatchRetrying)||allManual.totalLinks===0;
+   exportAllBtn.disabled=busy||isBatchRetrying||deletingTask||overviewBusy()||!permAllowed||exportTargetSummary.totalLinks===0;
    exportAllBtn.dataset.exportCategory=useScopedExport?activeCat.code:'';
+   exportAllBtn.title=!permAllowed?'当前账号无导出权限':(busy?'任务运行或导出中，暂不可重复触发':'导出本任务或当前分类的全部可导出异常项');
    exportAllBtn.textContent=exportingManual
     ? '导出中…'
     : useScopedExport
      ? `导出本类图片（${scopedManual.totalLinks} 条）`
      : `导出本任务异常图（${allManual.totalLinks} 条）`;
+  }
+  if(retryExceptionsBtn){
+   const safeRetryEntries=collectSafeBatchRetryableLinks(job);
+   const safeRetryCount=safeRetryEntries.length;
+   const isExtJob=job.source===TASK_SOURCES.externalFolder||job.links.some(l=>l.externalRetry);
+   const extBlocksRetry=Boolean(isExtJob&&!isDemo&&(!curExt||curExt.totals.links===0||(curExt.requiresScopeConfirm&&!externalScopeConfirmed)));
+   const permOrShopBlocked=!allowed()||shop()?.id!==job.shopId;
+   if(isBatchRetrying){
+    retryExceptionsBtn.hidden=false;
+    retryExceptionsBtn.disabled=true;
+    retryExceptionsBtn.textContent=`重试异常中 (${batchRetryState.processed}/${batchRetryState.total})…`;
+    retryExceptionsBtn.title='正在按冻结清单逐条串行重试安全异常项';
+   }else{
+    retryExceptionsBtn.hidden=safeRetryCount===0;
+    retryExceptionsBtn.disabled=busy||batchRetryLock||deletingTask||overviewBusy()||permOrShopBlocked||extBlocksRetry||safeRetryCount===0;
+    retryExceptionsBtn.textContent=`一键重试异常（${safeRetryCount}）`;
+    retryExceptionsBtn.title=permOrShopBlocked
+     ? '当前账号或店铺无权限执行一键重试异常'
+     : extBlocksRetry
+      ? '外部文件夹任务请先重新选择并核对导出目录后再试'
+      : busy
+       ? '任务运行或导出中，暂不可重复触发'
+       : `仅串行重试当前 ${safeRetryCount} 条写前安全阻断异常，不触发待换队列与不可重试项`;
+   }
   }
 
   if(statusBar&&statusTabs){
@@ -2343,6 +2878,7 @@ export function createReplaceTaskController({
      btn.disabled=exportingManual;
      btn.onclick=()=>{
       if(exportingManual)return;
+      lastPrunedHiddenCount=0;
       activeStatusTab=key;
       activeExceptionFilter=key==='exceptions'?'exceptions':'all';
       renderJob();
@@ -2379,6 +2915,7 @@ export function createReplaceTaskController({
      btn.disabled=exportingManual;
      btn.onclick=()=>{
       if(exportingManual)return;
+      lastPrunedHiddenCount=0;
       activeExceptionFilter=key;
       activeStatusTab=key==='all'?'all':'exceptions';
       renderJob();
@@ -2463,34 +3000,300 @@ export function createReplaceTaskController({
    }
   }
 
-  if(tblHead)tblHead.hidden=total===0;
+  if(rightSearchInput){
+   if(rightSearchInput.value!==rightSearchQuery)rightSearchInput.value=rightSearchQuery;
+   rightSearchInput.disabled=exportingManual;
+  }
+
+  const rightKeyword=String(rightSearchQuery||'').trim().toLowerCase();
+  const visibleEntries=job.links
+   .map((link,idx)=>{
+    const ex=exSummary.byLinkIndex.get(idx)||null;
+    const manualElig=evaluateManualExportEligibility(link);
+    return {link,idx,ex,manualElig};
+   })
+   .filter(({link,ex,manualElig})=>{
+    if(activeExceptionFilter!=='all'){
+     if(activeExceptionFilter==='exceptions'){if(!ex)return false;}
+     else if(ex?.code!==activeExceptionFilter)return false;
+    }else{
+     if(activeStatusTab==='running'&&!isRunningStatus(link.status))return false;
+     if(activeStatusTab==='queued'&&link.status!==LINK_STATES.queued)return false;
+     if(activeStatusTab==='committed'&&link.status!==LINK_STATES.committed)return false;
+     if(activeStatusTab==='manual_done'&&link.status!==LINK_STATES.manualDone)return false;
+     if(activeStatusTab==='exceptions'&&!ex)return false;
+    }
+    if(rightKeyword){
+     const [stLabel]=STATE_LABELS[link.status]||[link.status];
+     const hay=[
+      link.productName||'',
+      link.workbenchProductId||'',
+      link.doudianProductId||'',
+      link.expectedSpu||'',
+      stLabel||'',
+      ex?.label||'',
+      ...(Array.isArray(link.blockers)?link.blockers:[]),
+      manualElig?.reason||''
+     ].join('\n').toLowerCase();
+     if(!hay.includes(rightKeyword))return false;
+    }
+    return true;
+   });
+
+  // 严格按当前筛选可见且可导出行收窄右侧导出勾选集，确保「所见即所导」，绝不悄悄导出隐藏项或虚增按钮数字。
+  const currentActor=String(account()||'');
+  const currentJobPrefix=JSON.stringify([currentActor,String(job.shopId||''),String(job.jobId||'')]).slice(0,-1)+',';
+  let manualScope=buildManualExportSelectionScope({
+   job,
+   visibleIndices:visibleEntries.map(x=>x.idx),
+   selectedKeys:selectedManualExportKeys,
+   scopeKeyOf:link=>manualExportSelectionKey(job,link.workbenchProductId)
+  });
+  if(!exportingManual){
+   let prunedThisJob=0;
+   for(const k of [...selectedManualExportKeys]){
+    if(!manualScope.visibleExportableKeys.has(k)){
+     selectedManualExportKeys.delete(k);
+     if(k.startsWith(currentJobPrefix))prunedThisJob++;
+    }
+   }
+   if(prunedThisJob>0)lastPrunedHiddenCount=prunedThisJob;
+   if(prunedThisJob>0||manualScope.hiddenSelectedKeys.length>0){
+    manualScope=buildManualExportSelectionScope({
+     job,
+     visibleIndices:visibleEntries.map(x=>x.idx),
+     selectedKeys:selectedManualExportKeys,
+     scopeKeyOf:link=>manualExportSelectionKey(job,link.workbenchProductId)
+    });
+   }
+  }
+
+  const activeManualRun=Boolean(
+   manualExportRunState&&
+   manualExportRunState.jobId===job.jobId&&
+   manualExportRunState.shopId===job.shopId&&
+   manualExportRunState.actor===currentActor
+  );
+  const activeManualResult=Boolean(
+   lastManualExportSummary&&
+   lastManualExportSummary.jobId===job.jobId&&
+   lastManualExportSummary.shopId===job.shopId&&
+   lastManualExportSummary.actor===currentActor
+  );
+  const hasManualExportCol=Boolean(allManual.totalLinks>0||exSummary.totalExceptions>0);
+
+  if(manualBar){
+   const showManualBar=hasManualExportCol||activeManualRun||activeManualResult;
+   if(!showManualBar){
+    manualBar.hidden=true;
+    manualBar.replaceChildren();
+   }else{
+    manualBar.hidden=false;
+    const barChildren=[];
+    const topRow=el('div','dd-replace-manual-top');
+    const infoBox=el('div','dd-replace-manual-info');
+    infoBox.append(el('span','dd-replace-manual-title','异常人工换图 · 独立勾选导出'));
+    const countParts=[`当前筛选可导出 ${manualScope.visibleExportable.length} 条 · 已选 ${manualScope.selectedVisible.length} 条`];
+    if(manualScope.selectedConfigCount>0)countParts[0]+=`（${manualScope.selectedConfigCount} 套）`;
+    if(manualScope.visibleNonExportableExceptions.length>0){
+     countParts.push(`不可导出异常 ${manualScope.visibleNonExportableExceptions.length} 条`);
+    }
+    const countEl=el('span','dd-replace-manual-count',countParts.join(' · '));
+    countEl.id='ddr-manual-sel-summary';
+    infoBox.append(countEl);
+    if(lastPrunedHiddenCount>0){
+     const prunedBadge=el('span','dd-replace-manual-pruned',`切筛选已排除 ${lastPrunedHiddenCount} 条隐藏项`);
+     prunedBadge.id='ddr-manual-pruned-hint';
+     infoBox.append(prunedBadge);
+    }
+    if(!permAllowed){
+     infoBox.append(el('span','dd-replace-manual-perm','当前账号无导出权限'));
+    }
+
+    const actsBox=el('div','dd-replace-manual-actions');
+    const selAllBtn=el('button','dd-replace-mini-btn','全选当前筛选');
+    selAllBtn.id='ddr-manual-select-all';
+    selAllBtn.type='button';
+    selAllBtn.title='勾选当前筛选可见的全部可导出异常商品（不联动左侧任务商品勾选）';
+    selAllBtn.disabled=busy||deletingTask||overviewBusy()||!permAllowed||manualScope.visibleExportable.length===0||manualScope.allVisibleSelected;
+    selAllBtn.onclick=()=>{
+     if(running||exportingManual||batchRetryLock||!allowed()||shop()?.id!==job.shopId)return;
+     lastPrunedHiddenCount=0;
+     for(const entry of manualScope.visibleExportable)selectedManualExportKeys.add(entry.key);
+     renderJob();
+    };
+    const clearSelBtn=el('button','dd-replace-mini-btn','取消勾选');
+    clearSelBtn.id='ddr-manual-clear-all';
+    clearSelBtn.type='button';
+    clearSelBtn.title='清空当前已勾选的导出项（不影响左侧任务商品勾选）';
+    clearSelBtn.disabled=busy||deletingTask||overviewBusy()||!permAllowed||manualScope.selectedVisible.length===0;
+    clearSelBtn.onclick=()=>{
+     if(running||exportingManual||batchRetryLock)return;
+     lastPrunedHiddenCount=0;
+     selectedManualExportKeys.clear();
+     renderJob();
+    };
+    const expSelBtn=el('button','dd-replace-manual-export-btn');
+    expSelBtn.id='ddr-export-manual-selected';
+    expSelBtn.type='button';
+    if(activeManualRun&&manualExportRunState.source==='selected'){
+     expSelBtn.textContent=manualExportRunState.cancelling
+      ? '取消中…'
+      : `导出中 (${manualExportRunState.currentIndex}/${manualExportRunState.total})…`;
+     expSelBtn.disabled=true;
+    }else{
+     expSelBtn.textContent=`导出已选人工替换图片（${manualScope.selectedVisible.length}）`;
+     expSelBtn.disabled=busy||batchRetryLock||deletingTask||overviewBusy()||!permAllowed||manualScope.selectedVisible.length===0;
+    }
+    expSelBtn.title=!permAllowed
+     ? '当前账号无导出权限'
+     : busy
+      ? '任务运行或导出中，暂不可重复触发'
+      : manualScope.selectedVisible.length===0
+       ? '请先在下方列表勾选要导出的可导出异常商品'
+       : `仅导出当前筛选已勾选的 ${manualScope.selectedVisible.length} 条商品（共 ${manualScope.selectedConfigCount} 套配置），只选一次目录并按商品分开保存`;
+    expSelBtn.onclick=()=>{
+     if(running||exportingManual||batchRetryLock||deletingTask||overviewBusy())return;
+     const latestVisible=buildManualExportSelectionScope({
+      job,
+      visibleIndices:visibleEntries.map(x=>x.idx),
+      selectedKeys:selectedManualExportKeys,
+      scopeKeyOf:link=>manualExportSelectionKey(job,link.workbenchProductId)
+     });
+     if(!latestVisible.selectedVisible.length){
+      renderJob();
+      toast?.('当前筛选范围内没有已勾选的可导出异常项');
+      return;
+     }
+     exportManualTargets(job,{
+      linkIndices:latestVisible.selectedVisible.map(x=>x.index),
+      source:'selected'
+     });
+    };
+    actsBox.append(selAllBtn,clearSelBtn,expSelBtn);
+
+    if(activeManualRun){
+     const cancelBtn=el('button','dd-replace-mini-btn dd-replace-manual-cancel-btn',manualExportRunState.cancelling?'取消中…':'取消导出');
+     cancelBtn.id='ddr-manual-export-cancel';
+     cancelBtn.type='button';
+     cancelBtn.disabled=Boolean(manualExportRunState.cancelling);
+     cancelBtn.onclick=()=>abortActiveManualExport('用户取消了剩余人工替换图片导出');
+     actsBox.append(cancelBtn);
+    }
+
+    topRow.append(infoBox,actsBox);
+    barChildren.push(topRow);
+
+    if(activeManualRun){
+     const p=manualExportRunState;
+     const progBox=el('div','dd-replace-manual-progress');
+     progBox.id='ddr-manual-export-progress';
+     progBox.setAttribute('role','status');
+     const progHead=el('div','dd-replace-manual-prog-head');
+     progHead.append(
+      el('span','dd-replace-manual-prog-text',p.cancelling?`正在取消导出（第 ${p.currentIndex}/${p.total} 条：${p.productName}）…`:(p.message||`正在导出第 ${p.currentIndex}/${p.total} 条：${p.productName}`)),
+      el('span','dd-replace-manual-prog-count',`第 ${p.currentIndex}/${p.total} 条 · 成功 ${p.succeededLinks} · 失败 ${p.failedLinks}`)
+     );
+     const track=el('div','dd-replace-progress-track');
+     const fill=el('div','dd-replace-progress-fill dd-replace-manual-prog-fill');
+     const pct=p.total>0?Math.max(6,Math.min(98,Math.round(((p.succeededLinks+p.failedLinks+0.35)/p.total)*100))):10;
+     fill.style.width=`${pct}%`;
+     track.append(fill);
+     progBox.append(progHead,track);
+     barChildren.push(progBox);
+    }else if(activeManualResult){
+     const r=lastManualExportSummary;
+     const hasManifestIssue=Boolean(r.manifestError||(r.manifestAttempted&&!r.manifestSaved));
+     const hasFinishIssue=Boolean(r.finishError);
+     const hasReceiptSaveIssue=Boolean(r.receiptSaveError||r.receiptSaved===false);
+     const hasAnyWarning=Boolean(r.failedLinks>0||r.cancelled||hasManifestIssue||hasFinishIssue||hasReceiptSaveIssue);
+     const toneCls=(r.failedLinks>0&&r.succeededLinks===0&&r.exportedFiles===0)?'is-danger':(hasAnyWarning?'is-warn':'is-ok');
+     const resBox=el('div',`dd-replace-manual-result ${toneCls}`);
+     resBox.id='ddr-manual-export-result';
+     resBox.setAttribute('role','status');
+     const resTop=el('div','dd-replace-manual-res-top');
+     const destText=r.deliveryMode==='zip'
+      ? (r.archiveName?` · 已发起 ZIP 下载（${r.archiveName}）`:' · 已发起 ZIP 下载')
+      : r.directory
+       ? ` · 目录：${r.directory}`
+       : r.deliveryMode==='demo'
+        ? ' · 模拟演示（未写磁盘）'
+        : '';
+     const suffixWarnings=[];
+     if(hasManifestIssue)suffixWarnings.push(`导出清单（导出清单.json）写入失败：${r.manifestError||'未收到落盘确认'}`);
+     if(hasFinishIssue)suffixWarnings.push(`会话收尾异常：${r.finishError}`);
+     const warnSuffix=suffixWarnings.length?`；${suffixWarnings.join('；')}`:'';
+     let headline='';
+     if(hasReceiptSaveIssue){
+      const failSeg=r.failedLinks>0?` · 失败 ${r.failedLinks} 条`:'';
+      headline=`图片文件已写出（${r.succeededLinks} 条 / ${r.exportedConfigs} 套 / ${r.exportedFiles} 张${failSeg}${destText}），但任务回执保存失败（${r.receiptSaveError||'写入被拒绝'}），重开后不会显示已导出状态${warnSuffix}`;
+     }else if(r.cancelled){
+      headline=r.succeededLinks>0
+       ? `已取消剩余导出：已实际落盘 ${r.succeededLinks} 条（${r.exportedConfigs} 套 / ${r.exportedFiles} 张），未完成项未记入成功${destText}${warnSuffix}`
+       : (r.cancelReason?`导出已取消：${r.cancelReason}（未导出任何图片）`:'已取消导出人工替换图片，未导出任何图片');
+     }else if(r.failedLinks>0){
+      headline=`导出完成（部分失败）：成功 ${r.succeededLinks} 条（${r.exportedConfigs} 套 / 实际落盘 ${r.exportedFiles} 张） · 失败 ${r.failedLinks} 条${destText}${warnSuffix}`;
+     }else if(hasManifestIssue||hasFinishIssue){
+      headline=`图片已写入 ${r.succeededLinks} 条（${r.exportedConfigs} 套 / ${r.exportedFiles} 张）${destText}，但${suffixWarnings.join('；')}`;
+     }else{
+      headline=`导出完成：成功 ${r.succeededLinks} 条（${r.exportedConfigs} 套 / ${r.exportedFiles} 张） · 失败 0 条${destText}`;
+     }
+     const headSpan=el('span','dd-replace-manual-res-text',headline);
+     const dismissBtn=el('button','dd-replace-mini-btn dd-replace-manual-res-close','×');
+     dismissBtn.type='button';
+     dismissBtn.setAttribute('aria-label','关闭导出汇总');
+     dismissBtn.onclick=()=>{
+      lastManualExportSummary=null;
+      renderJob();
+     };
+     resTop.append(headSpan,dismissBtn);
+     resBox.append(resTop);
+     const issueLines=[];
+     for(const fi of r.failedItems||[]){
+      issueLines.push(`${fi.productName}：${fi.reason}`);
+     }
+     if(hasManifestIssue){
+      issueLines.push(`导出清单（导出清单.json）：${r.manifestError||'未收到落盘确认'}`);
+     }
+     if(hasFinishIssue){
+      issueLines.push(`导出会话收尾：${r.finishError}`);
+     }
+     if(hasReceiptSaveIssue){
+      issueLines.push(`任务回执保存：${r.receiptSaveError||'写入被拒绝'}（重开后不会显示已导出状态）`);
+     }
+     if(issueLines.length){
+      const ul=el('ul','dd-replace-manual-fail-list');
+      for(const line of issueLines){
+       ul.append(el('li','',line));
+      }
+      resBox.append(ul);
+     }
+     barChildren.push(resBox);
+    }
+
+    manualBar.replaceChildren(...barChildren);
+   }
+  }
+
+  if(tblHead){
+   tblHead.hidden=total===0;
+   tblHead.classList.toggle('has-manual-select',hasManualExportCol);
+   const thSel=tblHead.querySelector('.dd-replace-th-select');
+   if(thSel)thSel.hidden=!hasManualExportCol;
+  }
   if(!job.links.length){
    list.replaceChildren(el('li','dd-replace-empty','请在左侧勾选已定位商品，或点击「全选已定位」'));
    return;
   }
 
-  const visibleEntries=job.links
-   .map((link,idx)=>({link,idx,ex:exSummary.byLinkIndex.get(idx)||null}))
-   .filter(({link,ex})=>{
-    if(activeExceptionFilter!=='all'){
-     if(activeExceptionFilter==='exceptions')return Boolean(ex);
-     return ex?.code===activeExceptionFilter;
-    }
-    if(activeStatusTab==='running')return isRunningStatus(link.status);
-    if(activeStatusTab==='queued')return link.status===LINK_STATES.queued;
-    if(activeStatusTab==='committed')return link.status===LINK_STATES.committed;
-    if(activeStatusTab==='manual_done')return link.status===LINK_STATES.manualDone;
-    if(activeStatusTab==='exceptions')return Boolean(ex);
-    return true;
-   });
-
   if(!visibleEntries.length){
-   list.replaceChildren(el('li','dd-replace-empty','当前筛选下暂无商品'));
+   list.replaceChildren(el('li','dd-replace-empty',rightKeyword?'未找到匹配当前搜索词的商品':'当前筛选下暂无商品'));
    return;
   }
 
-  list.replaceChildren(...visibleEntries.map(({link,idx,ex})=>{
+  list.replaceChildren(...visibleEntries.map(({link,idx,ex,manualElig})=>{
    const selKey=linkSelectKey(link.shopId,link.workbenchProductId);
+   const manualKey=manualExportSelectionKey(job,link.workbenchProductId);
    const isExpanded=expandedRows.has(selKey);
    const isActiveRow=isRunningStatus(link.status);
    const rowCls=['dd-replace-row'];
@@ -2498,9 +3301,11 @@ export function createReplaceTaskController({
    else if(ex?.tone==='danger'||[LINK_STATES.failed,LINK_STATES.rejected,LINK_STATES.unknownOutcome].includes(link.status))rowCls.push('is-danger');
    else if(ex?.tone==='warn'||[LINK_STATES.blocked,LINK_STATES.underReview,LINK_STATES.reconcileOnly,LINK_STATES.partialKinds].includes(link.status))rowCls.push('is-warn');
    if(isExpanded)rowCls.push('is-expanded');
+   if(manualElig.exportable&&selectedManualExportKeys.has(manualKey))rowCls.push('is-manual-selected');
 
    const li=el('li',rowCls.join(' '));
    li.dataset.pid=link.workbenchProductId||'';
+   li.dataset.manualExportable=manualElig.exportable?'1':'0';
    if(ex)li.dataset.exceptionCategory=ex.code;
 
    const [label,tone]=STATE_LABELS[link.status]||[link.status,''];
@@ -2514,8 +3319,47 @@ export function createReplaceTaskController({
     activeSaveDetailMapRecord()
    );
 
-   // 构造主单行 5 列：状态 | 商品链接 | 套数 | 实时进度 / 异常原因 | 操作
-   const main=el('div','dd-replace-row-main');
+   // 构造主单行：可选导出勾选列 | 状态 | 商品链接 | 套数 | 实时进度 / 异常原因 | 操作
+   const main=el('div','dd-replace-row-main'+(hasManualExportCol?' has-manual-select':''));
+   let selectCol=null;
+   if(hasManualExportCol){
+    selectCol=el('div','dd-replace-col-select');
+    const prodLabel=link.productName||link.workbenchProductId||'未命名商品';
+    const mcb=document.createElement('input');
+    mcb.type='checkbox';
+    mcb.className='dd-manual-export-cb'+(manualElig.exportable?'':' is-ineligible');
+    mcb.dataset.manualExportPid=link.workbenchProductId||'';
+    if(manualElig.exportable){
+     mcb.checked=selectedManualExportKeys.has(manualKey);
+     mcb.disabled=busy||deletingTask||overviewBusy()||!permAllowed;
+     mcb.title=!permAllowed
+      ? '当前账号无导出权限'
+      : manualElig.item?.onlySkippedConfigs
+       ? '勾选后仅导出该商品已跳过的配置图片'
+       : '勾选后批量导出该商品人工替换图片';
+     mcb.setAttribute('aria-label',`勾选导出人工替换图片：${prodLabel}`);
+     mcb.onchange=()=>{
+      if(running||exportingManual||batchRetryLock||!allowed()||shop()?.id!==job.shopId){
+       mcb.checked=selectedManualExportKeys.has(manualKey);
+       return;
+      }
+      lastPrunedHiddenCount=0;
+      if(mcb.checked)selectedManualExportKeys.add(manualKey);
+      else selectedManualExportKeys.delete(manualKey);
+      renderJob();
+     };
+    }else{
+     mcb.checked=false;
+     mcb.disabled=true;
+     mcb.dataset.ineligibleCode=manualElig.code;
+     mcb.dataset.ineligibleReason=manualElig.reason;
+     mcb.title=manualElig.reason;
+     mcb.setAttribute('aria-label',`不可导出：${prodLabel}（${manualElig.reason}）`);
+    }
+    selectCol.append(mcb);
+    const mobileHint=el('span','dd-manual-select-mobile-label',manualElig.exportable?'勾选导出':'不可导出');
+    selectCol.append(mobileHint);
+   }
 
    // 列 1：状态徽章（可批量重新定位的异常行附带独立勾选框，与左侧商品列表完全隔离）
    const statusCol=el('div','dd-replace-col-status');
@@ -2594,6 +3438,8 @@ export function createReplaceTaskController({
    let inlineHandledAutoNote=false;
    let inlineHasKinds=false;
 
+   const manualDest=formatManualExportDestination(link);
+   const hasPriorManualExport=Boolean(link.manualExported||link.manualExportedCount>0);
    if(liveProg){
     const pct=computeProgressPercent(liveProg);
     const progWrap=el('div','dd-replace-progress');
@@ -2628,9 +3474,9 @@ export function createReplaceTaskController({
     doneWrap.append(doneTop,track);
     progCol.append(doneWrap);
    }else if(link.status===LINK_STATES.manualDone){
-    const dirHint=link.manualExportDir?` · ${link.manualExportDir}`:'';
-    const noteEl=el('div','dd-replace-manual-done-note dd-replace-inline-note',`已人工完成（未改动本地定位）${dirHint}`);
-    if(link.manualExportDir)noteEl.title=`保存目录：${link.manualExportDir}`;
+    const destHint=manualDest.inline?` · ${manualDest.inline}`:'';
+    const noteEl=el('div','dd-replace-manual-done-note dd-replace-inline-note',`已人工完成（未改动本地定位）${destHint}`);
+    if(manualDest.title)noteEl.title=manualDest.title;
     progCol.append(noteEl);
     inlineHandledBlockers=true;
     inlineHandledExported=true;
@@ -2638,16 +3484,31 @@ export function createReplaceTaskController({
     progCol.append(el('div','dd-replace-refresh-hint dd-replace-inline-note',briefBlockers));
     inlineHandledBlockers=true;
    }else if(link.manualExportPartial){
-    progCol.append(el(
-     'div',
-     'dd-replace-blockers dd-replace-inline-note',
-     `部分图片导出失败（成功 ${link.manualExportPartial.succeededFiles} 张，失败 ${link.manualExportPartial.failedFiles} 张），请重新导出或检查失败项`
-    ));
+    const okFiles=Number(link.manualExportPartial.succeededFiles||0);
+    const failFiles=Number(link.manualExportPartial.failedFiles||0);
+    const errSuffix=link.manualExportLastError?`：${link.manualExportLastError}`:'';
+    if(hasPriorManualExport){
+     const totalAttempt=okFiles+failFiles;
+     const failText=okFiles===0
+      ? `本次重导失败（0/${totalAttempt||failFiles} 张${errSuffix}），原有历史导出记录已保留`
+      : `本次重导部分失败（成功 ${okFiles} 张，失败 ${failFiles} 张${errSuffix}），原有历史导出记录已保留`;
+     progCol.append(el('div','dd-replace-blockers dd-replace-inline-note',failText));
+     const histDest=manualDest.inline?` · ${manualDest.inline}`:'';
+     const histNote=el('div','dd-replace-exported-note dd-replace-inline-note dd-replace-hist-export-note',`历史导出记录：${link.manualExportedCount} 套配置${histDest}`);
+     if(manualDest.title)histNote.title=`历史${manualDest.title}`;
+     progCol.append(histNote);
+    }else{
+     progCol.append(el(
+      'div',
+      'dd-replace-blockers dd-replace-inline-note',
+      `部分图片导出失败（成功 ${okFiles} 张，失败 ${failFiles} 张），请重新导出或检查失败项`
+     ));
+    }
     inlineHandledExported=true;
-   }else if(link.manualExported||link.manualExportedCount>0){
-    const dirPart=link.manualExportDir?` · ${link.manualExportDir}`:'';
-    const expNote=el('div','dd-replace-exported-note dd-replace-inline-note',`已导出人工替换图片（${link.manualExportedCount} 套配置）${dirPart}`);
-    if(link.manualExportDir)expNote.title=`保存目录：${link.manualExportDir}`;
+   }else if(hasPriorManualExport){
+    const destPart=manualDest.inline?` · ${manualDest.inline}`:'';
+    const expNote=el('div','dd-replace-exported-note dd-replace-inline-note',`已导出人工替换图片（${link.manualExportedCount} 套配置）${destPart}`);
+    if(manualDest.title)expNote.title=manualDest.title;
     progCol.append(expNote);
     inlineHandledExported=true;
    }else if(link.status===LINK_STATES.underReview){
@@ -2680,6 +3541,12 @@ export function createReplaceTaskController({
    if(link.autoRefreshNote&&!inlineHandledAutoNote&&link.status!==LINK_STATES.committed){
     progCol.append(el('div','dd-replace-auto-note dd-replace-inline-note',link.autoRefreshNote));
     inlineHandledAutoNote=true;
+   }
+   // 对异常视图中不可导出的行直接展示清楚原因（如审核中、待确认发布、待更新定位、缺图种或配置范围），不隐藏也不放宽权限。
+   if(!manualElig.exportable&&ex){
+    const ineligEl=el('div','dd-replace-ineligible-note dd-replace-inline-note',`不可导出：${manualElig.reason}`);
+    ineligEl.dataset.ineligibleCode=manualElig.code;
+    progCol.append(ineligEl);
    }
 
    // 列 5：操作按钮（主处理按钮直接露出 + 展开配置/明细切换）
@@ -2716,13 +3583,18 @@ export function createReplaceTaskController({
      if(!cur||cur.commitIntent||cur.receipt||cur.detailDone||cur.skuDone||(cur.status!==LINK_STATES.blocked&&cur.status!==LINK_STATES.queued))return;
       if(resume)return executeQueue({onlyIndex:idx,includeLegacy:true});
      // 重试前若检测到本地定位已更新，自动按最新定位重建该条冻结计划（兼顾外部文件夹与内置任务），杜绝沿用旧定位撞墙。
+     const actor=account();
+     const validRetry=()=>currentJob===job&&job.links[idx]===cur&&!running&&!exportingManual&&
+      shop()?.id===job.shopId&&account()===actor&&allowed()&&!isLockedLink(cur)&&!cur.commitIntent;
      const readerFn=activeReadSavedRecord();
-     let nextLink={...cur,status:LINK_STATES.queued,blockers:[],inPlaceRefreshCandidate:null,liveDriftSnapshot:null,relocatedReadyNote:'',autoRefreshNote:'',clearIntentWarning:'',manualExportedCount:0,manualExportPartial:null};
+     let nextLink={...cur,status:LINK_STATES.queued,blockers:[],inPlaceRefreshCandidate:null,liveDriftSnapshot:null,relocatedReadyNote:'',autoRefreshNote:'',clearIntentWarning:'',manualExportedCount:0,manualExportPartial:null,manualExportLastError:''};
      if(readerFn){
       const latestSaved=await readerFn(cur).catch(()=>null);
       const latestVer=latestSaved?computeRecordVersion(latestSaved):'';
       if(latestSaved&&latestVer&&latestVer!==cur.recordVersion){
-       const rebuilt=rebuildLinkFromSavedRecord(job,idx,latestSaved,{relocatedReadyNote:''});
+       let rebuilt;
+       try{rebuilt=await rebuildVerified(job,idx,cur,latestSaved,validRetry,{relocatedReadyNote:''});}
+       catch(error){toast?.(error.message);return;}
        if(rebuilt.ok)nextLink=rebuilt.link;
        else{
         toast?.(rebuilt.reason||'按最新定位重建任务失败，请重新核对');
@@ -2730,9 +3602,12 @@ export function createReplaceTaskController({
        }
       }
      }
-     job.links[idx]=nextLink;
-     job.updatedAt=Date.now();
-     await activeStore(job.shopId).saveJob(job);
+     try{
+      // 同一定位下重试也不能让已丢失版本的历史任务先改为待执行。
+      if(nextLink.frozenDigest===cur.frozenDigest)await relocationSnapshot(cur,validRetry);
+      await persistRelocatedLink(job,idx,cur,nextLink,validRetry);
+     }
+     catch(error){toast?.(error.message);return;}
      renderJob();
      executeQueue({onlyIndex:idx});
     };
@@ -2746,9 +3621,9 @@ export function createReplaceTaskController({
      const doneBtn=el('button','dd-replace-act-btn dd-replace-manual-done-btn','确认已完成');
      doneBtn.type='button';
      doneBtn.dataset.action='confirm-manual-done';
-     doneBtn.disabled=exportingManual;
+     doneBtn.disabled=exportingManual||!permAllowed;
      doneBtn.onclick=async()=>{
-      if(currentJob!==job||running||exportingManual||shop()?.id!==job.shopId)return;
+      if(currentJob!==job||running||exportingManual||!allowed()||shop()?.id!==job.shopId)return;
       const cur=job.links[idx];
       if(!cur||isLockedLink(cur)||cur.commitIntent)return;
       const reasonText=(cur.blockers||[]).join('；')||cur.manualDoneReason||'';
@@ -2776,8 +3651,9 @@ export function createReplaceTaskController({
     }else{
      const expBtn=el('button','dd-replace-export-btn dd-replace-act-btn',exportingManual?'导出中…':(onlySkipped?'导出跳过配置图片':'导出人工替换图片'));
      expBtn.type='button';
-     expBtn.disabled=exportingManual;
-     expBtn.onclick=()=>exportManualTargets(job,idx);
+     expBtn.disabled=exportingManual||!permAllowed;
+     if(!permAllowed)expBtn.title='当前账号无导出权限';
+     expBtn.onclick=()=>exportManualTargets(job,{linkIndex:idx,source:'single'});
      rowActions.append(expBtn);
     }
    }
@@ -2891,7 +3767,8 @@ export function createReplaceTaskController({
    };
    rowActions.append(expandBtn);
 
-   main.append(statusCol,prodCol,countCol,progCol,rowActions);
+   if(selectCol)main.append(selectCol,statusCol,prodCol,countCol,progCol,rowActions);
+   else main.append(statusCol,prodCol,countCol,progCol,rowActions);
 
    // 可展开明细/单套配置勾选区（默认折叠，点击「配置 / 明细」展开）
    const detail=el('div','dd-replace-row-detail');
@@ -2975,11 +3852,14 @@ export function createReplaceTaskController({
      'dd-replace-blockers',
      `部分图片导出失败（成功 ${link.manualExportPartial.succeededFiles} 张，失败 ${link.manualExportPartial.failedFiles} 张），请重新导出或检查失败项`
     ));
-   }else if((link.manualExported||link.manualExportedCount>0)&&!inlineHandledExported){
+   }else if(hasPriorManualExport&&!inlineHandledExported){
     detail.append(el('div','dd-replace-exported-note',`已导出人工替换图片（${link.manualExportedCount} 套配置）`));
    }
-   if(link.manualExportDir){
-    detail.append(el('div','dd-replace-exported-dir',`导出保存路径：${link.manualExportDir}`));
+   if(link.manualExportPartial&&link.manualExportLastError&&!hasPriorManualExport){
+    detail.append(el('div','dd-replace-blockers',`导出失败原因：${link.manualExportLastError}`));
+   }
+   if(manualDest.detail){
+    detail.append(el('div','dd-replace-exported-dir',link.manualExportPartial&&hasPriorManualExport?manualDest.histDetail:manualDest.detail));
    }
    if(link.status===LINK_STATES.manualDone&&link.manualDoneReason){
     detail.append(el('div','dd-replace-skip',`原异常原因：${link.manualDoneReason}`));
@@ -2988,8 +3868,9 @@ export function createReplaceTaskController({
     const reExpWrap=el('div','dd-replace-detail-actions');
     const reExpBtn=el('button','dd-replace-mini-btn',exportingManual?'导出中…':'重新导出图片');
     reExpBtn.type='button';
-    reExpBtn.disabled=exportingManual;
-    reExpBtn.onclick=()=>exportManualTargets(job,idx);
+    reExpBtn.disabled=exportingManual||!permAllowed;
+    if(!permAllowed)reExpBtn.title='当前账号无导出权限';
+    reExpBtn.onclick=()=>exportManualTargets(job,{linkIndex:idx,source:'single'});
     reExpWrap.append(reExpBtn);
     detail.append(reExpWrap);
    }
@@ -3112,7 +3993,7 @@ export function createReplaceTaskController({
     toast?.(res.toast||res.reason);
     return;
    }
-   job.links[idx]={...res.updatedLink,status:LINK_STATES.queued,liveDriftSnapshot:null,relocatedReadyNote:'',manualExportedCount:0,manualExportPartial:null,clearIntentWarning:''};
+   job.links[idx]={...res.updatedLink,status:LINK_STATES.queued,liveDriftSnapshot:null,relocatedReadyNote:'',manualExportedCount:0,manualExportPartial:null,manualExportLastError:'',clearIntentWarning:''};
    job.updatedAt=Date.now();
    await st.saveJob(job);
    toast?.('已同步当前图并继续换图…');
@@ -3196,7 +4077,8 @@ export function createReplaceTaskController({
     if(error||!Array.isArray(live.fullConfigs))throw Error(error||'无法核对已保存配置');
     automatic={product,fullConfigs:live.fullConfigs};
    }
-   const rebuilt=rebuildLinkFromSavedRecord(job,idx,saved,{relocatedReadyNote:'',automatic});
+   const rebuilt=rebuildLinkFromSavedRecord(job,idx,saved,{relocatedReadyNote:'',automatic,verifiedConfigs:live.fullConfigs});
+   if(readRelocationIndex&&!isDemoMode())verifyRelocationVersions(cur,live,rebuilt.link);
    const next=rebuilt.link;
    const selected=external?cur.targets:cur.requestedConfigIds.map(configId=>({configId,wantSku:cur.wantSku,wantDetail:cur.wantDetail}));
    if(!rebuilt.eligible||next.frozenDigest!==stableDigest(expected)||next.targets.length!==selected.length||
@@ -3211,7 +4093,7 @@ export function createReplaceTaskController({
   }
   // 旧任务仅回到原计划重新执行完整预检，旧提示本身不能触发保存。
   if(resumeSequence(cur)){
-   await persistRelocatedLink(job,idx,cur,{...cur,status:LINK_STATES.queued,blockers:[]},valid);
+   await persistRelocatedLink(job,idx,cur,{...cur,status:LINK_STATES.queued,blockers:[],liveDriftSnapshot:null,inPlaceRefreshCandidate:null},valid);
    return;
   }
   if(!canResumeLegacy(job,cur))throw Error('此链接图位待核对，请确认并保存一次');
@@ -3226,7 +4108,7 @@ export function createReplaceTaskController({
   const expected=stableDigest({...cur.frozenBasis,bindingOwners:owners,bindingIssues:[]});
   if(!valid()||live?.hasDirtyDraft||
      stableDigest(live?.frozenBasis||{})!==expected)throw Error('定位或配置已变化，请重新核对');
-  const rebuilt=rebuildLinkFromSavedRecord(job,idx,saved,{relocatedReadyNote:''});
+  const rebuilt=rebuildLinkFromSavedRecord(job,idx,saved,{relocatedReadyNote:'',verifiedConfigs:live.fullConfigs});
   const next=rebuilt.link;
   const unchanged=list=>!list?.length||list.length===next.targets.length&&
    new Set(list.map(t=>t.configId)).size===list.length&&list.every(t=>next.targets.some(n=>
@@ -3289,12 +4171,33 @@ export function createReplaceTaskController({
   rebuilt.link.relocatedReadyNote='';
  }
 
+ // 正式工作台从强刷索引读取整链版本。编辑器中的 document 不含 NAS 版本，不可直接用于冻结。
+ async function relocationSnapshot(link,valid){
+  // 无 NAS 宿主的独立控制器沿用离线数据，正式工作台必须完成实时回读。
+  if(isDemoMode()||!readRelocationIndex)return null;
+  const live=await readLiveSnapshot?.(link);
+  if(!valid())throw Error('任务或权限已变化，请重新核对');
+  verifyRelocationVersions(link,live);
+  return live;
+ }
+ async function rebuildVerified(job,idx,link,saved,valid,options={}){
+  const live=await relocationSnapshot(link,valid);
+  if(!valid()||job.links[idx]!==link)throw Error('任务已变化，请重新核对');
+  const rebuilt=rebuildLinkFromSavedRecord(job,idx,saved,{...options,verifiedConfigs:live?.fullConfigs});
+  if(live){
+   if(!rebuilt.ok)throw Error(rebuilt.reason);
+   verifyRelocationVersions(link,live,rebuilt.link);
+  }
+  return rebuilt;
+ }
+
  // 使用最新已存定位重建单条链接，外部文件夹缺图绝不补内置出图。
- function rebuildLinkFromSavedRecord(job,idx,freshSaved,{relocatedReadyNote='已重新定位，可点击「重试」执行换图',externalRetry=null,automatic=null}={}){
+ function rebuildLinkFromSavedRecord(job,idx,freshSaved,{relocatedReadyNote='已重新定位，可点击「重试」执行换图',externalRetry=null,automatic=null,verifiedConfigs=null}={}){
   const cur=job?.links?.[idx];
   if(!cur||!freshSaved)return {ok:false,reason:'缺少链接或最新定位记录'};
   const pid=cur.workbenchProductId;
-  const prod=automatic?{...automatic.product}:latestProductsById.get(pid);
+  const sourceProduct=automatic?.product||latestProductsById.get(pid);
+  const prod=sourceProduct?{...sourceProduct}:null;
   if(!prod)return {ok:false,reason:'未找到当前商品缓存，请重新打开自动换图任务'};
   prod.record=freshSaved;
   const isExternalJob=Boolean(externalRetry||automatic&&cur.externalRetry)||job.source===TASK_SOURCES.externalFolder;
@@ -3303,7 +4206,7 @@ export function createReplaceTaskController({
   if(isExternalJob&&!extBucket){
    return {ok:false,reason:'外部导出文件夹快照已失效或不包含该商品，请重新选择文件夹'};
   }
-  const liveConfigs=automatic?.fullConfigs||externalRetry?.configs||(isDemoMode()
+  const liveConfigs=verifiedConfigs||automatic?.fullConfigs||externalRetry?.configs||(isDemoMode()
    ? (sandboxState?.fullConfigs||[])
    : (readFullConfigs?readFullConfigs():[]));
   const cfgs=liveConfigs.length
@@ -3390,6 +4293,7 @@ export function createReplaceTaskController({
   job.links[idx]=next;
   job.updatedAt=stored.updatedAt;
   syncRecentTasksInMemory(stored);
+  return stored;
  }
 
  /** 异常行「一键重新定位」快速审核弹窗（0 秒复现本次抓图或按需单条实时拉图 + 缩略图点选首图 + CAS 保存 + 立即重建/重换；也支持作为批量审核的单条微调子窗）。 */
@@ -3581,6 +4485,7 @@ export function createReplaceTaskController({
      toast?.(runBlocker);
      return;
     }
+    await relocationSnapshot(link,active);
     const savedRes=await saverFn(link,draftRecord,{
      expectedRecordVersion:expectedVer,
      expectedVersion:extractNasVersion(latestSaved),
@@ -3589,7 +4494,7 @@ export function createReplaceTaskController({
     const freshSaved=savedRes||(await readerFn(link));
     if(!freshSaved)throw Error('保存后核验定位记录失败');
     if(closed||currentJob!==job||shop()?.id!==job.shopId)return;
-    const rebuilt=rebuildLinkFromSavedRecord(job,idx,freshSaved,{
+    const rebuilt=await rebuildVerified(job,idx,link,freshSaved,active,{
      relocatedReadyNote:andRun?'':'已重新定位，可点击「重试」执行换图'
     });
     if(!rebuilt.ok)throw Error(rebuilt.reason||'重建换图计划失败');
@@ -4415,6 +5320,8 @@ export function createReplaceTaskController({
       if(info.error)throw Error(info.error);
       validateRelocation(entry.prod,entry.savedRecord,draftRecord,entry.indexError);
       entry.skuInfo=info;
+      const validEntry=()=>active()&&job.links[entry.idx]===entry.link&&!isLockedLink(entry.link)&&!entry.link.commitIntent;
+      await relocationSnapshot(entry.link,validEntry);
       const savedRes=await saverFn(entry.link,draftRecord,{
        expectedRecordVersion:entry.expectedVer,
        expectedVersion:extractNasVersion(entry.savedRecord),
@@ -4423,12 +5330,12 @@ export function createReplaceTaskController({
       const freshSaved=savedRes||(await readerFn(entry.link));
       if(!freshSaved)throw Error('保存后核验定位记录失败');
       if(closed||!active())break;
-      const rebuilt=rebuildLinkFromSavedRecord(job,entry.idx,freshSaved,{
+      const rebuilt=await rebuildVerified(job,entry.idx,entry.link,freshSaved,validEntry,{
        relocatedReadyNote:andRun?'':'已重新定位，可点击「重试」执行换图'
       });
       if(!rebuilt.ok)throw Error(rebuilt.reason||'重建换图计划失败');
       checkRebuiltSpecs(rebuilt,entry.skuInfo);
-      await persistRelocatedLink(job,entry.idx,entry.link,rebuilt.link,active);
+      await persistRelocatedLink(job,entry.idx,entry.link,rebuilt.link,validEntry);
       selectedRelocateKeys.delete(linkSelectKey(entry.link.shopId,entry.link.workbenchProductId));
       entry.saveState='saved';
       entry.checked=entry.autoReady=false;
@@ -4783,11 +5690,14 @@ export function createReplaceTaskController({
    throw Error('店铺或登录状态异常，队列已暂停');
   }
   const result=automaticShiftDraft(product,saved,capture);
-  if(!result)throw Error('补采未能确认整段位移');
+  if(!result)throw Error('补采未能确认整段位移或非配置原位换新');
   const {draft,shift}=result;
   const specs=inspectDraftSpecs(link,product,saved,capture,draft);
   if(specs.error||link.wantSku&&specs.skuBlocker)throw Error(specs.error||specs.skuBlocker);
   const live=await readLiveSnapshot(link);
+  if(!valid())throw Error('任务或店铺已变化');
+  // 严格校验原任务配置 NAS 版本、未保存草稿与选区一致性，缺 nasVersion 或版本变化一律阻断。
+  verifyRelocationVersions(link,live);
   const check=verifyFrozenLinkPlan(link,live);
   if(!check.ok)throw Error(check.reason);
   // 只改变定位相关字段。严禁从当前复选框或整个外部目录扩展原任务选区。
@@ -4796,10 +5706,21 @@ export function createReplaceTaskController({
    const rebuilt=rebuildLinkFromSavedRecord(job,idx,record,{automatic:{product,fullConfigs:live.fullConfigs},relocatedReadyNote:''});
    checkRebuiltSpecs(rebuilt,specs);
    const next=rebuilt.link;
+   // 零位移非配置原位换新时，全部图位归属与手工绑定必须与原冻结快照完全一致。
+   const canonManual=list=>stableDigest((Array.isArray(list)?list:[]).map(b=>({
+    position:b?.position??null,mode:b?.mode??'',configId:b?.mode==='config'?(b?.configId??''):null
+   })).sort((a,b)=>(a.position||0)-(b.position||0)));
+   const zeroShiftKeep=shift.shift!==0||(
+    stableDigest(next.frozenBasis?.bindingOwners)===stableDigest(link.frozenBasis?.bindingOwners)&&
+    canonManual(next.frozenBasis?.manualBindings)===canonManual(link.frozenBasis?.manualBindings)
+   );
    if(!rebuilt.eligible||next.doudianProductId!==link.doudianProductId||identity(next.frozenBasis)!==identity(link.frozenBasis)||
+      !zeroShiftKeep||next.wantDetail!==link.wantDetail||next.wantSku!==link.wantSku||
+      stableDigest(next.requestedConfigIds)!==stableDigest(link.requestedConfigIds)||
+      stableDigest(next.batchProof??null)!==stableDigest(link.batchProof??null)||
       next.targets.length!==link.targets.length||!link.targets.every(t=>next.targets.some(n=>n.configId===t.configId&&
        n.wantDetail===t.wantDetail&&n.wantSku===t.wantSku&&n.expectedOldDetailKey===t.expectedOldDetailKey&&
-       n.position===t.position+shift.shift&&n.specIndex===t.specIndex)))
+       n.nasVersion===t.nasVersion&&n.position===t.position+shift.shift&&n.specIndex===t.specIndex)))
     throw Error(rebuilt.reason||next?.blockers?.[0]||'不能完整保留原目标、来源及规格');
    return next;
   };
@@ -4811,10 +5732,11 @@ export function createReplaceTaskController({
   await guard();
   const next=transitionLinkState({...rebuild(fresh),shiftAttempted:true,autoRefreshNote:shift.summary},{type:'start-preflight'});
   await persistRelocatedLink(job,idx,link,next,valid);
-  latestProductsById.get(link.workbenchProductId).record=fresh;
+  const cachedProd=latestProductsById.get(link.workbenchProductId);
+  if(cachedProd)cachedProd.record=fresh;
  }
 
- async function executeGrayscaleLink(job,idx,stillActive,onSequence=null){
+ async function executeGrayscaleLink(job,idx,stillActive,onSequence=null,{beforeFirstWriteGuard=null,onReplacingPersistStart=null,beforeTakeoverDispatchGuard=null,onTakeoverDispatch=null}={}){
   const st=getStore(job.shopId);
   {
    let link=job.links[idx];
@@ -4834,7 +5756,10 @@ export function createReplaceTaskController({
    if(curExt&&!extBucket){
     return transitionLinkState(link,{type:'block',reasons:['所选导出文件夹中未找到该链接的匹配图片，已跳过保护（不补内置图）']});
    }
-   const live1=await readLiveSnapshot?.(link);
+   // 单链接外部图在渲染与首次写入前都不能接受缺失的 NAS 版本。
+   const singleFolder=curExt?.matchedByProduct.size===1;
+   const live1=await readLiveSnapshot?.(link,{singleFolder});
+   if(!stillActive())return link;
    const check1=verifyFrozenLinkPlan(link,live1,'before-render');
    if(curExt&&live1?.frozenBasis&&!live1.hasDirtyDraft&&!live1.writebackError){
     if(!live1.frozenBasis.recordVersion||live1.frozenBasis.recordVersion!==link.recordVersion){
@@ -4955,6 +5880,8 @@ export function createReplaceTaskController({
      if(paused)return {...link,status:LINK_STATES.queued,updatedAt:Date.now()};
      let prepDone=0;
      for(const target of link.targets){
+      if(!stillActive())return link;
+      if(paused)return {...link,status:LINK_STATES.queued,updatedAt:Date.now()};
       if(target.wantDetail){
        const asset=rendered.get('detail:'+target.configId);
        const v=validateRenderedAsset(asset);
@@ -5010,26 +5937,102 @@ export function createReplaceTaskController({
     if(paused)return {...link,status:LINK_STATES.queued,updatedAt:Date.now()};
 
     // 节点 2：首次写入抖店前再次实时版本冻结校验
-     const live2=await readLiveSnapshot?.(link);
+     const live2=await readLiveSnapshot?.(link,{singleFolder});
+     if(!stillActive())return link;
      const check2=verifyFrozenLinkPlan(link,live2,'before-first-write');
      if(!check2.ok)return transitionLinkState(link,{type:'block',reasons:[check2.reason]});
      if(curExt&&live2.frozenBasis?.recordVersion!==link.recordVersion){
       return transitionLinkState(link,{type:'block',reasons:['本地详情图定位在准备期间已变更，已中止写入']});
      }
 
+    // 批量重试异常渲染后首写前二次防重护栏：复核权限/账号/店铺/跨任务锁/本行 CAS 与晚到磁盘意图，任一不通过 0 接管并清理暂存。
+    if(beforeFirstWriteGuard){
+     const guardRes=await beforeFirstWriteGuard({link,live:live2});
+     if(!guardRes?.ok){
+      return {
+       __batchGuardAbort:true,
+       kind:guardRes?.kind||'context_aborted',
+       reason:guardRes?.reason||'',
+       storedLink:guardRes?.storedLink||null
+      };
+     }
+    }
+
     if(link.shiftAttempted)await checkShiftLocks(job,idx,link,()=>stillActive()&&!paused);
+    if(!stillActive())return link;
+    if(paused)return {...link,status:LINK_STATES.queued,updatedAt:Date.now()};
     const previous=link;
     link=transitionLinkState(link,{type:'start-replace'});
-    if(link.shiftAttempted)await persistRelocatedLink(job,idx,previous,link,()=>stillActive()&&!paused);
-    else{job.links[idx]=link;await st.saveJob(job);}
+    if(link.shiftAttempted||batchRetryLock||beforeTakeoverDispatchGuard){
+     try{
+      const persistPromise=persistRelocatedLink(job,idx,previous,link,()=>stillActive()&&!paused);
+      onReplacingPersistStart?.({promise:persistPromise,replacingLink:link});
+      await persistPromise;
+     }catch(err){
+      if(beforeFirstWriteGuard||beforeTakeoverDispatchGuard){
+       if(!stillActive()||paused){
+        return {
+         __batchGuardAbort:true,
+         kind:paused?'pause':'context_aborted',
+         reason:''
+        };
+       }
+       const kind=err?.code==='REPLACE_TASK_DELETED'?'fatal_deleted':'fatal_cas_conflict';
+       return {
+        __batchGuardAbort:true,
+        kind,
+        reason:err?.message||'单行状态已被其他窗口修改，已保留最新状态并停止后续重试'
+       };
+      }
+      throw err;
+     }
+    }else{job.links[idx]=link;await st.saveJob(job);}
     if(stillActive())renderJob();
-     if(!stillActive()||paused)return transitionLinkState(link,{type:'block',reasons:['任务已暂停或账号、权限已变化，未开始换图']});
+     if(!stillActive()||paused){
+      if(beforeFirstWriteGuard||beforeTakeoverDispatchGuard){
+       return {
+        __batchGuardAbort:true,
+        kind:paused?'pause':'context_aborted',
+        reason:'',
+        persistedReplacing:link
+       };
+      }
+      return transitionLinkState(link,{type:'block',reasons:['任务已暂停或账号、权限已变化，未开始换图']});
+     }
+
+    // 批量重试异常：replacing 落盘完成后、紧邻 replace-takeover 派发前再做一次最终持锁重验，消除落盘异步间隙内新增意图/跨任务写入/并发篡改。
+    if(beforeTakeoverDispatchGuard){
+     const finalGuard=await beforeTakeoverDispatchGuard({link});
+     if(!finalGuard?.ok){
+      return {
+       __batchGuardAbort:true,
+       kind:finalGuard?.kind||'context_aborted',
+       reason:finalGuard?.reason||'',
+       storedLink:finalGuard?.storedLink||null,
+       persistedReplacing:link
+      };
+     }
+    }
+
+    // 最终持锁重验通过后，在同步路径内直接核对上下文并登记接管与派发，中间绝不插入额外 await。
+    if(!stillActive()||paused){
+     if(beforeFirstWriteGuard||beforeTakeoverDispatchGuard){
+      return {
+       __batchGuardAbort:true,
+       kind:paused?'pause':'context_aborted',
+       reason:'',
+       persistedReplacing:link
+      };
+     }
+     return transitionLinkState(link,{type:'block',reasons:['任务已暂停或账号、权限已变化，未开始换图']});
+    }
 
     // 调起 DoudianLab 模式 A 可见接管：自动检查+逐张换图+终审+暴露窗口前先落盘防丢凭证，再由主人人工点「发布商品」
     // 原生端从实际表单冻结完整业务 SKU 清单，工作台不按逐套 SKU 编号选行。
     const expectedSkuIds=[];
     activeTakeoverKey=progressKey(link.shopId,link.workbenchProductId);
     activeTakeoverJobId=stageJobId;
+    onTakeoverDispatch?.({stageJobId,replacingLink:link,detailOps,skuOps});
     setLiveProgress(link.shopId,link.workbenchProductId,{
      phase:'opening',
      detailDone:0,
@@ -5059,6 +6062,10 @@ export function createReplaceTaskController({
       autoPublish:Boolean(autoPublishEnabled&&isLiveMode()&&(!curExt||activeRunExternalSnapshot?.autoPublishAllowedByProduct?.get(link.workbenchProductId)===true))
      });
     }catch(err){
+     if(!stillActive()){
+      if(onTakeoverDispatch)return {__batchTakeoverAborted:true,link,res:null,err};
+      return link;
+     }
      // 若读取器崩溃或通道断开，严格区分「读取防重记录失败」与「确实未落盘」；读失败立即暂停并锁定保护
      let diskIntents=null;
      let readIntentsErr=null;
@@ -5108,6 +6115,10 @@ export function createReplaceTaskController({
      throw err;
     }
 
+    if(!stillActive()){
+     if(onTakeoverDispatch)return {__batchTakeoverAborted:true,link,res};
+     return link;
+    }
     if(res?.errorCode==='NOT_LOGGED_IN'){
      paused=true;
      job.paused=true;
@@ -5237,13 +6248,815 @@ export function createReplaceTaskController({
     job.links[idx]=fallbackUnk;job.updatedAt=Date.now();await st.saveJob(job);
     return fallbackUnk;
    }finally{
-    activeTakeoverKey=null;
-    activeTakeoverJobId=null;
+    if(activeTakeoverJobId===stageJobId){
+     activeTakeoverKey=null;
+     activeTakeoverJobId=null;
+    }
     clearLiveProgress(link.shopId,link.workbenchProductId);
     invoke?.({action:'replace-cleanup-staging',shopId:link.shopId,jobId:stageJobId}).catch(()=>{});
    }
   }
   return job.links[idx];
+ }
+
+ // 点击「一键重试异常」时立即冻结安全可重试异常集合，跨窗独占互斥 + 单行跨任务防重 + 首写前二次核查，结束后绝不串入原待换队列。
+ async function executeSafeBatchRetryExceptions(){
+  if(batchRetryLock||running||exportingManual||deletingTask||overviewBusy())return;
+  const job=currentJob;
+  const dlg=dialog;
+  const actor=account();
+  const startShopId=shop()?.id||'';
+  if(!job||!dlg?.open||!allowed()||!startShopId||startShopId!==job.shopId){
+   renderJob();
+   toast?.('当前任务、店铺或权限已变化，无法执行一键重试异常');
+   return;
+  }
+  const isExternalJob=job.source===TASK_SOURCES.externalFolder||job.links.some(l=>l.externalRetry);
+  const curExt=isExternalJob?activeExternalFolderFor(job.shopId,job.jobId):null;
+  if(isExternalJob&&!isDemoMode()){
+   if(!curExt||curExt.totals.links===0){
+    toast?.('外部导出文件夹快照已失效，请重新选择原导出目录后再试');
+    return;
+   }
+   if(curExt.requiresScopeConfirm&&!externalScopeConfirmed){
+    toast?.('请先勾选确认外部图片命中范围后再执行一键重试异常');
+    return;
+   }
+  }
+  const targetSigOf=link=>stableDigest((link?.targets||[]).map(t=>({
+   configId:t?.configId||'',
+   position:t?.position??null,
+   wantDetail:Boolean(t?.wantDetail),
+   wantSku:Boolean(t?.wantSku),
+   skuId:t?.skuId||'',
+   nasVersion:t?.nasVersion||'',
+   expectedOldDetailKey:t?.expectedOldDetailKey||'',
+   specIndex:t?.specIndex??null,
+   specCount:t?.specCount??null
+  })));
+  // 同步冻结点击瞬间的安全可重试集合与关键不可变约束，运行期间绝不动态吸收新增异常行或原队列待换行。
+  const frozenBatch=collectSafeBatchRetryableLinks(job).map(({index,link})=>({
+   index,
+   workbenchProductId:link.workbenchProductId,
+   doudianProductId:link.doudianProductId,
+   productName:link.productName||link.workbenchProductId,
+   wantDetail:Boolean(link.wantDetail),
+   wantSku:Boolean(link.wantSku),
+   requestedConfigIds:[...(link.requestedConfigIds||[])],
+   frozenDigest:link.frozenDigest,
+   recordVersion:link.recordVersion,
+   batchProofDigest:stableDigest(link.batchProof??null),
+   targetSignature:targetSigOf(link)
+  }));
+  if(!frozenBatch.length){
+   renderJob();
+   toast?.('当前没有可安全一键重试的异常商品');
+   return;
+  }
+
+  // 立即同步置锁并刷新按钮，确保原位保留且禁用，绝不因双击坐标偏移误点暂停。
+  batchRetryLock=true;
+  running=true;
+  paused=false;
+  const epoch=++runEpoch;
+  const abortCtrl=new AbortController();
+  batchRetryAbortController=abortCtrl;
+  const runState={
+   jobId:job.jobId,
+   total:frozenBatch.length,
+   processed:0,
+   succeeded:0,
+   stillBlocked:0,
+   skipped:0,
+   pendingVerify:0
+  };
+  batchRetryState=runState;
+  const moreMenu=dlg.querySelector('#ddr-more-menu');
+  if(moreMenu)moreMenu.open=false;
+  renderJob();
+
+  const batchLockKey=`diy-detail-replace-batch:${job.shopId}:${job.jobId}`;
+  const st=activeStore(job.shopId);
+  const digestLink=row=>row&&stableDigest({...row,allTargets:row.allTargets||row.targets||[]});
+  const CROSS_ACTIVE_OR_LOCKED_STATES=new Set([
+   LINK_STATES.preflight,
+   LINK_STATES.replacing,
+   LINK_STATES.readyForTakeover,
+   LINK_STATES.submittedPendingVerify,
+   LINK_STATES.unknownOutcome,
+   LINK_STATES.reconcileOnly,
+   LINK_STATES.underReview
+  ]);
+  const UNKNOWN_ABORT_REASON='执行期间权限变化或窗口关闭，无法确认是否已发布，请核验发布状态（不重传）';
+
+  const stillActive=()=>
+   batchRetryLock&&
+   dialog===dlg&&
+   Boolean(dlg?.open)&&
+   currentJob===job&&
+   runEpoch===epoch&&
+   shop()?.id===startShopId&&
+   allowed()&&
+   account()===actor&&
+   !overviewBusy()&&
+   !deletingTask&&
+   !exportingManual;
+
+  const detectContextAbort=()=>{
+   if(paused)return {kind:'pause',message:''};
+   if(dialog!==dlg||!dlg?.open)return {kind:'dialog_closed',message:'任务弹窗已关闭，一键重试异常已中止'};
+   if(shop()?.id!==startShopId)return {kind:'shop',message:'当前店铺已切换，一键重试异常已中止'};
+   if(!allowed())return {kind:'permission',message:'当前账号权限已变更，一键重试异常已中止'};
+   if(account()!==actor)return {kind:'account',message:'当前登录账号已变更，一键重试异常已中止'};
+   if(currentJob!==job)return {kind:'task_switched',message:'当前任务已切换，一键重试异常已中止'};
+   if(runEpoch!==epoch||!batchRetryLock)return {kind:'dialog_closed',message:'当前重试批次已中止'};
+   if(overviewBusy()||deletingTask||exportingManual)return {kind:'context_busy',message:'任务台状态已变更，一键重试异常已中止'};
+   return null;
+  };
+
+  // 单行 CAS 持久化助手：支持中止收敛/写前回退时绕过已失活的上下文校验，仍严格按 previous 单行比对防覆盖他行或并发写入。
+  const casWriteRow=async(idx,previous,next,{allowAfterAbort=false}={})=>{
+   if(isDemoMode()){
+    job.links[idx]=next;
+    job.updatedAt=Date.now();
+    await st.saveJob(job);
+    return true;
+   }
+   const links=[...job.links],updatedAt=Date.now();
+   links[idx]=next;
+   const stored=await st.saveJob({...job,links,updatedAt},{
+    updateLink:{previous,valid:allowAfterAbort?()=>true:()=>stillActive()}
+   });
+   if(currentJob===job&&shop()?.id===startShopId){
+    job.links[idx]=next;
+    job.updatedAt=stored.updatedAt;
+    syncRecentTasksInMemory(stored);
+   }
+   return true;
+  };
+
+  // 统一核查单行防重意图（读错即停批）、同店跨任务同商品在途/锁定状态及本任务持久化行一致性。
+  // 当 intentsLast 为 true（replacing 落盘后、接管派发前最终复核）时，先查存储与跨任务锁、最后读取原生防重意图，使意图读检紧邻接管零额外异步间隙。
+  const verifyRowSafetyGuards=async(idx,cur,{expectedStoredLink=null,intentsLast=false}={})=>{
+   const checkContext=()=>{
+    if(!stillActive()||paused){
+     const info=detectContextAbort()||{kind:'context_aborted',message:'一键重试异常已中止'};
+     return {ok:false,kind:info.kind,reason:info.message};
+    }
+    return null;
+   };
+   const checkDiskIntents=async()=>{
+    const ctxErr=checkContext();
+    if(ctxErr)return ctxErr;
+    if(!invoke||!isLiveMode())return {ok:true};
+    let disk=null;
+    try{
+     disk=await invoke({action:'replace-read-intents',shopId:cur.shopId});
+    }catch{
+     return {ok:false,kind:'fatal_intent_read',reason:'防重记录读取失败，一键重试异常已停止'};
+    }
+    const afterErr=checkContext();
+    if(afterErr)return afterErr;
+    if(!disk||typeof disk!=='object'||!Array.isArray(disk.intents)||
+       disk.intents.some(row=>!row||typeof row!=='object'||!String(row.workbenchProductId||'').trim()||!String(row.jobId||'').trim())){
+     return {ok:false,kind:'fatal_intent_read',reason:'防重记录读取失败，一键重试异常已停止'};
+    }
+    const sameProduct=row=>
+     row.workbenchProductId===cur.workbenchProductId||
+     (cur.doudianProductId&&row.doudianProductId&&row.doudianProductId===cur.doudianProductId);
+    if(disk.intents.some(row=>sameProduct(row)&&!settledIntents.has(intentKey(cur.shopId,row.workbenchProductId,row.jobId)))){
+     return {ok:false,kind:'skip_locked',reason:'检测到该商品存在未核销的本机防重记录，已跳过保护'};
+    }
+    return {ok:true};
+   };
+   const checkStoreAndCrossTasks=async()=>{
+    const ctxErr=checkContext();
+    if(ctxErr)return ctxErr;
+    if(isDemoMode())return {ok:true};
+    let allJobs=null;
+    try{
+     allJobs=await st.listJobs(cur.shopId);
+    }catch{
+     return {ok:false,kind:'fatal_store_read',reason:'任务存储读取失败，一键重试异常已停止'};
+    }
+    const afterErr=checkContext();
+    if(afterErr)return afterErr;
+    if(!Array.isArray(allJobs)){
+     return {ok:false,kind:'fatal_store_read',reason:'任务存储读取失败，一键重试异常已停止'};
+    }
+    const sameProduct=row=>Boolean(row&&(
+     row.workbenchProductId===cur.workbenchProductId||
+     (cur.doudianProductId&&row.doudianProductId&&row.doudianProductId===cur.doudianProductId)
+    ));
+    const hasCrossConflict=allJobs.some(other=>
+     other&&other.jobId!==job.jobId&&Array.isArray(other.links)&&other.links.some(row=>
+      sameProduct(row)&&(
+       isLockedLink(row)||
+       Boolean(row.commitIntent&&row.status!==LINK_STATES.committed)||
+       CROSS_ACTIVE_OR_LOCKED_STATES.has(row.status)
+      )
+     )
+    );
+    if(hasCrossConflict){
+     return {ok:false,kind:'skip_locked',reason:'同店铺其他任务存在该商品的在途或待核发布记录，已跳过保护'};
+    }
+    const storedJob=allJobs.find(j=>j&&j.jobId===job.jobId)||null;
+    if(!storedJob){
+     if(await st.isDeleted?.(job.jobId).catch(()=>false)){
+      return {ok:false,kind:'fatal_deleted',reason:'本机换图任务已删除，一键重试异常已停止'};
+     }
+    }else{
+     const storedLink=storedJob.links.find(l=>l?.workbenchProductId===cur.workbenchProductId);
+     if(!storedLink){
+      return {ok:false,kind:'skip_changed',reason:'任务中该链接已不存在，已跳过'};
+     }
+     if(expectedStoredLink){
+      if(isLockedLink(storedLink)||storedLink.commitIntent||storedLink.receipt||
+         storedLink.detailDone||storedLink.skuDone||digestLink(storedLink)!==digestLink(expectedStoredLink)){
+       return {ok:false,kind:'fatal_cas_conflict',reason:'单行保存冲突，已保留最新状态并停止后续重试',storedLink};
+      }
+     }else{
+      if(isLockedLink(storedLink)||storedLink.commitIntent||storedLink.receipt||
+         storedLink.detailDone||storedLink.skuDone||!isSafeBatchRetryableLink(storedLink,storedJob)||
+         storedLink.frozenDigest!==cur.frozenDigest||storedLink.recordVersion!==cur.recordVersion){
+       return {ok:false,kind:'skip_changed',reason:'该行状态已变化或已存在写意图，已跳过'};
+      }
+     }
+    }
+    return {ok:true};
+   };
+
+   if(intentsLast){
+    const storeRes=await checkStoreAndCrossTasks();
+    if(!storeRes.ok)return storeRes;
+    return await checkDiskIntents();
+   }
+   const intentRes=await checkDiskIntents();
+   if(!intentRes.ok)return intentRes;
+   return await checkStoreAndCrossTasks();
+  };
+
+  let abortKind='';
+  let abortMessage='';
+  const markAbort=(kind,message='')=>{
+   if(!abortKind)abortKind=kind;
+   if(message&&!abortMessage)abortMessage=message;
+  };
+
+  let lockRes;
+  try{
+   lockRes=await withExclusiveLocks([batchLockKey],async()=>{
+    if(isExternalJob&&curExt){
+     curExt.boundJobId=job.jobId;
+     const extRunPolicy=getExternalAutoPublishPolicy(curExt,job);
+     activeRunExternalSnapshot={
+      shopId:curExt.shopId,
+      selectionId:curExt.selectionId||curExt.folderToken,
+      folderToken:curExt.folderToken,
+      folderName:curExt.folderName,
+      autoPublishAllowedByProduct:new Map(extRunPolicy.perLinkAllowed),
+      matchedByProduct:new Map([...curExt.matchedByProduct.entries()].map(([k,v])=>[k,{
+       ...v,
+       detailByConfigId:new Map(v.detailByConfigId),
+       skuByConfigId:new Map(v.skuByConfigId)
+      }]))
+     };
+    }else{
+     activeRunExternalSnapshot=null;
+    }
+
+    floatingDismissedSig='';
+    floatingNoticeSentSig='';
+    try{
+     await selectionSaves.get(job);
+     const preAbort=detectContextAbort();
+     if(preAbort){markAbort(preAbort.kind,preAbort.message);return;}
+     if(!isDemoMode()&&job.links.length){
+      const existingStored=await st.getJob(job.jobId).catch(()=>null);
+      const afterGetAbort=detectContextAbort();
+      if(afterGetAbort){markAbort(afterGetAbort.kind,afterGetAbort.message);return;}
+      if(!existingStored){
+       job.updatedAt=Date.now();
+       syncRecentTasksInMemory(await st.saveJob(job));
+      }else if(!taskViews.has(taskViewKey(job.shopId,job.jobId))){
+       taskViews.set(taskViewKey(job.shopId,job.jobId),existingStored);
+      }
+     }
+    }catch(error){
+     markAbort('store_error',`无法保存换图任务：${error.message}。请重新打开任务核对。`);
+     return;
+    }
+
+    for(const snap of frozenBatch){
+     const loopAbort=detectContextAbort();
+     if(loopAbort){markAbort(loopAbort.kind,loopAbort.message);break;}
+
+     const idx=job.links.findIndex(l=>l?.workbenchProductId===snap.workbenchProductId);
+     if(idx<0){
+      runState.skipped++;
+      runState.processed++;
+      renderJob();
+      continue;
+     }
+     const cur=job.links[idx];
+     const matchesSnapshot=Boolean(
+      cur&&
+      cur.doudianProductId===snap.doudianProductId&&
+      Boolean(cur.wantDetail)===snap.wantDetail&&
+      Boolean(cur.wantSku)===snap.wantSku&&
+      cur.frozenDigest===snap.frozenDigest&&
+      cur.recordVersion===snap.recordVersion&&
+      stableDigest(cur.requestedConfigIds||[])===stableDigest(snap.requestedConfigIds)&&
+      stableDigest(cur.batchProof??null)===snap.batchProofDigest&&
+      targetSigOf(cur)===snap.targetSignature
+     );
+     if(!cur||!matchesSnapshot||isLockedLink(cur)||cur.commitIntent||cur.receipt||cur.detailDone||cur.skuDone||!isSafeBatchRetryableLink(cur,job)){
+      runState.skipped++;
+      runState.processed++;
+      renderJob();
+      continue;
+     }
+
+     // 单行按同店 workbenchProductId + doudianProductId 申请跨窗商品互斥锁，防止同店其他任务并行向同一商品发出接管。
+     const productLockKeys=[
+      `diy-detail-replace-product:${cur.shopId}:wb:${cur.workbenchProductId}`,
+      ...(cur.doudianProductId?[`diy-detail-replace-product:${cur.shopId}:dd:${cur.doudianProductId}`]:[])
+     ];
+     let stopLoop=false;
+     const prodLockRes=await withExclusiveLocks(productLockKeys,async()=>{
+      // Checkpoint 1：进入 preflight 前核查落盘防重意图、同店跨任务锁与本行持久化一致性。
+      const guard1=await verifyRowSafetyGuards(idx,cur,{expectedStoredLink:null});
+      if(!guard1.ok){
+       if(guard1.kind==='fatal_intent_read'||guard1.kind==='fatal_store_read'||guard1.kind==='fatal_deleted'){
+        markAbort(guard1.kind==='fatal_intent_read'?'intent_read_error':guard1.kind==='fatal_deleted'?'task_deleted':'store_error',guard1.reason);
+        stopLoop=true;
+        return;
+       }
+       if(guard1.kind==='skip_locked'||guard1.kind==='skip_changed'){
+        runState.skipped++;
+        runState.processed++;
+        if(stillActive())renderJob();
+        return;
+       }
+       markAbort(guard1.kind,guard1.reason);
+       stopLoop=true;
+       return;
+      }
+
+      // 单行执行前实时复核配置版本、草稿与冻结快照（与重定位版本保护保持同口径）。
+      const validRow=()=>stillActive()&&!paused&&job.links[idx]===cur&&!isLockedLink(cur)&&!cur.commitIntent&&!cur.receipt&&!cur.detailDone&&!cur.skuDone;
+      const liveSnapFn=activeReadLiveSnapshot();
+      let precheckReject='';
+      if(liveSnapFn){
+       try{
+        const live=readRelocationIndex&&!isDemoMode()
+         ? await relocationSnapshot(cur,validRow)
+         : await liveSnapFn(cur);
+        const snapAbort=detectContextAbort();
+        if(snapAbort){markAbort(snapAbort.kind,snapAbort.message);stopLoop=true;return;}
+        if(!validRow()){
+         runState.skipped++;
+         runState.processed++;
+         renderJob();
+         return;
+        }
+        if(live&&Array.isArray(live.fullConfigs)&&!isDemoMode()){
+         verifyRelocationVersions(cur,live);
+        }
+        const check=verifyFrozenLinkPlan(cur,live,'before-render');
+        if(!check.ok)precheckReject=check.reason;
+       }catch(err){
+        const snapAbort=detectContextAbort();
+        if(snapAbort){markAbort(snapAbort.kind,snapAbort.message);stopLoop=true;return;}
+        precheckReject=err?.message||String(err);
+       }
+      }
+      if(precheckReject){
+       const blockedNow={
+        ...cur,
+        status:LINK_STATES.blocked,
+        blockers:[precheckReject],
+        updatedAt:Date.now()
+       };
+       try{
+        if(isDemoMode()){job.links[idx]=blockedNow;await st.saveJob(job);}
+        else await persistRelocatedLink(job,idx,cur,blockedNow,validRow);
+       }catch{
+        // 并发窗口已修改该行时不覆盖，保持跳过计入统计。
+       }
+       const afterPrecheckAbort=detectContextAbort();
+       if(afterPrecheckAbort){markAbort(afterPrecheckAbort.kind,afterPrecheckAbort.message);stopLoop=true;return;}
+       runState.skipped++;
+       runState.processed++;
+       renderJob();
+       return;
+      }
+
+      // 保留原图种、原选区、原目标与冻结摘要，仅将当前单行推进到检查中态并通过单行 CAS 安全保存。
+      const prepared={
+       ...cur,
+       status:LINK_STATES.preflight,
+       blockers:[],
+       inPlaceRefreshCandidate:null,
+       liveDriftSnapshot:null,
+       autoRefreshNote:'',
+       clearIntentWarning:'',
+       manualExportPartial:null,
+       updatedAt:Date.now()
+      };
+      try{
+       if(isDemoMode()){job.links[idx]=prepared;await st.saveJob(job);}
+       else await persistRelocatedLink(job,idx,cur,prepared,validRow);
+      }catch(error){
+       if(error?.code==='REPLACE_TASK_DELETED'){
+        markAbort('task_deleted','本机换图任务已删除，一键重试异常已停止');
+        stopLoop=true;
+        return;
+       }
+       const prepAbort=detectContextAbort();
+       if(prepAbort){markAbort(prepAbort.kind,prepAbort.message);stopLoop=true;return;}
+       runState.skipped++;
+       runState.processed++;
+       renderJob();
+       return;
+      }
+      if(stillActive())renderJob();
+
+      // 追踪本行在途阶段：写前中止安全回退 blocked；接管已发出后中止收敛落盘为 unknown_outcome，严禁遗留假运行或误回退重发。
+      let preflightPersisted=true;
+      let pendingReplacingPersist=null;
+      let persistedReplacingLink=null;
+      let takeoverDispatched=false;
+      let dispatchedStageJobId='';
+      let dispatchedReplacingLink=null;
+      let convergedUnknownLink=null;
+      let rowPendingVerifyCounted=false;
+      let rowRollbackDone=false;
+      let rowRollbackInFlight=null;
+      let casConflicted=false;
+
+      // 写前未发接管阶段回滚：必须先等待可能正在落盘的 replacing 保存完成，再按实际已落盘版本做单行 CAS，且仅在 CAS 成功后才标完成。
+      const rollbackPreWriteToBlocked=async(explicitPrev=null)=>{
+       if(rowRollbackDone||takeoverDispatched||casConflicted||!preflightPersisted)return false;
+       if(rowRollbackInFlight)return await rowRollbackInFlight;
+       const run=(async()=>{
+        if(pendingReplacingPersist){
+         await pendingReplacingPersist.catch(()=>{});
+        }
+        if(rowRollbackDone||takeoverDispatched||casConflicted)return false;
+        const expectedPrev=persistedReplacingLink||explicitPrev||prepared;
+        try{
+         await casWriteRow(idx,expectedPrev,cur,{allowAfterAbort:true});
+         rowRollbackDone=true;
+         return true;
+        }catch{
+         // 若持久化已被外部并发修改，单行 CAS 自动拒写以保护对方状态，且不标记已回滚。
+         return false;
+        }
+       })();
+       rowRollbackInFlight=run;
+       try{
+        return await run;
+       }finally{
+        if(rowRollbackInFlight===run)rowRollbackInFlight=null;
+       }
+      };
+
+      const buildUnknownLink=(baseLink,stageId,takeoverRes=null)=>{
+       const withIntent=baseLink.commitIntent
+        ? baseLink
+        : recordCommitIntent(baseLink,{
+           operationId:stageId||crypto.randomUUID(),
+           beforeDetailKeys:takeoverRes?.beforeDetailKeys||baseLink.frozenBasis?.recordDetailKeys||[],
+           afterDetailKeys:takeoverRes?.exposedToUser?(takeoverRes.afterDetailKeys||[]):[],
+           detailReplaced:takeoverRes?.exposedToUser?(takeoverRes.detailReplaced||[]):[],
+           skuReplaced:takeoverRes?.exposedToUser?(takeoverRes.skuReplaced||[]):[],
+           expectedSkuIds:takeoverRes?.exposedToUser?(takeoverRes.expectedSkuIds||[]):[],
+           expectedSkus:takeoverRes?.exposedToUser?(takeoverRes.expectedSkus||[]):[]
+          });
+       return {
+        ...transitionLinkState(withIntent,{type:'submit-unknown',reason:UNKNOWN_ABORT_REASON}),
+        blockers:[UNKNOWN_ABORT_REASON]
+       };
+      };
+
+      const convergeDispatchedToUnknown=async(takeoverRes=null)=>{
+       if(!takeoverDispatched||!dispatchedReplacingLink)return;
+       if(!rowPendingVerifyCounted){
+        rowPendingVerifyCounted=true;
+        runState.pendingVerify++;
+       }
+       if(!convergedUnknownLink){
+        const nextUnknown=buildUnknownLink(dispatchedReplacingLink,dispatchedStageJobId,takeoverRes);
+        convergedUnknownLink=nextUnknown;
+        try{
+         await casWriteRow(idx,dispatchedReplacingLink,nextUnknown,{allowAfterAbort:true});
+        }catch{
+         // 若期间已落盘为 ready_for_takeover 等中间态且尚未完成核验，尝试按当前行收敛为 unknown_outcome；外部冲突则拒写保护。
+         const curRow=job.links[idx];
+         if(curRow&&curRow.status===LINK_STATES.readyForTakeover){
+          const fromReady=buildUnknownLink(curRow,dispatchedStageJobId,takeoverRes);
+          try{
+           await casWriteRow(idx,curRow,fromReady,{allowAfterAbort:true});
+           convergedUnknownLink=fromReady;
+          }catch{}
+         }
+        }
+        return;
+       }
+       // 若关闭弹窗时先写了基础待核记录，随后接管返回了完整 exposedToUser 详情，仅在行未变时单行 CAS 补充详情，不碰界面。
+       if(takeoverRes?.exposedToUser&&!convergedUnknownLink.commitIntent?.afterDetailKeys?.length){
+        const enriched=buildUnknownLink({...dispatchedReplacingLink,commitIntent:null},dispatchedStageJobId,takeoverRes);
+        try{
+         await casWriteRow(idx,convergedUnknownLink,enriched,{allowAfterAbort:true});
+         convergedUnknownLink=enriched;
+        }catch{}
+       }
+      };
+
+      // 注册即时中止钩子，使关闭弹窗或切店时立刻等待在途保存并落盘收敛，不留假运行态。
+      activeBatchRowCleanup=async()=>{
+       if(takeoverDispatched){
+        await convergeDispatchedToUnknown(null);
+       }else{
+        await rollbackPreWriteToBlocked();
+       }
+      };
+
+      try{
+       const preExecAbort=detectContextAbort();
+       if(preExecAbort){
+        markAbort(preExecAbort.kind,preExecAbort.message);
+        await rollbackPreWriteToBlocked();
+        stopLoop=true;
+        return;
+       }
+
+       let resultLink=job.links[idx];
+       if(isDemoMode()){
+        try{resultLink=await executeSandboxDemoLink(job,idx,stillActive);}
+        catch(e){resultLink=transitionLinkState(job.links[idx],{type:'fail',reason:e?.message||String(e)});}
+       }else if(runner?.runLink){
+        try{
+         resultLink=await runner.runLink(job.links[idx],{
+          autoPublish:Boolean(autoPublishEnabled&&isLiveMode()),
+          batchRetry:true
+         });
+        }catch(e){
+         resultLink=transitionLinkState(job.links[idx],{type:'fail',reason:e?.message||String(e)});
+        }
+       }else if(runMode==='phase2-grayscale'){
+        try{
+         resultLink=await executeGrayscaleLink(job,idx,stillActive,null,{
+          beforeFirstWriteGuard:async({link,live})=>{
+           if(live&&Array.isArray(live.fullConfigs)&&!isDemoMode()){
+            try{verifyRelocationVersions(link,live);}
+            catch(err){return {ok:false,kind:'skip_version_drift',reason:err?.message||String(err)};}
+           }
+           return verifyRowSafetyGuards(idx,cur,{expectedStoredLink:prepared});
+          },
+          onReplacingPersistStart:({promise,replacingLink})=>{
+           const tracked=Promise.resolve(promise).then(stored=>{
+            persistedReplacingLink=stored?.links?.[idx]||replacingLink;
+           });
+           pendingReplacingPersist=tracked;
+          },
+          beforeTakeoverDispatchGuard:async({link})=>{
+           return verifyRowSafetyGuards(idx,cur,{expectedStoredLink:link,intentsLast:true});
+          },
+          onTakeoverDispatch:({stageJobId,replacingLink})=>{
+           takeoverDispatched=true;
+           dispatchedStageJobId=stageJobId;
+           dispatchedReplacingLink=replacingLink;
+          }
+         });
+        }catch(e){
+         resultLink=transitionLinkState(job.links[idx],{type:'fail',reason:e?.message||String(e)});
+        }
+       }else{
+        const liveBeforeRender=readLiveSnapshot?await readLiveSnapshot(resultLink):null;
+        if(!stillActive()){
+         const a=detectContextAbort();
+         markAbort(a?.kind||'context_aborted',a?.message||'');
+         await rollbackPreWriteToBlocked(prepared);
+         stopLoop=true;
+         return;
+        }
+        const check1=verifyFrozenLinkPlan(resultLink,liveBeforeRender,'before-render');
+        if(!check1.ok){
+         resultLink=transitionLinkState(resultLink,{type:'block',reasons:[check1.reason]});
+        }else{
+         const prevRun=resultLink;
+         resultLink=transitionLinkState(resultLink,{type:'start-replace'});
+         try{await persistRelocatedLink(job,idx,prevRun,resultLink,stillActive);}
+         catch{
+          casConflicted=true;
+          markAbort('cas_conflict','单行保存冲突，已保留最新状态并停止后续重试');
+          stopLoop=true;
+          return;
+         }
+         if(stillActive())renderJob();
+         if(!stillActive()){
+          const a=detectContextAbort();
+          markAbort(a?.kind||'context_aborted',a?.message||'');
+          await rollbackPreWriteToBlocked(resultLink);
+          stopLoop=true;
+          return;
+         }
+         const liveBeforeWrite=readLiveSnapshot?await readLiveSnapshot(resultLink):null;
+         if(!stillActive()){
+          const a=detectContextAbort();
+          markAbort(a?.kind||'context_aborted',a?.message||'');
+          await rollbackPreWriteToBlocked(resultLink);
+          stopLoop=true;
+          return;
+         }
+         const check2=verifyFrozenLinkPlan(resultLink,liveBeforeWrite,'before-first-write');
+         if(!check2.ok){
+          resultLink=transitionLinkState(resultLink,{type:'block',reasons:[check2.reason]});
+         }else{
+          resultLink=transitionLinkState(resultLink,{type:'ready-for-takeover',detailDone:resultLink.wantDetail,skuDone:resultLink.wantSku,receipt:{mode:'offline-mock'}});
+         }
+        }
+       }
+
+       // 处理渲染后首写前二次防重护栏拦截（0 接管、已清理暂存）。
+       if(resultLink?.__batchGuardAbort){
+        const gKind=resultLink.kind;
+        const rollbackPrev=resultLink.persistedReplacing||prepared;
+        if(gKind==='fatal_cas_conflict'){
+         casConflicted=true;
+         if(resultLink.storedLink&&currentJob===job&&shop()?.id===startShopId){
+          job.links[idx]=structuredClone(resultLink.storedLink);
+         }
+         markAbort('cas_conflict',resultLink.reason||'单行保存冲突，已保留最新状态并停止后续重试');
+         stopLoop=true;
+         return;
+        }
+        if(gKind==='fatal_intent_read'||gKind==='fatal_store_read'||gKind==='fatal_deleted'){
+         await rollbackPreWriteToBlocked(rollbackPrev);
+         markAbort(gKind==='fatal_intent_read'?'intent_read_error':gKind==='fatal_deleted'?'task_deleted':'store_error',resultLink.reason);
+         stopLoop=true;
+         return;
+        }
+        if(gKind==='skip_locked'||gKind==='skip_changed'){
+         await rollbackPreWriteToBlocked(rollbackPrev);
+         runState.skipped++;
+         runState.processed++;
+         if(stillActive())renderJob();
+         return;
+        }
+        if(gKind==='skip_version_drift'){
+         const driftBlocked={...cur,status:LINK_STATES.blocked,blockers:[resultLink.reason||'配置版本已变化'],updatedAt:Date.now()};
+         try{await casWriteRow(idx,rollbackPrev,driftBlocked,{allowAfterAbort:false});}
+         catch{}
+         runState.skipped++;
+         runState.processed++;
+         if(stillActive())renderJob();
+         return;
+        }
+        await rollbackPreWriteToBlocked(rollbackPrev);
+        const a=detectContextAbort();
+        markAbort(a?.kind||gKind||'context_aborted',a?.message||resultLink.reason||'');
+        stopLoop=true;
+        return;
+       }
+
+       // 处理接管已发出后发生的失权/关窗/切店/切账号中止：绝不回退 blocked，收敛为 unknown_outcome 防重传。
+       if(resultLink?.__batchTakeoverAborted){
+        await convergeDispatchedToUnknown(resultLink.res||null);
+        const a=detectContextAbort();
+        markAbort(a?.kind||'context_aborted',a?.message||'');
+        stopLoop=true;
+        return;
+       }
+
+       const postExecAbort=detectContextAbort();
+       if(postExecAbort&&postExecAbort.kind!=='pause'){
+        if(takeoverDispatched){
+         if(job.links[idx]?.status===LINK_STATES.committed){
+          runState.succeeded++;
+          runState.processed++;
+         }else{
+          await convergeDispatchedToUnknown(null);
+         }
+        }else{
+         await rollbackPreWriteToBlocked();
+        }
+        markAbort(postExecAbort.kind,postExecAbort.message);
+        stopLoop=true;
+        return;
+       }
+
+       // 准备阶段被暂停中止时（尚未发出接管）安全回退原 blocked 态，绝不混入原待换队列。
+       if(paused&&!takeoverDispatched&&resultLink?.status===LINK_STATES.queued&&!resultLink.commitIntent&&!resultLink.receipt&&!resultLink.detailDone&&!resultLink.skuDone){
+        await rollbackPreWriteToBlocked(prepared);
+        markAbort('pause');
+        stopLoop=true;
+        return;
+       }
+
+       // 单行安全写回：若执行器已直接落盘最新状态（如对账收敛或同图秒跳过），不重复覆盖；否则走单行 CAS 保存。
+       if(resultLink&&job.links[idx]!==resultLink){
+        try{
+         if(isDemoMode()){job.links[idx]=resultLink;job.updatedAt=Date.now();await st.saveJob(job);}
+         else await persistRelocatedLink(job,idx,job.links[idx],resultLink,stillActive);
+        }catch(error){
+         if(error?.code==='REPLACE_TASK_DELETED'){
+          markAbort('task_deleted','本机换图任务已删除，一键重试异常已停止');
+         }else{
+          casConflicted=true;
+          markAbort('cas_conflict',`单行保存冲突，已保留最新状态并停止后续重试：${error.message}`);
+         }
+         stopLoop=true;
+         return;
+        }
+       }
+
+       const finalLink=job.links[idx];
+       if(finalLink?.status===LINK_STATES.committed||(runMode==='offline-mock'&&finalLink?.status===LINK_STATES.readyForTakeover)){
+        runState.succeeded++;
+       }else{
+        runState.stillBlocked++;
+       }
+       runState.processed++;
+       if(stillActive())renderJob();
+       if(paused){
+        markAbort('pause');
+        stopLoop=true;
+       }
+      }finally{
+       activeBatchRowCleanup=null;
+      }
+     },abortCtrl.signal);
+
+     if(abortCtrl.signal.aborted||runEpoch!==epoch)break;
+     if(!prodLockRes.acquired){
+      // 另一窗口/任务正在处理同一商品，跳过本行不发接管。
+      runState.skipped++;
+      runState.processed++;
+      if(stillActive())renderJob();
+      continue;
+     }
+     if(stopLoop)break;
+    }
+   },abortCtrl.signal);
+
+   if(!lockRes.acquired){
+    if(runEpoch===epoch){
+     batchRetryLock=false;
+     batchRetryState=null;
+     if(batchRetryAbortController===abortCtrl)batchRetryAbortController=null;
+     running=false;
+     paused=false;
+     if(currentJob===job&&dialog===dlg&&dlg?.open&&shop()?.id===startShopId){
+      renderJob();
+      toast?.('当前任务正在其他窗口执行重试，请稍后再试');
+     }
+    }
+    return;
+   }
+  }finally{
+   if(lockRes?.acquired){
+    stopProgressBridge();
+    liveProgressByKey.clear();
+    if(runEpoch===epoch){
+     const summarySnap=batchRetryState?{...batchRetryState}:null;
+     activeBatchRowCleanup=null;
+     if(batchRetryAbortController===abortCtrl)batchRetryAbortController=null;
+     activeRunExternalSnapshot=null;
+     batchRetryLock=false;
+     batchRetryState=null;
+     running=false;
+     paused=false;
+     if(currentJob===job&&dialog===dlg&&dlg?.open&&shop()?.id===startShopId){
+      renderJob();
+      if(summarySnap){
+       const pendingVerify=Number(summarySnap.pendingVerify||0);
+       const remain=Math.max(0,summarySnap.total-summarySnap.processed-pendingVerify);
+       if(!abortKind&&summarySnap.processed===summarySnap.total&&pendingVerify===0){
+        toast?.(`本批重试异常已完成（共 ${summarySnap.total} 条）：成功 ${summarySnap.succeeded} 条、仍阻断 ${summarySnap.stillBlocked} 条、跳过 ${summarySnap.skipped} 条`);
+       }else if(abortKind==='pause'){
+        const pvPart=pendingVerify>0?`，${pendingVerify} 条待核验`:'';
+        toast?.(`本批重试异常已暂停（共 ${summarySnap.total} 条）：已处理 ${summarySnap.processed} 条（成功 ${summarySnap.succeeded}、仍阻断 ${summarySnap.stillBlocked}、跳过 ${summarySnap.skipped}）${pvPart}，剩余 ${remain} 条未执行`);
+       }else{
+        const reasonText=abortMessage||'一键重试异常已中止';
+        if(pendingVerify>0){
+         const procPart=summarySnap.processed>0
+          ? `已处理 ${summarySnap.processed} 条（成功 ${summarySnap.succeeded}、仍阻断 ${summarySnap.stillBlocked}、跳过 ${summarySnap.skipped}），`
+          : '';
+         toast?.(`${reasonText}（共 ${summarySnap.total} 条：${procPart}${pendingVerify} 条待核验，${remain} 条未执行）`);
+        }else if(summarySnap.processed>0){
+         toast?.(`${reasonText}（共 ${summarySnap.total} 条：已处理 ${summarySnap.processed} 条（成功 ${summarySnap.succeeded}、仍阻断 ${summarySnap.stillBlocked}、跳过 ${summarySnap.skipped}），剩余 ${remain} 条未执行）`);
+        }else{
+         toast?.(`${reasonText}（共 ${summarySnap.total} 条，已处理 0 条，剩余 ${remain} 条未执行）`);
+        }
+       }
+      }
+     }
+    }
+   }
+  }
  }
 
  async function executeQueue({onlyIndex=null,onlyIndices=null,includeLegacy=false}={}){
@@ -5433,9 +7246,15 @@ export function createReplaceTaskController({
 
  async function openDialog({productsList=[],selectedProductIds=[],candidates=null,fullConfigs=null,dirtyDraftIds=null,batchOptions=null}){
   if(overviewBusy())throw Error('请先停止总览更新定位');
+  if(manualExportRunState?.cancelling&&pendingManualExportPromise){
+   await pendingManualExportPromise.catch(()=>{});
+  }
   if(running||exportingManual){
    reopenDialog();
    return {job:currentJob,restored:true};
+  }
+  if(pendingBatchAbortPersist){
+   await pendingBatchAbortPersist.catch(()=>{});
   }
   if(hasBackgroundResult()&&!selectedProductIds?.length&&!batchOptions&&shop()?.id===currentJob?.shopId){
    reopenDialog();
@@ -5462,6 +7281,7 @@ export function createReplaceTaskController({
   leftSearchQuery='';
   expandedRows.clear();
   selectedRelocateKeys.clear();
+  resetManualExportSelectionState({clearSummary:true,clearSearch:true});
   elapsedSecByKey.clear();
   lockedShopId=s.id;
   const normalizeChangedByProduct=raw=>{
@@ -5633,9 +7453,10 @@ export function createReplaceTaskController({
   const scrollToRightRow=pid=>{
    if(!pid||!dlg)return;
    let row=[...dlg.querySelectorAll('#ddr-list > li.dd-replace-row')].find(li=>li.dataset.pid===pid);
-   if(!row&&(activeStatusTab!=='all'||activeExceptionFilter!=='all')){
+   if(!row&&(activeStatusTab!=='all'||activeExceptionFilter!=='all'||rightSearchQuery)){
     activeStatusTab='all';
     activeExceptionFilter='all';
+    rightSearchQuery='';
     renderJob();
     row=[...dlg.querySelectorAll('#ddr-list > li.dd-replace-row')].find(li=>li.dataset.pid===pid);
    }
@@ -5839,6 +7660,7 @@ export function createReplaceTaskController({
    resetAutoPublishToggle();
    activeExceptionFilter='all';
    activeStatusTab='all';
+   resetManualExportSelectionState({clearSummary:true,clearSearch:true});
    leftSearchQuery='';
    expandedRows.clear();
    selectedRelocateKeys.clear();
@@ -5870,6 +7692,7 @@ export function createReplaceTaskController({
    resetAutoPublishToggle();
    activeExceptionFilter='all';
    activeStatusTab='all';
+   resetManualExportSelectionState({clearSummary:true,clearSearch:true});
    leftSearchQuery='';
    expandedRows.clear();
    selectedRelocateKeys.clear();
@@ -6105,6 +7928,7 @@ export function createReplaceTaskController({
    resetAutoPublishToggle();
    activeExceptionFilter='all';
    activeStatusTab='all';
+   resetManualExportSelectionState({clearSummary:true,clearSearch:true});
    leftSearchQuery='';
    expandedRows.clear();
    selectedRelocateKeys.clear();
@@ -6133,15 +7957,16 @@ export function createReplaceTaskController({
     const sourceTask=reattachId?await st.getJob(reattachId):null;
     if(!valid())return;
     if(reattachId&&!sourceTask)throw Error('原换图任务已变化，请重新打开');
-    let scanProducts=productsList;
+    let scanProducts=productsList,checkedVersions=null;
     let liveConfigs=readFullConfigs?.()||fullConfigs||[];
     if(!liveConfigs.length)liveConfigs=fullConfigs||[];
     if(readExternalFolderSource){
      const targets=sourceTask?.links.filter(canAttachLatestFiles);
      if(targets&&!targets.length)throw Error('原任务没有可重新关联图片的链接');
-     const latest=await readExternalFolderSource(pickShopId,targets,valid);
+     const latest=await readExternalFolderSource(pickShopId,targets,valid,scan.manifests||[]);
      if(!valid())return;
      if(!latest)throw Error('无法核实最新配置和定位，请刷新工作台');
+     checkedVersions=latest.checkedVersions;
      scanProducts=latest.products;
      liveConfigs=latest.fullConfigs;
     }else if(sourceTask&&readRelocationIndex){
@@ -6167,7 +7992,7 @@ export function createReplaceTaskController({
     }
     const matched=matchExternalExportFolder({
      shopId:pickShopId,
-     products:scanProducts,
+     products:scanProducts,checkedVersions,
      fullConfigs:liveConfigs,
      folderName:scan.folderName||'',
      manifests:scan.manifests||[],
@@ -6362,6 +8187,7 @@ export function createReplaceTaskController({
    for(const p of sandboxState.products)demoSelectedIds.add(p.workbenchProductId);
    activeExceptionFilter='all';
    activeStatusTab='all';
+   resetManualExportSelectionState({clearSummary:true,clearSearch:true});
    leftSearchQuery='';
    expandedRows.clear();
    elapsedSecByKey.clear();
@@ -6379,7 +8205,7 @@ export function createReplaceTaskController({
   dlg.querySelector('#ddr-retry-failed').onclick=async()=>{
    const job=currentJob;
    if(!job||running||exportingManual)return;
-   job.links=job.links.map(l=>l.status===LINK_STATES.failed?{...l,status:LINK_STATES.queued,blockers:[],inPlaceRefreshCandidate:null,autoRefreshNote:'',clearIntentWarning:'',manualExportedCount:0,manualExportPartial:null}:l);
+   job.links=job.links.map(l=>l.status===LINK_STATES.failed?{...l,status:LINK_STATES.queued,blockers:[],inPlaceRefreshCandidate:null,autoRefreshNote:'',clearIntentWarning:'',manualExportedCount:0,manualExportPartial:null,manualExportLastError:''}:l);
    job.paused=false;
    await activeStore(job.shopId).saveJob(job);
    syncRecentTasksInMemory(job);
@@ -6434,6 +8260,7 @@ export function createReplaceTaskController({
    const catCode=dlg.querySelector('#ddr-export-manual-all')?.dataset.exportCategory||null;
    exportManualTargets(currentJob,null,catCode);
   };
+  dlg.querySelector('#ddr-retry-exceptions').onclick=()=>executeSafeBatchRetryExceptions();
   dlg.querySelector('#ddr-clear-candidates').onclick=async()=>{
    if(running||exportingManual||isDemoMode())return;
    const menu=dlg.querySelector('#ddr-more-menu');
@@ -6480,6 +8307,7 @@ export function createReplaceTaskController({
   floatingHost=null;
   floatingRoot=null;
   floatingBar=null;
+  floatingCard=null;
  }
 
  return {

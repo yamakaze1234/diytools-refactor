@@ -307,7 +307,8 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   await finishPlan(plan);
   return true;
  });}
- function submit(onProgress=()=>{},expectedId=null){return run(async()=>{
+ // 在持久化 unknown 后通知原窗口。只读重开仍按未知待查，不能把崩溃前的请求当作正在发送。
+ function submit(onProgress=()=>{},expectedId=null,onFlight=null){return run(async()=>{
   const plan=await readExpected(expectedId);if(!plan)throw new NasApiError('NO_CHANGES');
   if(plan.batches.some(batch=>batch.status==='unknown'))throw new NasApiError('SAVE_STATUS_UNKNOWN');
   for(const batch of plan.batches){
@@ -316,7 +317,12 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
    // 写入未知检查点完成后才能发请求。关闭窗口也不能丢掉原操作号。
    batch.status='unknown';delete batch.lastError;await persist(plan);
    let receipt;
-   try{receipt=await client.workspaceWrite(plan.route??plan.kind,batch.body);}
+   try{
+    const request=client.workspaceWrite(plan.route??plan.kind,batch.body);
+    // 先调用原写入口再通知界面，展示失败不能影响真实回执。
+    const notice=onFlight?Promise.resolve().then(()=>onFlight(plan,'sending')).catch(()=>{}):null;
+    try{receipt=await request;}finally{await notice;}
+   }
    catch(error){
     if(known.has(error?.code)&&error.status>=400&&error.status<500||migrationNotInstalled(error)){
      batch.status='rejected';batch.error={code:error.code,status:error.status,details:error.details};await persist(plan);
@@ -330,17 +336,19 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   }
   return plan;
  });}
- function receipt(expectedId=null){return run(async()=>{
+ function receipt(expectedId=null,onFlight=null){return run(async()=>{
   const plan=await readExpected(expectedId),batch=plan?.batches.find(row=>row.status==='unknown');
   if(!batch)throw new NasApiError('NO_CHANGES');
+  if(onFlight)await onFlight(plan,'query');
   await finish(plan,batch,await client.workspaceReceipt(batch.body.operation_id).catch(error=>{throw receiptLookupError(error);}));return plan;
  });}
  // 原提交结果未知时，鉴权、断网或通用 404 无法证明之前的写入已回滚。
- function retry(expectedId=null){return run(async()=>{
+ function retry(expectedId=null,onFlight=null){return run(async()=>{
   const plan=await readExpected(expectedId),batch=plan?.batches.find(row=>row.status==='unknown');
   if(!batch)throw new NasApiError('NO_CHANGES');
   // 严格防重复写：仅允许对 unknown 批次先查原回执，绝不重提交已确认批次。
   let result;
+  if(onFlight)await onFlight(plan,'query');
   try{result=await client.workspaceReceipt(batch.body.operation_id);}
   catch(error){
    if(!receiptNotFound(error)){
@@ -349,7 +357,12 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
     throw error;
    }
    // 保留原批号和正文；确认后其余批次仍留待用户继续。
-   try{result=await client.workspaceWrite(plan.route??plan.kind,batch.body);}
+   try{
+    const request=client.workspaceWrite(plan.route??plan.kind,batch.body);
+    // 先调用原写入口再通知界面，展示失败不能影响真实回执。
+    const notice=onFlight?Promise.resolve().then(()=>onFlight(plan,'retry')).catch(()=>{}):null;
+    try{result=await request;}finally{await notice;}
+   }
    catch(rejected){
     if(originalVersionRejected(rejected)||
      plan.route==='link-zone'&&(['PRODUCT_MEMBERS_CHANGED','SKU_ALREADY_USED','SALES_PROJECTION_EMPTY','SALES_PROJECTION_INVALID'].includes(rejected.code)&&rejected.status===409||migrationNotInstalled(rejected))){
@@ -363,12 +376,23 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   }
   await finish(plan,batch,result);return plan;
  });}
+ // 库存收尾与续批共用队列锁，竞争窗口只处理仍存在的原计划，不重发业务请求。
+ function settleStock(expectedId,consume){return run(async()=>{
+  const plan=await readExpected(expectedId);
+  if(!expectedId||!plan?.stockIntent||!plan.batches.every(b=>b.status==='done'))throw new NasApiError('WORKSPACE_PLAN_PENDING');
+  for(const batch of plan.batches)verify(plan,batch,batch.result);
+  const settled=await consume(plan);
+  if(settled)await finishPlan(plan);
+  else await persist(plan);
+  return plan;
+ });}
  function clear(expectedId=null){return run(async()=>{
   const plan=await read();
   // 另一窗口已结束原计划并建立新计划时，不清理新操作。
   if(expectedId&&plan?.id!==expectedId)return;
   if(plan?.batches.some(row=>row.status==='unknown'))throw new NasApiError('SAVE_STATUS_UNKNOWN');
   if(plan)await finishPlan(plan);
+  return plan;
  });}
  // 进程可能退出在回执落盘与草稿清理之间。按原队列锁复核，切勿重放写请求。
  function recoverDrafts(consume){return run(async()=>{
@@ -383,5 +407,7 @@ export function createNasOperationQueue({client,storage,key,shopId='intel',lock=
   if(await consume(plan)===false)return;
   await finishPlan(plan);
  });}
- return {read,add,submit,receipt,retry,clear,clearDependencyConflict,recoverDrafts};
+ // 其他窗口只能在原保存锁仍持有时沿用“等待回执”，崩溃重开则恢复为待查。
+ const writing=async()=>busy||!!(await lock?.query?.())?.held?.some(l=>l.name==='diy-nas-plan:'+key);
+ return {read,writing,add,submit,receipt,retry,clear,clearDependencyConflict,recoverDrafts,settleStock};
 }

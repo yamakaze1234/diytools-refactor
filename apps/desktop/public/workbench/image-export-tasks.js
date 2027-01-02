@@ -1,3 +1,4 @@
+import {createTaskCard} from './task-card.js';
 /** 图片任务独立于业务弹窗：固定输入快照，记录实际交付，失败重试不重复成功文件。 */
 import {renderPoster} from './poster.js';
 import {saveImageFolder,openImageFolderSession} from './folder-export.js';
@@ -189,35 +190,79 @@ export function startImageExportTask({entries,name,title='批量图片导出',wi
 function ensureTaskCenter(){
  if(typeof document==='undefined'||document.querySelector('#image-task-center-toggle'))return;
  const toggle=document.createElement('button');toggle.id='image-task-center-toggle';
+ const card=createTaskCard(toggle,{toggle:true});
+ toggle.setAttribute('aria-controls','image-task-center');
  const panel=document.createElement('section');panel.id='image-task-center';panel.setAttribute('aria-label','后台图片任务');
- const hidden=(node,value)=>{node.hidden=value;node.style.display=value?'none':'';};
- toggle.onclick=()=>hidden(panel,!panel.hidden);hidden(panel,true);
+ const hidden=(node,value)=>{if(node.hidden!==value)node.hidden=value;if(node===panel&&toggle.getAttribute('aria-expanded')!==String(!value))toggle.setAttribute('aria-expanded',String(!value));};
+ toggle.onclick=()=>{hidden(panel,!panel.hidden);if(!panel.hidden){draw();panel.scrollIntoView({block:'nearest'});close.focus();}};hidden(panel,true);
  const host=document.querySelector('#workbench-background-tasks')??document.body;
  host.append(toggle,panel);
+ // 面板展开时也复用行与操作按钮，保留键盘焦点及失败详情的展开状态。
+ const rows=new Map();
+ const heading=document.createElement('strong');heading.textContent='后台图片任务';
+ const close=document.createElement('button');close.textContent='收起';close.onclick=()=>{hidden(panel,true);toggle.focus();};
+ const clear=document.createElement('button');clear.textContent='一键清空记录';clear.title='清空未运行的任务记录，正在执行的任务保留';
+ clear.onclick=()=>{for(const task of imageExportTasks())if(!task.busy)tasks.delete(task.id);emit();};
+ panel.append(heading,close,clear);
+ const setText=(el,text)=>{if(el.textContent!==text)el.textContent=text;};
+ function buildRow(task){
+  const section=document.createElement('div');
+  const title=document.createElement('strong'),message=document.createElement('p'),progress=document.createElement('p');
+  title.textContent=task.title;
+  section.append(title,message,progress);
+  const action=(label,run)=>{
+   const button=document.createElement('button');
+   button.textContent=label;
+   button.onclick=()=>Promise.resolve(run()).catch(()=>{});
+   section.append(button);
+   return button;
+  };
+  const cancel=action('取消任务',task.cancel);
+  const retry=action('只重试失败项',task.retryFailed);
+  const resume=action('继续未完成项',task.resume);
+  const remove=action('移除记录',()=>{tasks.delete(task.id);emit();});
+  const detail=document.createElement('details'),summary=document.createElement('summary'),text=document.createElement('p');
+  summary.textContent='失败详情';detail.append(summary,text);section.append(detail);
+  panel.insertBefore(section,clear.nextSibling);
+  return {section,message,progress,cancel,retry,resume,remove,detail,text};
+ }
  const draw=()=>{
   const all=imageExportTasks(),needsAttention=all.some(task=>task.busy||task.phase!=='completed');
   // 已完成记录仍可由调用方读取；任务中心只在还有任务需要关注时显示。
   hidden(toggle,!needsAttention);
-  if(!needsAttention){hidden(panel,true);toggle.textContent='';panel.replaceChildren();return;}
-  toggle.textContent=`图片任务 ${all.filter(task=>task.busy).length} 进行中 / ${all.length}`;
-  panel.replaceChildren();const heading=document.createElement('strong');heading.textContent='后台图片任务';const close=document.createElement('button');close.textContent='收起';close.onclick=()=>hidden(panel,true);
-  const clear=document.createElement('button');clear.textContent='一键清空记录';clear.disabled=!all.some(task=>!task.busy);clear.title='清空未运行的任务记录，正在执行的任务保留';
-  clear.onclick=()=>{for(const task of imageExportTasks())if(!task.busy)tasks.delete(task.id);emit();};
-  panel.append(heading,close,clear);
-  for(const task of all.slice().reverse()){
-   const section=document.createElement('div');
-   const title=document.createElement('strong');title.textContent=task.title;const message=document.createElement('p');message.textContent=task.message;
-   const progress=document.createElement('p');progress.textContent=`共 ${task.items.length} 张 · 已交付 ${task.items.filter(delivered).length} · 待保存 ${task.items.filter(item=>item.state==='generated').length} · 失败 ${task.items.filter(item=>item.state==='failed').length}`;
-   section.append(title,message,progress);
-   const action=(label,run,disabled=false)=>{const button=document.createElement('button');button.textContent=label;button.disabled=disabled;button.onclick=()=>Promise.resolve(run()).catch(()=>{});section.append(button);};
-   if(task.busy)action(task.phase==='saving'?'正在保存，等待完成':'取消任务',task.cancel,task.phase==='saving');
-   else{
-    if(!task.abandoned&&task.items.some(item=>item.state==='failed'))action('只重试失败项',task.retryFailed);
-    if(!task.abandoned&&task.items.some(item=>!delivered(item)&&item.state!=='failed'))action('继续未完成项',task.resume);
-    action('移除记录',()=>{tasks.delete(task.id);emit();});
-   }
-   const failures=task.items.filter(item=>item.error);if(failures.length){const detail=document.createElement('details'),summary=document.createElement('summary'),text=document.createElement('p');summary.textContent='失败详情';text.textContent=failures.map(item=>`${item.name}：${item.error}`).join('；');detail.append(summary,text);section.append(detail);}
-   panel.append(section);
+  for(const [id,row] of rows)if(!tasks.has(id)||!needsAttention){row.section.remove();rows.delete(id);}
+  if(!needsAttention){hidden(panel,true);return;}
+  // 多批导出只累计仍需关注的批次，生成完但尚未交付的图片不计入分子。
+  const active=all.filter(t=>t.busy||t.phase!=='completed');
+  const busy=active.filter(t=>t.busy),current=busy[0]||active[0];
+  const items=active.flatMap(t=>t.items),total=items.length;
+  const sent=items.filter(delivered).length,pending=items.filter(i=>i.state==='generated').length;
+  const failed=items.filter(i=>i.state==='failed').length;
+  const issues=active.filter(t=>!t.busy&&t.phase!=='queued').length;
+  const pill=issues&&!busy.length&&current.phase==='cancelled'?'已取消':issues?'需处理':current.phase==='saving'?'保存中':busy.length?'导出中':'排队中';
+  const stats=`已交付 ${sent} · 待保存 ${pending} · 失败 ${failed} · ${busy.length} 进行中 / ${all.length} 批`;
+  card.update({kind:busy.length||!issues?'running':'attention',pill,
+   title:'图片导出'+(total?' · '+sent+'/'+total:'')+(active.length>1?' · '+busy.length+'/'+active.length+' 批进行中':current.title==='批量图片导出'?'':' · '+current.title),
+   sub:'已交付 '+sent+' · 待保存 '+pending+' · 失败 '+failed,tooltip:stats+' · '+current.message,pct:total?sent/total*100:null});
+  if(panel.hidden)return;
+  const canClear=all.some(task=>!task.busy);
+  if(clear.disabled===canClear)clear.disabled=!canClear;
+  for(const task of all){
+   if(!rows.has(task.id))rows.set(task.id,buildRow(task));
+   const row=rows.get(task.id);
+   setText(row.message,task.message);
+   const counts=['generated','failed'].map(state=>task.items.filter(i=>i.state===state).length);
+   setText(row.progress,'共 '+task.items.length+' 张 · 已交付 '+task.items.filter(delivered).length+' · 待保存 '+counts[0]+' · 失败 '+counts[1]);
+   const saving=task.phase==='saving';
+   setText(row.cancel,saving?'正在保存，等待完成':'取消任务');
+   if(row.cancel.disabled!==saving)row.cancel.disabled=saving;
+   hidden(row.cancel,!task.busy);
+   hidden(row.retry,task.busy||task.abandoned||!counts[1]);
+   hidden(row.resume,task.busy||task.abandoned||!task.items.some(item=>!delivered(item)&&item.state!=='failed'));
+   hidden(row.remove,task.busy);
+   const failures=task.items.filter(item=>item.error);
+   hidden(row.detail,!failures.length);
+   setText(row.text,failures.map(item=>item.name+'：'+item.error).join('；'));
   }
  };
  listeners.add(draw);draw();

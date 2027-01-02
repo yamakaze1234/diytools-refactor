@@ -9,6 +9,55 @@ namespace DoudianLab;
 // 只处理已通过受限暂存和 SHA-256 校验的上传字节。MD5 仅供单槽素材判等。
 internal static class ReplacementGuard
 {
+    // 仅核对数量与可见性，日志不包含规格名称、商品素材或配置身份。
+    internal sealed record SpecCounts(int Expected, int Groups, int Values, int Skus, int Rows, int VisibleRows, bool Visible)
+    {
+        internal bool Complete => Groups == 1 && Expected > 0 && Values == Expected && Skus == Expected && Rows == Expected && VisibleRows == Rows && Visible;
+        internal bool Excess => Groups > 1 || Values > Expected || Skus > Expected || Rows > Expected;
+        internal string Describe() => $"绑定预期 {Expected}，规格组 {Groups}，规格值 {Values}，SKU {Skus}，页面行 {Rows}，可见行 {VisibleRows}，容器{(Visible ? "可见" : "不可见或不唯一")}";
+    }
+
+    // 只缩短持续超量的拒绝路径。缺行、未显、跳帧或内容变化都不能沿用旧计时。
+    internal sealed class ExcessWindow
+    {
+        string? previous;
+        long since, last;
+        int samples;
+        internal void Reset() => previous = null;
+        internal bool Stable(string digest, long now)
+        {
+            if (digest != previous || now - last > 650)
+            {
+                since = now;
+                samples = 0;
+                previous = digest;
+            }
+            last = now;
+            samples++;
+            return samples >= 4 && now - since >= 1500;
+        }
+    }
+
+    internal static SpecCounts ReadSpecCounts(JsonElement probe, int expected)
+    {
+        // 与 SpecImageOrder 调用前完全一致，排除平台占位的默认规格组。
+        var groups = probe.GetProperty("formSpecGroups").EnumerateArray()
+            .Where(g => !g.GetProperty("isDefault").GetBoolean() && g.GetProperty("name").GetString() != "默认").ToArray();
+        var skuCount = probe.GetProperty("formSkus").GetArrayLength();
+        if (groups.Length != 1)
+            return new(expected, groups.Length, groups.Sum(g => g.GetProperty("values").GetArrayLength()), skuCount, 0, 0, false);
+        var group = groups[0];
+        var name = group.GetProperty("name").GetString();
+        var matching = probe.GetProperty("domSpecGroups").EnumerateArray()
+            .Where(g => g.GetProperty("domId").GetString() == "skuValue-" + name).ToArray();
+        var unique = matching.Length == 1;
+        return new(expected, 1, group.GetProperty("values").GetArrayLength(), skuCount,
+            unique ? matching[0].GetProperty("rows").GetArrayLength() : 0,
+            // 原序列仍用于严校，绝不移除隐藏行后按新的下标换图。
+            unique ? matching[0].GetProperty("rows").EnumerateArray().Count(r => r.GetProperty("visible").GetBoolean()) : 0,
+            unique && !string.IsNullOrWhiteSpace(name) && matching[0].GetProperty("visible").GetBoolean());
+    }
+
     internal static bool Same(string oldKey, string base64)
     {
         var match = Regex.Match(oldKey,

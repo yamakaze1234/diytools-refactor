@@ -261,3 +261,48 @@ test('加购包过滤目标之前先还原旧手绑，仅保留实际出图配�
  assert.deepEqual(job.links[0].targets.map(r=>r.configId),[id]);
  assert.equal(rec.detail[2].configId,undefined);
 });
+
+test('重定位整链15套只选3和11，缺原始版本、草稿、漂移及并发提交都不能覆盖',async()=>{
+ const {buildFrozenLinkPlan,createReplaceJob,stableDigest,verifyFrozenLinkPlan,verifyRelocationVersions}=
+  await import('../public/workbench/detail-replace-model.js');
+ const {p,rows,rec}=makeProduct('reloc','测试','3797540741002166472',15,8,34);
+ rows[2].nasVersion='20';rows[10].nasVersion='21';
+ const selected=[rows[2].id,rows[10].id];
+ const build=(fullConfigs,savedRecord)=>buildFrozenLinkPlan({product:p,fullConfigs,savedRecord,
+  candidate:{allConfigs:false,configIds:selected},wantDetail:true,wantSku:true});
+ const plan=build(rows,rec);
+ assert.equal(plan.eligible,true,plan.blockedReasons.join('；'));
+ const job=createReplaceJob({shopId:'intel',shop:SHOP_INTEL.name,plans:[plan]});
+ const link=job.links[0];
+ link.batchProof=link.targets.map(t=>({configId:t.configId,skuId:t.skuId,detail:'a'.repeat(64),sku:'b'.repeat(64)}));
+ const saved=structuredClone(rec);
+ saved.version='7';saved.detail[16].url='https://p3-aio.ecombdimg.com/ecom-shop-material/changed.png';
+ const fresh=build(rows,saved),live={frozenBasis:fresh.frozenBasis,fullConfigs:rows};
+ const docs=rows.map(({nasVersion,...doc})=>doc);
+ const broken=build(docs,saved);
+ assert.match(verifyFrozenLinkPlan(broken,live).reason,/配置版本/);
+ assert.throws(()=>verifyRelocationVersions(broken,live),/缺少完整配置版本/);
+ const next={...link,...build(verifyRelocationVersions(link,live),saved)};
+ verifyRelocationVersions(link,live,next);
+ assert.equal(verifyFrozenLinkPlan(next,live).ok,true);
+ assert.deepEqual(next.targets.map(t=>[t.position,t.specIndex,t.nasVersion]),[[10,2,'20'],[18,10,'21']]);
+ for(const edit of [
+  v=>v.hasDirtyDraft=true,v=>v.frozenBasis.configOrder[0].nasVersion='99',
+  v=>v.fullConfigs[2].nasVersion='30',v=>v.frozenBasis.configOrder.reverse(),
+  v=>v.frozenBasis.recordVersion='newer',v=>v.frozenBasis.doudianProductId='other'
+ ]){
+  const copy=structuredClone(live);edit(copy);
+  assert.throws(()=>verifyRelocationVersions(link,copy,next));
+ }
+ for(const edit of [v=>v.targets.pop(),v=>v.targets[0].wantSku=false,v=>v.batchProof[0].detail='x',v=>v.targets[0].position=17]){
+  const copy=structuredClone(next);edit(copy);
+  assert.throws(()=>verifyRelocationVersions(link,live,copy));
+ }
+ const store=createReplaceStore('intel',{dbFactory:new IDBFactory()});
+ const initial=await store.saveJob(job),previous=initial.links[0];
+ const update={...initial,updatedAt:initial.updatedAt+1,links:[next]};
+ const options={updateLink:{previous,valid:()=>true}};
+ await store.saveJob(update,options);
+ await assert.rejects(store.saveJob(update,options),/任务已变化/);
+ assert.equal(stableDigest((await store.getJob(job.jobId)).links[0].batchProof),stableDigest(link.batchProof));
+});

@@ -40,7 +40,7 @@ export function pickPrimaryTask(tasks) {
   return [...tasks].sort((a, b) => {
     const diff = (KIND_PRIORITY[a.kind] ?? 9) - (KIND_PRIORITY[b.kind] ?? 9);
     if (diff !== 0) return diff;
-    return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+    return 0; // 同级沿用汇总中心顺序，胶囊主项不随进度跳动。
   })[0];
 }
 
@@ -104,7 +104,7 @@ function buildRingIcon(kind, pct) {
   }));
   const dashOffset = indeterminate
     ? RING_CIRCUMFERENCE * 0.72
-    : RING_CIRCUMFERENCE * (1 - Math.max(0.06, pct / 100));
+    : RING_CIRCUMFERENCE * (1 - pct / 100);
   svg.append(svgEl('circle', {
     class: 'ft-ring-value',
     cx: '12',
@@ -198,7 +198,9 @@ export function mountFloatingTasksView(container, callbacks = {}) {
     render(true);
   }
 
-  function renderExpanded(tasks, snapshot) {
+  // 同一模式只挂载一次容器，任务增删或优先级改变时单独协调列表。
+  let expanded, compact;
+  function mountExpanded(tasks, snapshot) {
     const primary = pickPrimaryTask(tasks);
     const headerTone = primary?.kind || 'running';
 
@@ -224,6 +226,8 @@ export function mountFloatingTasksView(container, callbacks = {}) {
     dismissBtn.dataset.ftDismiss = '1';
     dismissBtn.setAttribute('aria-label', '临时收起悬浮窗');
     dismissBtn.onclick = () => {
+      const { snapshot } = state;
+      const { tasks } = snapshot;
       const clearDone = tasks.length > 0 && tasks.every(t => t.kind === 'done');
       callbacks.onDismiss?.({ signature: snapshot.signature || '', clearDone });
     };
@@ -232,53 +236,106 @@ export function mountFloatingTasksView(container, callbacks = {}) {
     head.append(headLeft, headActions);
 
     const list = el('div', 'ft-list');
-    for (const task of tasks) {
-      const item = el('article', `ft-item is-${task.kind}`);
-      item.dataset.sourceId = task.sourceId;
-      item.dataset.kind = task.kind;
-
-      const top = el('div', 'ft-item-top');
-      const meta = el('div', 'ft-item-meta');
-      const badge = el('span', `ft-badge is-${task.kind}`, task.badge);
-      const title = el('span', 'ft-item-title', task.title);
-      title.title = task.title;
-      meta.append(badge, title);
-
-      const actionBtn = el('button', `ft-action-btn is-${task.kind}`, defaultCardActionLabel(task));
-      actionBtn.type = 'button';
-      actionBtn.dataset.ftOpen = task.sourceId;
-      actionBtn.onclick = () => callbacks.onAction?.({ sourceId: task.sourceId, taskId: task.taskId });
-
-      top.append(meta, actionBtn);
-      item.append(top);
-
-      if (task.subtitle) {
-        const sub = el('div', 'ft-item-sub', task.subtitle);
-        sub.title = task.subtitle;
-        item.append(sub);
-      }
-
-      if (task.kind === 'running') {
-        const track = el('div', 'ft-track');
-        const fill = el('div', 'ft-fill' + (task.progress === null ? ' is-indeterminate' : ''));
-        if (task.progress !== null) {
-          fill.style.width = `${Math.max(4, Math.min(100, task.progress))}%`;
-        }
-        track.append(fill);
-        item.append(track);
-      }
-
-      list.append(item);
-    }
-
     card.append(head, list);
     shell.className = 'ft-shell is-expanded';
     shell.dataset.mode = 'expanded';
     shell.replaceChildren(card);
+    expanded = { card, dot, heading, list, rows: new Map() };
+  }
+
+  function createRow(task) {
+    const item = el('article', 'ft-item');
+    item.dataset.sourceId = task.sourceId;
+    const top = el('div', 'ft-item-top');
+    const meta = el('div', 'ft-item-meta');
+    const badge = el('span'), title = el('span', 'ft-item-title');
+    const button = el('button');
+    button.type = 'button';
+    button.dataset.ftOpen = task.sourceId;
+    button.onclick = () => callbacks.onAction?.({ sourceId: task.sourceId, taskId: task.taskId });
+    meta.append(badge, title);
+    top.append(meta, button);
+    item.append(top);
+    const sub = el('div', 'ft-item-sub'), track = el('div', 'ft-track'), fill = el('div', 'ft-fill');
+    track.append(fill);
+    return { item, badge, title, button, sub, track, fill, prev: {} };
+  }
+
+  function updateRow(row, task) {
+    const { item, badge, title, button, sub, track, fill, prev } = row;
+    if (prev.kind !== task.kind) {
+      item.className = 'ft-item is-' + task.kind;
+      item.dataset.kind = task.kind;
+      badge.className = 'ft-badge is-' + task.kind;
+      button.className = 'ft-action-btn is-' + task.kind;
+      if (task.kind === 'running') item.append(track);
+      else track.remove();
+    }
+    if (prev.badge !== task.badge) badge.textContent = task.badge;
+    if (prev.title !== task.title) title.title = title.textContent = task.title;
+    if (prev.subtitle !== task.subtitle) {
+      if (task.subtitle) {
+        sub.title = sub.textContent = task.subtitle;
+        if (!sub.parentNode) item.insertBefore(sub, track.parentNode ? track : null);
+      } else sub.remove();
+    }
+    const label = defaultCardActionLabel(task);
+    if (button.textContent !== label) button.textContent = label;
+    if (prev.progress !== task.progress || prev.kind !== task.kind) {
+      fill.classList.toggle('is-indeterminate', task.progress == null);
+      fill.style.width = task.progress == null ? '' : task.progress + '%';
+    }
+    row.prev = task;
+  }
+
+  function renderExpanded(tasks, snapshot) {
+    compact = null;
+    if (!expanded) mountExpanded(tasks, snapshot);
+    const { card, heading, dot, list, rows } = expanded;
+    const tone = pickPrimaryTask(tasks).kind;
+    if (!dot.classList.contains('is-' + tone)) dot.className = 'ft-head-dot is-' + tone;
+    if (!card.classList.contains('is-theme-' + snapshot.theme)) card.className = 'ft-card is-theme-' + snapshot.theme;
+    const text = 'DIY 工作台 · 后台任务 (' + tasks.length + ')';
+    if (heading.textContent !== text) heading.textContent = text;
+    const keys = tasks.map(t => JSON.stringify([t.sourceId, t.taskId]));
+    for (const [key, row] of rows) {
+      if (!keys.includes(key)) { row.item.remove(); rows.delete(key); }
+    }
+    tasks.forEach((task, i) => {
+      const row = rows.get(keys[i]) || createRow(task);
+      rows.set(keys[i], row);
+      updateRow(row, task);
+      if (list.children[i] !== row.item) {
+        // 优先级变化时移动已有节点，支持 moveBefore 的宿主还可保留焦点。
+        const before = list.children[i] || null;
+        if (row.item.parentNode === list && list.moveBefore) list.moveBefore(row.item, before);
+        else list.insertBefore(row.item, before);
+      }
+    });
   }
 
   function renderCompact(tasks) {
+    expanded = null;
     const info = formatCapsuleSummary(tasks);
+    if (compact && info && compact.kind === info.primary.kind) {
+      const { primary, pct, expandLabel } = info;
+      const { iconWrap, titleEl, expandBtn, openBtn, textWrap } = compact;
+      if (titleEl.textContent !== primary.title) titleEl.title = titleEl.textContent = primary.title;
+      if (expandBtn.textContent !== expandLabel) expandBtn.textContent = expandLabel;
+      if (openBtn.dataset.ftOpen !== primary.sourceId) openBtn.dataset.ftOpen = primary.sourceId;
+      if (compact.pct !== pct && primary.kind === 'running') {
+        if (compact.pct === null || pct === null) iconWrap.replaceChildren(buildRingIcon(primary.kind, pct));
+        else iconWrap.querySelector('.ft-ring-value').setAttribute('stroke-dashoffset', (RING_CIRCUMFERENCE * (1 - pct / 100)).toFixed(2));
+        let value = textWrap.querySelector('.ft-capsule-pct');
+        if (pct === null) value?.remove();
+        else {
+          if (!value) { value = el('span', 'ft-capsule-pct'); textWrap.append(value); }
+          value.textContent = '· ' + pct + '%';
+        }
+        compact.pct = pct;
+      }
+      return;
+    }
     if (!info) {
       shell.className = 'ft-shell is-empty';
       shell.dataset.mode = 'compact';
@@ -311,7 +368,11 @@ export function mountFloatingTasksView(container, callbacks = {}) {
     const openBtn = el('button', `ft-capsule-btn is-${primary.kind}`, actionLabel);
     openBtn.type = 'button';
     openBtn.dataset.ftOpen = primary.sourceId;
-    openBtn.onclick = () => callbacks.onAction?.({ sourceId: primary.sourceId, taskId: primary.taskId });
+    openBtn.onclick = () => {
+      const current = pickPrimaryTask(state.snapshot.tasks);
+      if (current) callbacks.onAction?.({ sourceId: current.sourceId, taskId: current.taskId });
+    };
+    compact = { kind: primary.kind, pct, iconWrap, titleEl, expandBtn, openBtn, textWrap };
 
     controls.append(expandBtn, openBtn);
     pill.append(iconWrap, textWrap, controls);
@@ -324,9 +385,12 @@ export function mountFloatingTasksView(container, callbacks = {}) {
   function render(forceModeCallback = false) {
     const snapshot = state.snapshot || { theme: 'light', signature: '', attentionSignature: '', tasks: [] };
     const tasks = Array.isArray(snapshot.tasks) ? snapshot.tasks : [];
-    applyTheme(doc, snapshot.theme);
-    shell.dataset.theme = snapshot.theme === 'dark' ? 'dark' : 'light';
+    if (shell.dataset.theme !== snapshot.theme) {
+      applyTheme(doc, snapshot.theme);
+      shell.dataset.theme = snapshot.theme === 'dark' ? 'dark' : 'light';
+    }
     if (!tasks.length) {
+      expanded = compact = null;
       shell.className = 'ft-shell is-empty';
       shell.dataset.mode = state.mode;
       shell.replaceChildren();

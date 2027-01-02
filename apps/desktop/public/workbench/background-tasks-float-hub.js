@@ -53,8 +53,8 @@ function sortTasks(list) {
   return [...list].sort((a, b) => {
     const rankDiff = (KIND_PRIORITY[a.kind] ?? 9) - (KIND_PRIORITY[b.kind] ?? 9);
     if (rankDiff !== 0) return rankDiff;
-    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
-    return a.sourceId.localeCompare(b.sourceId);
+    // Map 保持首次登记顺序，同级任务不随轮询交换位置。
+    return 0;
   });
 }
 
@@ -187,6 +187,9 @@ export function createBackgroundTasksFloatHub({
       if (entries.delete(id)) scheduleFlush(true);
       return;
     }
+    // 时间戳不影响显示；相同内容不重发，也不影响待发送的节流尾帧。
+    const previous = entries.get(id);
+    if (previous && Object.keys(normalized).every(key => key === 'updatedAt' || previous[key] === normalized[key])) return;
     entries.set(id, normalized);
     scheduleFlush(false);
   }

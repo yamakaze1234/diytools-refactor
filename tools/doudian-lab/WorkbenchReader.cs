@@ -2790,15 +2790,20 @@ sealed class WorkbenchReader : Form
         CoreWebView2 page,
         string stage,
         int timeoutMs = 22000,
-        int lazyLoadGraceMs = ReplacementGuard.DetailLazyLoadGraceMs)
+        int lazyLoadGraceMs = ReplacementGuard.DetailLazyLoadGraceMs,
+        int? expectedBindings = null)
     {
         var expr = $"(\n{ReplacePreflightScript}\n)({JsonSerializer.Serialize(stage)})";
         // 页面可能在关闭开关后仍残留旧图，预检同步读取明确的关闭状态。
         expr = $"(p => {{ const s = (\n{SkuImageSwitchScript}\n)({{skus:p?.formSkus}}); if(p) {{ p.skuImagesEnabled=s.skuImagesEnabled; p.skuImageSwitchConflict=s.skuImageSwitchConflict; }} return p; }})({expr})";
-        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-        DateTime? firstReadyAt = null;
-        DateTime? lastScrollNudgeAt = null;
-        while (DateTime.UtcNow < deadline && !releasing && !IsDisposed)
+        var elapsed = Stopwatch.StartNew();
+        var excess = new ReplacementGuard.ExcessWindow();
+        // 单调时钟贯穿整个预检，恢复或重置规格采样均不延长截止时间。
+        int Remaining() => (int)Math.Max(0L, timeoutMs - elapsed.ElapsedMilliseconds);
+        long? firstReadyAt = null;
+        ReplacementGuard.SpecCounts? lastCounts = null;
+        long? lastScrollNudgeAt = null;
+        while (Remaining() > 0 && !releasing && !IsDisposed)
         {
             if (await SessionBlock(fast: true) is { } fastBlock) throw new SessionBlocked(fastBlock);
             var raw = await page.ExecuteScriptAsync(expr);
@@ -2809,21 +2814,37 @@ sealed class WorkbenchReader : Form
                 if (root.TryGetProperty("ready", out var r) && r.ValueKind == JsonValueKind.True &&
                     root.TryGetProperty("routeId", out var rid) && rid.GetString() == id)
                 {
-                    firstReadyAt ??= DateTime.UtcNow;
-                    var elapsedReadyMs = (DateTime.UtcNow - firstReadyAt.Value).TotalMilliseconds;
+                    firstReadyAt ??= elapsed.ElapsedMilliseconds;
+                    var elapsedReadyMs = (elapsed.ElapsedMilliseconds - firstReadyAt.Value);
                     // 若规格区已先挂载但底部详情区仍在懒加载中，在宽限窗口内做纯只读滚屏推进并继续轮询，防止抢跑返回 0 张。
                     if (ReplacementGuard.ShouldContinueDetailLazyLoadWait(root, stage, elapsedReadyMs, lazyLoadGraceMs))
                     {
-                        if (lastScrollNudgeAt == null || (DateTime.UtcNow - lastScrollNudgeAt.Value).TotalMilliseconds >= 800)
+                        excess.Reset();
+                        if (lastScrollNudgeAt == null || (elapsed.ElapsedMilliseconds - lastScrollNudgeAt.Value) >= 800)
                         {
                             try { await page.ExecuteScriptAsync(DetailLazyLoadNudgeScript); } catch { }
-                            lastScrollNudgeAt = DateTime.UtcNow;
+                            lastScrollNudgeAt = elapsed.ElapsedMilliseconds;
                         }
-                        await Task.Delay(200);
+                        await Task.Delay(Math.Min(200, Remaining()));
                         continue;
                     }
+                    // 部分规格行也可能连续静止 200ms。只在初检选了规格图时等待，沿用原截止时间。
+                    // 最后一秒留给稳定性复核与原有硬校验，真实缺行仍须阻断并报告其他图序问题。
+                    if (expectedBindings is int expected)
+                    {
+                        lastCounts = ReplacementGuard.ReadSpecCounts(root, expected);
+                        // 将整个原始快照纳入稳定判断，不删除隐藏行，不把重复项折叠为一项。
+                        if (!lastCounts.Excess) excess.Reset();
+                        bool rejectEarly = lastCounts.Excess && excess.Stable(raw, elapsed.ElapsedMilliseconds);
+                        if (!lastCounts.Complete && !rejectEarly && Remaining() > 1000)
+                        {
+                            await Task.Delay(Math.Min(200, Remaining()));
+                            continue;
+                        }
+                    }
                     var d1 = PreflightSnapshotDigest(root);
-                    await Task.Delay(200);
+                    await Task.Delay(Math.Min(200, Remaining()));
+                    if (Remaining() == 0) break;
                     if (await SessionBlock(fast: false) is { } fullBlock) throw new SessionBlocked(fullBlock);
                     var raw2 = await page.ExecuteScriptAsync(expr);
                     if (!string.IsNullOrWhiteSpace(raw2) && raw2 != "null")
@@ -2832,7 +2853,8 @@ sealed class WorkbenchReader : Form
                         var r2 = doc2.RootElement;
                         if (r2.TryGetProperty("ready", out var ready2) && ready2.ValueKind == JsonValueKind.True &&
                             r2.TryGetProperty("routeId", out var rid2) && rid2.GetString() == id &&
-                            PreflightSnapshotDigest(r2) == d1)
+                            Remaining() > 0 && PreflightSnapshotDigest(r2) == d1 &&
+                            (lastCounts?.Excess != true || raw2 == raw))
                         {
                             return doc2;
                         }
@@ -2840,9 +2862,15 @@ sealed class WorkbenchReader : Form
                     }
                 }
             }
-            await Task.Delay(100);
+            excess.Reset();
+            await Task.Delay(Math.Min(100, Remaining()));
         }
         if (await SessionBlock(fast: false) is { } endBlock) throw new SessionBlocked(endBlock);
+        if (expectedBindings is int count)
+        {
+            WriteDiagnosticSnapshot("spec_preflight_timeout", new { expected = count, lastCounts });
+            throw new CollectionError("等待编辑页稳定超时，" + (lastCounts?.Describe() ?? $"绑定预期 {count}，未取得有效规格快照"));
+        }
         throw new CollectionError("等待抖店编辑页表单稳定就绪超时，请确认已登录并核对商品状态");
     }
 
@@ -2987,7 +3015,11 @@ sealed class WorkbenchReader : Form
 
             EmitProgress("opening", 0, detailOps.Count, 0, skuOps.Count, "正在打开抖店编辑页并核对现状…");
             page.Navigate(targetUrl);
-            using var initDoc = await WaitReplacePreflight(page, "initial", 28000);
+            // 局部换图仍以全链绑定数为准，不能用本次选中套数代替。
+            int? expectedBindings = skuOps.Count > 0 && input.TryGetProperty("bindingOwners", out var owners)
+                && owners.ValueKind == JsonValueKind.Array
+                ? owners.EnumerateArray().Count(owner => owner.ValueKind != JsonValueKind.Null) : null;
+            using var initDoc = await WaitReplacePreflight(page, "initial", 28000, expectedBindings: expectedBindings);
             EmitProgress("preflight", 0, detailOps.Count, 0, skuOps.Count, "正在检查商品信息、详情图顺序与规格状态…");
             var probe = initDoc.RootElement;
 
@@ -2998,6 +3030,9 @@ sealed class WorkbenchReader : Form
             void AddHardBlocker(string msg) { blockers.Add(msg); otherBlockersCount++; }
             void AddDriftBlocker(string msg) { blockers.Add(msg); detailKeyMismatchOnly = true; }
 
+            var specCounts = expectedBindings is int expected ? ReplacementGuard.ReadSpecCounts(probe, expected) : null;
+            if (specCounts is { Complete: false })
+                AddHardBlocker("规格区未完整就绪，" + specCounts.Describe());
             var liveShop = probe.TryGetProperty("shop", out var sh) ? sh.GetString() ?? "" : "";
             var liveRouteId = probe.TryGetProperty("routeId", out var rid) ? rid.GetString() ?? "" : "";
             var liveOriginId = probe.TryGetProperty("originProductId", out var oid) ? oid.GetString() ?? "" : "";
@@ -3209,7 +3244,7 @@ sealed class WorkbenchReader : Form
 
             if (blockers.Count > 0)
             {
-                var diagFile = WriteDiagnosticSnapshot("preflight_blocked", new { blockers, otherBlockersCount, detailKeyMismatchOnly, initAudit, detailCount = liveDetails.Count });
+                var diagFile = WriteDiagnosticSnapshot("preflight_blocked", new { blockers, otherBlockersCount, detailKeyMismatchOnly, initAudit, specCounts, detailCount = liveDetails.Count });
                 bool canEmitDriftCandidate = detailOps.Count > 0
                     && detailKeyMismatchOnly
                     && otherBlockersCount == 0
@@ -3499,6 +3534,18 @@ sealed class WorkbenchReader : Form
                 CanonicalSpecGroupsJson(editRoot.GetProperty("formSpecGroups"), false) !=
                 CanonicalSpecGroupsJson(probe.GetProperty("formSpecGroups"), false))
             { FailVerify("换图终审失败：SKU 与规格值映射关系发生异常变化，已停止发布"); return; }
+            // 批写后重读最终页面，尾部占位如变成真实行或行序变化，发布前仍须停止。
+            if (skuOps.Count > 0)
+            {
+                var groups = editRoot.GetProperty("formSpecGroups").EnumerateArray()
+                    .Where(g => !g.GetProperty("isDefault").GetBoolean() && g.GetProperty("name").GetString() != "默认").ToArray();
+                var containers = editRoot.GetProperty("domSpecGroups").EnumerateArray()
+                    .Where(g => g.GetProperty("domId").GetString() == "skuValue-" + formSpecs[0].GetProperty("name").GetString()).ToArray();
+                if (groups.Length != 1 || containers.Length != 1 ||
+                    SpecImageOrder.Validate(input, groups[0], containers[0], editRoot.GetProperty("formSkus").EnumerateArray().ToArray(),
+                        skuOps, expectedDetailKeys.Count).Length > 0)
+                { FailVerify("换图终审失败：规格行、图片或全链归属不一致，已停止发布"); return; }
+            }
             var afterSpecImgByValId = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var g in editRoot.GetProperty("formSpecGroups").EnumerateArray()
                 .Where(g => !g.GetProperty("isDefault").GetBoolean() && g.GetProperty("name").GetString() != "默认"))

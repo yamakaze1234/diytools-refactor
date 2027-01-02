@@ -1,5 +1,8 @@
+import {nasVersionNumber} from './nas-detail-cache.js';
 import {inspectDetailShift,validate as validateMap,replaceImageKey,computeRecordVersion,stableDigest,restoreSlotOwners,retainedCaptureBindings,bindingDiff,activeConfigs,applyManualBindings,bandsFromCounts,bandsSpan,bandsTotal,defaultLayoutBands,imageKey,imageUrl,isLayoutBandsInput,layoutBandsOf,normalizeLayoutBands,orderedActiveConfigs,plan as planDetailSlots} from './detail-map-model.js';
-import {computeExportConfigDigest,normalizeManifestRelativePath} from './image-export-manifest.js';
+import {buildExportManifest,buildExportManifestMeta,computeExportConfigDigest,normalizeManifestRelativePath,sha256HexBytes} from './image-export-manifest.js';
+import {imageConfigFilename} from './image-export-order.js';
+import {makeZip} from './zip.js';
 
 export const DETAIL_IMAGE_MAX_COUNT=50;
 export const DETAIL_MIN_WIDTH=620;
@@ -601,6 +604,45 @@ export function specOperation(target,basis){
  return {configId:target.configId,name:target.name,position:target.position,specIndex,specCount};
 }
 
+// 定位允许改变图位及图键，不能借此把新配置版本、商品身份或图片来源带进旧任务。
+export function verifyRelocationVersions(link,live,next=null){
+ const old=link?.frozenBasis,now=live?.frozenBasis;
+ if(!old||!link.frozenDigest||stableDigest(old)!==link.frozenDigest||
+    !old.configOrder?.length||old.configOrder.some(c=>!c.id||!/^[1-9]\d*$/.test(c.nasVersion))||
+    new Set(old.configOrder.map(c=>c.id)).size!==old.configOrder.length)
+  throw Error('原任务缺少完整配置版本，请核对后按原选区重新生成任务');
+ // 目标和素材证明属于原任务，不能以新定位补齐缺失的原选区或篡改的图片凭据。
+ const ids=link.requestedConfigIds;
+ if(!ids?.length||new Set(ids).size!==ids.length||ids.some(id=>!old.configOrder.some(c=>c.id===id))||
+    link.targets?.some(t=>!ids.includes(t.configId)||!old.configOrder.some(c=>c.id===t.configId&&
+     c.skuId===t.skuId&&c.nasVersion===t.nasVersion)))
+  throw Error('原任务选区或配置版本依据不完整，请重新核对');
+ if(!now||live.hasDirtyDraft||!Array.isArray(live.fullConfigs))
+  throw Error('无法核对最新已保存配置或存在未保存草稿');
+ const identity=({recordVersion,recordDetailKeys,bindingOwners,bindingIssues,manualBindings,skippedConfigIds,...rest})=>stableDigest(rest);
+ if(identity(old)!==identity(now)||link.shopId!==old.shopId||link.workbenchProductId!==old.workbenchProductId||
+    link.doudianProductId!==old.doudianProductId||link.commitIntent||link.receipt||link.detailDone||link.skuDone)
+  throw Error('原任务配置版本、归属或发布状态已变化，请重新核对');
+ const full=live.fullConfigs.filter(c=>!c.deletedAt&&c.shopId===old.shopId&&c.productId===old.workbenchProductId);
+ if(full.length!==old.configOrder.length||full.some((c,i)=>c.id!==old.configOrder[i].id||
+    cleanText(c.nasVersion)!==old.configOrder[i].nasVersion))
+  throw Error('整链已保存配置版本或顺序不一致，请重新核对');
+ if(next){
+  const scope=t=>[t.configId,t.skuId,t.wantDetail,t.wantSku];
+  const targets=l=>stableDigest(l.targets.map(scope).sort((a,b)=>a[0].localeCompare(b[0])));
+  if(next.shopId!==link.shopId||next.workbenchProductId!==link.workbenchProductId||next.doudianProductId!==link.doudianProductId||
+     live.writebackError||next.frozenDigest!==stableDigest(now)||next.frozenDigest!==stableDigest(next.frozenBasis)||
+     next.recordVersion!==now.recordVersion||stableDigest(link.batchProof)!==stableDigest(next.batchProof)||
+     stableDigest(link.requestedConfigIds)!==stableDigest(next.requestedConfigIds)||
+     link.wantSku!==next.wantSku||link.wantDetail!==next.wantDetail||
+     (link.targets?.length?targets(link)!==targets(next):!link.requestedConfigIds?.length||
+      link.requestedConfigIds.length!==next.targets.length||next.targets.some(t=>!link.requestedConfigIds.includes(t.configId)))||
+     next.targets.some(t=>t.nasVersion!==old.configOrder.find(c=>c.id===t.configId)?.nasVersion||!specOperation(t,now)))
+   throw Error(live.writebackError||'新定位无法完整保留原任务选区、图种或图片依据');
+ }
+ return full;
+}
+
 /** 三节点版本冻结校验（渲染前 / 首写前 / 提交前），任何变化或缺失基线立即 fail-closed 阻断。 */
 export function verifyFrozenLinkPlan(frozenPlan,currentSnapshot,stage='before-render'){
  if(!frozenPlan?.frozenDigest)return {ok:false,stage,reason:'缺少冻结摘要'};
@@ -612,6 +654,10 @@ export function verifyFrozenLinkPlan(frozenPlan,currentSnapshot,stage='before-re
   return {ok:false,stage,reason:basis.bindingIssues?.join('；')||'旧任务缺少图位归属，请重新生成换图任务'};
  for(const t of frozenPlan.targets||[]){
   const c=basis.configOrder.find(c=>c.id===t.configId);
+  // 冻结和实时快照同时缺版本时，摘要相等也不代表已核验。
+  if(currentSnapshot.requireNasVersion&&(!nasVersionNumber(c?.nasVersion)||
+     !nasVersionNumber(frozenPlan.frozenBasis?.configOrder?.find(row=>row.id===t.configId)?.nasVersion)))
+   return {ok:false,stage,reason:'所选配置缺少有效保存版本，请重新导出'};
   if(!c||cleanText(c.skuId)!==cleanText(t.skuId)||!specOperation(t,basis)||
      basis.recordDetailKeys[t.position-1]!==t.expectedOldDetailKey)
    return {ok:false,stage,reason:'配置、规格顺序或图位归属已变化，请重新生成换图任务'};
@@ -2086,6 +2132,314 @@ export function summarizeLinkExceptions(job){
  };
 }
 
+const PERSISTENT_LOCKED_LINK_STATES=new Set([
+ LINK_STATES.unknownOutcome,
+ LINK_STATES.reconcileOnly,
+ LINK_STATES.underReview,
+ LINK_STATES.readyForTakeover,
+ LINK_STATES.submittedPendingVerify
+]);
+
+const TERMINAL_OR_POST_WRITE_OUTCOMES=new Set([
+ 'submitted_by_user',
+ 'closed_by_user',
+ 'cancelled_by_user',
+ 'unknown_outcome',
+ 'already_up_to_date'
+]);
+
+/** 判断链接是否处于发布防重锁定态（待确认、待更新定位、审核中、待发布、核验中或持有未收敛提交意图）。 */
+export function isLockedReplaceLink(link){
+ return Boolean(link&&(
+  PERSISTENT_LOCKED_LINK_STATES.has(link.status)||
+  (link.commitIntent&&link.status!==LINK_STATES.committed&&link.status!==LINK_STATES.failed&&link.status!==LINK_STATES.blocked)
+ ));
+}
+
+// 批量「一键重试异常」排除清单（任一阻断文案命中即严格排除，绝不纳入批量重试）：
+// 1) 配置版本变化 / 冻结配置漂移 / 缺少原配置版本 / 未保存草稿 / 工作台数据异常
+// 2) 需要重新定位 / 详情图漂移 / 缺定位 / 归属冲突 / 翻新 / 主备错绑 / 外部导出文件夹失效
+// 3) 写后状态 / 审核 / 防重 / 未知结果 / 执行中断 / 写入迹象
+// 4) 明确不可自动恢复硬阻断（高级装修、非纯图片、SKU 开关明确关闭、多规格共用图、活动图锁、满 50 张、固定保护跳过无目标、店铺不符、编辑页表单校验报错）
+const SAFE_BATCH_RETRY_DENY_RE=new RegExp([
+ // 配置版本变化 / 冻结配置漂移 / 缺失原版本 / 草稿 / 工作台数据校验失败
+ '工作台配置快照已变化',
+ '配置版本',
+ '缺少完整配置版本',
+ '选区或配置版本依据不完整',
+ '整链已保存配置版本或顺序不一致',
+ '新定位无法完整保留',
+ '配置已变化',
+ '配置已修改',
+ '导出后已被修改',
+ '导出后已修改',
+ '关联数据已变化',
+ '缺少冻结摘要',
+ '冻结摘要不一致',
+ '配置范围或顺序',
+ '加购方案',
+ 'SKU\\s*或配置分版',
+ '图片样式或隐藏项',
+ '草稿',
+ '未保存',
+ '无法读取最新已保存配置',
+ '工作台未找到该链接的已保存配置',
+ '不在当前链接',
+ '未匹配到任何已保存变动配置',
+ '配置图不合格',
+ 'SKU\\s*图不合格',
+ '空白图',
+ '排版内容超出',
+ '没有可见配件',
+ 'SKUID',
+ '摘要不一致',
+ '本批配置图和\\s*SKU\\s*图不齐',
+ // 需要重新定位 / 详情图漂移 / 缺定位 / 归属冲突 / 翻新 / 外部目录失效
+ '尚未完成详情图定位',
+ '未完成详情图定位',
+ '未定位',
+ '定位记录为模拟数据',
+ '定位记录缺少',
+ '定位记录版本',
+ '本地详情图定位',
+ '定位槽位校验失败',
+ '定位不一致',
+ '请先重新定位',
+ '请重新定位',
+ '请手工重新定位',
+ '详情图定位',
+ '图位归属',
+ '缺少完整详情图归属',
+ '已绑定详情图的配置身份缺失或重复',
+ '换图目标与整链已绑定详情图顺序不符',
+ '本地定位第',
+ '旧定位',
+ '详情图总数已变更',
+ '总张数',
+ '非配置图位置',
+ '跨位置',
+ '调序',
+ '复用旧图',
+ '与其他位置重复',
+ '多张配置图',
+ '配置图有手动修改',
+ '图序已变',
+ '详情图第[^\\n]*不一致',
+ '第\\s*\\d+\\s*张详情图与本地定位不一致',
+ '槽位\\s*\\d+\\s*越界',
+ '重复详情图槽位',
+ '翻新',
+ '主备链',
+ '主备错绑',
+ '内部链接键',
+ '商品\\s*ID\\s*不符',
+ '商品\\s*ID\\s*与目标链不符',
+ '缺少工作台预期\\s*SKU',
+ '外部导出文件夹',
+ '所选导出文件夹',
+ '正式图文件夹',
+ '外部图片',
+ // 写入状态 / 审核 / 防重 / 未知结果 / 执行中断
+ '审核中',
+ '审核驳回',
+ '审核状态',
+ '待确认发布',
+ '核验发布状态',
+ '提交超时',
+ '部分图种',
+ '防重',
+ '已解除锁定',
+ '核对解锁',
+ '写入迹象',
+ '上次执行中断',
+ '发布窗口',
+ 'submitted_by_user',
+ 'closed_by_user',
+ 'cancelled_by_user',
+ 'unknown_outcome',
+ 'reconcile_only',
+ 'partial_kinds',
+ 'already_up_to_date',
+ // 不可自动恢复硬阻断（高级装修、非纯图片、SKU 开关明确关闭、共用图、活动锁、满额、保护跳过、店铺不符等）
+ '高级装修',
+ '非纯图片',
+ '纯图片格式',
+ '复杂标签',
+ '包含文字或装修模块',
+ '多个[^\\n]*详情图列表视图',
+ '视图歧义',
+ '未检测到普通详情图列表',
+ '详情图编辑区处于禁用',
+ '详情图专属上传控件缺失或已禁用',
+ '详情图区域未找到专属上传控件',
+ '详情图上传控件已被平台禁用',
+ '抖店未开启规格图',
+ '抖店未开启\\s*SKU\\s*图',
+ '未开启规格图',
+ '未开启\\s*SKU\\s*图',
+ '未开启或未能确定唯一带图规格组',
+ 'SKU\\s*图开关[^\\n]*关闭',
+ '规格图开关[^\\n]*关闭',
+ '检测到\\s*[2-9]\\d*\\s*个带图规格组',
+ '多规格共用',
+ '规格值存在共用',
+ '活动锁定',
+ '活动\\/平台锁定',
+ '已被平台锁定',
+ '上传控件不可用',
+ '无法识别规格图锁定状态',
+ '已满\\s*\\d+\\/50',
+ '详情图已满',
+ '剩余上传名额\\s*0',
+ '固定保护',
+ '均属于已跳过',
+ '未绑定独立详情图',
+ '无需自动替换',
+ '未勾选任何',
+ '换图指令为空',
+ '暂无可替换配置',
+ '店铺不符',
+ '当前店铺或抖店商品\\s*ID\\s*无效',
+ '商品链接无效',
+ '编辑页打开时已有表单校验错误'
+].join('|'));
+
+// 批量「一键重试异常」白名单（仅允许纯写前/临时环境预检阻断，须全部阻断原因逐条命中且零命中排除清单）：
+// 1) 旧版读取器规格数量 / 规格区 / 规格行 / 可见行预检拦截
+// 2) 编辑页表单未就绪、页面数据暂未稳定、单张详情图加载异常或临时环境超时等写前阻断
+const SAFE_BATCH_RETRY_ALLOW_RE=new RegExp([
+ '(?:实际)?商品规格数量(?:或目标)?与(?:整链)?已绑定(?:的)?详情(?:配置)?图(?:数量|顺序)不(?:一致|符)',
+ '规格区(?:尚)?未(?:完整)?就绪',
+ '规格列表未(?:完整)?加载',
+ '规格行[^\\n]*(?:未就绪|不一致|未完整|拦截|阻断)',
+ '可见行[^\\n]*(?:未就绪|不一致|不匹配|拦截|阻断)',
+ '第\\s*\\d+\\s*行规格值、顺序或图片不一致',
+ '规格组名称重复、行数、顺序或\\s*DOM\\s*规格图键与表单不一致',
+ '未找到可见规格容器',
+ 'DOM\\s*规格容器存在空或重复\\s*ID',
+ '未读到带图规格组',
+ '无法确定唯一实际商品规格组',
+ '未能确定唯一商品规格组',
+ '规格预检[^\\n]*(?:拦截|未就绪|不一致|阻断)',
+ '规格数量[^\\n]*预检[^\\n]*(?:拦截|阻断)',
+ '编辑页表单尚未就绪',
+ '编辑页表单校验状态不可读',
+ '页面数据尚未稳定',
+ '页面详情图数据不一致',
+ '详情图第\\s*\\d+\\s*张数据异常或地址缺失',
+ '详情图第\\s*\\d+\\s*张缺少唯一\\s*\\$instance-id\\$',
+ '抖店读取器[^\\n]*(?:忙碌|使用中|超时|未就绪)',
+ '(?:连接|请求|页面加载|等待预检)超时',
+ '网络波动',
+ '临时(?:环境|异常|阻断|拦截)',
+ '任务已暂停(?:或账号、权限已变化)?，未开始换图'
+].join('|'));
+
+/**
+ * 判定单条链接是否可纳入「一键重试异常」安全批量重试集合（纯函数，默认严格拦截）：
+ * - 仅允许当前任务内处于 blocked 写前安全阻断态、零写后/防重风险、具备完整原冻结配置版本与选区目标、
+ *   且全部阻断原因零命中排除清单并全部命中安全写前白名单的异常行。
+ */
+export function classifySafeBatchRetryLink(link,job=null){
+ if(!link||typeof link!=='object')return {retryable:false,reason:'missing_link'};
+ if(link.status!==LINK_STATES.blocked)return {retryable:false,reason:'status_not_blocked'};
+ if(
+  isLockedReplaceLink(link)||
+  Boolean(link.commitIntent)||
+  Boolean(link.receipt)||
+  Boolean(link.detailDone||link.skuDone)||
+  Boolean(link.salesReadyForManualSync)||
+  Boolean(link.manualDoneAt||link.manualDoneForSkipped)||
+  Boolean(link.clearIntentWarning)||
+  Boolean(link.lastReconcileOutcome)||
+  TERMINAL_OR_POST_WRITE_OUTCOMES.has(cleanText(link.outcome||link.takeoverStatus||link.lastOutcome))
+ ){
+  return {retryable:false,reason:'write_or_lock_risk'};
+ }
+ if(link.inPlaceRefreshCandidate||link.liveDriftSnapshot){
+  return {retryable:false,reason:'relocation_drift'};
+ }
+ const shopId=cleanText(link.shopId);
+ const pid=cleanText(link.workbenchProductId);
+ const doudianId=cleanText(link.doudianProductId);
+ if(!shopId||!pid||!digits(doudianId)){
+  return {retryable:false,reason:'unmapped_or_invalid_identity'};
+ }
+ if(job&&cleanText(job.shopId)&&cleanText(job.shopId)!==shopId){
+  return {retryable:false,reason:'shop_mismatch'};
+ }
+ if(job?.mode==='phase2-grayscale'&&!isLiveBatchAllowed(shopId,doudianId)){
+  return {retryable:false,reason:'shop_not_allowed'};
+ }
+ if(!link.wantDetail&&!link.wantSku){
+  return {retryable:false,reason:'missing_kind'};
+ }
+ const old=link.frozenBasis;
+ if(!old||typeof old!=='object'||!cleanText(link.recordVersion)||!cleanText(link.frozenDigest)||stableDigest(old)!==link.frozenDigest){
+  return {retryable:false,reason:'invalid_frozen_snapshot'};
+ }
+ if(cleanText(old.shopId)!==shopId||cleanText(old.workbenchProductId)!==pid||cleanText(old.doudianProductId)!==doudianId){
+  return {retryable:false,reason:'frozen_identity_mismatch'};
+ }
+ if(!Array.isArray(old.bindingOwners)||!old.bindingOwners.length||
+    !Array.isArray(old.recordDetailKeys)||old.recordDetailKeys.length!==old.bindingOwners.length||
+    (Array.isArray(old.bindingIssues)&&old.bindingIssues.length>0)){
+  return {retryable:false,reason:'invalid_frozen_bindings'};
+ }
+ // 与重定位版本保护保持同口径：旧任务若缺失或损坏任意配置的原 NAS 版本号，严禁纳入批量重试。
+ if(!Array.isArray(old.configOrder)||!old.configOrder.length||
+    old.configOrder.some(c=>!cleanText(c?.id)||!/^[1-9]\d*$/.test(cleanText(c?.nasVersion)))||
+    new Set(old.configOrder.map(c=>cleanText(c?.id))).size!==old.configOrder.length){
+  return {retryable:false,reason:'missing_or_invalid_nas_version'};
+ }
+ const rawIds=Array.isArray(link.requestedConfigIds)?link.requestedConfigIds:[];
+ const ids=rawIds.map(cleanText).filter(Boolean);
+ if(!ids.length||ids.length!==rawIds.length||new Set(ids).size!==ids.length||
+    ids.some(id=>!old.configOrder.some(c=>c.id===id))){
+  return {retryable:false,reason:'invalid_selection'};
+ }
+ const targets=Array.isArray(link.targets)?link.targets:[];
+ if(!targets.length)return {retryable:false,reason:'empty_targets'};
+ let hasKindTarget=false;
+ for(const t of targets){
+  const cfgId=cleanText(t?.configId);
+  const cfg=old.configOrder.find(c=>c.id===cfgId);
+  if(!cfgId||!ids.includes(cfgId)||!cfg||cleanText(cfg.skuId)!==cleanText(t?.skuId)||cleanText(cfg.nasVersion)!==cleanText(t?.nasVersion)){
+   return {retryable:false,reason:'invalid_target_version'};
+  }
+  const wantD=Boolean(link.wantDetail&&t.wantDetail);
+  const wantS=Boolean(link.wantSku&&t.wantSku);
+  if(wantD&&(!Number.isSafeInteger(t.position)||t.position<1||t.position>old.bindingOwners.length||old.bindingOwners[t.position-1]!==cfgId)){
+   return {retryable:false,reason:'invalid_detail_slot'};
+  }
+  if(wantS&&!specOperation(t,old)){
+   return {retryable:false,reason:'invalid_sku_slot'};
+  }
+  if(wantD||wantS)hasKindTarget=true;
+ }
+ if(!hasKindTarget)return {retryable:false,reason:'empty_kind_targets'};
+ const reasons=(Array.isArray(link.blockers)?link.blockers:[]).map(cleanText).filter(Boolean);
+ if(!reasons.length)return {retryable:false,reason:'missing_blocker_reason'};
+ if(reasons.some(r=>SAFE_BATCH_RETRY_DENY_RE.test(r)))return {retryable:false,reason:'excluded_blocker'};
+ if(!reasons.every(r=>SAFE_BATCH_RETRY_ALLOW_RE.test(r)))return {retryable:false,reason:'unrecognized_blocker'};
+ return {retryable:true,reason:'safe_preflight_retryable'};
+}
+
+/** 判断单条链接是否属于「一键重试异常」安全可重试集合。 */
+export function isSafeBatchRetryableLink(link,job=null){
+ return classifySafeBatchRetryLink(link,job).retryable;
+}
+
+/** 按任务原顺序收集当前可安全「一键重试异常」的链接条目（不改变原任务结构）。 */
+export function collectSafeBatchRetryableLinks(job){
+ const links=Array.isArray(job?.links)?job.links:[];
+ const entries=[];
+ for(let i=0;i<links.length;i++){
+  if(isSafeBatchRetryableLink(links[i],job))entries.push({index:i,link:links[i]});
+ }
+ return entries;
+}
+
 const MANUAL_EXPORT_LINK_STATES=new Set([
  LINK_STATES.blocked,
  LINK_STATES.failed,
@@ -2098,15 +2452,27 @@ const MANUAL_EXPORT_LINK_STATES=new Set([
  * - blocked / failed / rejected：覆盖 targets ∪ requestedConfigIds ∪ touchedSkippedIds 全集，导出全部所需图种
  * - partial_kinds：targets 内配置仅导出未完成图种，跳过项及未入 targets 的请求配置导出全部所需图种
  * - committed：正常不导出；仅当本次 requestedConfigIds 包含 skippedItems 时，仅导出这些跳过配置
- * - 其余状态（排队中、执行中、待发布、审核中、待确认发布等）：不纳入异常待导清单
- * - 支持可选 categoryCode 过滤，仅导出指定异常分类的链接
+ * - 其余状态（排队中、执行中、待发布、审核中、待确认发布、已人工完成等）：不纳入异常待导清单
+ * - 支持可选 categoryCode 过滤，或 linkIndices / productIds 指定导出子集（严格按原任务顺序去重，绝不放宽既有导出资格）
  */
-export function collectManualExportTargets(job,{linkIndex=null,categoryCode=null}={}){
+export function collectManualExportTargets(job,{linkIndex=null,categoryCode=null,linkIndices=null,productIds=null}={}){
  const links=Array.isArray(job?.links)?job.links:[];
  const filterCategory=cleanText(categoryCode);
- const indices=linkIndex===null||linkIndex===undefined
-  ? links.map((_,i)=>i)
-  : (Number.isInteger(linkIndex)&&linkIndex>=0&&linkIndex<links.length?[linkIndex]:[]);
+ let indices;
+ if(linkIndex!==null&&linkIndex!==undefined){
+  indices=Number.isInteger(linkIndex)&&linkIndex>=0&&linkIndex<links.length?[linkIndex]:[];
+ }else if(linkIndices!==null&&linkIndices!==undefined){
+  const idxSet=new Set();
+  for(const rawIdx of linkIndices){
+   if(Number.isInteger(rawIdx)&&rawIdx>=0&&rawIdx<links.length)idxSet.add(rawIdx);
+  }
+  indices=links.map((_,i)=>i).filter(i=>idxSet.has(i));
+ }else if(productIds!==null&&productIds!==undefined){
+  const pidSet=new Set([...productIds].map(cleanText).filter(Boolean));
+  indices=links.map((_,i)=>i).filter(i=>pidSet.has(cleanText(links[i]?.workbenchProductId)));
+ }else{
+  indices=links.map((_,i)=>i);
+ }
  const items=[];
  const toKind=(d,s)=>d&&s?'both':d?'long':s?'square':'';
  for(const idx of indices){
@@ -2197,6 +2563,715 @@ export function collectManualExportTargets(job,{linkIndex=null,categoryCode=null
   exportBatches,
   totalLinks:items.length,
   totalConfigs:items.reduce((s,x)=>s+x.configIds.length,0)
+ };
+}
+
+const IN_PROGRESS_MANUAL_EXPORT_STATES=new Set([
+ LINK_STATES.preflight,
+ LINK_STATES.replacing,
+ LINK_STATES.readyForTakeover,
+ LINK_STATES.submittedPendingVerify
+]);
+
+/**
+ * 评估单条链接是否允许导出人工替换图片，并为不可导出行返回清晰、可理解的原因说明：
+ * 严格以 collectManualExportTargets 为唯一判定来源，绝不放宽权限或改变既有导出资格规则。
+ */
+export function evaluateManualExportEligibility(link){
+ if(!link||typeof link!=='object'){
+  return {exportable:false,code:'missing_link',reason:'缺少商品记录，无法导出',item:null};
+ }
+ const res=collectManualExportTargets({links:[link]},{linkIndex:0});
+ if(res.totalLinks===1&&res.items[0]){
+  return {exportable:true,code:'exportable',reason:'',item:res.items[0]};
+ }
+ const status=cleanText(link.status);
+ if(status===LINK_STATES.underReview){
+  return {exportable:false,code:'under_review',reason:'商品正在抖店审核中，暂不可导出人工替换图片，请等待审核完成后核验发布状态',item:null};
+ }
+ if(status===LINK_STATES.unknownOutcome){
+  return {exportable:false,code:'unknown_outcome',reason:'发布结果待确认，为防重复处理暂不可导出，请先点击「核验发布状态（不重传）」',item:null};
+ }
+ if(status===LINK_STATES.reconcileOnly){
+  return {exportable:false,code:'reconcile_only',reason:'线上已发布仅待更新本地定位，暂不可导出，请先核对定位并解锁',item:null};
+ }
+ if(status===LINK_STATES.manualDone){
+  return {exportable:false,code:'manual_done',reason:'该商品已标记为人工完成，无需再次导出',item:null};
+ }
+ if(status===LINK_STATES.committed){
+  if(link.manualDoneForSkipped){
+   return {exportable:false,code:'manual_done_for_skipped',reason:'该商品的跳过配置已标记人工完成，无需再次导出',item:null};
+  }
+  return {exportable:false,code:'committed',reason:'该商品已发布生效，无需导出人工替换图片',item:null};
+ }
+ if(status===LINK_STATES.queued){
+  return {exportable:false,code:'queued',reason:'待换图商品尚未执行，暂无需导出人工替换图片',item:null};
+ }
+ if(IN_PROGRESS_MANUAL_EXPORT_STATES.has(status)){
+  return {exportable:false,code:'in_progress',reason:'商品正在换图或核验流程中，暂不可导出',item:null};
+ }
+ if(!link.wantDetail&&!link.wantSku){
+  return {exportable:false,code:'no_image_kind',reason:'未勾选配置图或 SKU 图，无可导出图片',item:null};
+ }
+ return {exportable:false,code:'no_target_configs',reason:'该记录缺少可导出的配置范围，无法导出',item:null};
+}
+
+/**
+ * 计算当前右侧筛选视图下的人工导图勾选投影（所见即所导，严防隐藏行或不可导出行混入本次导出）。
+ */
+export function buildManualExportSelectionScope({job,visibleIndices=[],selectedKeys=new Set(),scopeKeyOf=null}={}){
+ const links=Array.isArray(job?.links)?job.links:[];
+ const keyOf=typeof scopeKeyOf==='function'
+  ? scopeKeyOf
+  : (link=>`${cleanText(link?.shopId)}::${cleanText(job?.jobId)}::${cleanText(link?.workbenchProductId)}`);
+ const selectedSet=selectedKeys instanceof Set?selectedKeys:new Set(selectedKeys||[]);
+ const seenVisible=new Set();
+ const visibleExportable=[];
+ const visibleExportableKeys=new Set();
+ const visibleNonExportableExceptions=[];
+ const selectedVisible=[];
+
+ for(const idx of visibleIndices||[]){
+  if(!Number.isInteger(idx)||idx<0||idx>=links.length||seenVisible.has(idx))continue;
+  seenVisible.add(idx);
+  const link=links[idx];
+  if(!link)continue;
+  const key=keyOf(link,idx);
+  const elig=evaluateManualExportEligibility(link);
+  if(elig.exportable){
+   const item={...elig.item,index:idx};
+   const entry={index:idx,link,key,item};
+   visibleExportable.push(entry);
+   visibleExportableKeys.add(key);
+   if(selectedSet.has(key))selectedVisible.push(entry);
+  }else if(classifyLinkException(link)){
+   visibleNonExportableExceptions.push({index:idx,link,key,code:elig.code,reason:elig.reason});
+  }
+ }
+
+ const hiddenSelectedKeys=[];
+ for(const k of selectedSet){
+  if(!visibleExportableKeys.has(k))hiddenSelectedKeys.push(k);
+ }
+ return {
+  visibleExportable,
+  visibleExportableKeys,
+  visibleNonExportableExceptions,
+  selectedVisible,
+  hiddenSelectedKeys,
+  allVisibleSelected:visibleExportable.length>0&&selectedVisible.length===visibleExportable.length,
+  selectedConfigCount:selectedVisible.reduce((sum,x)=>sum+(x.item?.configIds?.length||0),0)
+ };
+}
+
+const WINDOWS_RESERVED_STEM_RE=/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])$/i;
+
+/** 将导出目录名或文件名片段清洗为 Windows 与原生导出会话均合法的单段名称。 */
+export function sanitizeExportPathSegment(raw,{fallback='未命名商品',maxLength=64}={}){
+ let seg=String(raw??'')
+  .replace(/[\x00-\x1f\x7f-\x9f]/g,'_')
+  .replace(/[<>:"/\\|?*]/g,'_')
+  .trim()
+  .replace(/[. ]+$/g,'')
+  .replace(/^\.+/,m=>'_'.repeat(m.length));
+ if(maxLength>0&&seg.length>maxLength){
+  seg=seg.slice(0,maxLength).replace(/[. ]+$/g,'');
+ }
+ if(!seg||/^\.+$/.test(seg))seg=fallback;
+ const stem=seg.split('.')[0];
+ if(WINDOWS_RESERVED_STEM_RE.test(stem))seg='_'+seg;
+ return seg;
+}
+
+/**
+ * 为批量导出人工替换图片的商品分配彼此独立且防覆盖的子目录名：
+ * 清洗非法字符与 Windows 保留名，并按忽略大小写规则去重，杜绝同名商品或仅大小写不同的商品相互覆盖。
+ */
+export function allocateManualExportFolders(items=[]){
+ const usedLower=new Set();
+ const byProductId=new Map();
+ const list=[];
+ for(const item of Array.isArray(items)?items:[]){
+  const pid=cleanText(item?.workbenchProductId);
+  if(!pid||byProductId.has(pid))continue;
+  const base=sanitizeExportPathSegment(item?.productName||pid,{fallback:'未命名商品',maxLength:64});
+  let folder=base;
+  let seq=1;
+  while(usedLower.has(folder.toLowerCase())){
+   seq++;
+   const suffix=`_${seq}`;
+   const trimmedBase=base.slice(0,Math.max(1,64-suffix.length)).replace(/[. ]+$/g,'')||'未命名商品';
+   folder=`${trimmedBase}${suffix}`;
+  }
+  usedLower.add(folder.toLowerCase());
+  byProductId.set(pid,folder);
+  list.push({workbenchProductId:pid,folderName:folder});
+ }
+ return {byProductId,list};
+}
+
+/**
+ * 构造单张人工替换图片的 3 段相对路径（<商品子目录>/<配置图|SKU图>/<文件名>.png），
+ * 严格匹配原生会话 3 段路径上限与外部文件夹回读规则，并按忽略大小写防重名覆盖。
+ */
+export function buildManualExportFilePath(productFolder,layout,rawFileName,usedPathsLower=new Set()){
+ const folder=sanitizeExportPathSegment(productFolder,{fallback:'未命名商品',maxLength:72});
+ const kindDir=layout==='square'?'SKU图':'配置图';
+ const rawNoExt=String(rawFileName||'图片.png').replace(/\.png$/i,'');
+ const cleanStem=sanitizeExportPathSegment(rawNoExt,{fallback:'配置图',maxLength:96});
+ let candidate=`${folder}/${kindDir}/${cleanStem}.png`;
+ let seq=1;
+ while(usedPathsLower.has(candidate.toLowerCase())){
+  seq++;
+  candidate=`${folder}/${kindDir}/${cleanStem}_${seq}.png`;
+ }
+ usedPathsLower.add(candidate.toLowerCase());
+ return candidate;
+}
+
+const joinDisplayPath=(baseDir,child)=>{
+ const base=String(baseDir||'').trim().replace(/[\\/]+$/,'');
+ if(!base)return '';
+ const sep=base.includes('\\')?'\\':'/';
+ return child?`${base}${sep}${child}`:base;
+};
+
+/**
+ * 统一执行单条或勾选批量人工替换图片导出（纯依赖注入，零业务写副作用）：
+ * - 原生目录模式优先采用 direct:true + openSubfolder：仅弹出一次父目录选择器，在父目录下新建独立防覆盖批次子目录，
+ *   并按单张写入回执独立隔离 I/O 错误（单张/单商品写盘失败不阻断后续商品继续写入）；
+ * - 兼容仅实现旧非 direct 协议的外部/模拟会话（无 openSubfolder 时照常工作）；
+ * - ZIP 回退模式按同样商品子目录结构打包为单个压缩包，仅在下载启动成功后计入成功；
+ * - 显式区分图片结果、导出清单（导出清单.json）写入结果与会话收尾结果，绝不静默吞错；
+ * - 取消选目录或中途取消/切店/失权时立即中止剩余项，未完成项绝不误记为已导出。
+ */
+export async function runManualReplaceBatchExport({
+ shopId='',
+ items=[],
+ readLinkConfigs,
+ loadMissingConfigs=null,
+ hasFullDetail=c=>Array.isArray(c?.parts)&&Array.isArray(c.actualParts)&&Array.isArray(c.modules),
+ projectConfig=c=>structuredClone(c),
+ makeSkuConfig=(c)=>structuredClone(c),
+ renderConfigImage,
+ canOpenFolder=()=>false,
+ openFolderSession=null,
+ createZip=makeZip,
+ downloadBlob=null,
+ checkMemoryGuard=null,
+ formatConfigFilename=imageConfigFilename,
+ shouldContinue=()=>true,
+ signal=null,
+ status=()=>{},
+ onProgress=null,
+ now=Date.now
+}={}){
+ const sid=cleanText(shopId);
+ const validItems=[];
+ for(const item of Array.isArray(items)?items:[]){
+  const pid=cleanText(item?.workbenchProductId);
+  if(!pid)continue;
+  const rawSlices=Array.isArray(item?.exports)&&item.exports.length
+   ? item.exports
+   : [{configIds:item?.configIds||[],imageKind:item?.imageKind}];
+  const slices=[];
+  const allCids=new Set();
+  for(const sl of rawSlices){
+   const kind=['both','long','square'].includes(sl?.imageKind)?sl.imageKind:'';
+   const cids=unique((sl?.configIds||[]).map(cleanText));
+   if(!kind||!cids.length)continue;
+   slices.push({imageKind:kind,configIds:cids});
+   for(const cid of cids)allCids.add(cid);
+  }
+  if(!slices.length)continue;
+  validItems.push({
+   ...item,
+   workbenchProductId:pid,
+   productName:cleanText(item?.productName)||pid,
+   skuMode:['saved','dedicated','padded'].includes(item?.skuMode)?item.skuMode:'saved',
+   slices,
+   uniqueConfigIds:[...allCids]
+  });
+ }
+ const emptyResult=(extra={})=>({
+  exportedLinks:0,
+  exportedConfigs:0,
+  exportedFiles:0,
+  cancelled:false,
+  cancelReason:'',
+  deliveryMode:'folder',
+  archiveName:'',
+  directory:'',
+  directoriesByLink:{},
+  folderNamesByLink:{},
+  completedLinkIds:[],
+  exportedLinkIds:[],
+  partialLinkIds:[],
+  failedItems:[],
+  itemResults:[],
+  manifestAttempted:false,
+  manifestSaved:false,
+  manifestError:'',
+  finishError:'',
+  ...extra
+ });
+ if(!validItems.length)return emptyResult();
+
+ const checkActive=()=>{
+  if(signal?.aborted)return {aborted:true,reason:String(signal?.reason?.message||signal?.reason||'')||'已取消导出'};
+  if(shouldContinue&&!shouldContinue())return {aborted:true,reason:'上下文或权限已变化，已停止剩余导出'};
+  return {aborted:false,reason:''};
+ };
+ const initialGuard=checkActive();
+ if(initialGuard.aborted)return emptyResult({cancelled:true,cancelReason:initialGuard.reason});
+
+ const allocated=allocateManualExportFolders(validItems);
+ const folderNamesByLink=Object.fromEntries(allocated.byProductId.entries());
+ const useFolder=Boolean(canOpenFolder?.()&&typeof openFolderSession==='function');
+ const deliveryMode=useFolder?'folder':'zip';
+ const batchFolderName=validItems.length===1
+  ? sanitizeExportPathSegment(`${allocated.byProductId.get(validItems[0].workbenchProductId)}_人工替换图片`,{fallback:`人工替换图片_${now()}`,maxLength:80})
+  : `人工替换图片_${now()}`;
+ const archiveName=useFolder?'':`${batchFolderName}.zip`;
+
+ let sharedSession=null;
+ let primaryDirectory='';
+ if(useFolder){
+  status('正在选择人工替换图片保存位置…');
+  // 使用 direct:true 仅选一次父目录，再由 openSubfolder 创建独立批次目录防覆盖，避免非 direct 会话一次写错锁死后续商品。
+  sharedSession=await openFolderSession(batchFolderName,{direct:true});
+  if(sharedSession?.cancelled){
+   return emptyResult({cancelled:true,cancelReason:'已取消选择导出目录',deliveryMode:'folder',folderNamesByLink});
+  }
+  if(!sharedSession||typeof sharedSession.append!=='function'||typeof sharedSession.finish!=='function'){
+   throw Error('未能创建人工替换图片导出目录会话');
+  }
+  if(sharedSession.directory)primaryDirectory=String(sharedSession.directory);
+  const afterPick=checkActive();
+  if(afterPick.aborted){
+   let abortFinErr='';
+   try{
+    const fin=await sharedSession.finish();
+    if(fin&&fin.ok===false&&fin.error)abortFinErr=String(fin.error);
+   }catch(err){
+    abortFinErr=String(err?.message||err||'');
+   }
+   return emptyResult({cancelled:true,cancelReason:afterPick.reason,deliveryMode:'folder',directory:primaryDirectory,folderNamesByLink,finishError:abortFinErr});
+  }
+  // 真实 Rust direct 会话须紧接着建立独立批次子目录（保旧批次不覆盖）；若创建失败则安全收尾并中止（0 写入）。
+  if(typeof sharedSession.openSubfolder==='function'){
+   try{
+    await sharedSession.openSubfolder(batchFolderName);
+    if(sharedSession.directory)primaryDirectory=String(sharedSession.directory);
+   }catch(err){
+    try{await sharedSession.finish();}catch{}
+    throw Error('未能创建独立导出批次目录：'+(err?.message||String(err)));
+   }
+   const afterSub=checkActive();
+   if(afterSub.aborted){
+    let abortFinErr='';
+    try{
+     const fin=await sharedSession.finish();
+     if(fin&&fin.ok===false&&fin.error)abortFinErr=String(fin.error);
+    }catch(err){
+     abortFinErr=String(err?.message||err||'');
+    }
+    return emptyResult({cancelled:true,cancelReason:afterSub.reason,deliveryMode:'folder',directory:primaryDirectory,folderNamesByLink,finishError:abortFinErr});
+   }
+  }
+ }
+
+ const usedPathsLower=new Set();
+ const completedLinkIds=[];
+ const partialLinkIds=[];
+ const failedItems=[];
+ const itemResults=[];
+ const directoriesByLink={};
+ const deliveredManifestItems=[];
+ const failedManifestItems=[];
+ const zipPendingFiles=[];
+ const zipPerItemRecords=[];
+ let exportedLinks=0;
+ let exportedConfigs=0;
+ let exportedFiles=0;
+ let failedLinks=0;
+ let cancelled=false;
+ let cancelReason='';
+ let manifestAttempted=false;
+ let manifestSaved=false;
+ let manifestError='';
+ let finishError='';
+ const recordedIoErrors=new Set();
+
+ const emitProgress=(idx,item,extra={})=>{
+  const total=validItems.length;
+  const payload={
+   phase:'running',
+   currentIndex:idx+1,
+   total,
+   workbenchProductId:item.workbenchProductId,
+   productName:item.productName,
+   succeededLinks:exportedLinks,
+   failedLinks,
+   exportedFiles,
+   message:`正在导出第 ${idx+1}/${total} 条：${item.productName}`,
+   ...extra
+  };
+  try{onProgress?.(payload);}catch{}
+  try{status(`${payload.message}（成功 ${exportedLinks} 条，失败 ${failedLinks} 条）`);}catch{}
+ };
+
+ try{
+  for(let i=0;i<validItems.length;i++){
+   const guard=checkActive();
+   if(guard.aborted){
+    cancelled=true;
+    cancelReason=guard.reason;
+    break;
+   }
+   const item=validItems[i];
+   const pid=item.workbenchProductId;
+   const prodFolder=allocated.byProductId.get(pid);
+   emitProgress(i,item);
+
+   // 1. 读取该商品完整已保存配置（保留全链序号，绝不修改业务配置或 SKU 模式）
+   let linkConfigs;
+   try{
+    linkConfigs=(await Promise.resolve(readLinkConfigs(pid,item)))||[];
+   }catch(err){
+    const reason=err?.message||String(err)||'读取商品配置失败';
+    failedLinks++;
+    const expectedCount=item.slices.reduce((sum,sl)=>sum+sl.configIds.length*(sl.imageKind==='both'?2:1),0);
+    partialLinkIds.push({workbenchProductId:pid,succeededFiles:0,failedFiles:expectedCount});
+    failedItems.push({workbenchProductId:pid,productName:item.productName,succeededFiles:0,failedFiles:expectedCount,reason});
+    itemResults.push({workbenchProductId:pid,productName:item.productName,status:'failed',succeededFiles:0,failedFiles:expectedCount,configCount:item.uniqueConfigIds.length,directory:'',folderName:prodFolder,reason});
+    continue;
+   }
+   const afterRead=checkActive();
+   if(afterRead.aborted){cancelled=true;cancelReason=afterRead.reason;break;}
+
+   const activeLinkConfigs=linkConfigs.filter(c=>c&&!c.deletedAt&&!c.productDraft&&!c.emptyLinkDraft);
+   const byId=new Map(activeLinkConfigs.map(c=>[cleanText(c.id),c]));
+   const missingIds=item.uniqueConfigIds.filter(cid=>!byId.has(cid));
+   const expectedTotalFiles=item.slices.reduce((sum,sl)=>sum+sl.configIds.length*(sl.imageKind==='both'?2:1),0);
+   if(missingIds.length){
+    const reason=`部分配置已不在当前已保存配置中（缺 ${missingIds.length} 套），已跳过该商品`;
+    failedLinks++;
+    partialLinkIds.push({workbenchProductId:pid,succeededFiles:0,failedFiles:expectedTotalFiles});
+    failedItems.push({workbenchProductId:pid,productName:item.productName,succeededFiles:0,failedFiles:expectedTotalFiles,reason});
+    itemResults.push({workbenchProductId:pid,productName:item.productName,status:'failed',succeededFiles:0,failedFiles:expectedTotalFiles,configCount:item.uniqueConfigIds.length,directory:'',folderName:prodFolder,reason});
+    continue;
+   }
+
+   // 2. 按需补载完整配置详情（仅用于只读出图，绝不写库）
+   const needLoadIds=item.uniqueConfigIds.filter(cid=>!hasFullDetail(byId.get(cid)));
+   if(needLoadIds.length){
+    if(typeof loadMissingConfigs!=='function'){
+     const reason='部分配置详情未载入，已跳过该商品';
+     failedLinks++;
+     partialLinkIds.push({workbenchProductId:pid,succeededFiles:0,failedFiles:expectedTotalFiles});
+     failedItems.push({workbenchProductId:pid,productName:item.productName,succeededFiles:0,failedFiles:expectedTotalFiles,reason});
+     itemResults.push({workbenchProductId:pid,productName:item.productName,status:'failed',succeededFiles:0,failedFiles:expectedTotalFiles,configCount:item.uniqueConfigIds.length,directory:'',folderName:prodFolder,reason});
+     continue;
+    }
+    try{
+     const loaded=await loadMissingConfigs(needLoadIds,item);
+     const afterLoad=checkActive();
+     if(afterLoad.aborted){cancelled=true;cancelReason=afterLoad.reason;break;}
+     if(!Array.isArray(loaded))throw Error('配置详情返回异常');
+     const loadedById=new Map(loaded.filter(c=>c&&c.id).map(c=>[cleanText(c.id),c]));
+     for(const cid of needLoadIds){
+      const full=loadedById.get(cid);
+      if(!full||!hasFullDetail(full)||full.deletedAt||cleanText(full.productId)!==pid||(sid&&cleanText(full.shopId)&&cleanText(full.shopId)!==sid)){
+       throw Error('部分配置详情未完整载入');
+      }
+      byId.set(cid,structuredClone(full));
+     }
+    }catch(err){
+     const afterErr=checkActive();
+     if(afterErr.aborted){cancelled=true;cancelReason=afterErr.reason;break;}
+     const reason=err?.message||String(err)||'补载配置详情失败';
+     failedLinks++;
+     partialLinkIds.push({workbenchProductId:pid,succeededFiles:0,failedFiles:expectedTotalFiles});
+     failedItems.push({workbenchProductId:pid,productName:item.productName,succeededFiles:0,failedFiles:expectedTotalFiles,reason});
+     itemResults.push({workbenchProductId:pid,productName:item.productName,status:'failed',succeededFiles:0,failedFiles:expectedTotalFiles,configCount:item.uniqueConfigIds.length,directory:'',folderName:prodFolder,reason});
+     continue;
+    }
+   }
+
+   // 3. 严格按该商品原导出范围、原图种与全链编号生成待渲染条目（绝不扩大范围）
+   const fullIndexById=new Map(activeLinkConfigs.map((c,index)=>[cleanText(c.id),index]));
+   const entries=[];
+   const seenConfigLayout=new Set();
+   for(const sl of item.slices){
+    const layouts=sl.imageKind==='both'?['long','square']:[sl.imageKind];
+    for(const cid of sl.configIds){
+     const rawCfg=byId.get(cid);
+     const fullIdx=fullIndexById.get(cid)??0;
+     for(const layout of layouts){
+      const dedupKey=`${cid}::${layout}`;
+      if(seenConfigLayout.has(dedupKey))continue;
+      seenConfigLayout.add(dedupKey);
+      const projected=projectConfig(rawCfg);
+      const renderCfg=layout==='square'
+       ? {...makeSkuConfig(projected,item.skuMode==='saved'?null:item.skuMode),layout:'square'}
+       : {...structuredClone(projected),layout:'long'};
+      const relPath=buildManualExportFilePath(prodFolder,layout,formatConfigFilename(rawCfg,fullIdx),usedPathsLower);
+      entries.push({configId:cid,layout,name:relPath,config:renderCfg});
+     }
+    }
+   }
+
+   if(typeof checkMemoryGuard==='function'){
+    const okMem=await checkMemoryGuard(entries,item);
+    if(!okMem){
+     cancelled=true;
+     cancelReason='已取消图片导出，请核对内存规格';
+     break;
+    }
+    const afterMem=checkActive();
+    if(afterMem.aborted){cancelled=true;cancelReason=afterMem.reason;break;}
+   }
+
+   // 4. 逐张渲染并交付（原生模式仅以确认回执计入成功；ZIP 模式暂存待整包下载成功后再记入）
+   let itemSucceeded=0;
+   let itemFailed=0;
+   const itemErrors=[];
+   const itemZipEntries=[];
+   let itemCancelledMidway=false;
+
+   for(const entry of entries){
+    const beforeRender=checkActive();
+    if(beforeRender.aborted){
+     cancelled=true;
+     cancelReason=beforeRender.reason;
+     itemCancelledMidway=true;
+     break;
+    }
+    let rendered=null;
+    try{
+     rendered=await renderConfigImage(entry.config,{item,entry,signal});
+     const afterRender=checkActive();
+     if(afterRender.aborted){
+      cancelled=true;
+      cancelReason=afterRender.reason;
+      itemCancelledMidway=true;
+      break;
+     }
+     if(!rendered||!(rendered.bytes instanceof Uint8Array)||!rendered.bytes.byteLength){
+      throw Error('图片生成结果为空');
+     }
+     const sha=await sha256HexBytes(rendered.bytes);
+     const afterHash=checkActive();
+     if(afterHash.aborted){
+      cancelled=true;
+      cancelReason=afterHash.reason;
+      itemCancelledMidway=true;
+      break;
+     }
+     const manifestMeta=buildExportManifestMeta(
+      {name:entry.name,config:entry.config},
+      {
+       report:{shopId:sid,source:'人工替换图片',skuMode:item.skuMode},
+       sha256:sha,
+       width:rendered.width||0,
+       height:rendered.height||0,
+       bytes:rendered.bytes.byteLength
+      }
+     );
+     if(useFolder){
+      const receipt=await sharedSession.append({name:entry.name,bytes:rendered.bytes});
+      const written=Array.isArray(receipt?.files)?new Set(receipt.files):null;
+      // 仅以本次 append 明确 ok 且回执 files 确认落盘为准，不因历史旧错误或无回执误记。
+      const confirmed=Boolean(receipt?.ok&&written&&written.has(entry.name));
+      if(!confirmed){
+       const ioErr=String(receipt?.error||'未收到图片落盘确认回执');
+       recordedIoErrors.add(ioErr);
+       throw Error(ioErr);
+      }
+      if(!primaryDirectory&&receipt.directory)primaryDirectory=String(receipt.directory);
+      itemSucceeded++;
+      exportedFiles++;
+      deliveredManifestItems.push({name:entry.name,config:entry.config,manifestMeta});
+     }else{
+      itemZipEntries.push({name:entry.name,bytes:rendered.bytes,config:entry.config,manifestMeta});
+     }
+    }catch(err){
+     if(err?.name==='AbortError'||checkActive().aborted){
+      cancelled=true;
+      cancelReason=cancelReason||err?.message||'已取消导出';
+      itemCancelledMidway=true;
+      break;
+     }
+     const errMsg=err?.message||String(err)||'图片导出失败';
+     itemFailed++;
+     itemErrors.push(errMsg);
+     failedManifestItems.push({name:entry.name,error:errMsg});
+    }
+   }
+
+   if(useFolder){
+    const itemDir=joinDisplayPath(primaryDirectory,prodFolder)||primaryDirectory;
+    if(itemCancelledMidway){
+     // 中途取消：未完整落盘项绝不记入 completedLinkIds；若该商品已真实落盘部分文件，如实记为部分结果。
+     if(itemSucceeded>0){
+      const remainFail=entries.length-itemSucceeded;
+      partialLinkIds.push({workbenchProductId:pid,succeededFiles:itemSucceeded,failedFiles:remainFail});
+      itemResults.push({workbenchProductId:pid,productName:item.productName,status:'partial',succeededFiles:itemSucceeded,failedFiles:remainFail,configCount:item.uniqueConfigIds.length,directory:itemDir,folderName:prodFolder,reason:cancelReason||'导出已取消'});
+     }else{
+      itemResults.push({workbenchProductId:pid,productName:item.productName,status:'cancelled',succeededFiles:0,failedFiles:0,configCount:item.uniqueConfigIds.length,directory:'',folderName:prodFolder,reason:cancelReason||'导出已取消'});
+     }
+     break;
+    }
+    if(itemSucceeded===entries.length&&itemFailed===0){
+     completedLinkIds.push(pid);
+     directoriesByLink[pid]=itemDir;
+     exportedLinks++;
+     exportedConfigs+=item.uniqueConfigIds.length;
+     itemResults.push({workbenchProductId:pid,productName:item.productName,status:'succeeded',succeededFiles:itemSucceeded,failedFiles:0,configCount:item.uniqueConfigIds.length,directory:itemDir,folderName:prodFolder,reason:''});
+    }else{
+     failedLinks++;
+     const reason=unique(itemErrors).join('；')||'部分图片未成功保存';
+     partialLinkIds.push({workbenchProductId:pid,succeededFiles:itemSucceeded,failedFiles:entries.length-itemSucceeded});
+     failedItems.push({workbenchProductId:pid,productName:item.productName,succeededFiles:itemSucceeded,failedFiles:entries.length-itemSucceeded,reason});
+     itemResults.push({workbenchProductId:pid,productName:item.productName,status:itemSucceeded>0?'partial':'failed',succeededFiles:itemSucceeded,failedFiles:entries.length-itemSucceeded,configCount:item.uniqueConfigIds.length,directory:itemSucceeded>0?itemDir:'',folderName:prodFolder,reason});
+    }
+   }else{
+    if(itemCancelledMidway){
+     itemResults.push({workbenchProductId:pid,productName:item.productName,status:'cancelled',succeededFiles:0,failedFiles:0,configCount:item.uniqueConfigIds.length,directory:'',folderName:prodFolder,reason:cancelReason||'导出已取消'});
+     break;
+    }
+    for(const z of itemZipEntries)zipPendingFiles.push(z);
+    zipPerItemRecords.push({
+     item,
+     pid,
+     prodFolder,
+     totalExpected:entries.length,
+     readyCount:itemZipEntries.length,
+     failedCount:itemFailed,
+     errors:unique(itemErrors)
+    });
+   }
+
+   emitProgress(i,item,{
+    message:`已处理第 ${i+1}/${validItems.length} 条：${item.productName}`
+   });
+  }
+
+  // 5. 收尾交付：原生模式写入导出清单并独立核算成功/失败；ZIP 模式仅未取消且有图时单次打包下载并记账
+  if(useFolder){
+   if(!cancelled&&deliveredManifestItems.length>0){
+    manifestAttempted=true;
+    const manifestName='导出清单.json';
+    const manifest=buildExportManifest({
+     report:{shopId:sid,source:'人工替换图片'},
+     deliveredItems:deliveredManifestItems,
+     failedItems:failedManifestItems
+    });
+    try{
+     const mReceipt=await sharedSession.append({
+      name:manifestName,
+      bytes:new TextEncoder().encode(JSON.stringify(manifest,null,2))
+     });
+     const written=Array.isArray(mReceipt?.files)?new Set(mReceipt.files):null;
+     if(mReceipt?.ok&&written&&written.has(manifestName)){
+      manifestSaved=true;
+     }else{
+      manifestSaved=false;
+      manifestError=String(mReceipt?.error||'未收到导出清单落盘确认回执');
+      recordedIoErrors.add(manifestError);
+     }
+    }catch(err){
+     manifestSaved=false;
+     manifestError=String(err?.message||err||'导出清单写入失败');
+     recordedIoErrors.add(manifestError);
+    }
+   }
+  }else if(!cancelled){
+   if(zipPendingFiles.length>0){
+    if(typeof downloadBlob!=='function')throw Error('当前环境不支持压缩包下载');
+    const finalGuard=checkActive();
+    if(finalGuard.aborted){
+     cancelled=true;
+     cancelReason=finalGuard.reason;
+    }else{
+     const manifest=buildExportManifest({
+      report:{shopId:sid,source:'人工替换图片'},
+      deliveredItems:zipPendingFiles,
+      failedItems:failedManifestItems
+     });
+     const archiveEntries=[
+      ...zipPendingFiles.map(z=>({name:z.name,bytes:z.bytes})),
+      {name:'导出清单.json',bytes:new TextEncoder().encode(JSON.stringify(manifest,null,2))}
+     ];
+     const zipBlob=createZip(archiveEntries);
+     await downloadBlob(zipBlob,archiveName);
+     manifestAttempted=true;
+     manifestSaved=true;
+     for(const rec of zipPerItemRecords){
+      exportedFiles+=rec.readyCount;
+      if(rec.readyCount===rec.totalExpected&&rec.failedCount===0){
+       completedLinkIds.push(rec.pid);
+       exportedLinks++;
+       exportedConfigs+=rec.item.uniqueConfigIds.length;
+       itemResults.push({workbenchProductId:rec.pid,productName:rec.item.productName,status:'succeeded',succeededFiles:rec.readyCount,failedFiles:0,configCount:rec.item.uniqueConfigIds.length,directory:'',folderName:rec.prodFolder,reason:''});
+      }else{
+       failedLinks++;
+       const reason=rec.errors.join('；')||'部分图片生成失败';
+       partialLinkIds.push({workbenchProductId:rec.pid,succeededFiles:rec.readyCount,failedFiles:rec.totalExpected-rec.readyCount});
+       failedItems.push({workbenchProductId:rec.pid,productName:rec.item.productName,succeededFiles:rec.readyCount,failedFiles:rec.totalExpected-rec.readyCount,reason});
+       itemResults.push({workbenchProductId:rec.pid,productName:rec.item.productName,status:rec.readyCount>0?'partial':'failed',succeededFiles:rec.readyCount,failedFiles:rec.totalExpected-rec.readyCount,configCount:rec.item.uniqueConfigIds.length,directory:'',folderName:rec.prodFolder,reason});
+      }
+     }
+    }
+   }else{
+    for(const rec of zipPerItemRecords){
+     failedLinks++;
+     const reason=rec.errors.join('；')||'全部图片生成失败';
+     partialLinkIds.push({workbenchProductId:rec.pid,succeededFiles:0,failedFiles:rec.totalExpected});
+     failedItems.push({workbenchProductId:rec.pid,productName:rec.item.productName,succeededFiles:0,failedFiles:rec.totalExpected,reason});
+     itemResults.push({workbenchProductId:rec.pid,productName:rec.item.productName,status:'failed',succeededFiles:0,failedFiles:rec.totalExpected,configCount:rec.item.uniqueConfigIds.length,directory:'',folderName:rec.prodFolder,reason});
+    }
+   }
+  }
+ }finally{
+  if(sharedSession){
+   try{
+    const fin=await sharedSession.finish();
+    if(!primaryDirectory&&fin?.directory)primaryDirectory=String(fin.directory);
+    if(fin&&fin.ok===false){
+     const finErr=String(fin.error||'导出会话收尾失败');
+     // 仅在会话收尾返回尚未归因的新错误时补充报告，不覆盖单张已确认的真实成功数。
+     if(!recordedIoErrors.has(finErr)){
+      finishError=finErr;
+     }
+    }
+   }catch(err){
+    finishError=String(err?.message||err||'导出会话收尾失败');
+   }
+  }
+ }
+
+ return {
+  exportedLinks,
+  exportedConfigs,
+  exportedFiles,
+  cancelled,
+  cancelReason,
+  deliveryMode,
+  archiveName:useFolder?'':archiveName,
+  directory:primaryDirectory,
+  directoriesByLink,
+  folderNamesByLink,
+  completedLinkIds,
+  exportedLinkIds:completedLinkIds,
+  partialLinkIds,
+  failedItems,
+  itemResults,
+  manifestAttempted,
+  manifestSaved,
+  manifestError,
+  finishError
  };
 }
 
@@ -2345,7 +3420,7 @@ function dirOfRelPath(relPath){
  * - 清单路径越界、大小写重名、摘要不符或归属冲突直接阻断，绝不降级去猜文件名；
  * - 仅在无 v2 清单（或旧版 success-only 清单）时走目录回退，遇到双版同名重号（如 s960 进阶版与进阶版32G+1T）直接阻断不撞槽。
  */
-export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],folderName='',manifests=[],images=[]}){
+export function matchExternalExportFolder({shopId,checkedVersions=null,products=[],fullConfigs=[],folderName='',manifests=[],images=[]}){
  const sid=cleanText(shopId);
  if(!sid)return {ok:false,error:'缺少当前店铺信息'};
  const manifestList=Array.isArray(manifests)?manifests:[];
@@ -2555,6 +3630,13 @@ export function matchExternalExportFolder({shopId,products=[],fullConfigs=[],fol
  };
 
  const registerMatched=(lp,cfgEntry,kind,im,extra={})=>{
+  // 旧清单缺版与当前索引缺版不能互相证明图片仍有效。
+  if(checkedVersions?.pid===lp.workbenchProductId&&(!nasVersionNumber(cfgEntry.liveConfig.nasVersion)||
+     checkedVersions.versions.get(cfgEntry.configId)!==cfgEntry.liveConfig.nasVersion)){
+   pushBlocked('config_version_unknown',im.relPath,lp.productName+' / '+cfgEntry.name+' 配置版本缺失或已变化，请核对后重新导出',{workbenchProductId:lp.workbenchProductId,configName:cfgEntry.name});
+   if(lp.hasCustomConfigName)blockCustomNameLink(lp,im.relPath);
+   return;
+  }
   const w=Number(im.width||0),h=Number(im.height||0),bytes=Number(im.bytes||0);
   if(!Number.isFinite(bytes)||bytes<=0||bytes>=IMAGE_MAX_BYTES){
    invalidImageCount++;

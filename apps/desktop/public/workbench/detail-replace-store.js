@@ -89,7 +89,8 @@ export function createMemoryReplaceStore(defaultShopId=''){
  const candidates=new Map();
  const deleted=new Set();
  return {
-  async addBatchLinks(job){
+  async addBatchLinks(job,{guard}={}){
+   guard?.();
    if(deleted.has(job.jobId))throw deletedError();
    const merged=mergeBatch(jobs.get(job.jobId),job);
    jobs.set(job.jobId,structuredClone(merged));
@@ -186,16 +187,38 @@ export function createReplaceStore(shopId,{dbFactory=typeof indexedDB!=='undefin
  }
  return {
   sweep,
-  async addBatchLinks(job){
+  // 预览后其他窗口可能已接单。检查并写入在同一事务完成，删除过的同批也不复活。
+  async addRecovery(job,guard){
+   if(!job.recoveryPlan||job.shopId!==shopId||job.batchId||!job.links.length||
+    job.links.some(l=>l.status!=='queued'||l.batchProof))throw Error('补建任务身份不符');
+   await tx('jobs',true,(s,abort)=>{
+    const removed=s.get(deletedKey(job.jobId)),all=s.getAll();
+    all.onsuccess=()=>{
+     try{
+      if(removed.result||all.result.some(j=>j.jobId===job.jobId))throw changedError();
+      guard(all.result.filter(j=>j?.shopId===shopId&&j.links));
+      s.add(job,job.jobId);
+     }catch(error){abort(error);}
+    };
+   });
+   return job;
+  },
+  async addBatchLinks(job,{guard,signal}={}){
    if(!job.batchId||job.jobId!==job.batchId||job.shopId!==shopId)throw Error('批次或店铺不符');
    let merged;
-   await tx('jobs',true,(s,abort)=>{
+   await tx('jobs',true,(s,abort,t)=>{
+    // 仅在事务仍活动时允许提交，停止或切换账号后禁止迟到写入。
+    guard?.();
+    const stop=()=>{try{t.abort();}catch{/* 已完成事务由任务回读判定 */}};
+    signal?.addEventListener('abort',stop,{once:true});
+    for(const event of ['complete','abort'])t.addEventListener(event,()=>signal?.removeEventListener('abort',stop),{once:true});
     const tombstone=s.get(deletedKey(job.jobId));
     const previous=s.get(job.jobId);
     previous.onsuccess=()=>{
      if(tombstone.result){abort(deletedError());return;}
      // IDB 事件回调内的业务异常必须显式回滚，避免冒泡为未捕获 AbortError。
      try{
+      guard?.();
       merged=mergeBatch(previous.result,job);
       if(merged!==previous.result)s.put(merged,job.jobId);
      }catch(error){abort(error);}
